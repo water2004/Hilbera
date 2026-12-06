@@ -32,7 +32,7 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
     expected = -1j * ((a1 & b1 & c0) + 1j * (a0 & b0 & c1)) / sqrt(2)
 
     assert model.space is None
-    with pytest.raises(SpaceError, match="tensor context"):
+    with pytest.raises(SpaceError, match="space context"):
         compile(model, backend=backend)
     compiled = compile(model, space=psi.space, backend=backend)
     assert compiled.model.space == psi.space
@@ -102,7 +102,7 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
     B, b0, _ = _qubit()
     h_a = a1 @ dag(a1)
     model = coherent(h_a)
-    for state in (b0, a0 & a1, (A | B).left @ a0):
+    for state in (b0, a0 & a1, (A | A).left @ a0):
         with pytest.raises(SpaceError):
             evolve(state, model, 0, backend=backend)
         with pytest.raises(SpaceError):
@@ -112,8 +112,24 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
     with pytest.raises(SpaceError):
         evolution_map(model, 0, space=A, layout=OperatorSpace(B), backend=backend)
     for factory in (coherent, dissipator):
-        with pytest.raises(SpaceError, match="endomorphism"):
-            factory(b0 @ dag(a0))
+        with pytest.raises(SpaceError, match="no placement"):
+            evolve(a0 & b0, factory(b0 @ dag(a0)), 0, backend=backend)
+
+
+def test_cross_sector_dissipation_preserves_spectator_coherence(backend):
+    g, e, carbon, n0, n1 = (Ket() for _ in range(5))
+    G, E, C, N = HilbertSpace(g), HilbertSpace(e), HilbertSpace(carbon), HilbertSpace(n0, n1)
+    optical = G | E
+    nv = C | optical
+    psi_n = (n0 + 1j * n1) / sqrt(2)
+    initial = (nv.right @ optical.right @ e) & psi_n
+    final = (nv.right @ optical.left @ g) & psi_n
+    L = sqrt(2) * (g @ dag(e))
+    dynamics = dissipator(L)
+    duration = 0.31
+    survival = exp(-2 * duration)
+    expected = survival * density(initial) + (1 - survival) * density(final)
+    assert_allclose(matrix(evolve(initial, dynamics, duration, backend=backend)), matrix(expected), atol=2e-9)
 
 
 def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():

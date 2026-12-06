@@ -84,7 +84,7 @@ $$
 $$
 
 ```python
-from hilbera import Instrument, density, instrument_map, measure, OperatorSpace, trace
+from hilbera import Instrument, density, instrument_map, measure, trace
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
@@ -93,20 +93,22 @@ read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
 
 outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
 
-click = instrument_map(read_light, 1, source=OperatorSpace(joint.space))
-weighted_electron = click @ density(joint)
-click_probability = trace(weighted_electron).real
+click = instrument_map(read_light, 1)
+rho_click = click @ density(joint)
+p_click = trace(rho_click).real
 ```
 
-`measure` 按概率抽样，返回结果和归一化的条件态。这里只有光场被测掉，所以 `electron_after` 仍在原来的电子空间。最后三行直接计算分支 $\mathcal I_1(\rho)=K_1\rho K_1^\dagger$，保留迹 $p_1=1/2$；在有反馈的序列里可以先组合这些带权重的映射，再决定何时归一化。若一个记录结果对应多个 Kraus 项，Hilbera 对这些项的条件密度求和，不额外抽取某一项。
+`measure` 按概率抽样，返回结果和归一化的条件态。最后三行从输入密度算符取得联合空间，测掉光场后返回电子空间中的 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。同一结果有多个 Kraus 项时，各项的贡献相加。
+
+若点击后还要演化，可以先定义 `E = evolution_map(model, duration)`，再写 `(E @ click) @ density(joint)`。演化接收的是保留了点击权重的电子态。要在固定空间上重复计算，可以用 `compile(E @ click, space=joint.space)`；需要指定分块时再传入 `OperatorSpace`。
 
 ## 基态与激发态：直和中的光学跃迁
 
-设 $G=\operatorname{span}\{|g\rangle\}$、$E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$。偶极 $D_{eg}=|e_y\rangle\langle g|$ 从 $G$ 映到 $E$。要构造作用在 $G\oplus E$ 上的驱动，先用左右嵌入 $J_g,J_e$ 给它指定矩阵块：
+设 $G=\operatorname{span}\{|g\rangle\}$、$E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$。偶极 $D=|e_y\rangle\langle g|$ 从 $G$ 映到 $E$。在直和 $G\oplus E$ 上，Hilbera 将它放进基态到激发态的非对角块：
 
 $$
-D=J_eD_{eg}J_g^\dagger,
-\qquad \frac{H_{\rm opt}}{h}=\frac{\Omega}{2}(D+D^\dagger).
+\widetilde D=J_e D J_g^\dagger,
+\qquad \frac{H_{\rm opt}}{h}=\frac{\Omega}{2}(\widetilde D+\widetilde D^\dagger).
 $$
 
 ```python
@@ -115,15 +117,14 @@ G = HilbertSpace(g)
 E = HilbertSpace(ex, ey)
 optical = G | E
 
-D_eg = ey @ dag(g)
-Jg, Je = optical.left, optical.right
-D = Je @ D_eg @ dag(Jg)
+D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-psi_exciting = evolve(Jg @ g, coherent(MHz(H_opt_mhz)), ns(25))
+initial_optical = optical.left @ g
+psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-直和使用显式的分支嵌入。比如 `Jg @ H_ground @ dag(Jg)` 在激发块上为零；`H_ground | identity(E)` 则在激发块上是单位算符。这是两个不同的物理算符。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。需要激发块上也有单位算符时，显式写 `H_ground | identity(E)`。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
 
 ## 开发
 

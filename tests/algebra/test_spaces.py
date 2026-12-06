@@ -30,7 +30,7 @@ def test_ordinary_kets_assemble_a_space_once():
     assert_allclose(matrix(em), [[0], [1]])
 
 
-def test_dirac_operator_stays_rectangular_until_explicitly_embedded():
+def test_dirac_operator_stays_rectangular_until_given_an_enclosing_space():
     g, ep, em = Ket(), Ket(), Ket()
     G, E = HilbertSpace(g), HilbertSpace(ep, em)
     ey = (ep - em) / (1j * sqrt(2))
@@ -39,13 +39,16 @@ def test_dirac_operator_stays_rectangular_until_explicitly_embedded():
     assert d.source is G and d.target is E
     assert dag(d).source is E and dag(d).target is G
     assert_allclose(matrix(d), matrix(ey))
-    with pytest.raises(SpaceError, match="addition"):
-        d + dag(d)
+    assert (d @ g).space is E
+    H = d + dag(d)
+    with pytest.raises(SpaceError, match="direct sum"):
+        matrix(H)
     with pytest.raises(SpaceError, match="intermediate"):
         d @ d
     O = G | E
     T = O.right @ d @ dag(O.left)
     assert T.source == T.target == O
+    assert_allclose(matrix(H, space=O), matrix(T + dag(T)))
     assert_allclose(matrix(T @ (O.left @ g)), matrix(O.right @ ey))
     assert_allclose(matrix(dag(T) @ (O.right @ ey)), matrix(O.left @ g))
 

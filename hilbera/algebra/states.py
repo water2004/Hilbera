@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from .expression import OPEN
 from .linear import Ket, Operator, SpaceError, dag
+from .placement import resolve_ambient
 
 if TYPE_CHECKING:
     from .expression import Expression
@@ -48,4 +49,4 @@ def density(state: Ket | Operator) -> DensityOperator:
         return density_expression((state @ dag(state)).expression, positive_by_construction=True)
     if not isinstance(state, Operator):
         raise SpaceError("a density requires an endomorphism on one declared space")
-    return density_expression(state.expression)
+    return density_expression(resolve_ambient(state.expression))

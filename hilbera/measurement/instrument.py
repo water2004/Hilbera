@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
 
-from ..algebra.expression import is_endomorphism
+from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError
-from ..algebra.placement import common_space, on
+from ..algebra.placement import on
 from ..algebra.spaces import Space
 
 
@@ -28,13 +28,12 @@ class Instrument:
         kraus = tuple(k for group in ops.values() for k in group)
         if any(not isinstance(k, (Operator, Bra)) for k in kraus):
             raise TypeError("Kraus operators must be operators or destructive bras")
-        terms = tuple(k.expression for k in kraus)
-        if all(map(is_endomorphism, terms)):
-            source = target = common_space(terms)
-        else:
-            source, target = kraus[0].source, kraus[0].target
-            if any((k.source, k.target) != (source, target) for k in kraus):
-                raise SpaceError("rectangular Kraus operators must share source and target spaces")
+        endpoints = {(k.expression.source, k.expression.target) for k in kraus}
+        source, target = kraus[0].expression.source, kraus[0].expression.target
+        if len(endpoints) != 1 or source is OPEN:
+            if any(isinstance(k, Bra) for k in kraus):
+                raise SpaceError("destructive bras must share source and target spaces")
+            source = target = None
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "outcomes", MappingProxyType(ops))
@@ -50,8 +49,10 @@ class Instrument:
 
 @lru_cache(maxsize=128)
 def place_instrument(instrument: Instrument, space: Space) -> Instrument:
-    if instrument.source == space and all(k.expression.source == space
-                                           for group in instrument.outcomes.values() for k in group):
+    if instrument.source == space:
         return instrument
-    return Instrument({outcome: tuple(on(k, space) for k in group)
-                       for outcome, group in instrument.outcomes.items()})
+    bound = Instrument({outcome: tuple(on(k, space) for k in group)
+                        for outcome, group in instrument.outcomes.items()})
+    if bound.source != space:
+        raise SpaceError("Kraus operators must share source and target spaces after placement")
+    return bound

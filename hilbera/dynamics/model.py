@@ -7,7 +7,7 @@ from math import pi
 
 from ..algebra.expression import OPEN, Expression, is_endomorphism
 from ..algebra.linear import Operator, SpaceError, from_node, real
-from ..algebra.placement import common_space, place
+from ..algebra.placement import common_space, place_square
 from ..algebra.spaces import Space, require_space
 
 
@@ -25,13 +25,13 @@ class Dynamics:
             require_space(self.space)
         for name in ("coherent_terms", "collapse_terms"):
             terms = tuple(getattr(self, name))
-            if any(not isinstance(expr, Expression) or not is_endomorphism(expr)
-                   or not (expr.source is OPEN or isinstance(expr.source, Space)) for expr in terms):
-                raise SpaceError("every evolution term must be an endomorphism")
+            if any(not isinstance(expr, Expression) or expr.source is None or expr.target is None
+                   for expr in terms):
+                raise SpaceError("every evolution term must be an operator")
             if name == "collapse_terms" and not self._collapse_origins:
                 object.__setattr__(self, "_collapse_origins", terms)
             if self.space is not None:
-                terms = tuple(place(expr, self.space) for expr in terms)
+                terms = tuple(place_square(expr, self.space) for expr in terms)
             object.__setattr__(self, name, terms)
         if not (self.coherent_terms or self.collapse_terms):
             raise TypeError("dynamics needs at least one term")
@@ -47,7 +47,8 @@ class Dynamics:
             return NotImplemented
         coherent = self.coherent_terms + other.coherent_terms
         collapse = self.collapse_terms + other.collapse_terms
-        return Dynamics(common_space(coherent + collapse), coherent, collapse,
+        space = self.space if self.space == other.space else None
+        return Dynamics(space, coherent, collapse,
                         _collapse_origins=self._collapse_origins + other._collapse_origins)
 
     def __and__(self, spectator: Operator) -> Dynamics:
@@ -61,34 +62,38 @@ class Dynamics:
             return NotImplemented
         if spectator.expression.operation != "identity":
             raise SpaceError("tensor a generator with an explicit spectator identity")
-        if self.space is None:
+        local = self.space or common_space(self.coherent_terms + self.collapse_terms)
+        if local is None:
             raise SpaceError("tensoring a generator requires a known space for its terms")
-        space = spectator.source & self.space if left else self.space & spectator.source
+        model = self._on(local)
+        space = spectator.source & local if left else local & spectator.source
 
         def lift(expr):
             op = from_node(expr)
             return (spectator & op if left else op & spectator).expression
 
-        return Dynamics(space, tuple(map(lift, self.coherent_terms)), tuple(map(lift, self.collapse_terms)),
+        return Dynamics(space, tuple(map(lift, model.coherent_terms)), tuple(map(lift, model.collapse_terms)),
                         _collapse_origins=self._collapse_origins)
 
 
-def _endomorphism(op: Operator) -> Expression:
-    if not isinstance(op, Operator) or not is_endomorphism(op.expression):
-        raise SpaceError("an evolution term must be an endomorphism")
-    return op.expression
+def _operator_term(op: Operator):
+    if not isinstance(op, Operator):
+        raise SpaceError("an evolution term must be an operator")
+    expr = op.expression
+    space = expr.source if expr.source is not OPEN and is_endomorphism(expr) else None
+    return space, expr
 
 
 def coherent(H: Operator) -> Dynamics:
     """Add a Hamiltonian contribution, in rad/us."""
-    expr = _endomorphism(H)
-    return Dynamics(None if expr.source is OPEN else expr.source, (expr,), ())
+    space, expr = _operator_term(H)
+    return Dynamics(space, (expr,), ())
 
 
 def dissipator(L: Operator) -> Dynamics:
     """Add D[L]; L includes the square root of the rate in inverse microseconds."""
-    expr = _endomorphism(L)
-    return Dynamics(None if expr.source is OPEN else expr.source, (), (expr,))
+    space, expr = _operator_term(L)
+    return Dynamics(space, (), (expr,))
 
 
 def ns(value) -> float:

@@ -18,6 +18,15 @@ def prepare(model: Dynamics) -> _Prepared:
     return _Prepared(model)
 
 
+def _options(rtol, atol, max_step):
+    # Verner's integrator is reentrant across separate prepared models.
+    return {
+        "method": "vern9", "rtol": rtol, "atol": atol,
+        "max_step": 0 if max_step is None else max_step, "nsteps": 100000,
+        "progress_bar": "", "store_states": False, "store_final_state": True,
+    }
+
+
 class _Prepared:
     def __init__(self, model: Dynamics):
         self._dim = model.space.dim
@@ -76,12 +85,7 @@ class _Prepared:
         key = rtol, atol, max_step
         if mode in self._solvers and self._solvers[mode][0] == key:
             return self._solvers[mode][1]
-        # Verner's integrator is reentrant across separate prepared models.
-        options = {
-            "method": "vern9", "rtol": rtol, "atol": atol,
-            "max_step": 0 if max_step is None else max_step, "nsteps": 100000,
-            "progress_bar": "", "store_states": False, "store_final_state": True,
-        }
+        options = _options(rtol, atol, max_step)
         if mode == "se":
             solver = qt.SESolver(self._h, options={**options, "normalize_output": False})
         elif mode == "me":
@@ -116,7 +120,7 @@ class _Prepared:
             raise NotImplementedError("the QuTiP adapter evaluates full density maps; use Native for block layouts")
         return _OperatorFlow(self, silent)
 
-    def _run(self, mode, state, start, stop, rtol, atol, max_step, rng=None):
+    def _run(self, mode, state, start, stop, rtol, atol, max_step, rng=None, *, solver=None):
         if start == stop:
             return state.copy()
         is_ket = state.ndim == 1
@@ -134,7 +138,8 @@ class _Prepared:
             args = {"interval": (start, left, right, self._lower)}
         with self._lock:
             self._lower.reset_time()
-            solver = self._solver(mode, rtol, atol, max_step)
+            if solver is None:
+                solver = self._solver(mode, rtol, atol, max_step)
             if rng is None:
                 # Deterministic run() initializes its integrator before updating args.
                 if args is not None:
@@ -154,6 +159,7 @@ class _OperatorFlow:
         for expression, collapse in zip(prepared._collapse_terms, prepared._c_ops, strict=True):
             if expression in silent:
                 self._generator -= qt.spre(collapse) @ qt.spost(collapse.dag())
+        self._solver = None
 
     def matrix(self, start, duration, *, rtol, atol, max_step):
         prepared = self._prepared
@@ -163,9 +169,7 @@ class _OperatorFlow:
             right = nextafter(stop, start)
             args = {"interval": (start, min(nextafter(start, stop), right), right, prepared._lower)}
         # Integrated as a linear map, not as individually normalized states.
-        options = dict(method="vern9", rtol=rtol, atol=atol, normalize_output=False,
-                       max_step=0 if max_step is None else max_step, progress_bar="", store_states=True,
-                       nsteps=100000)
+        options = dict(_options(rtol, atol, max_step), normalize_output=False, store_states=True)
         with prepared._lock:
             prepared._lower.reset_time()
             result = qt.propagator(self._generator, duration, args=args, options=options).full()
@@ -173,5 +177,15 @@ class _OperatorFlow:
             return result[:1, :1]
         return result
 
-    def apply(self, coords, start, duration, **options):
-        return self.matrix(start, duration, **options) @ coords
+    def apply(self, coords, start, duration, *, rtol, atol, max_step):
+        prepared = self._prepared
+        key = rtol, atol, max_step
+        if self._solver is None or self._solver[0] != key:
+            solver = qt.MESolver(self._generator, options=dict(_options(*key), normalize_output=False))
+            self._solver = key, solver
+        else:
+            solver = self._solver[1]
+        # Evolve this operator directly; a weighted branch is not a unit-trace state.
+        state = coords.reshape((prepared._dim, prepared._dim), order="F")
+        end = prepared._run(None, state, start, start + duration, *key, solver=solver)
+        return end.ravel(order="F")

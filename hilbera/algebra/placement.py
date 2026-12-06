@@ -1,11 +1,13 @@
-"""Resolve local maps in an already declared, ordered tensor product."""
+"""Bind local expressions to a declared sum or ordered tensor product."""
 
+from dataclasses import dataclass
 from functools import lru_cache, reduce
+from itertools import islice
 from operator import and_
 
 from .expression import OPEN, Expression, is_endomorphism
 from .linear import Bra, Operator, SpaceError, dag, from_node
-from .spaces import TensorSpace, _tensor_factors, identity, reorder, require_space
+from .spaces import Space, SumSpace, TensorSpace, _tensor_factors, identity, reorder, require_space
 
 
 class _Absent(SpaceError):
@@ -42,23 +44,36 @@ def _ordered_matches(local, ambient):
 @lru_cache(maxsize=512)
 def _support(expr):
     if expr.source is not OPEN:
-        return (expr.source,)
+        return tuple(space for space in (expr.source, expr.target) if space is not None)
     return tuple(dict.fromkeys(space for arg in expr.args
                                if isinstance(arg, Expression) and arg.source is not None
                                for space in _support(arg)))
 
 
 def common_space(terms):
-    """Use an existing space only if it contains all supports unambiguously."""
+    """Find an already declared space on which all terms act as operators."""
     supports = tuple(dict.fromkeys(space for term in terms for space in _support(term)))
-    candidates = [ambient for ambient in supports
-                  if all(_ordered_matches(local, ambient) is not None for local in supports)]
-    if len(candidates) != 1:
-        return None  # The caller must supply the joint space and its grouping.
-    ambient, = candidates
-    for local in supports:
-        tensor_axes(local, ambient)
-    return ambient
+    found = None
+    for candidate in supports:
+        try:
+            for term in terms:
+                place_square(term, candidate)
+        except SpaceError:
+            continue
+        if found is not None:
+            return None
+        found = candidate
+    return found
+
+
+def resolve_ambient(expr):
+    """Resolve an expression for inspection where no explicit space was supplied."""
+    if expr.source is not OPEN:
+        return expr
+    space = common_space((expr,))
+    if space is None:
+        raise SpaceError("supply the joint tensor space or direct sum before evaluating this operator")
+    return place_square(expr, space)
 
 
 def _exact_paths(local, ambient, path=(), offset=0):
@@ -116,23 +131,7 @@ def _embed(expr, space, path):
     return (identity(space.left) & from_node(_embed(expr, space.right, rest))).expression
 
 
-@lru_cache(maxsize=512)
-def place(expr, space):
-    """Give a linear expression this input space while retaining its local action."""
-    require_space(space)
-    if expr.source == space:
-        return expr
-    if expr.source is OPEN:
-        args = tuple(place(arg, space) if isinstance(arg, Expression) and arg.source is not None else arg
-                     for arg in expr.args)
-        return Expression(expr.operation, args, space, space)
-    if expr.source is None:
-        raise SpaceError("cannot supply missing input factors to a state or scalar")
-    if not is_endomorphism(expr):
-        path, _ = _unique_path(expr.source, space)
-        return _embed(expr, space, path)
-
-    axes = tensor_axes(expr.source, space)
+def _tensor_lift(expr, space, axes):
     # Keep the common one-subtree case as a tensor, not a matrix or permutation.
     for path, offset in _exact_paths(expr.source, space):
         if offset == axes[0]:
@@ -151,12 +150,205 @@ def place(expr, space):
     return (dag(permutation) @ local @ permutation).expression
 
 
-def contextual_binary(operation, left, right):
-    if is_endomorphism(left) and is_endomorphism(right):
-        combined = Expression(operation, (left, right), OPEN, OPEN)
-        space = common_space((left, right))
-        return combined if space is None else place(combined, space)
+def _branches(space):
+    return ((space.left, space.left_space), (space.right, space.right_space))
 
+
+@lru_cache(maxsize=128)
+def _sectors(space):
+    """The whole space and its declared sum descendants, with inclusion paths."""
+    result = [(space, (), identity(space))]
+    if isinstance(space, SumSpace):
+        for side, (J, branch) in enumerate(_branches(space)):
+            for sector, path, inside in _sectors(branch):
+                result.append((sector, (side, *path), J if not path else J @ inside))
+    return tuple(result)
+
+
+def _disjoint(left, right):
+    shared = min(len(left), len(right))
+    return left[:shared] != right[:shared]
+
+
+def _zero_lift(expr, Js, Jt):
+    return (Jt @ from_node(expr) @ dag(Js)).expression
+
+
+@dataclass(frozen=True, slots=True)
+class _Section:
+    sector: Space
+    path: tuple[int, ...]
+    axes: tuple[int, ...]
+    spectators: tuple[Space, ...]
+    include: Operator
+
+
+def _prefix_axes(support, leaves, start=0, axes=()):
+    if axes:
+        yield axes
+    if len(axes) < len(support):
+        for axis in range(start, len(leaves)):
+            if leaves[axis] == support[len(axes)]:
+                yield from _prefix_axes(support, leaves, axis + 1, (*axes, axis))
+
+
+def _sections(support, space):
+    for sector, path, J in _sectors(space):
+        leaves = factors(sector)
+        for axes in _prefix_axes(support, leaves):
+            rest = tuple(i for i in range(len(leaves)) if i not in axes)
+            spectators = tuple(leaves[i] for i in rest)
+            include = J
+            if rest:
+                order = axes + rest
+                grouped = reduce(and_, (leaves[i] for i in axes)) & reduce(and_, spectators)
+                include = J @ reorder(grouped, sector, order=tuple(order.index(i) for i in range(len(leaves))))
+            yield _Section(sector, path, axes, spectators, include)
+
+
+def _section_lift(expr, inputs, outputs):
+    if all(section.include.expression.operation == "identity" for section in inputs + outputs):
+        return expr
+    Js = reduce(and_, (section.include for section in inputs))
+    Jt = reduce(and_, (section.include for section in outputs))
+    rest = tuple(factor for section in inputs for factor in section.spectators)
+    local = from_node(expr)
+    if rest:
+        local = local & identity(reduce(and_, rest))
+
+    def align(sections, J, support):
+        active, spectator = 0, len(factors(support)) - len(rest)
+        order = []
+        for section in sections:
+            n, m = len(section.axes), len(section.spectators)
+            order.extend(range(active, active + n))
+            order.extend(range(spectator, spectator + m))
+            active, spectator = active + n, spectator + m
+        order = tuple(order)
+        return J if support == J.source and order == tuple(range(len(order))) else (
+            J @ reorder(support, J.source, order=order))
+
+    return _zero_lift(local.expression, align(inputs, Js, local.source), align(outputs, Jt, local.target))
+
+
+def _tensor_sectors(expr, space):
+    leaves = factors(space)
+    sources, targets = factors(expr.source), factors(expr.target)
+
+    # A local operator, including one on a composite sector, may act inside
+    # a single factor of the ambient product.
+    for axis, leaf in enumerate(leaves):
+        for term in _square_placements(expr, leaf):
+            yield _tensor_lift(term, space, (axis,))
+
+    if min(len(sources), len(targets)) <= 1:
+        return
+
+    # Shared spectator axes are skipped. Each active axis uses either the
+    # same sector on both ends or a transition between disjoint sectors.
+    def options(src, tgt, start):
+        if not src or not tgt:
+            if not src and not tgt:
+                yield (), (), (), False
+            return
+        for axis in range(start, len(leaves)):
+            leaf = leaves[axis]
+            for s in _sections(src, leaf):
+                for t in _sections(tgt, leaf):
+                    if s.spectators != t.spectators:
+                        continue
+                    same = s.path == t.path and s.axes == t.axes
+                    transition = not is_endomorphism(expr) and s.sector != t.sector and _disjoint(s.path, t.path)
+                    if not (same or transition):
+                        continue
+                    for axes, inputs, outputs, crosses in options(src[len(s.axes):], tgt[len(t.axes):], axis + 1):
+                        yield (axis, *axes), (s, *inputs), (t, *outputs), crosses or transition
+
+    for axes, inputs, outputs, crosses in options(sources, targets, 0):
+        if len(axes) < 2 or (not is_endomorphism(expr) and not crosses):
+            continue
+        yield _tensor_lift(_section_lift(expr, inputs, outputs), space, axes)
+
+
+def _square_placements(expr, space):
+    if expr.source == expr.target == space:
+        yield expr
+    elif isinstance(space, SumSpace):
+        if not is_endomorphism(expr):
+            # Cross the two immediate branches here. Transitions entirely in
+            # one branch are found by recursion, so each placement occurs once.
+            sources, targets = factors(expr.source), factors(expr.target)
+            for s in _sections(sources, space):
+                if len(s.axes) != len(sources) or not s.path:
+                    continue
+                for t in _sections(targets, space):
+                    if (len(t.axes) == len(targets) and t.path and s.path[0] != t.path[0]
+                            and s.sector != t.sector and s.spectators == t.spectators):
+                        yield _section_lift(expr, (s,), (t,))
+        for J, sector in _branches(space):
+            for term in _square_placements(expr, sector):
+                yield _zero_lift(term, J, J)
+    elif isinstance(space, TensorSpace):
+        if any(isinstance(leaf, SumSpace) for leaf in factors(space)):
+            yield from _tensor_sectors(expr, space)
+        elif is_endomorphism(expr):
+            try:
+                axes = tensor_axes(expr.source, space)
+            except _Absent:
+                return
+            yield _tensor_lift(expr, space, axes)
+
+
+@lru_cache(maxsize=512)
+def place_square(expr, space):
+    """Resolve an operator term in a context that requires a square operator."""
+    require_space(space)
+    if expr.source is None or expr.target is None:
+        raise SpaceError("a square operator term needs two Hilbert-space endpoints")
+    if expr.source is OPEN:
+        args = tuple(place_square(arg, space) if isinstance(arg, Expression) and arg.source is not None else arg
+                     for arg in expr.args)
+        return Expression(expr.operation, args, space, space)
+    placements = tuple(islice(_square_placements(expr, space), 2))
+    if not placements:
+        raise _Absent("operator has no placement in the declared Hilbert space")
+    if len(placements) != 1:
+        raise SpaceError("ambiguous space placement; explicitly select a sum sector or tensor factor")
+    return placements[0]
+
+
+@lru_cache(maxsize=512)
+def place(expr, space):
+    """Bind an operator or bra while preserving exact rectangular compositions."""
+    require_space(space)
+    if expr.source == space:
+        return expr
+    if expr.source is None:
+        raise SpaceError("cannot supply missing input factors to a state or scalar")
+    if is_endomorphism(expr):
+        return place_square(expr, space)
+
+    if expr.target is not None:
+        try:
+            square = place_square(expr, space)
+        except _Absent:
+            pass
+        else:
+            try:
+                _unique_path(expr.source, space)
+            except _Absent:
+                return square
+            raise SpaceError("ambiguous space placement; operator can also replace a tensor factor")
+    path, _ = _unique_path(expr.source, space)
+    return _embed(expr, space, path)
+
+
+def contextual_binary(operation, left, right):
+    operators = all(expr.source is not None and expr.target is not None for expr in (left, right))
+    if operators and (operation == "add" or (is_endomorphism(left) and is_endomorphism(right))):
+        # Keep the original scopes even when one term supplies a plausible
+        # tensor context. A later operand may declare a larger direct sum.
+        return Expression(operation, (left, right), OPEN, OPEN)
     if operation == "add":
         raise SpaceError("addition requires the same source and target for general linear maps")
     if left.source is not None and right.target not in (None, OPEN):
@@ -166,9 +358,9 @@ def contextual_binary(operation, left, right):
             pass
         else:
             return Expression("compose", (lifted, right), right.source, lifted.target)
-    if is_endomorphism(right) and left.source not in (None, OPEN):
+    if right.source is not None and right.target is not None and left.source not in (None, OPEN):
         try:
-            lifted = place(right, left.source)
+            lifted = place_square(right, left.source)
         except _Absent:
             pass
         else:
@@ -177,7 +369,7 @@ def contextual_binary(operation, left, right):
 
 
 def on(value: Operator | Bra, space) -> Operator | Bra:
-    """Place a map on a given input space using unique tensor-factor identities."""
+    """Place a map through unique inclusions and tensor factors of the input."""
     if not isinstance(value, (Operator, Bra)):
         raise TypeError("on requires an operator or bra, not a state")
     expr = place(value.expression, space)

@@ -12,7 +12,7 @@ result. A new experiment should compose these parts using ordinary Python.
 | `algebra/expression.py` | Typed symbolic nodes | Space types for annotation only |
 | `algebra/linear.py` | Kets, bras, maps, scalar expressions and algebra | Expressions and contextual placement for mismatched endpoints |
 | `algebra/spaces.py` | Primitive spaces, composites, bases and explicit space maps | Linear maps |
-| `algebra/placement.py` | Deferred endomorphisms and the shared tensor placement rules | Spaces and expressions |
+| `algebra/placement.py` | Deferred operator expressions and structural space placement | Spaces and expressions |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
 | `numerics/coordinates.py` | Coordinate import, expression lowering and inspection | Algebra |
 | `numerics/fourier.py` | Lower declared finite harmonics without sampling | Algebra and coordinates |
@@ -31,38 +31,47 @@ internal imports target the defining module. Backend libraries load only when
 that adapter is selected. Expression opcodes, the sparse lowering cache,
 coordinate validators and solver objects are implementation details.
 
-## Tensor Context
+## Space Context
 
 An expression carries concrete endpoints, or records an unresolved
-endomorphism with the original supports of its terms. Combining local
-endomorphisms never invents a tensor space or chooses its order. Binding
-uses the input state, an explicit space, or a single existing enclosing
-space among the operands. Tensor leaves are matched by identity and in
-local order. The first and last admissible axis sequences must coincide.
+square expression with the original endpoints of its terms. Combining terms
+does not invent a new composite space or commit to a smaller inferred one.
+Binding uses the input state or operator, an explicit space, or a unique
+existing enclosing space. Tensor axes are matched by identity and in local
+order. Tensor extension adds spectator identities. Direct-sum extension
+uses the canonical inclusions to zero-fill all blocks outside the selected
+sectors, with the source and target allowed to be different sectors.
 
-Direct sums are indivisible during placement. Rectangular maps match an
-exact input subtree and replace it with their declared output; a bra removes
-that factor. Operators on absent factors and ambiguous placements fail.
-Explicit tensor products and reorders remain available in those cases.
-Binding represents spectator identities symbolically. Kraus probabilities,
-observables and both evolution backends consume the same bound types.
-The generator resolves each collapse channel independently.
+Exact compositions between typed endpoints keep their original meaning.
+A rectangular map with an exact input tensor subtree can replace that
+subtree; a bra can remove it. If the context is a square generator term,
+both endpoints must belong to an allowed square placement in that space.
+States are never embedded implicitly. Missing or ambiguous placements fail,
+including repeated axes or sectors. Binding neither permutes the declared
+factors nor distributes tensor products over direct sums. It builds symbolic
+inclusions, identities and compositions. Kraus probabilities, observables
+and both evolution backends consume the same resolved types. A generator
+resolves each collapse channel independently.
 
 ## Linear Density Maps
 
-`evolution_map` and `instrument_map` return linear maps on operators.
-Compose with `@`; an outcome's output is an unnormalized operator and its
-trace is the outcome probability on a unit-trace input. These maps can be
-added, subtracted or used in a linear solve without interpreting the result
-as a normalized density. Subtraction is ordinary linear algebra, not a
-guarantee that the difference is positive. An explicitly selected no-jump
-branch omits recycling in named terms but keeps all loss terms. User code
-chooses which histories to retain, what constitutes success, and when to
-normalize. `OperatorSpace` can declare an ordered, invariant direct-sum
-layout; the backend checks generator leakage before using it. A full local
-operator map can act on the blocks of a joint operator indexed by its
-spectators. A reduced block layout does not define how to evolve discarded
-coordinates, so such a map needs an explicit larger-space construction.
+`evolution_map`, `kraus_map`, and `instrument_map` return linear maps on
+operators. Without a numerical layout, each primitive retains its terms
+until application; composition uses the output space of one map as the input
+to the next. For example, a destructive field measurement sends only the
+surviving matter operator to a subsequent map. Its trace still carries the
+outcome probability. Addition and subtraction act on the same input and
+require matching output spaces. A difference of maps need not be positive.
+An explicitly selected no-jump branch omits recycling in named terms but
+keeps their loss. The caller chooses when to normalize.
+
+Use `compile(map, space=...)` to materialize a composed map for repeated
+application or a linear solve. An `OperatorSpace` optionally declares the
+source coordinate layout; compiled maps check their intermediate layouts.
+The backend checks that a blocked density generator does not leak outside
+that layout. A full local coordinate map may act on the blocks of a joint
+operator indexed by its tensor spectators. A reduced block layout does not
+define how to evolve discarded coordinates.
 
 `harmonic(omega)` is the scalar coefficient `exp(i * omega * t)`, and
 `at_time` evaluates a time-dependent operator at a boundary. A model may

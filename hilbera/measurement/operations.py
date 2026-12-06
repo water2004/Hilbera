@@ -11,7 +11,8 @@ import numpy as np
 from scipy.sparse import csr_array, eye_array, hstack
 
 from ..algebra.expression import Expression
-from ..algebra.linear import Ket
+from ..algebra.linear import Ket, SpaceError
+from ..algebra.placement import tensor_axes
 from ..numerics.coordinates import Lowerer, ket
 from ..numerics.states import STATE_TOL, State, density_from_array, norm2, state_coordinates
 from .instrument import Instrument, place_instrument
@@ -52,12 +53,21 @@ def _measurement_input(state: State, instrument: Instrument):
 def _weights(coords, instrument, local, lower, *, is_ket):
     # The flat order is unchanged by refinement, so it shares the compiled Kraus terms.
     expressions = tuple(k.expression for group in instrument.outcomes.values() for k in group)
-    if local.source is not None:
-        local = place_instrument(local, local.source)
-        _compile_kraus(tuple(k.expression for group in local.outcomes.values() for k in group))
+    if is_ket:
+        check = expressions
+        if local.source is not None and local is not instrument:
+            try:
+                tensor_axes(local.source, instrument.source, exact=local.source != local.target)
+            except SpaceError:
+                pass
+            else:
+                # Tensor identities preserve completeness; a zero lift into
+                # a larger direct sum does not.
+                check = tuple(k.expression for group in local.outcomes.values() for k in group)
+        _compile_kraus(check)
+        matrices = iter(expressions)
     else:
-        _compile_kraus(expressions)
-    matrices = iter(expressions if is_ket else _compile_kraus(expressions))
+        matrices = iter(_compile_kraus(expressions))
     # For a ket, keep K psi vectors until a conditional density is requested.
     entries = []
     for key, group in instrument.outcomes.items():

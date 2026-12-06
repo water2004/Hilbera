@@ -113,9 +113,9 @@ def test_instrument_requires_common_typed_endpoints_and_source_completeness():
     HilbertSpace(other)
     K_a, K_b = out @ dag(a), out @ dag(b)
     with pytest.raises(SpaceError):
-        Instrument({"a": (K_a,), "b": (other @ dag(b),)})
+        measurement_outcomes(a, Instrument({"a": (K_a,), "b": (other @ dag(b),)}))
     with pytest.raises(SpaceError):
-        Instrument({"a": (K_a,), "b": (out @ dag(d),)})
+        measurement_outcomes(a, Instrument({"a": (K_a,), "b": (out @ dag(d),)}))
     with pytest.raises(SpaceError):
         measurement_outcomes(c, Instrument({"a": (K_a,), "b": (K_b,)}))
 
@@ -125,3 +125,15 @@ def test_instrument_requires_common_typed_endpoints_and_source_completeness():
         measurement_outcomes(a, incomplete)
     with pytest.raises(ValueError, match="incomplete instrument"):
         measure(a, incomplete.refine(), rng=np.random.default_rng(0))
+
+
+def test_instrument_checks_completeness_after_zero_lifting():
+    g, e = Ket(), Ket()
+    G, E = HilbertSpace(g), HilbertSpace(e)
+    optical = G | E
+    initial = optical.left @ g
+    for state in (initial, density(initial)):
+        with pytest.raises(ValueError, match="incomplete instrument"):
+            measurement_outcomes(state, Instrument({"g": (identity(G),)}))
+        outcomes = measurement_outcomes(state, Instrument({"g": (identity(G),), "e": (identity(E),)}))
+        assert [result.probability for result in outcomes] == [1, 0]

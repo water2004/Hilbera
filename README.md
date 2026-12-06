@@ -84,7 +84,7 @@ $$
 $$
 
 ~~~python
-from hilbera import Instrument, OperatorSpace, density, instrument_map, measure, trace
+from hilbera import Instrument, density, instrument_map, measure, trace
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
@@ -93,20 +93,22 @@ read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
 
 outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
 
-click = instrument_map(read_light, 1, source=OperatorSpace(joint.space))
-weighted_electron = click @ density(joint)
-click_probability = trace(weighted_electron).real
+click = instrument_map(read_light, 1)
+rho_click = click @ density(joint)
+p_click = trace(rho_click).real
 ~~~
 
-`measure` samples an outcome and normalizes the remaining electron state. The three last lines instead compute the weighted branch $\mathcal I_1(\rho)=K_1\rho K_1^\dagger$, whose trace is $p_1=1/2$. Weighted maps can be composed before normalization. An outcome with several Kraus terms sums their conditional densities without sampling a Kraus index.
+`measure` samples an outcome and normalizes the remaining electron state. In the last three lines, the input density supplies the joint space. The click map removes the field and returns $\rho_{\rm click}=\mathcal I_1(\rho)$ on the electron space, with trace $p_1=1/2$. An outcome with several Kraus terms sums their contributions without sampling a Kraus index.
+
+A follow-up map `E = evolution_map(model, duration)` can be composed as `(E @ click) @ density(joint)`. It receives the weighted electron state on the surviving space. For repeated calculations on a fixed space, use `compile(E @ click, space=joint.space)`; specify an `OperatorSpace` only when a particular coordinate layout is needed.
 
 ## Optical driving across a direct sum
 
-Let $G=\operatorname{span}\{|g\rangle\}$ and $E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$. The dipole $D_{eg}=|e_y\rangle\langle g|$ maps $G$ to $E$. With the canonical inclusions $J_g$ and $J_e$ into $G\oplus E$,
+Let $G=\operatorname{span}\{|g\rangle\}$ and $E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$. The dipole $D=|e_y\rangle\langle g|$ maps $G$ to $E$. In the declared direct sum $G\oplus E$, Hilbera places the dipole in the corresponding off-diagonal block:
 
 $$
-D=J_eD_{eg}J_g^\dagger,
-\qquad \frac{H_{\rm opt}}h=\frac{\Omega}{2}(D+D^\dagger).
+\widetilde D=J_e D J_g^\dagger,
+\qquad \frac{H_{\rm opt}}h=\frac{\Omega}{2}(\widetilde D+\widetilde D^\dagger).
 $$
 
 ~~~python
@@ -115,15 +117,14 @@ G = HilbertSpace(g)
 E = HilbertSpace(ex, ey)
 optical = G | E
 
-D_eg = ey @ dag(g)
-Jg, Je = optical.left, optical.right
-D = Je @ D_eg @ dag(Jg)
+D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-psi_exciting = evolve(Jg @ g, coherent(MHz(H_opt_mhz)), ns(25))
+initial_optical = optical.left @ g
+psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ~~~
 
-The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Direct-sum placement is explicit: `Jg @ H_ground @ dag(Jg)` is zero on the excited block, whereas `H_ground | identity(E)` is the identity there.
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. Use `H_ground | identity(E)` when the excited block should instead have an identity. If a space can be reached in more than one way, select the sector or factor explicitly.
 
 ## Development
 

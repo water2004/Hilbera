@@ -46,14 +46,18 @@ def _prepare(model, space, backend):
     return CompiledDynamics(model, backend, backend.prepare(model))
 
 
-def compile(model: Dynamics, *, backend: Backend | None = None, space: Space | None = None,
-            layout: OperatorSpace | None = None) -> CompiledDynamics:
-    """Prepare a generator on a known space, optionally with a reusable density layout.
+def compile(model: Dynamics | OperatorMap, *, backend: Backend | None = None, space: Space | None = None,
+            layout: OperatorSpace | None = None) -> CompiledDynamics | OperatorMap:
+    """Prepare a generator or linear operator map on a known space.
 
     A layout supplies the space if omitted. Native is the default for block
     layouts, and QuTiP otherwise. Layout invariance is checked by the density
-    flow, since it can depend on the selected channels and on time.
+    flow. For an OperatorMap, use the backend selected in its evolution terms.
     """
+    if isinstance(model, OperatorMap):
+        if backend is not None:
+            raise TypeError("choose a map's backend when defining its evolution terms")
+        return model._concrete(space=_target_space(space, layout), layout=layout)
     compiled = _compile(model, backend, space, layout)
     return compiled if layout is None else replace(compiled, layout=layout)
 
@@ -67,7 +71,7 @@ def _compile(model, backend, space, layout):
     if space is None:
         space = common_space(model.coherent_terms + model.collapse_terms)
     if space is None:
-        raise SpaceError("dynamics needs a tensor context; pass space= or layout=")
+        raise SpaceError("dynamics needs a space context; pass space= or layout=")
     if backend is None:
         backend = NATIVE if layout is not None and layout.blocks else QUTIP
     return _prepare(model, space, backend)
@@ -140,15 +144,40 @@ def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start:
     summing over all other records. Keep their total loss and omit only their
     recycling terms. The returned map never renormalizes. Select channels by
     their original collapse operators or their resolved expressions.
+
+    An unprepared model without space or layout binds to the input operator
+    when applied. A supplied space, layout, or compiled model prepares the map.
     """
     times, options = _time_options(duration, start, (), max_step, rtol, atol)
-    compiled = _prepared_model(model, backend, layout, space)
-    layout = compiled.layout or layout or OperatorSpace(compiled.model.space)
-    silent = _silent_channels(compiled.model, no_jump)
-    if len(times) == 1:
-        return identity_map(layout)
-    flow = _operator_flow(compiled, layout, silent)
-    return OperatorMap(layout, layout, flow.matrix(times[0], float(duration), **options))
+    if not isinstance(model, (Dynamics, CompiledDynamics)):
+        raise TypeError("evolution_map requires a Dynamics or CompiledDynamics model")
+    no_jump = tuple(no_jump)
+    start, duration = times[0], float(duration)
+
+    def prepare(source, space=None):
+        compiled = _prepared_model(model, backend, source, space)
+        source = compiled.layout or source or OperatorSpace(compiled.model.space)
+        silent = _silent_channels(compiled.model, no_jump)
+        flow = _operator_flow(compiled, source, silent) if duration else None
+        return source, flow
+
+    def materialize(source, *, space=None):
+        source, flow = prepare(source, space)
+        if flow is None:
+            return identity_map(source)
+        return OperatorMap(source, source, flow.matrix(start, duration, **options))
+
+    if isinstance(model, CompiledDynamics) or layout is not None or space is not None:
+        return materialize(layout, space=space)
+
+    def apply(value):
+        source, flow = prepare(None, value.source)
+        if flow is None:
+            return value
+        return source.decode(flow.apply(source.encode(value), start, duration, **options))
+
+    default = model.space or common_space(model.coherent_terms + model.collapse_terms)
+    return OperatorMap._deferred(default, apply, materialize)
 
 
 def _normalized(result, shape, rtol, atol):

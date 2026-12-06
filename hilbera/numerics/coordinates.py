@@ -8,9 +8,9 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import block_diag, csr_array, eye_array, hstack, issparse, kron, vstack
 
-from ..algebra.expression import OPEN, Expression
+from ..algebra.expression import Expression
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, number, real
-from ..algebra.placement import on
+from ..algebra.placement import on, resolve_ambient
 from ..algebra.spaces import Basis, Space, require_space
 
 
@@ -66,8 +66,7 @@ class Lowerer:
         return self._time_dependent[expr]
 
     def __call__(self, expr: Expression, time: float | None = None) -> csr_array:
-        if expr.source is OPEN:
-            raise SpaceError("supply the joint tensor space before evaluating this operator")
+        expr = resolve_ambient(expr)
         if self.timed(expr):
             if time is None:
                 raise ValueError("supply time to evaluate a time-dependent expression")

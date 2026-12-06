@@ -25,17 +25,11 @@ class _Linear:
 
     @property
     def source(self) -> Space | None:
-        expr = self.expression
-        if expr.source is OPEN:
-            raise SpaceError("operator needs a tensor context; use on(operator, space)")
-        return expr.source
+        return _resolve(self.expression).source
 
     @property
     def target(self) -> Space | None:
-        expr = self.expression
-        if expr.target is OPEN:
-            raise SpaceError("operator needs a tensor context; use on(operator, space)")
-        return expr.target
+        return _resolve(self.expression).target
 
     @property
     def expression(self) -> Expression:
@@ -47,7 +41,7 @@ class _Linear:
         if self._node is None:
             return "Ket(unbound)"
         if self._node.source is OPEN:
-            return "Operator(tensor context required)"
+            return "Operator(contextual)"
         return f"{type(self).__name__}({self.source!r} -> {self.target!r})"
 
     def __add__(self, other: _Linear) -> _Linear:
@@ -97,21 +91,21 @@ class _Linear:
         both_operators = isinstance(self, Operator) and isinstance(other, Operator)
         if isinstance(self, Scalar) or isinstance(other, Scalar):
             raise SpaceError("use * for scalar multiplication")
+        a, b = _resolve(self.expression), _resolve(other.expression)
         if operation == "tensor":
             def factor(a, b):
                 return b if a is None else a if b is None else a & b
 
-            return from_expression(factor(self.source, other.source), factor(self.target, other.target),
-                                   operation, (self.expression, other.expression))
+            return from_expression(factor(a.source, b.source), factor(a.target, b.target), operation, (a, b))
         if not both_operators and type(self) is not type(other):
             raise SpaceError("direct sum requires two kets, two bras, or two operators")
-        source, target = self.source, self.target
+        source, target = a.source, a.target
         operation = "stack_kets" if source is None else "stack_bras" if target is None else "sum"
         return from_expression(
-            None if source is None else source | other.source,
-            None if target is None else target | other.target,
+            None if source is None else source | b.source,
+            None if target is None else target | b.target,
             operation,
-            (self.expression, other.expression),
+            (a, b),
         )
 
 
@@ -192,6 +186,14 @@ def from_node(expr: Expression):
     value = object.__new__(cls)
     object.__setattr__(value, "_node", expr)
     return value
+
+
+def _resolve(expr):
+    if expr.source is OPEN:
+        from .placement import resolve_ambient
+
+        return resolve_ambient(expr)
+    return expr
 
 
 def _binary(operation, left, right):

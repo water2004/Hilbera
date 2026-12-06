@@ -11,20 +11,17 @@ from hilbera import (
 )
 
 
-def test_rectangular_transition_drives_only_after_explicit_embedding():
+def test_rectangular_transition_drives_in_the_declared_sum():
     g, ep, em = Ket(), Ket(), Ket()
     G, E = HilbertSpace(g), HilbertSpace(ep, em)
     O = G | E
     ey = (ep - em) / (1j * sqrt(2))
     transition = ey @ dag(g)
-    with pytest.raises(SpaceError):
-        coherent(transition)
-    with pytest.raises(SpaceError):
-        dissipator(transition)
-
-    lifted = O.right @ transition @ dag(O.left)
     # The sum is Hermitian even though neither contribution is on its own.
-    model = compile(coherent(pi / 2 * lifted) + coherent(pi / 2 * dag(lifted)))
+    dynamics = coherent(pi / 2 * transition) + coherent(pi / 2 * dag(transition))
+    with pytest.raises(SpaceError, match="space context"):
+        compile(dynamics)
+    model = compile(dynamics, space=O)
     result = evolve(O.left @ g, model, 1.0)
     assert isinstance(result, Ket)
     assert result.space == O

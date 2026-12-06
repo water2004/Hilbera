@@ -42,8 +42,7 @@ def test_noncontiguous_placement_and_ambiguous_or_absent_factors():
     with pytest.raises(SpaceError, match="intermediate"):
         op @ (c1 & a0)
     O = A | C
-    with pytest.raises(SpaceError, match="intermediate"):
-        identity(A) @ (O.left @ a0)
+    assert_allclose(matrix(identity(A) @ (O.left @ a0)), matrix(O.left @ a0))
     with pytest.raises(TypeError, match="not a state"):
         on(a0, A & B)
     assert_allclose(matrix(reorder(A & C, C & A, order=(1, 0)) @ (a0 & c1)), matrix(c1 & a0))
