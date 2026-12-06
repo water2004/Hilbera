@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, reduce
 from math import isfinite
+from operator import and_
 
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -13,8 +14,9 @@ from scipy.optimize import brentq
 from scipy.sparse import csr_array
 from scipy.sparse.linalg import expm_multiply
 
+from ..algebra.expression import Expression
+from ..algebra.placement import factors, tensor_lift
 from ..algebra.spaces import TensorSpace
-from ..algebra.placement import factors
 from ..dynamics.model import Dynamics
 from ..numerics.coordinates import Lowerer
 from ..numerics.fourier import accumulate, adjoint_modes, operator_modes, product_modes
@@ -121,8 +123,11 @@ def _tensor_actions(term):
             split, count = len(factors(term.source.left)), len(factors(term.source))
             if b.operation == "identity":
                 yield tuple(range(split)), a
+                yield from _tensor_actions(a)
             if a.operation == "identity":
                 yield tuple(range(split, count)), b
+                for axes, local in _tensor_actions(b):
+                    yield tuple(split + i for i in axes), local
     elif term.operation == "compose":
         left, permutation = term.args
         if left.operation == "compose" and permutation.operation == "reorder":
@@ -131,6 +136,21 @@ def _tensor_actions(term):
                 order = permutation.args[1]
                 for axes, local in _tensor_actions(middle):
                     yield tuple(order[i] for i in axes), local
+                return
+    if term.operation in ("add", "compose", "scale", "dag", "power"):
+        operators = tuple(arg for arg in term.args if isinstance(arg, Expression) and arg.source is not None)
+        if operators and all(arg.source == arg.target == term.source for arg in operators):
+            options = [_action_options(arg) for arg in operators]
+            for (axes, space) in options[0]:
+                key = axes, space
+                if all(key in item for item in options):
+                    active = dict(zip(operators, (item[key] for item in options), strict=True))
+                    args = tuple(active.get(arg, arg) for arg in term.args)
+                    yield axes, Expression(term.operation, args, space, space)
+
+
+def _action_options(term):
+    return {(axes, local.source): local for axes, local in _tensor_actions(term)}
 
 
 def _local_tensor(model):
@@ -139,13 +159,25 @@ def _local_tensor(model):
     axes = full_axes
     while isinstance(model.space, TensorSpace):
         terms = model.coherent_terms + model.collapse_terms
-        options = [{(a, local.source): local for a, local in _tensor_actions(term)} for term in terms]
+        options = [_action_options(term) for term in terms]
         common = next((key for key in options[0] if all(key in item for item in options)), None)
-        if common is None:
-            break
-        indices, space = common
+        if common is not None:
+            indices, space = common
+            local = tuple(item[common] for item in options)
+        else:
+            if not all(options):
+                break
+            # One term can act on A alone while another acts on A and F.
+            # The spectators of their union can still be removed.
+            keys = tuple(min(item, key=lambda key: len(key[0])) for item in options)
+            indices = tuple(sorted({axis for positions, _ in keys for axis in positions}))
+            leaves = factors(model.space)
+            if len(indices) == len(leaves):
+                break
+            space = reduce(and_, (leaves[i] for i in indices))
+            local = tuple(tensor_lift(item[key], space, tuple(indices.index(i) for i in key[0]))
+                          for item, key in zip(options, keys, strict=True))
         axes = tuple(axes[i] for i in indices)
-        local = tuple(item[common] for item in options)
         n = len(model.coherent_terms)
         model = Dynamics(space, local[:n], local[n:])
     if axes == full_axes:

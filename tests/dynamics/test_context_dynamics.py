@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     NATIVE, QUTIP, HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, compile, dag,
-    density, dissipator, evolution_map, evolve, evolve_once, identity, matrix, on, trace,
+    density, dissipator, evolution_map, evolve, evolve_once, identity, matrix, on, reorder, trace,
 )
 from hilbera.dynamics.backend import Backend
 
@@ -157,6 +157,25 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
     evolve_once(a1 & b0, model, 0.2, backend=backend, rng=np.random.default_rng(0))
     evolve(a0 & c0, model, 0.2, backend=backend)
     assert preparations == [a0.space & B, a0.space & C]
+
+
+def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
+    g, e, s0, s1, vacuum, photon = (Ket() for _ in range(6))
+    G, E = HilbertSpace(g), HilbertSpace(e)
+    S, F = HilbertSpace(s0, s1), HilbertSpace(vacuum, photon)
+    optical = G | E
+    D = g @ dag(e)
+    model = coherent(D + dag(D)) + dissipator(D & (photon @ dag(vacuum)))
+    full = compile(model, space=(optical & S) & F, backend=NATIVE)
+    assert full._prepared._kernel.model.space == optical & F
+
+    # The same trajectory on matter and field leaves the spectator's phase intact.
+    gg = optical.left @ g
+    spectator = (s0 + 1j * s1) / sqrt(2)
+    run = evolve_once((gg & spectator) & vacuum, full, 0.7, rng=np.random.default_rng(17))
+    local = evolve_once(gg & vacuum, model, 0.7, backend=NATIVE, rng=np.random.default_rng(17))
+    lift = reorder((optical & F) & S, (optical & S) & F, order=(0, 2, 1))
+    assert_allclose(matrix(run), matrix(lift @ (local & spectator)), atol=2e-9)
 
 
 def test_compiled_layout_is_shared_by_deterministic_evolution_and_maps(backend, monkeypatch):

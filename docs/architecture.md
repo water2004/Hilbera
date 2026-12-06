@@ -105,8 +105,9 @@ For a mixed conditional realization it supplies the coherent Liouvillian
 and the original collapse operators to QuTiP, so that QuTiP evolves one
 conditional density rather than drawing from a decomposition of the input.
 For a shared identity spectator, the Native adapter groups ket amplitudes
-into columns and evolves them with the active generator, including at
-nonadjacent tensor positions. The columns still describe the joint state.
+into columns and evolves them with the active generator. Its active axes
+can be the union of several terms' supports, including at nonadjacent tensor
+positions. The columns still describe the joint state.
 Joint interactions use the joint generator. Coordinate lowering can apply
 a tensor with identity to a small number of vectors without building its
 Kronecker matrix.

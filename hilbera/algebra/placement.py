@@ -131,7 +131,8 @@ def _embed(expr, space, path):
     return (identity(space.left) & from_node(_embed(expr, space.right, rest))).expression
 
 
-def _tensor_lift(expr, space, axes):
+def tensor_lift(expr, space, axes):
+    """Extend a square expression on tensor axes already resolved by the caller."""
     # Keep the common one-subtree case as a tensor, not a matrix or permutation.
     for path, offset in _exact_paths(expr.source, space):
         if offset == axes[0]:
@@ -239,7 +240,7 @@ def _tensor_sectors(expr, space):
     # a single factor of the ambient product.
     for axis, leaf in enumerate(leaves):
         for term in _square_placements(expr, leaf):
-            yield _tensor_lift(term, space, (axis,))
+            yield tensor_lift(term, space, (axis,))
 
     if min(len(sources), len(targets)) <= 1:
         return
@@ -267,7 +268,7 @@ def _tensor_sectors(expr, space):
     for axes, inputs, outputs, crosses in options(sources, targets, 0):
         if len(axes) < 2 or (not is_endomorphism(expr) and not crosses):
             continue
-        yield _tensor_lift(_section_lift(expr, inputs, outputs), space, axes)
+        yield tensor_lift(_section_lift(expr, inputs, outputs), space, axes)
 
 
 def _square_placements(expr, space):
@@ -296,7 +297,7 @@ def _square_placements(expr, space):
                 axes = tensor_axes(expr.source, space)
             except _Absent:
                 return
-            yield _tensor_lift(expr, space, axes)
+            yield tensor_lift(expr, space, axes)
 
 
 @lru_cache(maxsize=512)
