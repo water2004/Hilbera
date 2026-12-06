@@ -21,6 +21,7 @@ def prepare(model: Dynamics) -> _Prepared:
 class _Prepared:
     def __init__(self, model: Dynamics):
         self._dim = model.space.dim
+        self._collapse_terms = model.collapse_terms
         # QuTiP treats 1x1 objects as scalars, not as Liouvillian inputs.
         self._size = max(2, self._dim)
         lower = self._lower = Lowerer()
@@ -110,6 +111,11 @@ class _Prepared:
         mode = "mc_ket" if state.ndim == 1 else "mc_density"
         return self._run(mode, state, start, stop, rtol, atol, max_step, rng)
 
+    def operator_flow(self, indices, silent):
+        if not np.array_equal(indices, np.arange(self._dim**2)):
+            raise NotImplementedError("the QuTiP adapter evaluates full density maps; use Native for block layouts")
+        return _OperatorFlow(self, silent)
+
     def _run(self, mode, state, start, stop, rtol, atol, max_step, rng=None):
         if start == stop:
             return state.copy()
@@ -139,3 +145,33 @@ class _Prepared:
                 final = result.runs_final_states[0]
             coords = final.full()
             return coords[:self._dim, 0] if is_ket else coords[:self._dim, :self._dim]
+
+
+class _OperatorFlow:
+    def __init__(self, prepared, silent):
+        self._prepared = prepared
+        self._generator = qt.liouvillian(prepared._h, prepared._c_ops)
+        for expression, collapse in zip(prepared._collapse_terms, prepared._c_ops, strict=True):
+            if expression in silent:
+                self._generator -= qt.spre(collapse) @ qt.spost(collapse.dag())
+
+    def matrix(self, start, duration, *, rtol, atol, max_step):
+        prepared = self._prepared
+        stop = start + duration
+        args = None
+        if prepared._timed:
+            right = nextafter(stop, start)
+            args = {"interval": (start, min(nextafter(start, stop), right), right, prepared._lower)}
+        # Integrated as a linear map, not as individually normalized states.
+        options = dict(method="vern9", rtol=rtol, atol=atol, normalize_output=False,
+                       max_step=0 if max_step is None else max_step, progress_bar="", store_states=True,
+                       nsteps=100000)
+        with prepared._lock:
+            prepared._lower.reset_time()
+            result = qt.propagator(self._generator, duration, args=args, options=options).full()
+        if prepared._dim != prepared._size:
+            return result[:1, :1]
+        return result
+
+    def apply(self, coords, start, duration, **options):
+        return self.matrix(start, duration, **options) @ coords

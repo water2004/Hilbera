@@ -34,6 +34,26 @@ class Dynamics:
         return Dynamics(self.space, self.coherent_terms + other.coherent_terms,
                         self.collapse_terms + other.collapse_terms)
 
+    def __and__(self, spectator: Operator) -> Dynamics:
+        return self._tensor_identity(spectator, left=False)
+
+    def __rand__(self, spectator: Operator) -> Dynamics:
+        return self._tensor_identity(spectator, left=True)
+
+    def _tensor_identity(self, spectator, *, left):
+        if not isinstance(spectator, Operator):
+            return NotImplemented
+        identity = spectator.expression
+        if identity.operation != "identity":
+            raise SpaceError("tensor a generator with an explicit spectator identity")
+        space = spectator.source & self.space if left else self.space & spectator.source
+
+        def lift(expr):
+            factors = (identity, expr) if left else (expr, identity)
+            return Expression("tensor", factors, space, space)
+
+        return Dynamics(space, tuple(map(lift, self.coherent_terms)), tuple(map(lift, self.collapse_terms)))
+
 
 def _endomorphism(op: Operator) -> Expression:
     if not isinstance(op, Operator) or op.source != op.target:

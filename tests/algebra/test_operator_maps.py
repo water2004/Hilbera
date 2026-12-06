@@ -1,0 +1,222 @@
+from dataclasses import FrozenInstanceError
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+from scipy.linalg import LinAlgError
+
+from hilbera.algebra.linear import Ket, Operator, SpaceError, dag
+from hilbera.algebra.spaces import HilbertSpace, identity
+from hilbera.algebra.states import density
+from hilbera.maps import OperatorMap, OperatorSpace, identity_map, instrument_map, kraus_map
+from hilbera.measurement.instrument import Instrument
+from hilbera.numerics.coordinates import matrix, operator
+from hilbera.numerics.states import trace
+
+
+def test_full_layout_column_stacks_without_state_validation():
+    a, b = Ket(), Ket()
+    space = HilbertSpace(a, b)
+    layout = OperatorSpace(space)
+    assert layout.space is space
+    assert layout.dim == 4
+    assert_array_equal(layout.indices, [0, 1, 2, 3])
+    entries = [[2, 3j], [4, 5]]
+    op = operator(entries, source=space, target=space)
+    assert_array_equal(layout.encode(op), [2, 4, 3j, 5])
+    decoded = layout.decode(layout.encode(op))
+    assert type(decoded) is Operator
+    assert decoded.source is decoded.target is space
+    assert_array_equal(matrix(decoded), entries)
+    assert trace(identity_map(layout) @ density(2 * a)) == 4
+
+
+def test_block_layout_preserves_declared_sum_and_tensor_blocks():
+    a, b, c, d = (HilbertSpace(Ket()) for _ in range(4))
+    grouped_sum, tensor = a | b, c & d
+    space = grouped_sum | tensor
+    layout = OperatorSpace(space, blocks=(grouped_sum, tensor))
+    assert layout.space is space
+    assert layout.blocks[0] is grouped_sum and layout.blocks[1] is tensor
+    assert layout.dim == 5
+    assert_array_equal(layout.indices, [0, 1, 3, 4, 8])
+    with pytest.raises(ValueError):
+        layout.indices.setflags(write=True)
+
+    entries = [[2, -1j, 0], [1j, 3, 0], [0, 0, 4]]
+    op = operator(entries, source=space, target=space)
+    assert_array_equal(layout.encode(op), [2, 1j, -1j, 3, 4])
+    decoded = layout.decode(layout.encode(op))
+    assert decoded.source is decoded.target is space
+    assert trace(decoded) == 9
+    assert_array_equal(matrix(decoded), entries)
+
+    split = OperatorSpace(space, blocks=(a, b, tensor))
+    assert_array_equal(split.indices, [0, 4, 8])
+    with pytest.raises(ValueError, match="off-block"):
+        split.encode(op)
+    with pytest.raises(ValueError, match="off-block"):
+        identity_map(split) @ op
+    assert_array_equal(matrix(split.decode(split.encode(op, check=False))), np.diag([2, 3, 4]))
+
+
+def test_layout_requires_ordered_coverage_of_exact_declared_summands():
+    a, b, c, other = (HilbertSpace(Ket()) for _ in range(4))
+    space = (a | b) | c
+    for blocks in ((b, a, c), (a, b), (a, other, c), (a, b | c), (space,)):
+        with pytest.raises(SpaceError, match="cover"):
+            OperatorSpace(space, blocks=blocks)
+    with pytest.raises(SpaceError, match="direct sum"):
+        OperatorSpace(a & b, blocks=(a, b))
+    with pytest.raises(TypeError):
+        OperatorSpace(space, blocks=(1, 1, 1))
+    repeated = OperatorSpace(a | (a | b), blocks=(a, a, b))
+    assert_array_equal(repeated.indices, [0, 4, 8])
+
+
+def test_encode_and_decode_validate_input_even_when_projection_is_explicit():
+    a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
+    space = a | b
+    layout = OperatorSpace(space, blocks=(a, b))
+    with pytest.raises(TypeError, match="Operator"):
+        layout.encode(a.basis[0])
+    with pytest.raises(SpaceError, match="space"):
+        layout.encode(identity(b | a), check=False)
+    with pytest.raises(SpaceError, match="space"):
+        layout.encode(space.left, check=False)
+    with pytest.raises(ValueError, match="shape"):
+        layout.decode([[1], [2]])
+    with pytest.raises(ValueError, match="finite"):
+        layout.decode([1, np.nan])
+    with pytest.raises(TypeError, match="numeric"):
+        layout.decode(["1", "2"])
+
+
+def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
+    a, b, c = (HilbertSpace(Ket()) for _ in range(3))
+    s, t, u = OperatorSpace(a | b), OperatorSpace(b | c, blocks=(b, c)), OperatorSpace(c)
+    coeffs = np.array([[1, 2j, 0, 3], [0, 0, -1, 2]])
+    f = OperatorMap(s, t, coeffs)
+    g = OperatorMap(OperatorSpace(t.space, blocks=t.blocks), u, [[2, -1]])
+    coeffs[:] = 0
+    with pytest.raises(ValueError):
+        f._coefficients[0, 0] = 0
+    with pytest.raises(ValueError):
+        f._coefficients.setflags(write=True)
+    with pytest.raises(FrozenInstanceError):
+        f._coefficients = coeffs
+
+    x = s.decode([2, 3, 5, 7])
+    assert_array_equal(matrix(f @ x), np.diag([23 + 6j, 9]))
+    composed = g @ f
+    assert composed.source_layout is s and composed.target_layout is u
+    assert trace(composed @ x) == trace(g @ (f @ x)) == 37 + 12j
+    assert trace((g @ identity_map(t) @ f) @ x) == 37 + 12j
+    assert trace((composed + composed) @ x) == 74 + 24j
+    assert trace((composed - composed) @ x) == 0
+
+
+def test_map_compatibility_is_not_inferred_from_coordinate_dimension():
+    a, b, c = (HilbertSpace(Ket()) for _ in range(3))
+    space = a | b
+    full, block = OperatorSpace(space), OperatorSpace(space, blocks=(a, b))
+    other = OperatorSpace(a | c, blocks=(a, c))
+    f, g = identity_map(block), identity_map(other)
+    with pytest.raises(SpaceError, match="intermediate"):
+        f @ g
+    with pytest.raises(SpaceError, match="intermediate"):
+        f @ identity_map(full)
+    with pytest.raises(SpaceError, match="addition"):
+        f + g
+    with pytest.raises(SpaceError, match="subtraction"):
+        f - g
+    with pytest.raises(TypeError, match="OperatorSpace"):
+        OperatorMap(space, block, np.eye(2))
+    with pytest.raises(ValueError, match="shape"):
+        OperatorMap(block, full, np.zeros((2, 4)))
+    with pytest.raises(ValueError, match="finite"):
+        OperatorMap(block, block, [[1, np.inf], [0, 1]])
+
+
+def test_solve_uses_target_rhs_and_returns_an_unnormalized_source_operator():
+    a, b, c = (HilbertSpace(Ket()) for _ in range(3))
+    source = OperatorSpace(a | b, blocks=(a, b))
+    target = OperatorSpace(b | c, blocks=(b, c))
+    f = OperatorMap(source, target, [[2, 1j], [0, 3]])
+    rhs = target.decode([4 - 3j, -9])
+    result = f.solve(rhs)
+    assert result.source is result.target is source.space
+    assert_allclose(source.encode(result), [2, -3])
+    assert_allclose(matrix(f @ result), matrix(rhs))
+    with pytest.raises(SpaceError, match="space"):
+        f.solve(source.decode([4, -9]))
+    with pytest.raises(ValueError, match="off-block"):
+        f.solve(operator([[1, 1], [0, 1]], source=target.space, target=target.space))
+    with pytest.raises(LinAlgError, match="singular"):
+        OperatorMap(source, target, np.zeros((2, 2))).solve(rhs)
+    with pytest.raises(ValueError, match="square"):
+        OperatorMap(source, OperatorSpace(c), [[1, 0]]).solve(identity(c))
+
+
+def test_rectangular_complex_kraus_map_matches_operator_algebra():
+    a, b = HilbertSpace(Ket(), Ket()), HilbertSpace(Ket(), Ket(), Ket())
+    k = operator([[1, 2j], [0.5j, -1], [3, 1]], source=a, target=b)
+    l = operator([[0, 1], [1j, 0], [0, 0]], source=a, target=b)
+    x = operator([[2, 3j], [1, -4]], source=a, target=a)
+    compiled = kraus_map([k, l])
+    assert compiled.source_layout == OperatorSpace(a)
+    assert compiled.target_layout == OperatorSpace(b)
+    assert_allclose(matrix(compiled @ x), matrix(k @ x @ dag(k) + l @ x @ dag(l)))
+
+
+def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates():
+    a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
+    space = a | b
+    layout = OperatorSpace(space, blocks=(a, b))
+    k = operator([[1, 1], [1, -1]], source=space, target=space)
+    l = operator([[1, 1], [-1, 1]], source=space, target=space)
+    with pytest.raises(ValueError, match="off-block"):
+        kraus_map([k], source=layout, target=layout)
+    with pytest.raises(ValueError, match="off-block"):
+        kraus_map([identity(space)], target=layout)
+    with pytest.raises(SpaceError, match="source layout"):
+        kraus_map([k], source=OperatorSpace(b | a))
+    with pytest.raises(SpaceError, match="target layout"):
+        kraus_map([k], target=OperatorSpace(b | a))
+    with pytest.raises(SpaceError, match="share"):
+        kraus_map([k, identity(b | a)])
+    with pytest.raises(ValueError, match="at least one"):
+        kraus_map([])
+
+    x = layout.decode([2, 3])
+    result = kraus_map([k, l], source=layout, target=layout) @ x
+    assert_array_equal(matrix(result), np.diag([10, 10]))
+    assert_array_equal(matrix(kraus_map([k], source=layout) @ x), [[5, -1], [-1, 5]])
+
+
+def test_kraus_moves_entire_blocks_and_keeps_coherences_within_them():
+    a, b = HilbertSpace(Ket(), Ket()), HilbertSpace(Ket())
+    source = OperatorSpace(a | b, blocks=(a, b))
+    target = OperatorSpace(b | a, blocks=(b, a))
+    k = operator([[0, 0, 2], [1, 0, 0], [0, 1j, 0]], source=source.space, target=target.space)
+    x = source.decode([2, 1 + 2j, 1 - 2j, 3, 5])
+    result = kraus_map([k], source=source, target=target) @ x
+    assert result.source is result.target is target.space
+    assert_array_equal(target.encode(result), [20, 2, -2 + 1j, -2 - 1j, 3])
+
+
+def test_instrument_map_keeps_each_outcomes_weight_without_conditioning():
+    a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
+    space = a | b
+    layout = OperatorSpace(space, blocks=(a, b))
+    normal = operator(np.diag([0.5, 1]), source=space, target=space)
+    lost = operator(np.diag([np.sqrt(0.75), 0]), source=space, target=space)
+    instrument = Instrument({"kept": [normal], "lost": [lost]})
+    x = layout.decode([8, 3])
+    kept = instrument_map(instrument, "kept", source=layout, target=layout)
+    miss = instrument_map(instrument, "lost", source=layout, target=layout)
+    assert trace(kept @ x) == 5
+    assert trace(miss @ x) == pytest.approx(6)
+    assert_allclose(matrix((kept + miss) @ x), matrix(x))
+    with pytest.raises(KeyError):
+        instrument_map(instrument, "unknown")

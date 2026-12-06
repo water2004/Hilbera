@@ -14,7 +14,9 @@ result. A new experiment should compose these parts using ordinary Python.
 | `algebra/spaces.py` | Primitive spaces, composites, bases and explicit space maps | Linear maps |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
 | `numerics/coordinates.py` | Coordinate import, expression lowering and inspection | Algebra |
+| `numerics/fourier.py` | Lower declared finite harmonics without sampling | Algebra and coordinates |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
+| `maps.py` | Linear maps on operators, Kraus maps and optional direct-sum operator layouts | Algebra, coordinates and instrument declarations |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py` | Endpoint adapter contract | Dynamics model |
 | `backends/` | Solver-library conversion, integration and prepared caches | Dynamics model and numerical coordinates |
@@ -27,6 +29,25 @@ does not import evolution. The root `__init__.py` collects the public names;
 internal imports target the defining module. Backend libraries load only when
 that adapter is selected. Expression opcodes, the sparse lowering cache,
 coordinate validators and solver objects are implementation details.
+
+## Linear Density Maps
+
+`evolution_map` and `instrument_map` return linear maps on operators.
+Compose with `@`; an outcome's output is an unnormalized operator and its
+trace is the outcome probability on a unit-trace input. These maps can be
+added, subtracted or used in a linear solve without interpreting the result
+as a normalized density. Subtraction is ordinary linear algebra, not a
+guarantee that the difference is positive. An explicitly selected no-jump
+branch omits recycling in named terms but keeps all loss terms. User code
+chooses which histories to retain, what constitutes success, and when to
+normalize. `OperatorSpace` can declare an ordered, invariant direct-sum
+layout; the backend checks generator leakage before using it.
+
+`harmonic(omega)` is the scalar coefficient `exp(i * omega * t)`, and
+`at_time` evaluates a time-dependent operator at a boundary. A model may
+use these to specify a unitary change of coordinates, but the model is
+responsible for transforming the state, Hamiltonian, and collapse terms.
+There is no coordinate-frame variant of the evolution API.
 
 ## Numerical Boundary
 
@@ -43,6 +64,13 @@ as a `Backend(name, prepare)` without changing model code or registering plugins
 The QuTiP adapter is the default. It keeps prepared operators and solver
 instances, flattens coordinates for QuTiP while retaining Hilbera space
 identity outside the adapter, and converts endpoints back to coordinates.
+Full linear maps use QuTiP by default; explicitly blocked maps use Native.
+Native additionally
+supports declared invariant blocks, caches constant density propagators,
+and integrates exact finite-harmonic feed-forward generators using their
+verified structure. Its sampled solver can evolve disconnected no-jump
+components independently and reuse periodic linear flows. Other generators
+take the error-controlled general path rather than dropping couplings.
 For a mixed conditional realization it supplies the coherent Liouvillian
 and the original collapse operators to QuTiP, so that QuTiP evolves one
 conditional density rather than drawing from a decomposition of the input.

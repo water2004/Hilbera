@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import isfinite, sqrt
 
 import numpy as np
 
-from ..algebra.linear import SpaceError, real
-from ..backends import QUTIP
+from ..algebra.linear import Operator, SpaceError, real
+from ..backends import NATIVE, QUTIP
+from ..maps import OperatorMap, OperatorSpace, identity_map
 from ..numerics.coordinates import Lowerer, ket
 from ..numerics.states import STATE_TOL, State, density_from_array, norm2, state_array
 from .backend import Backend, Prepared
@@ -32,7 +34,7 @@ def compile(model: Dynamics, *, backend: Backend = QUTIP) -> CompiledDynamics:
     return CompiledDynamics(model, backend, backend.prepare(model))
 
 
-def _inputs(state, model, duration, start, breakpoints, max_step, rtol, atol, backend):
+def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     duration, start = real(duration, "duration"), real(start, "start")
     stop = start + duration
     if duration < 0 or not isfinite(stop) or (duration and stop <= start):
@@ -46,18 +48,61 @@ def _inputs(state, model, duration, start, breakpoints, max_step, rtol, atol, ba
     if any(not start < t < stop for t in breaks):
         raise ValueError("breakpoints must be absolute times strictly inside the interval")
 
+    times = (start, *breaks, stop) if duration else (start,)
+    return times, dict(rtol=rtol, atol=atol, max_step=max_step)
+
+
+def _prepared_model(model, backend, layout):
     if isinstance(model, CompiledDynamics):
         if backend is not None and backend is not model.backend:
             raise ValueError("dynamics were compiled for a different backend")
-        compiled = model
-    else:
-        compiled = compile(model, backend=QUTIP if backend is None else backend)
-    coords = state_array(state, Lowerer())
-    if state.space != compiled.model.space:
-        raise SpaceError("dynamics must act on the entire state space")
-    times = (start, *breaks, stop) if duration else (start,)
-    options = dict(rtol=rtol, atol=atol, max_step=max_step)
-    return coords, compiled, times, options
+        return model
+    if backend is None:
+        backend = NATIVE if isinstance(layout, OperatorSpace) and layout.blocks else QUTIP
+    return compile(model, backend=backend)
+
+
+@lru_cache(maxsize=32)
+def _operator_flow(compiled, layout, silent=()):
+    build = getattr(compiled._prepared, "operator_flow", None)
+    if build is None:
+        raise NotImplementedError(f"{compiled.backend.name} does not provide linear density propagation")
+    return build(np.asarray(layout.indices, dtype=np.intp), silent)
+
+
+def _operator_space(compiled, layout):
+    if layout is None:
+        return OperatorSpace(compiled.model.space)
+    if not isinstance(layout, OperatorSpace) or layout.space != compiled.model.space:
+        raise SpaceError("the operator space must describe the full dynamical system")
+    return layout
+
+
+def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
+                  layout: OperatorSpace | None = None, no_jump: Iterable[Operator] = (),
+                  max_step: float | None = None, rtol: float = 1e-9, atol: float = 1e-11,
+                  backend: Backend | None = None) -> OperatorMap:
+    """Return the linear density map for one continuous interval.
+
+    With no_jump, condition on no jump in the specified channels, while
+    summing over all other records. Keep their total loss and omit only their
+    recycling terms. The returned map never renormalizes. Use the same
+    collapse operator objects that were passed to dissipator.
+    """
+    times, options = _time_options(duration, start, (), max_step, rtol, atol)
+    compiled = _prepared_model(model, backend, layout)
+    layout = _operator_space(compiled, layout)
+    silent = []
+    for collapse in no_jump:
+        channels = compiled.model.collapse_terms
+        if (not isinstance(collapse, Operator) or channels.count(collapse.expression) != 1
+                or collapse.expression in silent):
+            raise ValueError("each no-jump operator must identify one distinct collapse term in the model")
+        silent.append(collapse.expression)
+    if len(times) == 1:
+        return identity_map(layout)
+    flow = _operator_flow(compiled, layout, tuple(silent))
+    return OperatorMap(layout, layout, flow.matrix(times[0], float(duration), **options))
 
 
 def _normalized(result, shape, rtol, atol):
@@ -78,8 +123,30 @@ def _normalized(result, shape, rtol, atol):
     return (value + value.conj().T) / (2 * mass.real)
 
 
-def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, rng):
-    coords, compiled, times, options = _inputs(state, model, duration, start, breakpoints, max_step, rtol, atol, backend)
+def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, rng, layout=None):
+    times, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
+    compiled = _prepared_model(model, backend, layout)
+    coords = state_array(state, Lowerer())
+    if state.space != compiled.model.space:
+        raise SpaceError("dynamics must act on the entire state space")
+    if layout is not None:
+        layout = _operator_space(compiled, layout)
+        if coords.ndim == 1:
+            coords = np.outer(coords, coords.conj())
+        packed = layout.encode(density_from_array(coords, state.space))
+        if len(times) == 1:
+            return density_from_array(coords, state.space)
+        flow = _operator_flow(compiled, layout)
+        indices = np.asarray(layout.indices, dtype=np.intp)
+        for left, right in zip(times, times[1:]):
+            interval = float(duration) if len(times) == 2 else right - left
+            result = flow.apply(packed, left, interval, **options)
+            values = np.zeros(coords.size, dtype=complex)
+            values[indices] = result
+            coords = _normalized(values.reshape(coords.shape, order="F"), coords.shape,
+                                 options["rtol"], options["atol"])
+            packed = coords.ravel(order="F")[indices]
+        return density_from_array(coords, state.space)
     if rng is None:
         if coords.ndim == 1 and compiled.model.collapse_terms:
             coords = np.outer(coords, coords.conj())
@@ -95,9 +162,10 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
 
 def evolve(state: State, model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
            breakpoints: Iterable[float] = (), max_step: float | None = None,
-           rtol: float = 1e-9, atol: float = 1e-11, backend: Backend | None = None) -> State:
-    """Deterministic endpoint; under dissipation a ket denotes its pure input density."""
-    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, None)
+           rtol: float = 1e-9, atol: float = 1e-11, backend: Backend | None = None,
+           layout: OperatorSpace | None = None) -> State:
+    """Deterministic endpoint; an explicit operator layout selects density evolution."""
+    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, None, layout)
 
 
 def evolve_once(state: State, model: Dynamics | CompiledDynamics, duration: float, *,

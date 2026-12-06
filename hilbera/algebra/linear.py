@@ -227,6 +227,12 @@ def time_coefficient(function: Callable[[float], Number]) -> Scalar:
     return from_expression(None, None, "time", (function,))
 
 
+def harmonic(omega: Real) -> Scalar:
+    """The coefficient exp(i omega t), with omega in radians per microsecond."""
+    omega = real(omega, "angular frequency")
+    return _scalar(1) if omega == 0 else from_expression(None, None, "harmonic", (omega,))
+
+
 def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")

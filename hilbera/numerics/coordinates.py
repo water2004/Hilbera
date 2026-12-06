@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import prod
+from math import prod, tau
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -59,7 +59,7 @@ class Lowerer:
 
     def timed(self, expr: Expression) -> bool:
         if expr not in self._time_dependent:
-            self._time_dependent[expr] = expr.operation == "time" or any(
+            self._time_dependent[expr] = expr.operation in ("time", "harmonic") or any(
                 self.timed(arg) for arg in expr.args if isinstance(arg, Expression)
             )
         return self._time_dependent[expr]
@@ -94,6 +94,8 @@ class Lowerer:
                 return [[x]]
             case "time", (f,):
                 return [[number(f(time))]]
+            case "harmonic", (omega,):
+                return [[np.exp(1j * ((omega * time) % tau))]]
             case "basis", (dim, index):
                 return csr_array(([1.0 + 0j], ([index], [0])), shape=(dim, 1))
             case "identity", (dim,):
@@ -178,3 +180,17 @@ def scalar_value(value: Scalar, *, time: float | None = None) -> complex:
     if not isinstance(value, Scalar):
         raise TypeError("scalar_value requires a scalar expression")
     return complex(Lowerer()(value.expression, None if time is None else real(time, "time"))[0, 0])
+
+
+def at_time(value: Operator, time: float) -> Operator:
+    """Evaluate a time-dependent linear operator at a specified time."""
+    if not isinstance(value, Operator):
+        raise TypeError("at_time requires an Operator")
+    lower = Lowerer()
+    if not lower.timed(value.expression):
+        return value
+    coordinates = lower(value.expression, real(time, "time"))
+    data = np.frombuffer(coordinates.data.tobytes(), dtype=coordinates.data.dtype)
+    indices = np.frombuffer(coordinates.indices.tobytes(), dtype=coordinates.indices.dtype)
+    indptr = np.frombuffer(coordinates.indptr.tobytes(), dtype=coordinates.indptr.dtype)
+    return from_expression(value.source, value.target, "csr", (data, indices, indptr, coordinates.shape))

@@ -16,7 +16,9 @@ from scipy.sparse.linalg import expm_multiply
 from ..algebra.spaces import TensorSpace
 from ..dynamics.model import Dynamics
 from ..numerics.coordinates import Lowerer
+from ..numerics.fourier import accumulate, adjoint_modes, operator_modes, product_modes
 from ..numerics.states import STATE_TOL, norm2
+from .harmonic_flow import HarmonicFlow
 
 
 def _require_hermitian(matrix):
@@ -78,6 +80,37 @@ class _Kernel:
         inverse = np.linalg.inv(vectors)
         return values, vectors, inverse
 
+    @cached_property
+    def constant_no_jump(self):
+        return -1j * self.H - self.loss / 2 if not self.timed else None
+
+    @cached_property
+    def harmonic_no_jump(self):
+        if not self.timed or self.shape[0] > 192:
+            return None
+        modes = {0.0: -1j * self.H - self.loss / 2}
+        h_modes = {0.0: self.H}
+        for term in self.timed_H:
+            terms = operator_modes(term, self.lower)
+            if terms is None:
+                return None
+            for w, value in terms.items():
+                accumulate(modes, w, -1j * value)
+                accumulate(h_modes, w, value)
+        for w, value in h_modes.items():
+            partner = h_modes.get(-w, csr_array(self.shape, dtype=complex))
+            difference = value - partner.conj().T
+            if np.max(np.abs(difference.data), initial=0.0) > 1e-10:
+                raise ValueError("the total harmonic Hamiltonian must be Hermitian")
+        for term in self.timed_L:
+            terms = operator_modes(term, self.lower)
+            if terms is None:
+                return None
+            loss = product_modes(adjoint_modes(terms), terms, lambda a, b: a @ b)
+            for w, value in loss.items():
+                accumulate(modes, w, -0.5 * value)
+        return HarmonicFlow(modes)
+
 
 def _local_tensor(model: Dynamics):
     """Recognize an explicitly tensored identity. Never lift an operator."""
@@ -117,6 +150,10 @@ class _Prepared:
         value = state if is_density else _view(state, self)
         value = _sample(kernel, value, start, stop, is_density, rng, rtol, atol, max_step)
         return value if is_density else _unview(value, self)
+
+    def operator_flow(self, indices, silent):
+        from .operator_flow import OperatorFlow
+        return OperatorFlow(self.model, indices, silent)
 
 
 def prepare(model: Dynamics) -> _Prepared:
@@ -203,6 +240,20 @@ def _waiting_time(kernel, state, elapsed, duration, clock, is_density, threshold
                 return _apply((vectors * decay) @ inverse, state, True)
             return vectors @ (decay * transformed if state.ndim == 1 else decay[:, None] * transformed)
 
+    elif not is_density and kernel.harmonic_no_jump is not None:
+        start = clock(elapsed)
+
+        def flow(t):
+            return kernel.harmonic_no_jump.apply(state, start, t, rtol=rtol, atol=atol, max_step=max_step)
+
+    elif not is_density and kernel.constant_no_jump is not None:
+        def flow(t):
+            return expm_multiply(t * kernel.constant_no_jump, state)
+
+    else:
+        flow = None
+
+    if flow is not None:
         remaining = duration - elapsed
         end = flow(remaining)
         survival = _weight(end, is_density)
