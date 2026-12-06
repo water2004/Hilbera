@@ -74,9 +74,12 @@ long-time propagation. A closed ground sector can use Hamiltonian propagation
 when all other sectors are empty. This shortcut is unavailable if 18% of the
 initial density is excited and 2% is in a metastable sector. With this mixed
 input, durations of 0.40 and 0.41 µs, and requested `rtol=1e-8`, the baseline
-took about 57 s per endpoint with one thread. Optional spectral preparation
-took 14.4 s with four OpenBLAS threads and 4.32 s on CUDA. Reusing it cost
-7.1 ms and 1.40 ms per endpoint, respectively, with entry differences below
-$1.1\times10^{-12}$ from the baseline. At `rtol=1e-9`, both backends reject this
-spectral shortcut's residual bound and use the general sparse flow. Its timing
-is not represented by those warm numbers. No populated sector is dropped.
+with four OpenBLAS threads took 3.74 s at the first endpoint after 0.21 s of
+model preparation, and 6.4 ms per warm endpoint. Native spectral preparation
+took 14.4 s with four OpenBLAS threads and 4.32 s on CUDA, after model
+preparation of 55 and 113 ms respectively. Reusing it cost 7.1 ms and 1.40 ms
+per endpoint, with entry differences within $2.2\times10^{-12}$ of the
+baseline. Default CPU without LAPACK took about 57 s per endpoint on the
+general sparse flow, with a $5.3\times10^{-8}$ entry difference at 0.40 µs.
+At `rtol=1e-9`, the optional CPU and CUDA spectral paths also reject their
+residual bound and use the general sparse flow. No populated sector is dropped.
