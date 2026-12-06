@@ -119,6 +119,40 @@ def test_sampled_decay_endpoints_agree_with_analytic_and_lindblad_survival():
     assert observed == pytest.approx(deterministic.real, abs=bound)
 
 
+def test_single_shot_can_carry_multiple_transitions_during_coherent_drive():
+    g, e = Ket(), Ket()
+    HilbertSpace(g, e)
+    x = g @ dag(e) + e @ dag(g)
+    excited = e @ dag(e)
+    model = compile(coherent(pi / 2 * x) + dissipator(sqrt(3) * x))
+    rng = np.random.default_rng(204)
+    observed = np.mean([expectation(evolve_once(g, model, 1, rng=rng), excited).real
+                        for _ in range(192)])
+
+    # The drive flips g to e. Collapse events commute with the drive, so e
+    # survives exactly an even Poisson(3) number of additional flips.
+    probability = (1 + exp(-6)) / 2
+    assert expectation(evolve(g, model, 1), excited) == pytest.approx(probability, abs=2e-9)
+    assert observed == pytest.approx(probability, abs=sqrt(log(2 / 1e-6) / (2 * 192)))
+
+
+def test_timed_single_shot_uses_the_conditional_no_jump_state():
+    g, e = Ket(), Ket()
+    HilbertSpace(g, e)
+    psi = (g + e) / sqrt(2)
+    H = time_coefficient(lambda t: 2 * t) * (e @ dag(e))
+    L = time_coefficient(lambda t: t) * (g @ dag(e))
+    model = coherent(H) + dissipator(L)
+    # On [.5, 1.5] the integrated rate is 13/12 and the excited-state
+    # phase is 2 rad. One seed survives; the other crosses the norm threshold.
+    amplitude = np.exp(-13 / 24 - 2j)
+    expected = (g + amplitude * e) / sqrt(1 + abs(amplitude)**2)
+    no_jump = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(0))
+    decay = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(4))
+    assert_allclose(matrix(no_jump), matrix(expected), atol=2e-9)
+    assert abs(expectation(decay, g @ dag(g)) - 1) < 2e-9
+
+
 def test_saturating_counter_has_poisson_tail_and_preserves_driven_system_marginal():
     g, e, n0, n1, n2 = (Ket() for _ in range(5))
     system, counter = HilbertSpace(g, e), HilbertSpace(n0, n1, n2)

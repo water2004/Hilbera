@@ -6,7 +6,7 @@ and import `hilbera`. Python 3.11 or later is required.
 
 ## Hilbert-Space Algebra
 
-`Ket()` creates an unbound basis ket. `HilbertSpace(g, e)` binds those kets as
+`Ket()` creates an unbound ket. `HilbertSpace(g, e)` binds those kets as
 an ordered orthonormal basis. A ket carries its space; an operator carries
 both source and target. `dag(x)` takes the adjoint, `@` composes maps or forms
 inner and outer products, `|` forms a direct sum, and `&` forms a tensor product.
@@ -67,6 +67,10 @@ a tensor factor, update it through the chosen collapse channels, and measure
 it at the endpoint. When truncating that register, model overflow explicitly
 and preserve the complete collapse decomposition, including transitions at
 the cutoff. Dropping them changes the dissipative dynamics.
+For a saturated counter, use separate increment and overflow operators with
+`dag(S_up) @ S_up + dag(S_overflow) @ S_overflow == identity(counter)` as an
+operator equation. Putting both transitions into a single collapse operator
+can introduce cross terms at the overflow boundary.
 
 ## Measurement and Inspection
 
@@ -78,6 +82,9 @@ composite state. `measurement_outcomes(state, instrument)` returns each
 label's probability and normalized conditional state (`None` at zero
 probability). `measure(state, instrument, rng=...)` draws one outcome and
 returns `(label, conditional_state)`.
+For a ket input, one Kraus operator for a recorded result returns a ket.
+Multiple Kraus operators under the same label return the density of that
+unresolved result, without sampling an extra hidden label.
 
 `partial_trace(state, over=...)` returns a reduced `DensityOperator`. Select
 the tensor factor or subtree by its unique space or by a tuple path (0 for
