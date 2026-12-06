@@ -1,0 +1,77 @@
+from math import sqrt
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from hilbera import (
+    DensityOperator, HilbertSpace, Instrument, Ket, SpaceError, dag, density,
+    matrix, measure, measurement_outcomes,
+)
+
+
+def test_grouped_rectangular_kraus_operators_mix_instead_of_adding_amplitudes():
+    a, b, c, low, high = (Ket() for _ in range(5))
+    source, target = HilbertSpace(a, b, c), HilbertSpace(low, high)
+    instrument = Instrument({
+        "grouped": (low @ dag(a), high @ dag(b)),
+        "single": (high @ dag(c),),
+    })
+    psi = sqrt(0.3) * a + 1j * sqrt(0.2) * b + sqrt(0.5) * c
+
+    outcomes = measurement_outcomes(psi, instrument)
+    assert isinstance(outcomes, tuple)
+    results = {item.outcome: item for item in outcomes}
+    grouped, single = results["grouped"], results["single"]
+    assert grouped.probability == pytest.approx(0.5)
+    assert isinstance(grouped.state, DensityOperator)
+    assert grouped.state.space is target
+    assert_allclose(matrix(grouped.state), np.diag([0.6, 0.4]), atol=1e-12)
+    assert single.probability == pytest.approx(0.5)
+    assert isinstance(single.state, Ket)
+    assert single.state.space is target
+    assert_allclose(matrix(single.state), matrix(high), atol=1e-12)
+
+    mixed_input = density(0.4 * density(a) + 0.6 * density(c))
+    mixed_results = {item.outcome: item for item in measurement_outcomes(mixed_input, instrument)}
+    assert mixed_input.space is source
+    for label, probability, expected in (("grouped", 0.4, low), ("single", 0.6, high)):
+        outcome = mixed_results[label]
+        assert outcome.probability == pytest.approx(probability)
+        assert isinstance(outcome.state, DensityOperator)
+        assert_allclose(matrix(outcome.state), matrix(density(expected)), atol=1e-12)
+
+
+def test_impossible_measurement_outcome_has_no_state_and_is_never_sampled():
+    a, b, output = Ket(), Ket(), Ket()
+    HilbertSpace(a, b)
+    target = HilbertSpace(output)
+    instrument = Instrument({"a": (output @ dag(a),), "b": (output @ dag(b),)})
+
+    results = {item.outcome: item for item in measurement_outcomes(b, instrument)}
+    assert results["a"].probability == 0
+    assert results["a"].state is None
+    assert results["b"].probability == pytest.approx(1)
+
+    label, state = measure(b, instrument, rng=np.random.default_rng(81))
+    assert label == "b"
+    assert isinstance(state, Ket)
+    assert state.space is target
+    assert_allclose(matrix(state), matrix(output), atol=1e-12)
+
+
+def test_instrument_requires_common_typed_endpoints_and_source_completeness():
+    a, b, c, d, out, other = (Ket() for _ in range(6))
+    HilbertSpace(a, b)
+    HilbertSpace(c, d)
+    HilbertSpace(out)
+    HilbertSpace(other)
+    K_a, K_b = out @ dag(a), out @ dag(b)
+    with pytest.raises(SpaceError):
+        Instrument({"a": (K_a,), "b": (other @ dag(b),)})
+    with pytest.raises(SpaceError):
+        Instrument({"a": (K_a,), "b": (out @ dag(d),)})
+    with pytest.raises(ValueError, match="complete"):
+        Instrument({"a": (K_a,)})
+    with pytest.raises(SpaceError):
+        measurement_outcomes(c, Instrument({"a": (K_a,), "b": (K_b,)}))

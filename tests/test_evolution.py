@@ -1,0 +1,148 @@
+from math import exp, log, pi, sqrt
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from hilbera import (
+    DensityOperator, HilbertSpace, Ket, SpaceError, coherent, compile, dag, density,
+    dissipator, evolve, evolve_once, expectation, identity, matrix, partial_trace,
+    time_coefficient, trace,
+)
+
+
+def test_rectangular_transition_drives_only_after_explicit_embedding():
+    g, ep, em = Ket(), Ket(), Ket()
+    G, E = HilbertSpace(g), HilbertSpace(ep, em)
+    O = G | E
+    ey = (ep - em) / (1j * sqrt(2))
+    transition = ey @ dag(g)
+    with pytest.raises(SpaceError):
+        coherent(transition)
+    with pytest.raises(SpaceError):
+        dissipator(transition)
+
+    lifted = O.right @ transition @ dag(O.left)
+    # The sum is Hermitian even though neither contribution is on its own.
+    model = compile(coherent(pi / 2 * lifted) + coherent(pi / 2 * dag(lifted)))
+    result = evolve(O.left @ g, model, 1.0)
+    assert isinstance(result, Ket)
+    assert result.space == O
+    assert_allclose(matrix(result), -1j * matrix(O.right @ ey), atol=1e-12)
+
+
+def test_dynamics_requires_the_full_space_in_each_role():
+    g, e, n = Ket(), Ket(), Ket()
+    O, N = HilbertSpace(g, e), HilbertSpace(n)
+    H = e @ dag(e)
+    L = g @ dag(e)
+    psi = e & n
+    with pytest.raises(SpaceError):
+        coherent(H & identity(N)) + dissipator(L)
+    for model in (coherent(H), dissipator(L)):
+        with pytest.raises(SpaceError):
+            evolve(psi, model, 0.5)
+
+
+def test_amplitude_decay_of_a_ket_preserves_spectator_coherence():
+    g, e, n0, n1 = (Ket() for _ in range(4))
+    O, N = HilbertSpace(g, e), HilbertSpace(n0, n1)
+    spin = (n0 + 1j * n1) / sqrt(2)
+    e_state, g_state = e & spin, g & spin
+    rate, duration = 1.7, 0.6
+    jump = sqrt(rate) * ((g @ dag(e)) & identity(N))
+
+    result = evolve(e_state, dissipator(jump), duration)
+    assert isinstance(result, DensityOperator)
+    assert result.space == O & N
+    survival = exp(-rate * duration)
+    expected = survival * density(e_state) + (1 - survival) * density(g_state)
+    assert_allclose(matrix(result), matrix(expected), rtol=0, atol=2e-9)
+    assert trace(result) == pytest.approx(1, abs=1e-12)
+
+
+def test_timed_hamiltonian_and_collapse_use_absolute_solver_time():
+    a, b = Ket(), Ket()
+    HilbertSpace(a, b)
+    P = b @ dag(b)
+    calls = []
+
+    def amplitude(t):
+        calls.append(t)
+        return t + 0.5j
+
+    L = time_coefficient(amplitude) * P
+    H = L + dag(L)
+    model = coherent(H) + dissipator(L)
+    assert not calls
+    assert len(model.coherent_terms) == len(model.collapse_terms) == 1
+
+    start, duration = 0.6, 0.7
+    end = start + duration
+    psi = (a + b) / sqrt(2)
+    result = evolve(psi, compile(model), duration, start=start, rtol=1e-10, atol=1e-12)
+
+    # H_bb = 2t and L_bb = t + i/2, so rho_ab' = (2it - |L_bb|^2/2) rho_ab.
+    phase = end**2 - start**2
+    loss = ((end**3 - start**3) / 3 + duration / 4) / 2
+    off_diagonal = np.exp(1j * phase - loss)
+    expected = np.array([[1, off_diagonal], [off_diagonal.conjugate(), 1]]) / 2
+    assert_allclose(matrix(result), expected, rtol=0, atol=2e-9)
+
+
+def test_sampled_decay_endpoints_agree_with_analytic_and_lindblad_survival():
+    g, e = Ket(), Ket()
+    S = HilbertSpace(g, e)
+    excited = e @ dag(e)
+    rate, duration = 1.3, 0.75
+    model = compile(dissipator(sqrt(rate) * (g @ dag(e))))
+    rng = np.random.default_rng(153)
+    shots = 1024
+    survived = 0
+
+    for _ in range(shots):
+        endpoint = evolve_once(e, model, duration, rng=rng)
+        assert isinstance(endpoint, Ket)
+        assert endpoint.space is S
+        p = expectation(endpoint, excited)
+        fate = int(p.real > 0.5)
+        assert p == pytest.approx(fate, abs=1e-10)
+        survived += fate
+
+    observed = survived / shots
+    exact = exp(-rate * duration)
+    deterministic = expectation(evolve(e, model, duration), excited)
+    assert deterministic == pytest.approx(exact, abs=2e-9)
+    # Two-sided Hoeffding bound: at most 1 in 10^6 false rejections for IID shots.
+    bound = sqrt(log(2 / 1e-6) / (2 * shots))
+    assert observed == pytest.approx(exact, abs=bound)
+    assert observed == pytest.approx(deterministic.real, abs=bound)
+
+
+def test_saturating_counter_has_poisson_tail_and_preserves_driven_system_marginal():
+    g, e, n0, n1, n2 = (Ket() for _ in range(5))
+    system, counter = HilbertSpace(g, e), HilbertSpace(n0, n1, n2)
+    psi = (g + 1j * e) / sqrt(2)
+    rate, duration = 1.7, 0.8
+    H = 0.8 * (e @ dag(e) - g @ dag(g))
+    jump = sqrt(rate) * (g @ dag(e) + e @ dag(g))
+    S_up = n1 @ dag(n0) + n2 @ dag(n1)
+    P_overflow = n2 @ dag(n2)
+
+    system_model = coherent(H) + dissipator(jump)
+    counted_model = (
+        coherent(H & identity(counter))
+        + dissipator(jump & S_up)
+        + dissipator(jump & P_overflow)
+    )
+    joint = evolve(psi & n0, counted_model, duration)
+
+    mu = rate * duration
+    p0, p1 = exp(-mu), mu * exp(-mu)
+    counts = partial_trace(joint, over=system)
+    assert counts.space is counter
+    assert_allclose(matrix(counts), np.diag([p0, p1, 1 - p0 - p1]), rtol=0, atol=2e-9)
+
+    marginal = partial_trace(joint, over=counter)
+    assert marginal.space is system
+    assert_allclose(matrix(marginal), matrix(evolve(psi, system_model, duration)), rtol=0, atol=2e-9)

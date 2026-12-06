@@ -1,0 +1,201 @@
+from math import sqrt
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from hilbera import (
+    Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
+    expectation, identity, ket, matrix, operator, partial_trace, scalar_value, swap, trace,
+)
+
+
+def test_ordinary_kets_assemble_a_space_once():
+    g, ep, em = Ket(), Ket(), Ket()
+    with pytest.raises(SpaceError, match="unbound"):
+        dag(g)
+    with pytest.raises(ValueError, match="twice"):
+        HilbertSpace(g, g)
+    G = HilbertSpace(g)
+    with pytest.raises(SpaceError, match="already belongs"):
+        HilbertSpace(ep, g)
+    E = HilbertSpace(ep, em)
+    assert G.basis == (g,)
+    ey = (ep - em) / (1j * sqrt(2))
+    assert type(ey) is type(ep) is Ket
+    assert ey.space is E
+    assert type(dag(ey)) is Bra
+    assert_allclose(matrix(ep), [[1], [0]])
+    assert_allclose(matrix(em), [[0], [1]])
+
+
+def test_dirac_operator_stays_rectangular_until_explicitly_embedded():
+    g, ep, em = Ket(), Ket(), Ket()
+    G, E = HilbertSpace(g), HilbertSpace(ep, em)
+    ey = (ep - em) / (1j * sqrt(2))
+    d = ey @ dag(g)
+    assert isinstance(d, Operator)
+    assert d.source is G and d.target is E
+    assert dag(d).source is E and dag(d).target is G
+    assert_allclose(matrix(d), matrix(ey))
+    with pytest.raises(SpaceError, match="addition"):
+        d + dag(d)
+    with pytest.raises(SpaceError, match="intermediate"):
+        d @ d
+    O = G | E
+    T = O.right @ d @ dag(O.left)
+    assert T.source == T.target == O
+    assert_allclose(matrix(T @ (O.left @ g)), matrix(O.right @ ey))
+    assert_allclose(matrix(dag(T) @ (O.right @ ey)), matrix(O.left @ g))
+
+
+def test_direct_sum_vectors_operators_and_duplicate_summands():
+    s, t = Ket(), Ket()
+    S = HilbertSpace(s, t)
+    O = S | S
+    assert_allclose(matrix(O.left @ s), [[1], [0], [0], [0]])
+    assert_allclose(matrix(O.right @ s), [[0], [0], [1], [0]])
+    v = s | t
+    assert v.space == O
+    assert_allclose(matrix(v), [[1], [0], [0], [1]])
+    assert_allclose(matrix(dag(s) | dag(t)), matrix(dag(v)))
+    assert scalar_value(dag(v) @ v) == 2
+    z = s @ dag(s) - t @ dag(t)
+    assert_allclose(matrix(z | identity(S)), np.diag([1, -1, 1, 1]))
+
+
+def test_tensor_order_grouping_and_explicit_identities():
+    a0, a1, b0, b1, c = (Ket() for _ in range(5))
+    A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c)
+    x = a1 @ dag(a0) + a0 @ dag(a1)
+    psi = a0 & b1
+    with pytest.raises(SpaceError, match="intermediate"):
+        x @ psi
+    with pytest.raises(SpaceError, match="intermediate"):
+        (identity(B) & x) @ psi
+    with pytest.raises(SpaceError, match="intermediate"):
+        identity(A & (B & C)) @ ((a0 & b1) & c)
+    assert_allclose(matrix((x & identity(B)) @ psi), matrix(a1 & b1))
+    exchange = swap(A, B)
+    assert_allclose(matrix(exchange @ psi), matrix(b1 & a0))
+    assert_allclose(matrix(dag(exchange) @ exchange), np.eye(4))
+
+
+def test_mixed_tensors_suppress_scalar_endpoints_without_reordering():
+    a0, a1, c0, c1 = (Ket() for _ in range(4))
+    A, C = HilbertSpace(a0, a1), HilbertSpace(c0, c1)
+    remove = identity(A) & dag(c1)
+    assert isinstance(remove, Operator)
+    assert remove.source == A & C and remove.target is A
+    assert_allclose(matrix(remove), [[0, 1, 0, 0], [0, 0, 0, 1]])
+    assert_allclose(matrix(remove @ (a1 & c1)), matrix(a1))
+    assert_allclose(matrix(dag(remove) @ a0), matrix(a0 & c1))
+    with pytest.raises(SpaceError):
+        remove @ (c1 & a1)
+    with pytest.raises(SpaceError):
+        identity(A) | dag(c1)
+
+    outer = dag(c1) & a0
+    assert outer.source is C and outer.target is A
+    assert_allclose(matrix(outer), [[0, 1], [0, 0]])
+    assert_allclose(matrix(dag(a1) & dag(c1)), matrix(dag(a1 & c1)))
+
+
+def test_equal_dimensions_and_scalar_objects_do_not_imply_compatibility():
+    a, b = Ket(), Ket()
+    A, B = HilbertSpace(a), HilbertSpace(b)
+    with pytest.raises(SpaceError, match="addition"):
+        a + b
+    with pytest.raises(SpaceError, match="intermediate"):
+        dag(a) @ b
+    with pytest.raises(TypeError):
+        identity(A) + 1
+    overlap = dag(a) @ a
+    assert isinstance(overlap, Scalar)
+    assert scalar_value((1 + overlap) * dag(overlap)) == 2
+    with pytest.raises(SpaceError, match="intermediate"):
+        identity(A) @ (overlap * b)
+    with pytest.raises(SpaceError, match="addition"):
+        overlap + identity(A)
+    with pytest.raises(TypeError):
+        np.array([1, 2]) * identity(A)
+    assert_allclose(matrix(np.float64(2) * identity(A)), [[2]])
+
+
+def test_alternative_coordinates_only_used_for_explicit_inspection():
+    ep, em = Ket(), Ket()
+    E = HilbertSpace(ep, em)
+    ex, ey = (ep + em) / sqrt(2), (ep - em) / (1j * sqrt(2))
+    py = ey @ dag(ey)
+    alternative = E.with_basis(ex, ey)
+    assert_allclose(matrix(py), [[0.5, -0.5], [-0.5, 0.5]])
+    assert_allclose(matrix(py, source_basis=alternative, target_basis=alternative), np.diag([0, 1]), atol=1e-12)
+    assert_allclose(matrix(py @ em), matrix(ey * (dag(ey) @ em)))
+    with pytest.raises(ValueError, match="orthonormal"):
+        matrix(py, target_basis=E.with_basis(ep, ep))
+
+
+def test_explicit_matrix_import_is_copied_and_dimension_checked():
+    a, b, c = Ket(), Ket(), Ket()
+    S, T = HilbertSpace(a, b), HilbertSpace(c)
+    data = np.array([[2, 3]])
+    op = operator(data, source=S, target=T)
+    data[0, 1] = 4
+    matrix(op)[0, 1] = 5
+    assert_allclose(matrix(op @ b), [[3]])
+    with pytest.raises(ValueError, match="shape"):
+        operator(data, source=T, target=S)
+    with pytest.raises(TypeError, match="numeric"):
+        operator([["2", "3"]], source=S, target=T)
+
+
+def test_density_construction_defers_trace_and_positivity_checks():
+    a, b = Ket(), Ket()
+    S = HilbertSpace(a, b)
+    Pa, Pb = a @ dag(a), b @ dag(b)
+    unnormalized = density(a + b)
+    nonpositive = density(1.25 * Pa - 0.25 * Pb)
+    assert isinstance(unnormalized, DensityOperator)
+    assert unnormalized.space is S
+    assert trace(unnormalized) == pytest.approx(2)
+    assert trace(nonpositive) == pytest.approx(1)
+    with pytest.raises(ValueError, match="trace"):
+        expectation(unnormalized, Pa)
+    with pytest.raises(ValueError, match="positive"):
+        expectation(nonpositive, Pa)
+    with pytest.raises(SpaceError):
+        density(identity(S) & a)
+
+    psi = ket(S, [1 / sqrt(2), 1j / sqrt(2)])
+    Y = 1j * (b @ dag(a) - a @ dag(b))
+    assert expectation(psi, Y) == pytest.approx(1)
+    assert expectation(density(psi), Y) == pytest.approx(1)
+    with pytest.raises(SpaceError):
+        expectation(psi, identity(HilbertSpace(Ket(), Ket())))
+
+
+def test_partial_trace_discards_group_or_nested_factor_without_flattening_space():
+    a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
+    A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
+    psi = ((a0 & (b0 & c1)) + 1j * (a1 & (b1 & c1))) / sqrt(2)
+    bell = ((a0 & b0) + 1j * (a1 & b1)) / sqrt(2)
+
+    for state in (psi, density(psi)):
+        marginal = partial_trace(state, over=B & C)
+        assert isinstance(marginal, DensityOperator)
+        assert marginal.space is A
+        assert_allclose(matrix(marginal), np.eye(2) / 2, atol=1e-12)
+
+        pair = partial_trace(state, over=(1, 1))
+        assert pair.space == A & B
+        assert_allclose(matrix(pair), matrix(density(bell)), atol=1e-12)
+
+
+def test_partial_trace_requires_a_path_for_repeated_factors():
+    a, b = Ket(), Ket()
+    S = HilbertSpace(a, b)
+    psi = a & b
+    with pytest.raises(SpaceError):
+        partial_trace(psi, over=S)
+    assert_allclose(matrix(partial_trace(psi, over=(0,))), matrix(density(b)))
+    assert_allclose(matrix(partial_trace(psi, over=(1,))), matrix(density(a)))
