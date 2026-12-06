@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    DensityOperator, HilbertSpace, Ket, SpaceError, coherent, compile, dag, density,
+    NATIVE, DensityOperator, HilbertSpace, Ket, SpaceError, coherent, compile, dag, density,
     dissipator, evolve, evolve_once, expectation, identity, matrix, partial_trace,
     time_coefficient, trace,
 )
@@ -142,7 +142,7 @@ def test_timed_single_shot_uses_the_conditional_no_jump_state():
     psi = (g + e) / sqrt(2)
     H = time_coefficient(lambda t: 2 * t) * (e @ dag(e))
     L = time_coefficient(lambda t: t) * (g @ dag(e))
-    model = coherent(H) + dissipator(L)
+    model = compile(coherent(H) + dissipator(L), backend=NATIVE)
     # On [.5, 1.5] the integrated rate is 13/12 and the excited-state
     # phase is 2 rad. One seed survives; the other crosses the norm threshold.
     amplitude = np.exp(-13 / 24 - 2j)

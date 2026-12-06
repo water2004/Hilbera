@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import pi
 
-from .algebra import Expression, Operator, Space, SpaceError
-from .lowering import real
+from ..algebra.expression import Expression
+from ..algebra.linear import Operator, SpaceError, real
+from ..algebra.spaces import Space
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,4 +59,4 @@ def ns(value) -> float:
 
 def MHz(value):
     """Convert H/h in MHz to H/hbar in radians per microsecond."""
-    return (2 * pi) * value if isinstance(value, Operator) else (2 * pi) * real(value, "MHz")
+    return (2 * pi) * (value if isinstance(value, Operator) else real(value, "MHz"))

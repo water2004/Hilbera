@@ -1,0 +1,50 @@
+"""Symbolic density operators, without numerical state validation."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .linear import Ket, Operator, SpaceError, dag
+
+if TYPE_CHECKING:
+    from .expression import Expression
+    from .spaces import Space
+
+
+class DensityOperator(Operator):
+    """A density on one space, with trace-one and positivity required at use."""
+
+    __slots__ = ("_positive_by_construction", "__weakref__")
+
+    def __init__(self):
+        raise TypeError("construct a density with density(ket_or_operator)")
+
+    @property
+    def space(self) -> Space:
+        return self.target
+
+    @property
+    def positive_by_construction(self) -> bool:
+        """Whether positivity follows from construction, independently of trace."""
+        return self._positive_by_construction
+
+
+def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator:
+    """Wrap an endomorphism node with its trusted construction-time positivity."""
+    if expr.source is None or expr.source != expr.target:
+        raise SpaceError("a density requires an endomorphism on one declared space")
+    result = object.__new__(DensityOperator)
+    object.__setattr__(result, "_node", expr)
+    object.__setattr__(result, "_positive_by_construction", positive_by_construction)
+    return result
+
+
+def density(state: Ket | Operator) -> DensityOperator:
+    """Declare a density without changing its trace, positivity, or Hilbert space."""
+    if isinstance(state, DensityOperator):
+        return state
+    if isinstance(state, Ket):
+        return density_expression((state @ dag(state)).expression, positive_by_construction=True)
+    if not isinstance(state, Operator):
+        raise SpaceError("a density requires an endomorphism on one declared space")
+    return density_expression(state.expression)

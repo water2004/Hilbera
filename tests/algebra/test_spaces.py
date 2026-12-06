@@ -1,4 +1,5 @@
 from math import sqrt
+from weakref import WeakSet
 
 import numpy as np
 import pytest
@@ -6,7 +7,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
-    expectation, identity, ket, matrix, operator, partial_trace, scalar_value, swap, trace,
+    expectation, identity, ket, matrix, operator, partial_trace, reorder, scalar_value, swap, trace,
 )
 
 
@@ -65,8 +66,8 @@ def test_direct_sum_vectors_operators_and_duplicate_summands():
 
 
 def test_tensor_order_grouping_and_explicit_identities():
-    a0, a1, b0, b1, c = (Ket() for _ in range(5))
-    A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c)
+    a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
+    A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     x = a1 @ dag(a0) + a0 @ dag(a1)
     psi = a0 & b1
     with pytest.raises(SpaceError, match="intermediate"):
@@ -74,11 +75,44 @@ def test_tensor_order_grouping_and_explicit_identities():
     with pytest.raises(SpaceError, match="intermediate"):
         (identity(B) & x) @ psi
     with pytest.raises(SpaceError, match="intermediate"):
-        identity(A & (B & C)) @ ((a0 & b1) & c)
+        identity(A & (B & C)) @ ((a0 & b1) & c0)
+    associate = reorder((A & B) & C, A & (B & C))
+    grouped = associate @ (((a0 & b1) & c0) + 1j * ((a1 & b0) & c1))
+    assert grouped.space == A & (B & C)
+    assert_allclose(matrix(grouped), matrix((a0 & (b1 & c0)) + 1j * (a1 & (b0 & c1))))
     assert_allclose(matrix((x & identity(B)) @ psi), matrix(a1 & b1))
     exchange = swap(A, B)
     assert_allclose(matrix(exchange @ psi), matrix(b1 & a0))
     assert_allclose(matrix(dag(exchange) @ exchange), np.eye(4))
+
+
+def test_tensor_reorder_moves_heterogeneous_factors_and_keeps_sums_whole():
+    a0, a1, b0, b1, b2 = (Ket() for _ in range(5))
+    A, B = HilbertSpace(a0, a1), HilbertSpace(b0, b1, b2)
+    C = A | A
+    c = C.right @ a1
+    source, target = (A & B) & C, C & (A & B)
+    psi = (a1 & b0) & c
+    permute = reorder(source, target, order=(2, 0, 1))
+    expected = c & (a1 & b0)
+    assert permute.source is source and permute.target is target
+    assert_allclose(matrix(permute @ psi), matrix(expected))
+    assert_allclose(matrix(swap(A & B, C) @ psi), matrix(expected))
+    with pytest.raises(SpaceError, match="factors"):
+        reorder(source, target)
+    other = HilbertSpace(Ket(), Ket())
+    with pytest.raises(SpaceError, match="factors"):
+        reorder(source, C & (other & B), order=(2, 0, 1))
+
+
+def test_tensor_reorder_uses_explicit_positions_for_repeated_factors():
+    a, b = Ket(), Ket()
+    S = HilbertSpace(a, b)
+    pair = S & S
+    assert_allclose(matrix(reorder(pair, pair) @ (a & b)), matrix(a & b))
+    assert_allclose(matrix(reorder(pair, pair, order=(1, 0)) @ (a & b)), matrix(b & a))
+    with pytest.raises(ValueError, match="permutation"):
+        reorder(pair, pair, order=(0, 0))
 
 
 def test_mixed_tensors_suppress_scalar_endpoints_without_reordering():
@@ -157,6 +191,11 @@ def test_density_construction_defers_trace_and_positivity_checks():
     nonpositive = density(1.25 * Pa - 0.25 * Pb)
     assert isinstance(unnormalized, DensityOperator)
     assert unnormalized.space is S
+    assert unnormalized.positive_by_construction is True
+    assert nonpositive.positive_by_construction is False
+    assert unnormalized in WeakSet([unnormalized])
+    assert density(unnormalized) is unnormalized
+    assert type(unnormalized & nonpositive) is Operator
     assert trace(unnormalized) == pytest.approx(2)
     assert trace(nonpositive) == pytest.approx(1)
     with pytest.raises(ValueError, match="trace"):

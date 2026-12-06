@@ -1,32 +1,46 @@
-"""Lower the algebra's typed expressions to numerical coordinates."""
+"""Import numerical coordinates and lower typed expressions to sparse arrays."""
 
 from __future__ import annotations
 
-from math import isfinite
-from numbers import Number, Real
+from math import prod
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import block_diag, csr_array, eye_array, hstack, kron, vstack
 
-from .algebra import Basis, Expression, Scalar, SpaceError, _Linear
+from ..algebra.expression import Expression
+from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, number, real
+from ..algebra.spaces import Basis, Space, require_space
 
 
-def real(value, what: str) -> float:
-    if not isinstance(value, Real) or isinstance(value, bool):
-        raise TypeError(f"{what} must be real")
-    value = float(value)
-    if not isfinite(value):
-        raise ValueError(f"{what} must be finite")
-    return value
+def _frozen_array(data: ArrayLike) -> NDArray[np.complex128]:
+    array = np.asarray(data)
+    if array.dtype.kind not in "iufc":
+        raise TypeError("matrix entries must be numeric")
+    array = array.astype(np.complex128, copy=False)
+    if not np.isfinite(array).all():
+        raise ValueError("matrix entries must be finite")
+    return np.frombuffer(array.tobytes(), dtype=np.complex128).reshape(array.shape)
 
 
-def number(value) -> complex:
-    if not isinstance(value, Number) or isinstance(value, (bool, np.bool_)):
-        raise TypeError("a scalar coefficient must be numeric")
-    value = complex(value)
-    if not np.isfinite(value):
-        raise ValueError("a scalar coefficient must be finite")
-    return value
+def ket(space: Space, coordinates: ArrayLike) -> Ket:
+    """Import a ket in the declared basis of space, without normalization."""
+    require_space(space)
+    array = np.asarray(coordinates)
+    if array.shape != (space.dim,):
+        raise ValueError(f"expected ket coordinates of shape {(space.dim,)}, got {array.shape}")
+    return from_expression(None, space, "array", (_frozen_array(array[:, None]),))
+
+
+def operator(entries: ArrayLike, *, source: Space, target: Space) -> Operator:
+    """Import a matrix with explicit domain and codomain, in their declared bases."""
+    require_space(source)
+    require_space(target)
+    array = np.asarray(entries)
+    expected = (target.dim, source.dim)
+    if array.shape != expected:
+        raise ValueError(f"expected operator matrix of shape {expected}, got {array.shape}")
+    return from_expression(source, target, "array", (_frozen_array(array),))
 
 
 class Lowerer:
@@ -37,6 +51,11 @@ class Lowerer:
         self._static: dict[Expression, csr_array] = {}
         self._timed: dict[Expression, csr_array] = {}
         self._time: float | None = None
+
+    def reset_time(self) -> None:
+        """Invalidate timed values at a new evaluation, keeping static coordinates."""
+        self._timed.clear()
+        self._time = None
 
     def timed(self, expr: Expression) -> bool:
         if expr not in self._time_dependent:
@@ -69,6 +88,8 @@ class Lowerer:
         match expr.operation, expr.args:
             case "array", (a,):
                 return a
+            case "csr", (data, indices, indptr, shape):
+                return csr_array((data, indices, indptr), shape=shape)
             case "scalar", (x,):
                 return [[x]]
             case "time", (f,):
@@ -82,9 +103,21 @@ class Lowerer:
             case "include", (rows, cols, offset):
                 i = np.arange(cols)
                 return csr_array((np.ones(cols, complex), (offset + i, i)), shape=(rows, cols))
-            case "swap", (m, n):
-                i = np.arange(m * n)
-                return csr_array((np.ones(m * n, complex), ((i % n) * m + i // n, i)), shape=(m * n, m * n))
+            case "reorder", (dims, order):
+                dim = prod(dims)
+                if dim == 0 or order == tuple(range(len(dims))):
+                    return eye_array(dim, dtype=complex, format="csr")
+                strides = [1] * len(dims)
+                for axis in range(len(dims) - 2, -1, -1):
+                    strides[axis] = strides[axis + 1] * dims[axis + 1]
+                # Read each target row's mixed-radix digits to find its source column.
+                rows = np.arange(dim, dtype=np.intp)
+                columns = np.zeros_like(rows)
+                for axis in reversed(order):
+                    columns += (rows % dims[axis]) * strides[axis]
+                    rows //= dims[axis]
+                return csr_array((np.ones(dim, complex), columns, np.arange(dim + 1, dtype=np.intp)),
+                                 shape=(dim, dim))
             case "dag", (a,):
                 return get(a).conj().T
             case "add", (a, b):
@@ -125,10 +158,10 @@ def _basis_matrix(basis: Basis, space, lower: Lowerer, time: float | None):
     return change
 
 
-def matrix(value: _Linear, *, source_basis: Basis | None = None, target_basis: Basis | None = None,
+def matrix(value: Ket | Bra | Operator, *, source_basis: Basis | None = None, target_basis: Basis | None = None,
            time: float | None = None):
     """Inspect coordinates; this is never a prerequisite for an algebraic operation."""
-    if not isinstance(value, _Linear) or isinstance(value, Scalar):
+    if not isinstance(value, (Ket, Bra, Operator)):
         raise TypeError("matrix requires a ket, bra, or operator")
     if time is not None:
         time = real(time, "time")

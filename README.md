@@ -15,6 +15,9 @@ spaces interchangeable.
 
 Tensor order and grouping matter. Use `A & identity(S)` to act on the first
 factor of a product with `S`, and `swap(S, N)` to map `S & N` to `N & S`.
+`reorder((A & B) & C, A & (B & C))` changes only grouping. To change order,
+specify source leaf indices, for example
+`reorder((A & B) & C, C & (A & B), order=(2, 0, 1))`.
 Use the explicit `left` and `right` injections of a direct sum to embed its
 summands. Hilbera does not insert identities, reorder factors, or infer lifts.
 
@@ -23,8 +26,10 @@ import coordinates without normalizing them. `density(psi)` wraps a ket as
 its pure density, and `density(op)` designates a square operator as a density
 on its space. `DensityOperator` is an `Operator` subtype: the designation
 does not certify physicality. Numerical operations that consume it as a state
-check Hermiticity, unit trace, and positive semidefiniteness to numerical
-tolerance. State operations also require unit-norm kets.
+check Hermiticity and unit trace. External operators are checked for positive
+semidefiniteness on first use. Hilbera's state operations use the positivity
+of the mathematical map, rather than diagonalizing each output again. Use
+`density_diagnostics(rho)` when a full numerical positivity check is needed.
 
 ## Evolution
 
@@ -51,25 +56,36 @@ shot = evolve_once(e, model, 1.0, rng=np.random.default_rng(7))
 `evolve(state, model, dt)` is deterministic. It accepts a `Ket` or a
 `DensityOperator`. With dissipation it returns a `DensityOperator`, treating
 a ket as its initial pure density. With coherent dynamics a ket stays a ket,
-and a density stays a density. `evolve_once(psi, model, dt, rng=...)` takes a
-ket and a NumPy `Generator` and always returns a pure `Ket` endpoint for one
-shot of the specified collapse decomposition. It returns no jump record.
+and a density stays a density. `evolve_once(state, model, dt, rng=...)` draws
+one realization of the specified collapse decomposition and returns only its
+endpoint. A mixed input stays in the density representation: it is conditioned
+on the sampled realization without drawing an initial pure state.
 
 Use `time_coefficient(f) * operator` for a time-dependent operator term.
-The callable receives global time in microseconds. Supply `start=` for each
-segment: a segment of duration `dt` evolves over `[start, start + dt]`. Hilbera
-does not advance a clock between calls. Optional `compile(model)` prepares
-reusable numerical dynamics for either evolution function; it does not specify
-a state, duration, or sequence.
+The callable receives global time in microseconds. Use `start=` to place the
+segment on that clock; Hilbera does not advance it between calls. Specify
+known interior discontinuities with `breakpoints=(...)` in absolute time, or
+end one explicit segment and start another at the discontinuity. For rapid
+continuous variations, set `max_step=` in microseconds. Tolerance alone cannot
+resolve a feature that the solver never evaluates. The endpoint corrects
+small trace/norm and Hermiticity drift; it does not project onto the positive
+cone.
+
+QuTiP is the default evolution backend. `compile(model, backend=NATIVE)`
+selects the SciPy reference backend for the same model. `compile(model)`
+prepares reusable numerical dynamics without specifying a state or time
+interval. A prepared model is bound to its backend. Both backends return
+Hilbera states and take an explicit NumPy `Generator` for random evolution;
+equal seeds need not give identical realizations across backends.
 
 Counting belongs in the caller's model. For example, add a count register as
 a tensor factor, update it through the chosen collapse channels, and measure
 it at the endpoint. When truncating that register, model overflow explicitly
 and preserve the complete collapse decomposition, including transitions at
 the cutoff. Dropping them changes the dissipative dynamics.
-For a saturated counter, use separate increment and overflow operators with
-`dag(S_up) @ S_up + dag(S_overflow) @ S_overflow == identity(counter)` as an
-operator equation. Putting both transitions into a single collapse operator
+For a saturated counter, use separate increment and overflow operators whose
+`dag(S_up) @ S_up + dag(S_overflow) @ S_overflow` represents the counter
+identity. Putting both transitions into a single collapse operator
 can introduce cross terms at the overflow boundary.
 
 ## Measurement and Inspection
@@ -84,7 +100,8 @@ probability). `measure(state, instrument, rng=...)` draws one outcome and
 returns `(label, conditional_state)`.
 For a ket input, one Kraus operator for a recorded result returns a ket.
 Multiple Kraus operators under the same label return the density of that
-unresolved result, without sampling an extra hidden label.
+unresolved result. If the finer decomposition is intended, use
+`instrument.refine()` to measure outcomes labelled `(label, kraus_index)`.
 
 `partial_trace(state, over=...)` returns a reduced `DensityOperator`. Select
 the tensor factor or subtree by its unique space or by a tuple path (0 for
@@ -96,4 +113,5 @@ left, 1 for right); use a path when a space occurs more than once.
 ## Development
 
 Run `python -m pip install -e ".[tests]"` and `python -m pytest`.
+See [the architecture](docs/architecture.md) for the backend contract.
 Hilbera is distributed under the [MIT License](LICENSE).

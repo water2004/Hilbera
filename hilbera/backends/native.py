@@ -1,4 +1,4 @@
-"""Endpoint solvers for one specified generator and time interval."""
+"""SciPy reference backend, with exact small constant-generator flows."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from scipy.optimize import brentq
 from scipy.sparse import csr_array
 from scipy.sparse.linalg import expm_multiply
 
-from .algebra import Ket, SpaceError, TensorSpace, ket
-from .dynamics import Dynamics
-from .lowering import Lowerer, real
-from .states import STATE_TOL, State, density_from_array, norm2, state_array
+from ..algebra.spaces import TensorSpace
+from ..dynamics.model import Dynamics
+from ..numerics.coordinates import Lowerer
+from ..numerics.states import STATE_TOL, norm2
 
 
 def _require_hermitian(matrix):
@@ -94,7 +94,7 @@ def _local_tensor(model: Dynamics):
 
 
 @dataclass(frozen=True, eq=False)
-class CompiledDynamics:
+class _Prepared:
     model: Dynamics
     _kernel: _Kernel
     _side: int | None
@@ -103,31 +103,28 @@ class CompiledDynamics:
     def _full(self):
         return self._kernel if self._side is None else _Kernel(self.model)
 
+    def deterministic(self, state, start, stop, *, rtol, atol, max_step):
+        if state.ndim == 1:
+            value = _coherent(_view(state, self), self._kernel, start, stop, rtol, atol, max_step)
+            return _unview(value, self)
+        return _master(state, self._full, start, stop, rtol, atol, max_step)
 
-def compile(model: Dynamics) -> CompiledDynamics:
-    """Prepare one generator for reuse. This does not specify a protocol or a state."""
-    if not isinstance(model, Dynamics):
-        raise TypeError("compile requires a Dynamics model")
+    def once(self, state, start, stop, *, rng, rtol, atol, max_step):
+        if not self.model.collapse_terms:
+            return self.deterministic(state, start, stop, rtol=rtol, atol=atol, max_step=max_step)
+        is_density = state.ndim == 2
+        kernel = self._full if is_density else self._kernel
+        value = state if is_density else _view(state, self)
+        value = _sample(kernel, value, start, stop, is_density, rng, rtol, atol, max_step)
+        return value if is_density else _unview(value, self)
+
+
+def prepare(model: Dynamics) -> _Prepared:
     local = _local_tensor(model)
     if local is None:
-        return CompiledDynamics(model, _Kernel(model), None)
+        return _Prepared(model, _Kernel(model), None)
     side, local_model = local
-    return CompiledDynamics(model, _Kernel(local_model), side)
-
-
-def _inputs(state, model, duration, start, rtol, atol):
-    if not isinstance(model, CompiledDynamics):
-        model = compile(model)
-    duration, start = real(duration, "duration"), real(start, "start")
-    rtol, atol = real(rtol, "rtol"), real(atol, "atol")
-    if duration < 0 or not isfinite(start + duration) or (duration and start + duration <= start):
-        raise ValueError("duration must be nonnegative and representable at the start time")
-    if rtol <= 0 or atol <= 0:
-        raise ValueError("solver tolerances must be positive")
-    coords = state_array(state, Lowerer())
-    if state.space != model.model.space:
-        raise SpaceError("dynamics must act on the entire state space")
-    return coords, model, duration, start, rtol, atol
+    return _Prepared(model, _Kernel(local_model), side)
 
 
 def _view(vector, model):
@@ -142,28 +139,39 @@ def _unview(coords, model):
     return (coords.T if model._side == 1 else coords).reshape(-1)
 
 
-def _integrate(rhs, interval, value, rtol, atol, event=None):
+def _integrate(rhs, interval, value, rtol, atol, max_step, event=None):
     shape = value.shape
-    result = solve_ivp(rhs, interval, value.reshape(-1), events=event, method="DOP853", rtol=rtol, atol=atol)
+    result = solve_ivp(rhs, interval, value.reshape(-1), events=event, method="DOP853",
+                       rtol=rtol, atol=atol, max_step=np.inf if max_step is None else max_step)
     if not result.success:
         raise RuntimeError(f"evolution failed: {result.message}")
     return result.y[:, -1].reshape(shape), float(result.t[-1]), result.status == 1
 
 
-def _coherent(vector, kernel, duration, start, rtol, atol):
+def _clock(start, stop):
+    # Evaluate a known discontinuity from inside this interval.
+    left, right = np.nextafter(start, stop), np.nextafter(stop, start)
+    return lambda t: float(min(max(start + t, left), right))
+
+
+def _coherent(vector, kernel, start, stop, rtol, atol, max_step):
+    duration = stop - start
     if not kernel.timed:
         return expm_multiply((-1j * duration) * kernel.H, vector)
+    clock = _clock(start, stop)
 
     def rhs(t, flat):
-        H, _, _ = kernel.at(start + t)
+        H, _, _ = kernel.at(clock(t))
         return (-1j * (H @ flat.reshape(vector.shape))).reshape(-1)
 
-    return _integrate(rhs, (0, duration), vector, rtol, atol)[0]
+    return _integrate(rhs, (0, duration), vector, rtol, atol, max_step)[0]
 
 
-def _master(rho, kernel, duration, start, rtol, atol):
+def _master(rho, kernel, start, stop, rtol, atol, max_step):
+    clock = _clock(start, stop)
+
     def rhs(t, flat):
-        h, channels, loss = kernel.at(start + t)
+        h, channels, loss = kernel.at(clock(t))
         s = flat.reshape(rho.shape)
         out = -1j * (h @ s - (h.T @ s.T).T)
         out -= (loss @ s + (loss.T @ s.T).T) / 2
@@ -171,89 +179,86 @@ def _master(rho, kernel, duration, start, rtol, atol):
             out += (c.conj() @ (c @ s).T).T
         return out.reshape(-1)
 
-    return _integrate(rhs, (0, duration), rho, rtol, atol)[0]
+    return _integrate(rhs, (0, stop - start), rho, rtol, atol, max_step)[0]
 
 
-def evolve(state: State, model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
-           rtol: float = 1e-9, atol: float = 1e-11) -> State:
-    """Deterministic evolution. A ket under dissipation means the initial pure density."""
-    coords, model, duration, start, rtol, atol = _inputs(state, model, duration, start, rtol, atol)
-    if isinstance(state, Ket) and not model.model.collapse_terms:
-        if not duration:
-            return state
-        value = _coherent(_view(coords, model), model._kernel, duration, start, rtol, atol)
-        return ket(state.space, _unview(value, model))
-    if coords.ndim == 1:
-        coords = np.outer(coords, coords.conj())
-    if duration:
-        coords = _master(coords, model._full, duration, start, rtol, atol)
-    return density_from_array(coords, state.space)
+def _apply(op, state, is_density):
+    left = op @ state
+    return (op.conj() @ left.T).T if is_density else left
 
 
-def _waiting_time(kernel, state, elapsed, duration, start, threshold, rtol, atol):
+def _weight(state, is_density):
+    return float(np.trace(state).real) if is_density else norm2(state)
+
+
+def _waiting_time(kernel, state, elapsed, duration, clock, is_density, threshold, rtol, atol, max_step):
     spectrum = kernel.spectrum
     if spectrum is not None:
         values, vectors, inverse = spectrum
-        transformed = inverse @ state
+        transformed = inverse @ state if not is_density else None
 
         def flow(t):
             decay = np.exp(values * t)
+            if is_density:
+                return _apply((vectors * decay) @ inverse, state, True)
             return vectors @ (decay * transformed if state.ndim == 1 else decay[:, None] * transformed)
 
         remaining = duration - elapsed
         end = flow(remaining)
-        survival = norm2(end)
-        if not isfinite(survival) or survival > norm2(state) + STATE_TOL:
+        survival = _weight(end, is_density)
+        initial_weight = _weight(state, is_density)
+        if not isfinite(survival) or survival > initial_weight + STATE_TOL:
             raise RuntimeError("non-physical no-jump survival probability")
         if survival > threshold:
             return end, duration, False
-        waiting = brentq(lambda t: norm2(flow(t)) - threshold if t else norm2(state) - threshold,
+        waiting = brentq(lambda t: (_weight(flow(t), is_density) if t else initial_weight) - threshold,
                          0, remaining, xtol=2e-14)
         return flow(waiting), elapsed + waiting, True
 
     def rhs(t, flat):
-        H, _, loss = kernel.at(start + t)
-        return ((-1j * H - loss / 2) @ flat.reshape(state.shape)).reshape(-1)
+        H, _, loss = kernel.at(clock(t))
+        g, s = -1j * H - loss / 2, flat.reshape(state.shape)
+        derivative = g @ s
+        if is_density:
+            derivative += (g.conj() @ s.T).T
+        return derivative.reshape(-1)
 
     def crossing(t, flat):
-        return norm2(flat) - threshold
+        return _weight(flat.reshape(state.shape), is_density) - threshold
 
     crossing.terminal = True
     crossing.direction = -1
-    return _integrate(rhs, (elapsed, duration), state, rtol, atol, crossing)
+    return _integrate(rhs, (elapsed, duration), state, rtol, atol, max_step, crossing)
 
 
-def evolve_once(state: Ket, model: Dynamics | CompiledDynamics, duration: float, *,
-                rng: np.random.Generator, start: float = 0, rtol: float = 1e-9, atol: float = 1e-11) -> Ket:
-    """One pure-state realization of the prescribed collapse decomposition. Return only its ket."""
-    if not isinstance(state, Ket) or not isinstance(rng, np.random.Generator):
-        raise TypeError("evolve_once requires a Ket and a NumPy Generator")
-    coords, model, duration, start, rtol, atol = _inputs(state, model, duration, start, rtol, atol)
-    if not duration:
-        return state
-    kernel = model._kernel
-    coords = _view(coords, model)
-    if not model.model.collapse_terms:
-        return ket(state.space, _unview(_coherent(coords, kernel, duration, start, rtol, atol), model))
-
+def _sample(kernel, coords, start, stop, is_density, rng, rtol, atol, max_step):
+    duration, clock = stop - start, _clock(start, stop)
     elapsed = 0.0
     while elapsed < duration:
-        threshold = max(rng.random(), np.finfo(float).tiny) * norm2(coords)
-        coords, time, jumped = _waiting_time(kernel, coords, elapsed, duration, start, threshold, rtol, atol)
+        threshold = max(rng.random(), np.finfo(float).tiny) * _weight(coords, is_density)
+        coords, time, jumped = _waiting_time(kernel, coords, elapsed, duration, clock, is_density,
+                                            threshold, rtol, atol, max_step)
         if not jumped:
-            coords = coords / np.sqrt(norm2(coords))
+            weight = _weight(coords, is_density)
+            if weight <= 0 or not isfinite(weight):
+                raise RuntimeError("invalid no-jump weight")
+            coords = coords / (weight if is_density else np.sqrt(weight))
             break
         # Only the norm is lost between jumps. Select a collapse term from its
         # squared action norm at the event time, without revealing the event.
-        _, channels, _ = kernel.at(start + time)
-        candidates = [L @ coords for L, _ in channels]
-        probabilities = np.asarray([norm2(value) for value in candidates])
+        _, channels, _ = kernel.at(clock(time))
+        candidates = [_apply(L, coords, is_density) for L, _ in channels]
+        probabilities = np.asarray([_weight(value, is_density) for value in candidates])
+        if np.min(probabilities, initial=0) < -STATE_TOL:
+            raise RuntimeError("negative collapse probability")
+        probabilities = np.maximum(probabilities, 0)
         total = probabilities.sum()
         if total <= 0 or not isfinite(total):
             raise RuntimeError("jump located at zero or invalid total rate")
         chosen = rng.choice(len(candidates), p=probabilities / total)
-        coords = candidates[chosen] / np.sqrt(probabilities[chosen])
+        p = probabilities[chosen]
+        coords = candidates[chosen] / (p if is_density else np.sqrt(p))
         if time <= elapsed:
             raise RuntimeError("jump time could not be resolved at this precision")
         elapsed = time
-    return ket(state.space, _unview(coords, model))
+    return coords

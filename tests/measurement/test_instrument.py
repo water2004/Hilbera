@@ -1,12 +1,12 @@
-from math import sqrt
+from math import pi, sqrt
 
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    DensityOperator, HilbertSpace, Instrument, Ket, SpaceError, dag, density,
-    matrix, measure, measurement_outcomes,
+    DensityOperator, HilbertSpace, Instrument, Ket, SpaceError, coherent, dag,
+    density, evolve_once, identity, matrix, measure, measurement_outcomes,
 )
 
 
@@ -60,6 +60,51 @@ def test_impossible_measurement_outcome_has_no_state_and_is_never_sampled():
     assert_allclose(matrix(state), matrix(output), atol=1e-12)
 
 
+def test_refinement_recovers_coarse_density_and_samples_kets_for_evolution():
+    a, b, c, low, high = (Ket() for _ in range(5))
+    source, target = HilbertSpace(a, b, c), HilbertSpace(low, high)
+    coarse = Instrument({"group": (low @ dag(a), high @ dag(b)), "other": (high @ dag(c),)})
+    refined = coarse.refine()
+    assert refined.source is source and refined.target is target
+    assert list(refined.outcomes) == [("group", 0), ("group", 1), ("other", 0)]
+    for (label, index), operators in refined.outcomes.items():
+        assert operators == (coarse.outcomes[label][index],)
+
+    psi = sqrt(0.3) * a + 1j * sqrt(0.2) * b + sqrt(0.5) * c
+    grouped = measurement_outcomes(psi, coarse)[0]
+    branches = measurement_outcomes(psi, refined)[:2]
+    assert [branch.probability for branch in branches] == pytest.approx([0.3, 0.2])
+    assert all(isinstance(branch.state, Ket) for branch in branches)
+    assert sum(branch.probability for branch in branches) == pytest.approx(grouped.probability)
+    weighted = sum(branch.probability * matrix(density(branch.state)) for branch in branches)
+    assert_allclose(weighted / grouped.probability, matrix(grouped.state), atol=1e-12)
+
+    label, mixed = measure(psi, coarse, rng=np.random.default_rng(2))
+    assert label == "group"
+    assert isinstance(mixed, DensityOperator)
+    assert_allclose(matrix(mixed), matrix(grouped.state), atol=1e-12)
+
+    rng = np.random.default_rng(2)
+    label, sampled = measure(psi, refined, rng=rng)
+    assert label == ("group", 0)
+    assert isinstance(sampled, Ket)
+    model = coherent(low @ dag(high) + high @ dag(low))
+    evolved = evolve_once(sampled, model, pi / 2, rng=rng)
+    assert isinstance(evolved, Ket)
+    assert_allclose(matrix(evolved), matrix(-1j * high), atol=2e-9)
+
+
+def test_one_dimensional_input_preserves_ket_vs_density_conditioning():
+    a = Ket()
+    space = HilbertSpace(a)
+    instrument = Instrument({"all": (identity(space),)})
+    pure, = measurement_outcomes(a, instrument)
+    mixed, = measurement_outcomes(density(a), instrument)
+    assert pure.probability == mixed.probability == pytest.approx(1)
+    assert isinstance(pure.state, Ket)
+    assert isinstance(mixed.state, DensityOperator)
+
+
 def test_instrument_requires_common_typed_endpoints_and_source_completeness():
     a, b, c, d, out, other = (Ket() for _ in range(6))
     HilbertSpace(a, b)
@@ -71,7 +116,12 @@ def test_instrument_requires_common_typed_endpoints_and_source_completeness():
         Instrument({"a": (K_a,), "b": (other @ dag(b),)})
     with pytest.raises(SpaceError):
         Instrument({"a": (K_a,), "b": (out @ dag(d),)})
-    with pytest.raises(ValueError, match="complete"):
-        Instrument({"a": (K_a,)})
     with pytest.raises(SpaceError):
         measurement_outcomes(c, Instrument({"a": (K_a,), "b": (K_b,)}))
+
+    incomplete = Instrument({"a": (K_a,)})
+    # The probability sum for a alone is one, but the instrument is incomplete on its source.
+    with pytest.raises(ValueError, match="incomplete instrument"):
+        measurement_outcomes(a, incomplete)
+    with pytest.raises(ValueError, match="incomplete instrument"):
+        measure(a, incomplete.refine(), rng=np.random.default_rng(0))
