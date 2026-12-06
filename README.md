@@ -4,7 +4,38 @@
 
 Hilbera is a finite-dimensional quantum mechanics library. The examples below put the physical equation next to the corresponding code.
 
-Install this checkout with `python -m pip install .`. Python 3.11 or later is required.
+## Install and configure
+
+Build the default CPU backend with `python -m pip install ".[arrays]"` (Python
+3.11+, a C++17 compiler, and CMake). The `arrays` extra enables NumPy array
+inspection via `matrix`; it is optional for execution. Install `.[qutip]`
+to use the optional FP64 QuTiP reference backend.
+
+With a compatible NVIDIA driver and CUDA toolkit, build the additional CUDA
+extension from a fresh build:
+
+~~~sh
+python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON --config-settings cmake.define.CMAKE_CUDA_ARCHITECTURES=native
+~~~
+
+On Windows use an MSVC toolchain supported by your CUDA toolkit and make its
+DLLs available (usually via `CUDA_PATH`). For distributable builds replace
+`native` with the target CUDA architecture list.
+
+~~~python
+import hilbera as hb
+
+hb.configure(backend="native", precision="fp64", seed=7)
+# hb.configure(backend="cuda", device=0, precision="fp32", seed=7)
+# hb.configure(backend="qutip", precision="fp64", seed=7)
+~~~
+
+This sets the numerical environment, independent of the model. The native
+CPU backend in FP64 is the default. Sampling advances the configured stream
+across evolutions and measurements. CUDA retains evaluated states and maps
+on the selected device. `matrix` explicitly exports a copy. After switching
+devices or precision, use `hb.transfer(value)` to migrate an existing
+numerical expression; the original keeps its storage and precision.
 
 ## Electron–nuclear hyperfine Hamiltonian
 
@@ -58,7 +89,6 @@ $$
 
 ~~~python
 from math import sqrt
-import numpy as np
 from hilbera import dissipator, evolve_once, expectation
 
 L_e = sqrt(0.10) * (e0 @ dag(e1))  # Rate in inverse microseconds
@@ -67,12 +97,35 @@ dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
 
 rho = evolve(psi0, dynamics, ns(100))
 Iz_mean = expectation(rho, Iz)
-psi_shot = evolve_once(psi0, dynamics, ns(100), rng=np.random.default_rng(7))
+psi_shot = evolve_once(psi0, dynamics, ns(100))
 ~~~
 
 Each `dissipator(...)` adds its own channel. `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
 
-Write a time-dependent term $f(t)X$ as `time_coefficient(f) * X`, with $t$ in microseconds. Use `start=` for absolute time, `breakpoints=` for known discontinuities, and `max_step=` to bound the integration step. Use `compile(dynamics, space=electron & nucleus)` to prepare a model for repeated calls. QuTiP is the default backend; pass `backend=NATIVE` to select SciPy. For deterministic density evolution, `layout=` can be set at compilation.
+For an envelope and a carrier, use the symbolic time `t` in microseconds.
+Here $\omega$ is in rad/µs and $\Omega$ is in MHz:
+
+~~~python
+from hilbera import cos, exp, t
+
+Sx = (Sp + Sm) / 2
+Omega, omega, phi = 1.4, 8.0, 0.2
+t0, sigma = 0.30, 0.08
+H_drive_mhz = Omega * exp(-((t - t0) / sigma)**2 / 2) * cos(omega * t + phi) * Sx
+psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
+~~~
+
+Native CPU and CUDA evaluate these coefficients without Python calls during
+integration. `time_coefficient(f)` remains available on CPU and QuTiP for
+opaque callables. CUDA reports an error for such a callback. Use `start=`
+for absolute time, `breakpoints=` for known discontinuities, and
+`max_step=` to resolve short or fast features. FP32 and FP64 have separate
+default tolerances; use FP64 when small rates, detunings, or tight tolerances
+require it. Time and scalar phase remain double precision in both modes.
+
+Repeated calls automatically reuse numerical preparations. Optional
+`compile(dynamics, space=electron & nucleus)` prepares ahead of time or
+binds an `OperatorSpace` layout for deterministic density evolution.
 
 ## Photon measurement and conditional state
 
@@ -91,7 +144,7 @@ field = HilbertSpace(vacuum, photon)
 joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
 read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
 
-outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
+outcome, electron_after = measure(joint, read_light)
 
 click = instrument_map(read_light, 1)
 rho_click = click @ density(joint)
@@ -103,10 +156,10 @@ p_click = trace(rho_click).real
 A follow-up decay acts on the electron space returned by `click`, with the click probability still in the trace:
 
 ~~~python
-from hilbera import compile, evolution_map
+from hilbera import evolution_map
 
 wait = evolution_map(dissipator(L_e), ns(20))
-read_then_wait = compile(wait @ click, space=joint.space)
+read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
 ~~~
 
@@ -138,6 +191,7 @@ The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_op
 
 ## Development
 
-Run `python -m pip install -e ".[tests]"` and `python -m pytest`.
+Run `python -m pip install -e ".[tests]"` and `python -m pytest` (CUDA checks
+run when the CUDA extension and device are available).
 See [the architecture](docs/architecture.md) for the placement rules and backend contract.
 Hilbera is distributed under the [MIT License](LICENSE).

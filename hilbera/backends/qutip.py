@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-from functools import cached_property, partial
+from functools import cached_property
 from threading import Lock
 
 import numpy as np
 import qutip as qt
-from scipy.sparse import csr_matrix
 
+from ..algebra.expression import evaluate_scalar, expression_timed
 from ..dynamics.backend import interior_bounds
 from ..dynamics.model import Dynamics
-from ..numerics.lindblad import LindbladOperators
+from ..numerics.coordinates import export_array, upload_array
+from ..numerics.execution import execution as select, uniform
+from ..numerics.fourier import operator_terms
+from ..numerics.lowering import lowerer
 
 
-def prepare(model: Dynamics) -> _Prepared:
-    return _Prepared(model)
+def prepare(model: Dynamics, *, execution=None) -> _Prepared:
+    return _Prepared(model, execution or select("qutip"))
 
 
 def _options(rtol, atol, max_step):
@@ -28,36 +31,55 @@ def _options(rtol, atol, max_step):
 
 
 class _Prepared:
-    def __init__(self, model: Dynamics):
+    def __init__(self, model: Dynamics, exe):
+        self.exe = exe
         self._dim = model.space.dim
         # QuTiP treats 1x1 objects as scalars, not as Liouvillian inputs.
         self._size = max(2, self._dim)
-        self._operators = operators = LindbladOperators(model)
-        self._zero = self._operator(operators.zero)
-        self._h = self._evo(operators.hamiltonian) if operators.timed_h else self._operator(operators.static_h)
-        self._c_ops = [self._evo(partial(operators.collapse, i)) if c is None else self._operator(c)
-                       for i, c in enumerate(operators.static_collapse)]
+        H = tuple(term for expr in model.coherent_terms for term in operator_terms(expr))
+        self._zero = self._operator(np.zeros((self._dim, self._dim), dtype=complex))
+        self._terms = {}
+        self._h = self._group(H, hermitian=True)
+        self._c_ops = [self._group(operator_terms(expr)) for expr in model.collapse_terms]
+        self._timed = isinstance(self._h, qt.QobjEvo) or any(isinstance(c, qt.QobjEvo) for c in self._c_ops)
         self._solvers = {}
         self._lock = Lock()
 
     def _operator(self, matrix):
-        data = csr_matrix(matrix, copy=self._dim != self._size)
         if self._dim != self._size:
-            data.resize((self._size, self._size))
-        return qt.Qobj(data, dims=[[self._size], [self._size]], dtype="csr")
+            matrix = np.pad(matrix, ((0, 1), (0, 1)))
+        return qt.Qobj(matrix, dims=[[self._size], [self._size]], dtype="dense")
 
-    def _evo(self, evaluate):
+    def _group(self, terms, *, hermitian=False):
+        lower = lowerer(self.exe)
+        terms = [(coefficient, export_array(self.exe, lower(expr))) for coefficient, expr in terms]
+
+        def evaluate(time):
+            if self._terms.get("time") != time:
+                self._terms = {"time": time}
+            total = np.zeros((self._dim, self._dim), dtype=complex)
+            for coefficient, value in terms:
+                if coefficient not in self._terms:
+                    self._terms[coefficient] = evaluate_scalar(coefficient, time, resolve=lower.scalar)
+                total += self._terms[coefficient] * value
+            if hermitian and np.max(np.abs(total - total.conj().T)) > 1e-12 * (1 + np.max(np.abs(total))):
+                raise ValueError("the total Hamiltonian must be Hermitian")
+            return self._operator(total)
+
+        if not any(expression_timed(coefficient) for coefficient, _ in terms):
+            return evaluate(None)
+
         def at(t, interval):
             # QuTiP probes callables at zero for metadata during construction.
             if interval is None:
                 return self._zero
             start, left, right = interval
-            return self._operator(evaluate(min(max(start + t, left), right)))
+            return evaluate(min(max(start + t, left), right))
 
         return qt.QobjEvo(at, args={"interval": None}, function_style="pythonic")
 
     def _arguments(self, start, stop):
-        if not self._operators.timed:
+        if not self._timed:
             return None
         return {"interval": (start, *interior_bounds(start, stop))}
 
@@ -85,11 +107,19 @@ class _Prepared:
         return solver
 
     def coherent(self, state, start, stop, *, rtol, atol, max_step):
-        return self._run("se", state, start, stop, rtol, atol, max_step)
+        values = export_array(self.exe, state)[:, 0]
+        return upload_array(self.exe, self._run("se", values, start, stop, rtol, atol, max_step)[:, None])
 
-    def once(self, state, start, stop, *, rtol, atol, max_step, rng):
-        mode = "mc_ket" if state.ndim == 1 else "mc_density"
-        return self._run(mode, state, start, stop, rtol, atol, max_step, rng)
+    def once(self, state, start, stop, *, rtol, atol, max_step, rng, mixed):
+        values = export_array(self.exe, state)
+        if not isinstance(rng, np.random.Generator):
+            draw = self.exe.runtime.uniform() if rng is None else uniform(rng)
+            rng = np.random.default_rng(int(draw * (1 << 53)))
+        if mixed:
+            result = self._run("mc_density", values, start, stop, rtol, atol, max_step, rng)
+        else:
+            result = self._run("mc_ket", values[:, 0], start, stop, rtol, atol, max_step, rng)[:, None]
+        return upload_array(self.exe, result)
 
     def operator_flow(self, layout, silent):
         if layout.blocks:
@@ -108,7 +138,7 @@ class _Prepared:
         times = (0.0, stop - start)
         args = self._arguments(start, stop)
         with self._lock:
-            self._operators.lower.reset_time()
+            self._terms.clear()
             if solver is None:
                 solver = self._solver(mode, rtol, atol, max_step)
             if rng is None:
@@ -134,26 +164,33 @@ class _OperatorFlow:
 
     def matrix(self, start, duration, *, rtol, atol, max_step):
         prepared = self._prepared
+        rtol, atol = _tolerances(prepared, rtol, atol)
         args = prepared._arguments(start, start + duration)
         options = dict(_options(rtol, atol, max_step), normalize_output=False, store_states=True)
         with prepared._lock:
-            prepared._operators.lower.reset_time()
+            prepared._terms.clear()
             result = qt.propagator(self._generator, duration, args=args, options=options).full()
         if prepared._dim != prepared._size:
-            return result[:1, :1]
-        return result
+            result = result[:1, :1]
+        return upload_array(prepared.exe, result)
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):
-        if coords.ndim == 2:
-            return np.column_stack([self.apply(value, start, duration, rtol=rtol, atol=atol, max_step=max_step)
-                                    for value in coords.T])
         prepared = self._prepared
+        values = export_array(prepared.exe, coords)
+        rtol, atol = _tolerances(prepared, rtol, atol)
         key = rtol, atol, max_step
         if self._solver is None or self._solver[0] != key:
             solver = qt.MESolver(self._generator, options=dict(_options(*key), normalize_output=False))
             self._solver = key, solver
         else:
             solver = self._solver[1]
-        state = coords.reshape((prepared._dim, prepared._dim), order="F")
-        end = prepared._run(None, state, start, start + duration, *key, solver=solver)
-        return end.ravel(order="F")
+        n = prepared._dim
+        result = np.column_stack([prepared._run(None, column.reshape((n, n), order="F"),
+                                                start, start + duration, *key, solver=solver).ravel(order="F")
+                                  for column in values.T])
+        return upload_array(prepared.exe, result)
+
+
+def _tolerances(prepared, rtol, atol):
+    r, a = prepared.exe.tolerances
+    return r if rtol is None else rtol, a if atol is None else atol

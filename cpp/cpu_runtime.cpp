@@ -1,0 +1,684 @@
+#include "scalar.hpp"
+
+#include <Eigen/Core>
+#include <Eigen/Eigenvalues>
+#include <Eigen/LU>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <random>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+namespace hb {
+namespace {
+
+template<class T> using Matrix = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+
+constexpr auto infinity = std::numeric_limits<double>::infinity();
+
+void require(bool condition, const char* message) {
+    if (!condition)
+        throw std::invalid_argument(message);
+}
+
+std::size_t checked_size(std::size_t rows, std::size_t cols) {
+    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<Eigen::Index>::max)());
+    require(rows <= limit && cols <= limit && (rows == 0 || cols <= limit / rows),
+            "CPU array dimensions exceed Eigen index range");
+    return rows * cols;
+}
+
+template<class T> T* offset_data(std::vector<T>& values, std::size_t offset) {
+    return offset == 0 ? values.data() : values.data() + offset;
+}
+
+bool overlaps(const Array& a, const Array& b) {
+    return a.storage == b.storage && a.size() && b.size() &&
+           a.offset < b.offset + b.size() && b.offset < a.offset + a.size();
+}
+
+template<class Real>
+class CpuRuntime final : public Runtime {
+    using C = std::complex<Real>;
+    using RealLU = Eigen::FullPivLU<Matrix<Real>>;
+    using ComplexLU = Eigen::FullPivLU<Matrix<C>>;
+
+    struct Registers { std::vector<Complex> values; };
+    using Storage = std::variant<std::vector<Real>, std::vector<C>, Registers>;
+    using LU = std::variant<std::monostate, RealLU, ComplexLU>;
+
+    struct Input {
+        const Real* real = nullptr;
+        const C* complex = nullptr;
+        bool is_complex = false;
+
+        template<class T> T get(std::size_t index) const {
+            if constexpr (std::is_same_v<T, Real>)
+                return real[index];
+            else
+                return is_complex ? static_cast<T>(complex[index]) : T(real[index]);
+        }
+
+        double abs(std::size_t index) const {
+            return is_complex ? std::abs(static_cast<Complex>(complex[index]))
+                              : std::abs(static_cast<double>(real[index]));
+        }
+    };
+
+    struct Weighted {
+        Input input;
+        C weight;
+    };
+
+    struct Csr {
+        std::size_t column_count = 0;
+        std::vector<std::size_t> offsets, columns;
+        std::vector<Real> real;
+        std::vector<C> complex;
+
+        Input values() const {
+            return {real.data(), complex.data(), !complex.empty()};
+        }
+    };
+
+    std::mt19937_64 rng_;
+    std::vector<Weighted> weighted_;
+    std::vector<Real> scratch_real_;
+    std::vector<C> scratch_complex_;
+    std::vector<C> gemm_a_, gemm_b_;
+    std::vector<C> diagonal_factors_;
+    Eigen::SelfAdjointEigenSolver<Matrix<Real>> eigen_real_;
+    Eigen::SelfAdjointEigenSolver<Matrix<C>> eigen_complex_;
+
+    static Storage& storage(const Array& a) {
+        return *static_cast<Storage*>(a.storage.get());
+    }
+
+    static bool is_complex(const Array& a) {
+        return std::holds_alternative<std::vector<C>>(storage(a));
+    }
+
+    static Input input(const Array& a) {
+        if (auto* data = std::get_if<std::vector<C>>(&storage(a)))
+            return {nullptr, offset_data(*data, a.offset), true};
+        return {offset_data(std::get<std::vector<Real>>(storage(a)), a.offset), nullptr, false};
+    }
+
+    static Complex* register_data(const Array& a) {
+        return offset_data(std::get<Registers>(storage(a)).values, a.offset);
+    }
+
+    static void promote(const Array& a) {
+        if (auto* real = std::get_if<std::vector<Real>>(&storage(a))) {
+            std::vector<C> complex(real->begin(), real->end());
+            storage(a).template emplace<std::vector<C>>(std::move(complex));
+        }
+    }
+
+    template<class T> static T* data(const Array& a) {
+        return offset_data(std::get<std::vector<T>>(storage(a)), a.offset);
+    }
+
+    template<class T> T* scratch(std::size_t size) {
+        auto& values = [&]() -> auto& {
+            if constexpr (std::is_same_v<T, Real>) return scratch_real_;
+            else return scratch_complex_;
+        }();
+        if (values.size() < size)
+            values.resize(size);
+        return values.data();
+    }
+
+    template<class T> static Eigen::Map<Matrix<T>> map(T* p, const Array& a) {
+        return {p, static_cast<Eigen::Index>(a.rows), static_cast<Eigen::Index>(a.cols)};
+    }
+
+    template<class T> static Eigen::Map<const Matrix<T>> cmap(const T* p, const Array& a) {
+        return {p, static_cast<Eigen::Index>(a.rows), static_cast<Eigen::Index>(a.cols)};
+    }
+
+    template<class Func> void write(Array& out, bool complex, bool temporary, Func&& func) {
+        if (out.size() == 0) return;
+        if (complex) promote(out);
+        const auto run = [&](auto* dest) {
+            auto* result = temporary ? scratch<std::remove_pointer_t<decltype(dest)>>(out.size()) : dest;
+            func(result);
+            if (temporary) std::copy_n(result, out.size(), dest);
+        };
+        if (is_complex(out)) run(data<C>(out));
+        else run(data<Real>(out));
+    }
+
+    template<class T> static T narrow(Complex value) {
+        if constexpr (std::is_same_v<T, Real>) return static_cast<Real>(value.real());
+        else return static_cast<C>(value);
+    }
+
+    template<class T> static T conj(T value) {
+        if constexpr (std::is_same_v<T, Real>) return value;
+        else return std::conj(value);
+    }
+
+    template<class T> static T scaled(C weight, T value) {
+        if constexpr (std::is_same_v<T, Real>) return weight.real() * value;
+        else return weight.imag() == 0 ? weight.real() * value : weight * value;
+    }
+
+    template<class Entry> void combine(Array& out, std::size_t count, Entry&& entry) {
+        bool complex = false;
+        bool temporary = false;
+        for (std::size_t j = 0; j < count; ++j) {
+            const auto [array, weight] = entry(j);
+            require(array.size() == out.size(), "linear combination size mismatch");
+            if (weight == Complex{}) continue;
+            complex = complex || weight.imag() != 0 || is_complex(array);
+            temporary = temporary || (out.offset != array.offset && overlaps(out, array));
+        }
+        write(out, complex, temporary, [&](auto* result) {
+            using T = std::remove_pointer_t<decltype(result)>;
+            weighted_.clear();
+            for (std::size_t j = 0; j < count; ++j) {
+                const auto [array, weight] = entry(j);
+                if (weight != Complex{}) weighted_.push_back({input(array), static_cast<C>(weight)});
+            }
+            if (weighted_.empty()) {
+                std::fill_n(result, out.size(), T{});
+            } else if (weighted_.size() == 1) {
+                const auto& term = weighted_.front();
+                if (term.weight == C{1}) {
+                    for (std::size_t i = 0; i < out.size(); ++i)
+                        result[i] = term.input.template get<T>(i);
+                } else {
+                    for (std::size_t i = 0; i < out.size(); ++i)
+                        result[i] = scaled(term.weight, term.input.template get<T>(i));
+                }
+            } else {
+                for (std::size_t i = 0; i < out.size(); ++i) {
+                    T sum{};
+                    for (const auto& term : weighted_)
+                        sum += scaled(term.weight, term.input.template get<T>(i));
+                    result[i] = sum;
+                }
+            }
+        });
+    }
+
+    template<class T> static const T* gemm_input(const Array& a, std::vector<C>& scratch) {
+        const auto src = input(a);
+        if constexpr (std::is_same_v<T, Real>) {
+            return src.real;
+        } else {
+            if (src.is_complex) return src.complex;
+            if (scratch.size() < a.size()) scratch.resize(a.size());
+            std::copy_n(src.real, a.size(), scratch.data());
+            return scratch.data();
+        }
+    }
+
+    static const std::vector<Index>& index_data(const Indices& ix) {
+        return *static_cast<const std::vector<Index>*>(ix.storage.get());
+    }
+
+    static std::size_t checked_index(Index index, std::size_t size) {
+        require(index >= 0 && static_cast<std::uint64_t>(index) < size, "CPU index out of bounds");
+        return static_cast<std::size_t>(index);
+    }
+
+public:
+    explicit CpuRuntime(std::uint64_t seed) : Runtime(std::is_same_v<Real, float>, -1), rng_(seed) {}
+
+    Array empty(std::size_t rows, std::size_t cols) override {
+        return {std::make_shared<Storage>(std::in_place_type<std::vector<Real>>,
+                                          checked_size(rows, cols)), rows, cols};
+    }
+
+    Array upload(std::size_t rows, std::size_t cols, const Complex* host) override {
+        const auto size = checked_size(rows, cols);
+        require(size == 0 || host != nullptr, "null CPU upload data");
+        if (size != 0 && std::any_of(host, host + size, [](Complex x) { return x.imag() != 0; })) {
+            return {std::make_shared<Storage>(std::in_place_type<std::vector<C>>,
+                                              host, host + size), rows, cols};
+        }
+        auto out = empty(rows, cols);
+        auto* dest = data<Real>(out);
+        for (std::size_t i = 0; i < size; ++i) dest[i] = static_cast<Real>(host[i].real());
+        return out;
+    }
+
+    std::vector<Complex> download(const Array& a) override {
+        if (a.size() == 0) return {};
+        if (std::holds_alternative<Registers>(storage(a))) {
+            const auto* values = register_data(a);
+            return {values, values + a.size()};
+        }
+        const auto src = input(a);
+        if (src.is_complex) return {src.complex, src.complex + a.size()};
+        return {src.real, src.real + a.size()};
+    }
+
+    Indices indices(const std::vector<Index>& host) override {
+        return {std::make_shared<std::vector<Index>>(host), host.size()};
+    }
+
+    void fill(Array& out, Complex value) override {
+        if (out.size() == 0) return;
+        if (std::holds_alternative<Registers>(storage(out))) {
+            std::fill_n(register_data(out), out.size(), value);
+            return;
+        }
+        write(out, value.imag() != 0, false, [&](auto* dest) {
+            std::fill_n(dest, out.size(), narrow<std::remove_pointer_t<decltype(dest)>>(value));
+        });
+    }
+
+    void linear(Array& out, const std::vector<Array>& arrays,
+                const std::vector<Complex>& weights) override {
+        require(arrays.size() == weights.size(), "linear combination weight count mismatch");
+        combine(out, arrays.size(), [&](std::size_t i) {
+            return std::pair<const Array&, Complex>(arrays[i], weights[i]);
+        });
+    }
+
+    void gemm(Array& out, const Array& a, const Array& b,
+              bool adjoint_a, bool adjoint_b, Complex alpha, Complex beta) override {
+        const auto inner = adjoint_a ? a.rows : a.cols;
+        require(out.rows == (adjoint_a ? a.cols : a.rows) &&
+                out.cols == (adjoint_b ? b.rows : b.cols) &&
+                inner == (adjoint_b ? b.cols : b.rows), "GEMM dimension mismatch");
+        if (out.size() == 0) return;
+        if (alpha == Complex{} || inner == 0) {
+            if (beta == Complex{}) fill(out, 0);
+            else if (beta != Complex{1}) {
+                write(out, beta.imag() != 0, false, [&](auto* dest) {
+                    const auto scale = narrow<std::remove_pointer_t<decltype(dest)>>(beta);
+                    for (std::size_t i = 0; i < out.size(); ++i) dest[i] *= scale;
+                });
+            }
+            return;
+        }
+        const bool temporary = overlaps(out, a) || overlaps(out, b);
+        const bool complex = is_complex(a) || is_complex(b) || alpha.imag() != 0 || beta.imag() != 0;
+        write(out, complex, temporary, [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            // Tiny products avoid Eigen dispatch and any real-to-complex packing.
+            if (out.rows <= 4 && out.cols <= 4 && inner <= 4) {
+                const auto left = input(a), right = input(b);
+                const auto* previous = data<T>(out);
+                const auto product_scale = static_cast<C>(alpha), previous_scale = static_cast<C>(beta);
+                const bool accumulate = beta != Complex{};
+                for (std::size_t j = 0; j < out.cols; ++j) {
+                    for (std::size_t i = 0; i < out.rows; ++i) {
+                        T sum{};
+                        for (std::size_t k = 0; k < inner; ++k) {
+                            const auto x = left.template get<T>(adjoint_a ? i * a.rows + k : k * a.rows + i);
+                            const auto y = right.template get<T>(adjoint_b ? k * b.rows + j : j * b.rows + k);
+                            sum += (adjoint_a ? conj(x) : x) * (adjoint_b ? conj(y) : y);
+                        }
+                        const auto index = j * out.rows + i;
+                        auto value = scaled(product_scale, sum);
+                        if (accumulate) value += scaled(previous_scale, previous[index]);
+                        dest[index] = value;
+                    }
+                }
+                return;
+            }
+            const auto am = cmap(gemm_input<T>(a, gemm_a_), a);
+            const auto bm = cmap(gemm_input<T>(b, gemm_b_), b);
+            auto om = map(dest, out);
+            const auto scale = narrow<T>(alpha);
+            if (beta != Complex{}) {
+                if (temporary) om = narrow<T>(beta) * cmap(data<T>(out), out);
+                else if (beta != Complex{1}) om *= narrow<T>(beta);
+            }
+            const auto multiply = [&](const auto& left, const auto& right) {
+                if (beta == Complex{}) om.noalias() = scale * (left * right);
+                else om.noalias() += scale * (left * right);
+            };
+            if (adjoint_a && adjoint_b) multiply(am.adjoint(), bm.adjoint());
+            else if (adjoint_a) multiply(am.adjoint(), bm);
+            else if (adjoint_b) multiply(am, bm.adjoint());
+            else multiply(am, bm);
+        });
+    }
+
+    void transform(Array& out, const Array& a, bool transpose, bool conjugate) override {
+        require(out.rows == (transpose ? a.cols : a.rows) &&
+                out.cols == (transpose ? a.rows : a.cols), "transform dimension mismatch");
+        const bool temporary = overlaps(out, a) && (transpose || out.offset != a.offset);
+        write(out, is_complex(a), temporary, [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto src = input(a);
+            for (std::size_t j = 0; j < a.cols; ++j) {
+                for (std::size_t i = 0; i < a.rows; ++i) {
+                    const auto from = j * a.rows + i;
+                    const auto to = transpose ? i * out.rows + j : from;
+                    const auto value = src.template get<T>(from);
+                    dest[to] = conjugate ? conj(value) : value;
+                }
+            }
+        });
+    }
+
+    void kron(Array& out, const Array& a, const Array& b) override {
+        require(out.rows == checked_size(a.rows, b.rows) &&
+                out.cols == checked_size(a.cols, b.cols), "Kronecker dimension mismatch");
+        write(out, is_complex(a) || is_complex(b), overlaps(out, a) || overlaps(out, b),
+              [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto left = input(a), right = input(b);
+            for (std::size_t j = 0; j < a.cols; ++j) {
+                for (std::size_t l = 0; l < b.cols; ++l) {
+                    auto* column = dest + (j * b.cols + l) * out.rows;
+                    for (std::size_t i = 0; i < a.rows; ++i) {
+                        const auto scale = left.template get<T>(j * a.rows + i);
+                        for (std::size_t k = 0; k < b.rows; ++k)
+                            column[i * b.rows + k] = scale * right.template get<T>(l * b.rows + k);
+                    }
+                }
+            }
+        });
+    }
+
+    void gather(Array& out, const Array& a, const Indices& ix, bool add) override {
+        require(out.size() == ix.size, "gather index count mismatch");
+        write(out, is_complex(a), overlaps(out, a), [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto src = input(a);
+            const auto& items = index_data(ix);
+            const auto* previous = data<T>(out);
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const auto index = items[i];
+                const auto value = index < 0 ? T{} : src.template get<T>(checked_index(index, a.size()));
+                dest[i] = add ? previous[i] + value : value;
+            }
+        });
+    }
+
+    void scatter(Array& out, const Array& a, const Indices& ix) override {
+        require(a.size() == ix.size, "scatter index count mismatch");
+        if (a.size() == 0) return;
+        require(out.size() != 0, "scatter into empty CPU array");
+        const bool temporary = overlaps(out, a);
+        write(out, is_complex(a), temporary, [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto src = input(a);
+            const auto& items = index_data(ix);
+            if (temporary) std::copy_n(data<T>(out), out.size(), dest);
+            for (std::size_t i = 0; i < a.size(); ++i)
+                dest[checked_index(items[i], out.size())] = src.template get<T>(i);
+        });
+    }
+
+    void partial_sum(Array& out, const Array& a, const Indices& ix, std::size_t terms) override {
+        require(ix.size == checked_size(out.size(), terms), "partial sum index count mismatch");
+        if (terms == 0) {
+            fill(out, 0);
+            return;
+        }
+        write(out, is_complex(a), overlaps(out, a), [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto src = input(a);
+            const auto& items = index_data(ix);
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                T sum{};
+                for (std::size_t j = 0; j < terms; ++j) {
+                    const auto index = items[i * terms + j];
+                    if (index >= 0) sum += src.template get<T>(checked_index(index, a.size()));
+                }
+                dest[i] = sum;
+            }
+        });
+    }
+
+    SparseArray sparse(std::size_t rows, std::size_t cols, const std::vector<Index>& offsets,
+                       const std::vector<Index>& columns, const std::vector<Complex>& values) override {
+        checked_size(rows, 1);
+        checked_size(cols, 1);
+        checked_size(values.size(), 1);
+        require(columns.size() == values.size(), "CSR column and value counts must agree");
+        require(offsets.size() == rows + 1 && offsets.front() == 0 &&
+                offsets.back() == static_cast<Index>(values.size()) &&
+                std::is_sorted(offsets.begin(), offsets.end()), "invalid CSR row offsets");
+
+        auto csr = std::shared_ptr<Csr>(std::make_unique<Csr>());
+        csr->column_count = cols;
+        csr->offsets.assign(offsets.begin(), offsets.end());
+        csr->columns.reserve(columns.size());
+        for (const auto column : columns)
+            csr->columns.push_back(checked_index(column, cols));
+        if (std::any_of(values.begin(), values.end(), [](Complex value) { return value.imag() != 0; })) {
+            csr->complex.assign(values.begin(), values.end());
+        } else {
+            csr->real.reserve(values.size());
+            for (const auto value : values)
+                csr->real.push_back(static_cast<Real>(value.real()));
+        }
+        return {std::move(csr), rows, cols, values.size()};
+    }
+
+    void spmm(Array& out, const SparseArray& a, const Array& b, Complex alpha, Complex beta) override {
+        require(out.rows == a.rows && b.rows == a.cols && out.cols == b.cols, "SpMM dimension mismatch");
+        require(std::get_deleter<std::default_delete<Csr>>(a.storage) != nullptr, "invalid CPU CSR storage");
+        const auto& csr = *static_cast<const Csr*>(a.storage.get());
+        require(a.rows == csr.offsets.size() - 1 && a.cols == csr.column_count &&
+                a.entries == csr.columns.size(), "invalid CPU CSR shape");
+        if (out.size() == 0) return;
+
+        const auto product_scale = static_cast<C>(alpha), previous_scale = static_cast<C>(beta);
+        const bool accumulate = previous_scale != C{};
+        if (product_scale == C{} || a.entries == 0) {
+            if (!accumulate) fill(out, 0);
+            else if (previous_scale != C{1}) {
+                write(out, previous_scale.imag() != 0, false, [&](auto* dest) {
+                    for (std::size_t i = 0; i < out.size(); ++i)
+                        dest[i] = scaled(previous_scale, dest[i]);
+                });
+            }
+            return;
+        }
+
+        const auto values = csr.values();
+        const bool complex = values.is_complex || is_complex(b) ||
+                             product_scale.imag() != 0 || previous_scale.imag() != 0;
+        write(out, complex, overlaps(out, b), [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto rhs = input(b);
+            const auto* previous = data<T>(out);
+            // Each pass writes one contiguous dense column in CSR row order.
+            for (std::size_t j = 0; j < b.cols; ++j) {
+                const auto rhs_offset = j * b.rows, out_offset = j * out.rows;
+                for (std::size_t i = 0; i < a.rows; ++i) {
+                    T sum{};
+                    for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
+                        sum += values.template get<T>(p) * rhs.template get<T>(rhs_offset + csr.columns[p]);
+                    const auto index = out_offset + i;
+                    auto value = scaled(product_scale, sum);
+                    if (accumulate) value += scaled(previous_scale, previous[index]);
+                    dest[index] = value;
+                }
+            }
+        });
+    }
+
+    void diagonal_exp(Array& out, const Array& rates, const Array& state, double duration) override {
+        require(rates.cols == 1 && rates.rows == state.rows && out.rows == state.rows &&
+                out.cols == state.cols, "diagonal exponential dimension mismatch");
+        if (out.size() == 0) return;
+
+        const bool from_registers = std::holds_alternative<Registers>(storage(rates));
+        const auto* regs = from_registers ? register_data(rates) : nullptr;
+        const auto src = from_registers ? Input{} : input(rates);
+        if (diagonal_factors_.size() < rates.rows) diagonal_factors_.resize(rates.rows);
+        bool complex = is_complex(state);
+        for (std::size_t i = 0; i < rates.rows; ++i) {
+            const auto rate = regs ? regs[i] : src.template get<Complex>(i);
+            auto& factor = diagonal_factors_[i];
+            factor = static_cast<C>(std::exp(rate * duration));
+            complex = complex || factor.imag() != 0;
+        }
+
+        const bool temporary = out.offset != state.offset && overlaps(out, state);
+        write(out, complex, temporary, [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto values = input(state);
+            for (std::size_t j = 0; j < state.cols; ++j) {
+                const auto offset = j * state.rows;
+                for (std::size_t i = 0; i < state.rows; ++i) {
+                    const auto index = offset + i;
+                    dest[index] = scaled(diagonal_factors_[i], values.template get<T>(index));
+                }
+            }
+        });
+    }
+
+    Complex dot(const Array& a, const Array& b) override {
+        require(a.size() == b.size(), "dot product size mismatch");
+        const auto left = input(a), right = input(b);
+        if (!left.is_complex && !right.is_complex) {
+            double sum = 0;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                sum += static_cast<double>(left.real[i]) * right.real[i];
+            return sum;
+        }
+        Complex sum{};
+        for (std::size_t i = 0; i < a.size(); ++i)
+            sum += std::conj(left.template get<Complex>(i)) * right.template get<Complex>(i);
+        return sum;
+    }
+
+    Complex trace(const Array& a) override {
+        const auto src = input(a);
+        Complex sum{};
+        for (std::size_t i = 0; i < (std::min)(a.rows, a.cols); ++i)
+            sum += src.template get<Complex>(i * (a.rows + 1));
+        return sum;
+    }
+
+    double max_abs(const Array& a) override {
+        const auto src = input(a);
+        double largest = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto value = src.abs(i);
+            if (!std::isfinite(value)) return infinity;
+            largest = (std::max)(largest, value);
+        }
+        return largest;
+    }
+
+    double error(const Array& a, const Array& b, const Array& delta,
+                 double rtol, double atol) override {
+        require(a.size() == b.size() && a.size() == delta.size(), "local error size mismatch");
+        const auto left = input(a), right = input(b), diff = input(delta);
+        double largest = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto l = left.abs(i), r = right.abs(i), d = diff.abs(i);
+            if (!std::isfinite(l) || !std::isfinite(r) || !std::isfinite(d)) return infinity;
+            if (d == 0) continue;
+            const auto scaled = d / (atol + rtol * (std::max)(l, r));
+            if (!std::isfinite(scaled)) return infinity;
+            largest = (std::max)(largest, scaled);
+        }
+        return largest;
+    }
+
+    double lowest_eigenvalue(const Array& a) override {
+        require(a.rows == a.cols && a.rows != 0, "eigenvalues require a nonempty square matrix");
+        if (!std::isfinite(max_abs(a))) throw std::runtime_error("Hermitian matrix is nonfinite");
+        if (a.rows == 1) return input(a).template get<Complex>(0).real();
+        const auto lowest = [&](auto& eigensolver, const auto* p) -> double {
+            eigensolver.compute(cmap(p, a), Eigen::EigenvaluesOnly);
+            if (eigensolver.info() != Eigen::Success || !std::isfinite(eigensolver.eigenvalues()[0]))
+                throw std::runtime_error("Hermitian eigensolver failed");
+            return eigensolver.eigenvalues()[0];
+        };
+        if (is_complex(a)) return lowest(eigen_complex_, data<C>(a));
+        return lowest(eigen_real_, data<Real>(a));
+    }
+
+    Factorization factor(const Array& a) override {
+        require(a.rows == a.cols, "factorization requires a square matrix");
+        auto factorization = std::make_shared<LU>();
+        if (a.rows != 0) {
+            if (!std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");
+            const auto check = [&](const auto& lu) {
+                if (!lu.matrixLU().allFinite() || !lu.isInvertible())
+                    throw std::runtime_error("matrix is numerically singular");
+            };
+            if (is_complex(a))
+                check(factorization->template emplace<ComplexLU>(cmap(data<C>(a), a)));
+            else
+                check(factorization->template emplace<RealLU>(cmap(data<Real>(a), a)));
+        }
+        return {std::move(factorization)};
+    }
+
+    Array solve(const Factorization& factorization, const Array& rhs) override {
+        require(factorization.storage != nullptr, "missing CPU factorization");
+        const auto& factor = *static_cast<const LU*>(factorization.storage.get());
+        auto out = empty(rhs.rows, rhs.cols);
+        if (const auto* lu = std::get_if<RealLU>(&factor)) {
+            require(rhs.rows == static_cast<std::size_t>(lu->rows()), "solve dimension mismatch");
+            if (rhs.cols == 0) return out;
+            if (is_complex(rhs)) {
+                promote(out);
+                const auto src = cmap(data<C>(rhs), rhs);
+                auto dest = map(data<C>(out), out);
+                dest.real() = lu->solve(src.real());
+                dest.imag() = lu->solve(src.imag());
+            } else {
+                map(data<Real>(out), out) = lu->solve(cmap(data<Real>(rhs), rhs));
+            }
+        } else if (const auto* lu = std::get_if<ComplexLU>(&factor)) {
+            require(rhs.rows == static_cast<std::size_t>(lu->rows()), "solve dimension mismatch");
+            if (rhs.cols == 0) return out;
+            promote(out);
+            map(data<C>(out), out) = lu->solve(cmap(gemm_input<C>(rhs, gemm_a_), rhs));
+        } else {
+            require(rhs.rows == 0, "solve dimension mismatch");
+        }
+        return out;
+    }
+
+    Program program(const std::vector<Instruction>& code) override {
+        return {std::make_shared<std::vector<Instruction>>(code), code.size()};
+    }
+
+    void evaluate(const Program& code, double time, Array& regs) override {
+        require(regs.size() >= code.size, "insufficient scalar registers");
+        if (code.size == 0) return;
+        const auto& instructions = *static_cast<const std::vector<Instruction>*>(code.storage.get());
+        evaluate_scalar(instructions.data(), code.size, time, register_data(regs));
+    }
+
+    Array registers(std::size_t size) override {
+        return {std::make_shared<Storage>(Registers{std::vector<Complex>(checked_size(size, 1))}), size, 1};
+    }
+
+    void series(Array& out, const std::vector<Term>& terms, const Array& regs) override {
+        if (terms.empty()) {
+            fill(out, 0);
+            return;
+        }
+        const auto* values = register_data(regs);
+        combine(out, terms.size(), [&](std::size_t i) {
+            const auto& term = terms[i];
+            return std::pair<const Array&, Complex>(term.matrix, values[checked_index(term.coefficient, regs.size())]);
+        });
+    }
+
+    void seed(std::uint64_t value) override { rng_.seed(value); }
+    double uniform() override { return static_cast<double>(rng_() >> 11) * 0x1p-53; }
+    void synchronize() override {}
+};
+
+} // namespace
+
+std::shared_ptr<Runtime> cpu_runtime(bool fp32, std::uint64_t seed) {
+    if (fp32) return std::make_shared<CpuRuntime<float>>(seed);
+    return std::make_shared<CpuRuntime<double>>(seed);
+}
+
+} // namespace hb

@@ -4,7 +4,27 @@
 
 Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下例子逐一对照物理公式和代码。
 
-安装：`python -m pip install .`。需要 Python 3.11 或更新版本。
+## 安装与配置
+
+用 `python -m pip install ".[arrays]"` 构建原生 CPU 后端。需要 Python 3.11 或更新版本、C++17 编译器和 CMake。`arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
+
+有兼容的 NVIDIA 驱动和 CUDA 工具链时，可同时构建 CUDA 后端：
+
+```sh
+python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON --config-settings cmake.define.CMAKE_CUDA_ARCHITECTURES=native
+```
+
+Windows 使用 CUDA 工具链支持的 MSVC，并确保进程能加载工具链 DLL（通常通过 `CUDA_PATH`）。为别的显卡构建时，将 `native` 换成目标架构列表。
+
+```python
+import hilbera as hb
+
+hb.configure(backend="native", precision="fp64", seed=7)
+# hb.configure(backend="cuda", device=0, precision="fp32", seed=7)
+# hb.configure(backend="qutip", precision="fp64", seed=7)
+```
+
+默认使用原生 CPU、FP64。配置只影响数值计算，物理模型不变。同一随机流在演化和测量中连续使用。CUDA 中已经求值的态和映射留在设备上；`matrix` 显式导出一份坐标。切换设备或精度后，用 `hb.transfer(value)` 显式迁移已有数值对象，原对象保留原来的存储和精度。
 
 ## 电子与核：从超精细哈密顿量到演化
 
@@ -58,7 +78,6 @@ $$
 
 ```python
 from math import sqrt
-import numpy as np
 from hilbera import dissipator, evolve_once, expectation
 
 L_e = sqrt(0.10) * (e0 @ dag(e1))  # 跃迁率单位为 1/µs
@@ -67,12 +86,26 @@ dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
 
 rho = evolve(psi0, dynamics, ns(100))
 Iz_mean = expectation(rho, Iz)
-psi_shot = evolve_once(psi0, dynamics, ns(100), rng=np.random.default_rng(7))
+psi_shot = evolve_once(psi0, dynamics, ns(100))
 ```
 
 两项 `dissipator` 保留两个独立跳跃通道。`evolve` 解主方程，返回平均密度算符；`evolve_once` 抽取一次随机演化，只返回末态。传入混合态时，单次演化保持密度算符表示。`expectation(rho, Iz)` 计算 $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$，只需给出核算符 `Iz`。
 
-有时变包络时，可用 `time_coefficient(f) * X` 表示 $f(t)X$。`start=` 指定绝对时间，`breakpoints=` 指定段内已知的不连续点，`max_step=` 限制积分步长。`compile(dynamics, space=electron & nucleus)` 可先绑定空间并复用求解器；默认使用 QuTiP，`backend=NATIVE` 选择 SciPy 后端。确定性密度演化可以在编译时用 `layout=` 选定其表示。
+高斯包络与载波可直接用符号时间 `t` 表达。这里时间用 µs，$\omega$ 用 rad/µs，$\Omega$ 用 MHz：
+
+```python
+from hilbera import cos, exp, t
+
+Sx = (Sp + Sm) / 2
+Omega, omega, phi = 1.4, 8.0, 0.2
+t0, sigma = 0.30, 0.08
+H_drive_mhz = Omega * exp(-((t - t0) / sigma)**2 / 2) * cos(omega * t + phi) * Sx
+psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
+```
+
+原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
+
+模型第一次演化时自动准备，后续同一空间上的调用会复用。需要提前准备或选定不变分块时，可显式调用 `compile(dynamics, space=electron & nucleus)`，也可用 `layout=` 指定算符空间布局。
 
 ## 光场测量：读出光子，留下物质态
 
@@ -91,7 +124,7 @@ field = HilbertSpace(vacuum, photon)
 joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
 read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
 
-outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
+outcome, electron_after = measure(joint, read_light)
 
 click = instrument_map(read_light, 1)
 rho_click = click @ density(joint)
@@ -103,10 +136,10 @@ p_click = trace(rho_click).real
 点击后只剩电子空间。可以接上一段电子自发衰减，演化过程中仍保留点击的概率权重：
 
 ```python
-from hilbera import compile, evolution_map
+from hilbera import evolution_map
 
 wait = evolution_map(dissipator(L_e), ns(20))
-read_then_wait = compile(wait @ click, space=joint.space)
+read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
 ```
 
@@ -138,6 +171,6 @@ psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 
 ## 开发
 
-运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`。
-空间推断的规则、两种后端的职责见 [架构文档](docs/architecture.md)。
+运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`；CUDA 检查需要对应扩展和可用设备。
+空间推断、数值执行和缓存的职责见 [架构文档](docs/architecture.md)。
 许可证：[MIT](LICENSE)。

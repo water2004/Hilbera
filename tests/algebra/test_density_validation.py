@@ -5,7 +5,7 @@ from hilbera import (
     NATIVE, HilbertSpace, Instrument, Ket, coherent, density, density_diagnostics, evolve,
     expectation, identity, measurement_outcomes, operator, partial_trace, zero,
 )
-from hilbera.numerics import states
+from hilbera.numerics.execution import execution
 
 
 def test_external_density_checked_once_but_diagnostics_can_inspect_again(monkeypatch):
@@ -14,14 +14,21 @@ def test_external_density_checked_once_but_diagnostics_can_inspect_again(monkeyp
     space = A & B
     rho = density(operator(np.eye(4) / 4, source=space, target=space))
     invalid = density(operator(np.diag([1.1, -0.1, 0, 0]), source=space, target=space))
-    validate = states._minimum_eigenvalue
+    runtime = type(execution().runtime)
+    validate, diagnose = runtime.validate, runtime.lowest_eigenvalue
     calls = []
 
-    def counted(coords):
-        calls.append(coords.shape)
-        return validate(coords)
+    def counted(engine, coords, pure, positivity, tol):
+        if positivity:
+            calls.append((coords.rows, coords.cols))
+        return validate(engine, coords, pure, positivity, tol)
 
-    monkeypatch.setattr(states, "_minimum_eigenvalue", counted)
+    def eigensolve(engine, coords):
+        calls.append((coords.rows, coords.cols))
+        return diagnose(engine, coords)
+
+    monkeypatch.setattr(runtime, "validate", counted)
+    monkeypatch.setattr(runtime, "lowest_eigenvalue", eigensolve)
     assert expectation(rho, identity(space)) == pytest.approx(1)
     post = measurement_outcomes(rho, Instrument({0: (identity(space),)}))[0].state
     reduced = partial_trace(post, over=B)

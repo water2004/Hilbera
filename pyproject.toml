@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.11", "nanobind>=2.7", "cmeel-eigen>=3.4,<4"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "Hilbera"
@@ -10,13 +10,17 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "scipy>=1.12", "qutip>=5.2,<6"]
+dependencies = []
 
 [project.optional-dependencies]
-tests = ["pytest>=8"]
+arrays = ["numpy>=1.26"]
+qutip = ["qutip>=5.2,<6"]
+tests = ["pytest>=8", "numpy>=1.26", "scipy>=1.12", "qutip>=5.2,<6"]
 
-[tool.setuptools.packages.find]
-include = ["hilbera*"]
+[tool.scikit-build]
+cmake.version = ">=3.24"
+wheel.packages = ["hilbera"]
+sdist.exclude = ["build", ".venv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

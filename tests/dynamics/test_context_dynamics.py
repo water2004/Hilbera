@@ -239,14 +239,17 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
 
     from hilbera.backends import native
 
-    flow = native.OperatorFlow
-    active_space = a0.space & f0.space
+    flow = native._DensityFlow
+    active_spaces = {a0.space, f0.space}
+    prepared_spaces = []
 
-    def only_active(operators, *args, **kwargs):
-        assert operators.model.space == active_space
-        return flow(operators, *args, **kwargs)
+    def only_active(kernel, *args, **kwargs):
+        assert kernel.model.space in active_spaces
+        prepared_spaces.append(kernel.model.space)
+        return flow(kernel, *args, **kwargs)
 
-    monkeypatch.setattr(native, "OperatorFlow", only_active)
+    monkeypatch.setattr(native, "_DensityFlow", only_active)
     for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c):
         assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
         assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)
+    assert set(prepared_spaces) == active_spaces

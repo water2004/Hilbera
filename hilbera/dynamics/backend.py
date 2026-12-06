@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING, Protocol
 from .model import Dynamics
 
 if TYPE_CHECKING:
-    from numpy.random import Generator
-    from numpy.typing import NDArray
-
+    from .._core import Array
+    from ..numerics.execution import Execution
     from ..numerics.operator_space import OperatorSpace
 
 
@@ -23,17 +22,17 @@ class DensityFlow(Protocol):
     Times are in microseconds, with an absolute start and a relative duration.
     """
 
-    def apply(self, coordinates: NDArray, start: float, duration: float, *,
-              rtol: float, atol: float, max_step: float | None) -> NDArray: ...
+    def apply(self, coordinates: Array, start: float, duration: float, *,
+              rtol: float | None, atol: float | None, max_step: float | None) -> Array: ...
     def matrix(self, start: float, duration: float, *,
-               rtol: float, atol: float, max_step: float | None) -> NDArray: ...
+               rtol: float | None, atol: float | None, max_step: float | None) -> Array: ...
 
 
 class Prepared(Protocol):
-    def coherent(self, ket: NDArray, start: float, stop: float, *,
-                 rtol: float, atol: float, max_step: float | None) -> NDArray: ...
-    def once(self, state: NDArray, start: float, stop: float, *, rng: Generator,
-             rtol: float, atol: float, max_step: float | None) -> NDArray: ...
+    def coherent(self, ket: Array, start: float, stop: float, *,
+                 rtol: float, atol: float, max_step: float | None) -> Array: ...
+    def once(self, state: Array, start: float, stop: float, *, rng, mixed: bool,
+             rtol: float, atol: float, max_step: float | None) -> Array: ...
     def operator_flow(self, layout: OperatorSpace, silent: tuple[int, ...]) -> DensityFlow:
         """Prepare density propagation, omitting recycling for selected channel indices.
 
@@ -56,6 +55,7 @@ class CompiledDynamics:
 
     model: Dynamics
     backend: Backend
+    execution: Execution
     _prepared: Prepared = field(repr=False)
     layout: OperatorSpace | None = None
     _flows: dict[tuple[OperatorSpace, tuple[int, ...]], DensityFlow] = field(default_factory=dict, repr=False)

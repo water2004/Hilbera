@@ -1,7 +1,6 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
-from scipy.linalg import LinAlgError
 
 from hilbera import compile
 from hilbera.algebra.linear import Ket, Operator, SpaceError, dag
@@ -148,7 +147,7 @@ def test_solve_uses_target_rhs_and_returns_an_unnormalized_source_operator():
         f.solve(source.decode([4, -9]))
     with pytest.raises(ValueError, match="off-block"):
         f.solve(operator([[1, 1], [0, 1]], source=target.space, target=target.space))
-    with pytest.raises(LinAlgError, match="singular"):
+    with pytest.raises(RuntimeError, match="singular"):
         OperatorMap(source, target, np.zeros((2, 2))).solve(rhs)
     with pytest.raises(ValueError, match="square"):
         OperatorMap(source, OperatorSpace(c), [[1, 0]]).solve(identity(c))
@@ -171,7 +170,7 @@ def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates(monke
     def no_superoperator(*args, **kwargs):
         pytest.fail("checking Kraus block invariance built a Kronecker superoperator")
 
-    monkeypatch.setattr(maps, "kron", no_superoperator)
+    monkeypatch.setattr(maps, "_coordinates", no_superoperator)
     a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
     space = a | b
     layout = OperatorSpace(space, blocks=(a, b))

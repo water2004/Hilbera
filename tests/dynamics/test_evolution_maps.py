@@ -100,7 +100,7 @@ def test_harmonic_coefficient_can_be_sampled_as_an_ordinary_operator():
 
 
 def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(monkeypatch):
-    from hilbera.numerics.coordinates import Lowerer
+    from hilbera.numerics.lowering import DeviceLowerer
 
     a, b, x, y = (Ket() for _ in range(4))
     A, B = HilbertSpace(a, b), HilbertSpace(x, y)
@@ -112,14 +112,14 @@ def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(m
 
     wave = time_coefficient(coefficient)
     timed = wave * (a @ dag(b)) + wave * (y @ dag(x))
-    evaluate = Lowerer._evaluate
+    evaluate = DeviceLowerer._evaluate
 
-    def scalar_only(lower, expr, time):
+    def scalar_only(lower, expr):
         assert expr.source is expr.target is None
-        return evaluate(lower, expr, time)
+        return evaluate(lower, expr)
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(Lowerer, "_evaluate", scalar_only)
+        scoped.setattr(DeviceLowerer, "_evaluate", scalar_only)
         fixed = at_time(timed, .3)
     assert seen == [.3]
     expected = (0.4 + .6j) * (((a @ dag(b)) & identity(B)) + (identity(A) & (y @ dag(x))))

@@ -9,28 +9,31 @@ result. A new experiment should compose these parts using ordinary Python.
 
 | Module | Owns | Depends on inside Hilbera |
 | --- | --- | --- |
-| `algebra/expression.py` | Typed symbolic nodes | Space types for annotation only |
+| `algebra/expression.py` | Typed symbolic nodes, scalar programs, exact scalar modes | Space types for annotation only |
 | `algebra/linear.py` | Kets, bras, maps, scalar expressions and algebra | Expressions and contextual placement for mismatched endpoints |
 | `algebra/spaces.py` | Primitive spaces, composites, bases, tensor traversal and explicit space maps | Linear maps |
-| `algebra/placement.py` | Space placement and active tensor support analysis | Spaces and expressions |
+| `algebra/placement.py` | Space placement, active support and disjoint tensor components | Spaces and expressions |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
-| `numerics/coordinates.py` | Coordinate import, expression lowering and inspection | Algebra |
-| `numerics/fourier.py`, `lindblad.py` | Exact structural Fourier analysis, Hamiltonian validation, and shared numerical collapse channels | Algebra and coordinates |
+| `numerics/execution.py` | Runtime selection, precision and continuing random stream | Lazy native runtime factories |
+| `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
+| `numerics/fourier.py` | Separate scalar coefficients from constant terms; retain exact frequencies | Algebra |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
-| `numerics/operator_space.py` | Full and blocked operator coordinates, tensor blocks and Kraus action | Spaces and coordinates |
+| `numerics/operator_space.py` | Full and blocked coordinates, tensor permutation of operator columns | Spaces and execution |
 | `maps.py` | Operator-map expressions, layout binding, preparation and explicit coordinate solves | Algebra, instruments, numerical coordinates, and prepared density flows |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
-| `backends/` | Solver-library conversion and propagation algorithms | Backend contract, bound model and numerical analysis |
+| `backends/` | Native solver preparation, structure-based representations and the QuTiP adapter | Backend contract, bound model and numerical analysis |
+| `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen or optional CUDA libraries |
 | `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
 | `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
 | `measurement/operations.py` | Completeness, probabilities, conditional states and sampling | Instrument and numerical states |
 
 There is no runtime dependency from algebra to numerical code. Measurement
 does not import evolution. The root `__init__.py` collects the public names;
-internal imports target the defining module. Backend libraries load only when
-that adapter is selected. Expression opcodes, the sparse lowering cache,
-coordinate validators and solver objects are implementation details.
+internal imports target the defining module. Extensions load when an execution
+is selected. Pure mathematical definitions need no numerical package. NumPy
+is optional for explicit array input and output; QuTiP is an optional solver
+adapter. The scalar program format, array handles and solver objects are private.
 
 ## Space Context
 
@@ -84,48 +87,58 @@ selected operator space, including cancellations between Kraus terms.
 endpoint relation permits it. For ambiguous relations, such as an
 unbound destructive operation, the caller supplies the source. Explicit
 materialization and solves can reuse combined endpoint matrices and LU
-factorizations. A full local map can act on joint operator blocks indexed
+factorizations on the selected device. A full local map can act on joint operator blocks indexed
 by spectator pairs, preserving their coherences; a reduced block layout
 does not define an action on discarded coordinates.
 
-`harmonic(omega)` is the scalar coefficient `exp(i * omega * t)`. At a
-boundary, `at_time` fixes timed scalars while retaining the operator
-expression. A model may use these to specify a unitary change of coordinates, but is
-responsible for transforming the state, Hamiltonian, and collapse terms.
-There is no coordinate-frame variant of the evolution API.
+The symbolic time `t` is absolute and in microseconds. Scalar arithmetic
+and elementary functions share one register program. `harmonic(omega)`
+lowers to `exp(1j * omega * t)`. Fourier analysis recognizes declared affine
+phases, then combines modes through supported algebra, including direct sums
+and integer operator powers. It never samples a Python callback to infer a
+spectrum. At a boundary, `at_time` fixes scalars while retaining the operator
+expression. A change of coordinates in a physical model must transform the
+state, Hamiltonian and collapse terms consistently.
 
 ## Numerical Boundary
 
-`Backend(name, prepare)` receives bound `Dynamics`, including the original
-collapse decomposition in its declared order. The prepared adapter supplies
-`coherent` for ket endpoints, `once` for sampled endpoints, and
-`operator_flow(layout, silent)` for linear density propagation. Here
-`silent` contains selected collapse indices in that decomposition. A density
-flow applies to column-stacked operators without normalization and can
-materialize its action on request. Adapters support full layouts; blocked
-layouts may be rejected. Ket and sampled endpoints use absolute start and
-stop; density flows use absolute start and relative duration. The public
-front end keeps solver objects and coordinate formats out of physical models.
+`configure` selects the process's default backend, device, precision and
+random stream. Symbolic models can be reused unchanged. Numerical leaves retain
+their owner and dtype. All CUDA arrays, indices and prepared operators belong
+to the runtime's stream; an incompatible owner is an error. Use `transfer`
+for explicit migration and `matrix` for host export. QuTiP uses the same
+FP64 host coordinates and converts them at its solver boundary only. CPU
+and CUDA storage and arithmetic are complex64 or complex128 as selected.
+Absolute time, scalar registers, and probability control use double precision.
 
-Both adapters share Hamiltonian validation, operator lowering, and collapse
-ordering. Ordinary deterministic density evolution and operator maps use
-the same prepared flow. QuTiP is the default for full layouts and reuses
-its prepared solver objects. For a mixed trajectory it uses the coherent
-Liouvillian and original collapse operators to propagate one conditional
-density. Native also supports invariant blocks and chooses between
-matrix-free integration for expensive full generators and sparse
-Liouville-space propagation when its structural estimate is favorable.
-Constant propagators, sparse exponential actions, verified harmonic
-feed-forward blocks and ordinary error-controlled integration remain
-distinct numerical algorithms.
+Ordinary calls bind and prepare automatically, caching by model, Hilbert
+space, execution and layout. An explicitly compiled object pins its
+environment. A prepared dynamics supplies `coherent` for ket endpoints,
+`once` for sampled endpoints, and `operator_flow(layout, silent)` for linear
+density propagation. The density action is shared by evolution and maps.
+`silent` contains indices in the original collapse list: it removes
+recycling only. Endpoint caches are separate from preparation; they include
+absolute phase and solver options where necessary. A constant generator
+and an exactly separated feed-forward block can cache by duration alone.
 
-For proven common spectators, Native groups ket amplitudes or pairs of
-density indices into columns and propagates the active part in batch.
-Joint interactions retain their joint generator. Finite Fourier modes
-come from declared operations, including direct sums, powers and tensor
-lifts. The solver does not estimate a spectrum from an opaque callback.
-The sampled Native solver can reuse independent constant or periodic
-no-jump components when their numerical conditions are met.
+The C++ solver integrates matrices or vectors using adaptive
+Dormand–Prince steps. The scalar VM is native, with shared registers for
+common coefficient expressions. CPU can call a user-supplied opaque scalar
+function; CUDA rejects it. Known finite modes enable proved diagonal
+propagation, bounded dense propagators, sparse exponential actions, checked
+feed-forward blocks and periodic reuse. Sparse preparations inspect
+constant operator coefficients once and assemble only the supported density
+coordinates. Eigen executes CPU linear algebra; CUDA uses cuBLAS, cuSPARSE,
+cuSOLVER and custom kernels, sharing the integrator and trajectory algorithm
+with CPU. Larger or dense time-dependent generators use matrix-free
+commutator and Kraus products. Blocked dynamics checks for leakage before or
+during propagation. QuTiP supports full layouts only.
+
+On independent tensor factors the deterministic propagators commute at all
+times, so they can act consecutively on the joint state. Common spectator
+indices are batched as columns, including all pairs of spectator indices
+for density evolution. No reduced-state factorization is used. Sampled
+evolution keeps one joint trajectory and the declared channel order.
 
 The evolution layer splits at caller-supplied absolute breakpoints and checks
 the returned state on every segment. Its trace/norm and Hermiticity correction
@@ -134,6 +147,13 @@ project an evolved density onto the positive cone. The state layer validates
 an external density's positivity on first use and caches that check for the
 immutable state. Results of known state maps skip repeated eigensolves;
 `density_diagnostics` is the explicit way to inspect numerical positivity.
+
+Sampling advances a continuing stream (C++ on CPU, device Philox on CUDA).
+Preparation consumes no draws. Calls on the same runtime serialize access
+to its resources; for reproducibility use a fixed order of stochastic
+calls. The host receives sampled labels or scalar acceptance decisions,
+not a downloaded state. A coarse Kraus outcome retains its mixed conditional
+state.
 
 When a trajectory is split at a breakpoint, the next numerical segment starts
 from the sampled conditional state. Reinitializing the survival threshold at
@@ -144,8 +164,8 @@ different partition or backend.
 ## Adding Features
 
 Add a symbolic operation where its spaces and meaning can be checked. Add a
-numerical implementation in lowering, state operations or an adapter as
-appropriate. Test common solver semantics against both built-in backends and
-keep tests of adapter behavior separate. Counters, optical routing, detector
+numerical implementation in lowering, native runtime operations or an adapter
+as appropriate. Test common solver semantics against the native CPU and
+optional CUDA/QuTiP backends; keep tests of adapter behavior separate. Counters, optical routing, detector
 gates, data acquisition and repeated attempts remain in the caller's model
 and experiment code, even when those models motivate a new general operation.

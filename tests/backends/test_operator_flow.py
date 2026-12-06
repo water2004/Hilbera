@@ -1,15 +1,19 @@
+from functools import reduce
+from importlib.util import find_spec
+from operator import or_
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import solve_ivp
 
-from hilbera.algebra.linear import Ket, dag, harmonic, time_coefficient
-from hilbera.algebra.spaces import HilbertSpace
-from hilbera.backends import operator_flow
-from hilbera.backends.operator_flow import OperatorFlow
-from hilbera.dynamics.model import coherent, dissipator
-from hilbera.numerics.coordinates import operator
-from hilbera.numerics.lindblad import LindbladOperators
+from hilbera import CUDA, NATIVE, HilbertSpace, Ket, OperatorSpace, coherent, compile, dag, dissipator, evolution_map
+from hilbera import harmonic, matrix, operator, t, time_coefficient
+from hilbera.dynamics.preparation import operator_flow
+from hilbera.numerics.coordinates import export_array, upload_array
+from hilbera.numerics.execution import execution
+
+core = pytest.importorskip("hilbera._core")
 
 
 OPTIONS = dict(rtol=1e-10, atol=1e-12, max_step=None)
@@ -23,8 +27,38 @@ def op(space, values):
     return operator(values, source=space, target=space)
 
 
-def flow_for(model, indices, *, silent=()):
-    return OperatorFlow(LindbladOperators(model), indices, silent)
+def blocks_of(*dims):
+    blocks = tuple(space_of(dim) for dim in dims)
+    return OperatorSpace(reduce(or_, blocks), blocks=blocks)
+
+
+class HostFlow:
+    def __init__(self, model, layout, silent):
+        compiled = compile(model, backend=NATIVE, layout=layout)
+        self.exe = compiled.execution
+        self.flow = operator_flow(compiled, layout, silent)
+
+    def apply(self, columns, start, duration, **options):
+        columns = np.asarray(columns)
+        vector = columns.ndim == 1
+        values = upload_array(self.exe, columns[:, None] if vector else columns)
+        result = export_array(self.exe, self.flow.apply(values, start, duration, **options))
+        return result[:, 0] if vector else result
+
+    def matrix(self, start, duration, **options):
+        return export_array(self.exe, self.flow.matrix(start, duration, **options))
+
+
+def static_generator(exe, hamiltonians=(), channels=()):
+    def terms(values):
+        return [core.Term(upload_array(exe, value), 0) for value in values]
+
+    return core.Generator(exe.runtime, [core.Instruction(0, 0, 0, 1)],
+                          [terms(hamiltonians), *(terms((channel,)) for channel in channels)], [], False)
+
+
+def native_options(start, duration):
+    return core.Options(start, start + duration, OPTIONS["rtol"], OPTIONS["atol"], np.inf)
 
 
 def unit(dim, row, column):
@@ -66,47 +100,62 @@ def test_static_complex_endpoint_on_permuted_full_coordinates():
     rho = np.array([[0.6, 0.15 + 0.2j], [0.15 - 0.2j, 0.4]])
     indices = np.array([3, 1, 0, 2])
     initial = rho.ravel(order="F")[indices]
-    flow = flow_for(model, indices)
-    actual = flow.apply(initial, 1.1, 0.73, **OPTIONS)
+    exe = execution("native")
+    generator = static_generator(exe, (np.triu(h, 1) + np.diag(h.diagonal() / 2),
+                                       np.tril(h, -1) + np.diag(h.diagonal() / 2)), (c,))
+    actual = export_array(exe, generator.density_projected(
+        upload_array(exe, initial[:, None]), native_options(1.1, 0.73), indices.tolist(), [],
+    ))[:, 0]
     expected = direct_ivp(initial, 1.1, 0.73, lambda _: h, [(lambda _: c, True)], indices)
     assert_allclose(actual, expected, atol=2e-12)
-    endpoint = flow.matrix(-5.6, 0.73, **OPTIONS)
-    assert endpoint is flow.matrix(3, 0.73, **{**OPTIONS, "max_step": 0.01})
+    full = HostFlow(model, OperatorSpace(space), ())
+    endpoint = full.matrix(-5.6, 0.73, **OPTIONS)[np.ix_(indices, indices)]
+    assert_allclose(full.matrix(3, 0.73, **{**OPTIONS, "max_step": 0.01})[np.ix_(indices, indices)], endpoint)
     assert_allclose(endpoint @ initial, expected, atol=2e-12)
     assert_allclose(actual[[0, 2]].sum(), 1)
 
 
 def test_silent_channel_keeps_its_loss_but_no_recycling():
-    space = space_of(2)
+    layout = blocks_of(1, 1)
+    space = layout.space
     c = unit(2, 0, 1)
-    first, second = dissipator(op(space, c)), dissipator(op(space, c))
-    model = first + second
-    initial = np.array([0, 1])
-    selected = flow_for(model, [0, 3], silent=(0,))
+    first, second = op(space, c), op(space, c)
+    model = dissipator(first) + dissipator(second)
+    initial = op(space, unit(2, 1, 1))
+    selected = evolution_map(model, 0.7, start=1, layout=layout, no_jump=(first,), backend=NATIVE, **OPTIONS)
     decay = np.exp(-1.4)
-    assert_allclose(selected.apply(initial, 1, 0.7, **OPTIONS), [(1 - decay) / 2, decay])
-    with pytest.raises(ValueError, match="collapse terms of the model"):
-        flow_for(model, [0, 3], silent=(2,))
+    assert_allclose(matrix(selected @ initial), np.diag([(1 - decay) / 2, decay]))
+    invalid = evolution_map(model, 0.7, layout=layout, no_jump=(op(space, c),), backend=NATIVE, **OPTIONS)
+    with pytest.raises(ValueError, match="collapse term in the model"):
+        invalid @ initial
 
 
 def test_static_leakage_is_checked_after_summing_and_omitting_recycling():
-    space = space_of(2)
-    c = dissipator(op(space, unit(2, 0, 1)))
-    h = op(space, unit(2, 0, 1) + unit(2, 1, 0))
+    exe = execution("native")
+    c = unit(2, 0, 1)
+    h = c + c.conj().T
+    initial = upload_array(exe, [[1]])
+    options = native_options(0, 0.5)
+    decay = static_generator(exe, channels=(c,))
     with pytest.raises(ValueError, match="not invariant.*leakage"):
-        flow_for(c, [3])
+        decay.density_projected(initial, options, [3], [])
+    drive = static_generator(exe, (h,))
     with pytest.raises(ValueError, match="not invariant.*leakage"):
-        flow_for(coherent(h), [0, 3])
-    flow = flow_for(c + coherent(h) + coherent(-h), [3], silent=(0,))
-    assert_allclose(flow.matrix(0, 0.5, **OPTIONS), [[np.exp(-0.5)]])
+        drive.density_projected(upload_array(exe, [[1], [0]]), options, [0, 3], [])
+    generator = static_generator(exe, (h, -h), (c,))
+    assert_allclose(export_array(exe, generator.density_projected(initial, options, [3], [0])),
+                    [[np.exp(-0.5)]])
     with pytest.raises(ValueError, match="distinct full density coordinates"):
-        flow_for(c, [3, 3])
+        decay.density_projected(upload_array(exe, [[1], [0]]), options, [3, 3], [])
+    with pytest.raises(ValueError, match="distinct collapse channels"):
+        decay.density_projected(initial, options, [3], [1])
 
 
 @pytest.mark.parametrize("backflow", [False, True])
-def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow, monkeypatch):
+def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow):
     dim = 5
-    space = space_of(dim)
+    layout = blocks_of(2, 2, 1)
+    space = layout.space
     omega = 18.2
     h = 0.7j * (unit(dim, 0, 1) - unit(dim, 1, 0)) + 0.65 * unit(dim, 2, 2)
     a, b = 0.8 * unit(dim, 0, 2), 0.6j * unit(dim, 1, 2)
@@ -117,17 +166,9 @@ def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow, monkeypat
         jumps.append(0.7 * unit(dim, 3, 4))
     for jump in jumps:
         model += dissipator(op(space, jump))
-    indices = np.array([0, 1, 5, 6, 12, 13, 17, 18, 24])
+    indices = layout.indices
     initial = np.array([0.1, 0, 0, 0, 0.3, -0.13j, 0.13j, 0.5, 0.1])
-    calls = []
-    ivp = operator_flow.solve_ivp
-
-    def spy(*args, **kwargs):
-        calls.append(1)
-        return ivp(*args, **kwargs)
-
-    monkeypatch.setattr(operator_flow, "solve_ivp", spy)
-    flow = flow_for(model, indices)
+    flow = HostFlow(model, layout, ())
     channels = [(lambda t: a + np.exp(1j * omega * t) * b, True)]
     channels += [(lambda _, c=c: c, True) for c in jumps]
     for start in (-0.7, 0.32):
@@ -136,43 +177,36 @@ def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow, monkeypat
         matrix = flow.matrix(start, 0.76, **OPTIONS)
         assert_allclose(matrix @ initial, reference, atol=3e-11)
         assert_allclose(flow.apply(np.eye(len(initial)), start, 0.76, **OPTIONS), matrix, atol=4e-11)
-    assert bool(calls) == backflow
-    if not backflow:
-        assert sum(key[0] == "feed" for key in flow._cache) == 2
 
 
-def test_harmonic_resonance_and_silent_recycling(monkeypatch):
-    space = space_of(3)
+def test_harmonic_resonance_and_silent_recycling():
+    layout = blocks_of(2, 1)
+    space = layout.space
     omega = 10000.0
     h = omega * unit(3, 0, 0)
     a, b = unit(3, 0, 2), unit(3, 1, 2)
     jump = dissipator(op(space, a) + harmonic(omega) * op(space, b))
     model = coherent(op(space, h)) + jump
-    indices = np.array([0, 1, 3, 4, 8])
-
-    def unexpected_ivp(*args, **kwargs):
-        pytest.fail("resonant feed should use the block exponential")
-
-    monkeypatch.setattr(operator_flow, "solve_ivp", unexpected_ivp)
     start, duration = 0.21, 0.72
     remaining = np.exp(-2 * duration)
     returned = (1 - remaining) / 2
     coherence = np.exp(-1j * omega * (start + duration)) * returned
     initial = np.array([0, 0, 0, 0, 1])
-    flow = flow_for(model, indices)
+    flow = HostFlow(model, layout, ())
     assert_allclose(flow.apply(initial, start, duration, **OPTIONS),
                     [returned, coherence.conjugate(), coherence, returned, remaining], atol=3e-12)
-    silent = flow_for(model, indices, silent=(0,))
+    silent = HostFlow(model, layout, (0,))
     assert_allclose(silent.apply(initial, start, duration, **OPTIONS), [0, 0, 0, 0, remaining])
 
 
 def test_invalid_fourier_hamiltonian_and_layout_are_rejected():
-    space = space_of(3)
+    layout = blocks_of(1, 1, 1)
+    space = layout.space
     a, b = op(space, unit(3, 0, 2)), op(space, unit(3, 1, 2))
     with pytest.raises(ValueError, match="total Hamiltonian must be Hermitian"):
-        flow_for(coherent(harmonic(3) * a), range(9))
+        HostFlow(coherent(harmonic(3) * a), OperatorSpace(space), ())
     with pytest.raises(ValueError, match="not invariant.*leakage"):
-        flow_for(dissipator(a + harmonic(3) * b), [0, 4, 8])
+        HostFlow(dissipator(a + harmonic(3) * b), layout, ())
 
 
 @pytest.mark.parametrize("recycle", [True, False])
@@ -184,7 +218,7 @@ def test_fourier_cross_terms_in_hamiltonian_and_loss(recycle):
     jump = dissipator(harmonic(-4) * op(space, c0) + harmonic(3) * op(space, c1))
     model = coherent(drive) + coherent(dag(drive)) + jump
     indices = np.arange(4)
-    flow = flow_for(model, indices, silent=() if recycle else (0,))
+    flow = HostFlow(model, OperatorSpace(space), () if recycle else (0,))
     initial = np.array([0.6, 0.1j, -0.1j, 0.4])
     start, duration = 0.31, 0.81
 
@@ -214,7 +248,7 @@ def test_callable_endpoint_with_timed_loss_and_one_sided_clock():
     h = amplitude * op(space, h01)
     jump = dissipator(op(space, c01) + amplitude * op(space, c11))
     model = coherent(h) + coherent(dag(h)) + jump
-    flow = flow_for(model, range(4), silent=(0,))
+    flow = HostFlow(model, OperatorSpace(space), (0,))
     assert seen == []
     initial = np.array([0.2, 0.15j, -0.15j, 0.8])
     assert_array_equal(flow.apply(initial, start, 0, **OPTIONS), initial)
@@ -236,49 +270,37 @@ def test_callable_endpoint_with_timed_loss_and_one_sided_clock():
     assert_allclose(result, expected, atol=2e-11)
     matrix = flow.matrix(start, duration, **OPTIONS)
     assert_allclose(matrix @ initial, expected, atol=2e-11)
-    seen.clear()
-    assert flow.matrix(start, duration, **OPTIONS) is matrix
-    assert seen == []
-    flow.matrix(start, duration, **{**OPTIONS, "max_step": 0.1})
-    assert seen
+    assert_allclose(flow.matrix(start, duration, **{**OPTIONS, "max_step": 0.1}), matrix, atol=2e-11)
 
 
 def test_callback_checks_leakage_at_evaluation_time():
-    space = space_of(2)
+    layout = blocks_of(1, 1)
+    space = layout.space
     h = op(space, unit(2, 0, 1) + unit(2, 1, 0))
     cancel = time_coefficient(lambda t: -1 if t < 1 else 0)
-    flow = flow_for(coherent(h) + coherent(cancel * h), [0, 3])
+    flow = HostFlow(coherent(h) + coherent(cancel * h), layout, ())
     assert_array_equal(flow.matrix(0, 1, **OPTIONS), np.eye(2))
     with pytest.raises(ValueError, match="not invariant.*leakage"):
         flow.apply([1, 0], 1, 1, **OPTIONS)
 
 
-def test_large_diagonal_action_does_not_materialize_dense_cache():
+def test_large_diagonal_action_preserves_block_support():
     dim = 60
-    space = space_of(dim)
-    coordinates = np.arange(dim**2).reshape((dim, dim), order="F")
-    indices = np.concatenate((coordinates[:30, :30].ravel(order="F"),
-                              coordinates[30:, 30:].ravel(order="F")))
+    layout = blocks_of(30, 30)
+    space = layout.space
+    indices = layout.indices
     h = np.arange(dim) * 277.0
-    flow = flow_for(coherent(op(space, np.diag(h))), indices)
-    value = np.ones(1800)
+    # A full layout above the dense Liouvillian limit exercises the action
+    # without spending one projected invariance proof per adaptive stage.
+    flow = HostFlow(coherent(op(space, np.diag(h))), OperatorSpace(space), ())
+    full = np.zeros(dim**2)
+    full[indices] = 1
     delta = h[indices % dim] - h[indices // dim]
-    assert_allclose(flow.apply(value, 17.4, 2.1, **OPTIONS), np.exp(-2.1j * delta))
-    assert not flow._cache
+    expected = np.zeros(dim**2, dtype=complex)
+    expected[indices] = np.exp(-2.1j * delta)
+    assert_allclose(flow.apply(full, 17.4, 2.1, **OPTIONS), expected, atol=2e-10)
 
-
-def test_dense_endpoint_cache_is_byte_bounded(monkeypatch):
-    dim = 2
-    space = space_of(dim)
-    flow = flow_for(dissipator(op(space, unit(dim, 0, 1))), range(dim**2))
-    monkeypatch.setattr(operator_flow, "_CACHE_BYTES", 4**2 * np.dtype(complex).itemsize)
-    first = flow.matrix(0, 1, **OPTIONS)
-    assert flow.matrix(1, 1, **OPTIONS) is first
-    second = flow.matrix(1, 0.5, **OPTIONS)
-    assert flow.matrix(0, 0.5, **OPTIONS) is second
-    assert not np.shares_memory(flow.matrix(0, 1, **OPTIONS), first)
-
-def test_dense_full_generator_can_apply_without_kronecker_matrices(monkeypatch):
+def test_dense_full_generator_can_apply_without_kronecker_matrices():
     dim = 30
     space = space_of(dim)
     rng = np.random.default_rng(31)
@@ -289,11 +311,29 @@ def test_dense_full_generator_can_apply_without_kronecker_matrices(monkeypatch):
     psi /= np.linalg.norm(psi)
     value = np.outer(psi, psi.conj()).ravel(order="F")
 
-    def no_kronecker(*args, **kwargs):
-        pytest.fail("dense full evolution must not build a Kronecker generator")
-
-    monkeypatch.setattr(operator_flow, "kron", no_kronecker)
-    flow = flow_for(model, None)
+    flow = HostFlow(model, OperatorSpace(space), ())
     expected = direct_ivp(value, 0.2, 0.36, lambda _: h,
                           [(lambda _: collapse, True)], np.arange(dim**2))
     assert_allclose(flow.apply(value, 0.2, 0.36, **OPTIONS), expected, atol=7e-11)
+
+
+def test_cuda_compiles_symbolic_source_when_device_is_available():
+    if find_spec("hilbera._cuda") is None:
+        pytest.skip("Hilbera was built without the CUDA extension")
+    try:
+        execution("cuda")
+    except RuntimeError as error:
+        if not any(reason in str(error).lower() for reason in
+                   ("no cuda-capable device", "driver version is insufficient", "could not load")):
+            raise
+        pytest.skip(str(error))
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    projector = e @ dag(e)
+    model = coherent(0.9 * t**2 * projector)
+    compiled = compile(model, space=space, backend=CUDA)
+    start, duration = 0.2, 0.4
+    value = evolution_map(compiled, duration, start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
+    expected = np.exp(0.3j * ((start + duration)**3 - start**3))
+    assert_allclose(matrix(value), [[1, expected], [expected.conjugate(), 1]], atol=2e-10)

@@ -5,14 +5,13 @@ from __future__ import annotations
 from collections.abc import Iterable
 from math import isfinite, sqrt
 
-import numpy as np
-
-from ..algebra.linear import Operator, real
+from ..algebra.linear import Ket, Operator, real
 from ..algebra.spaces import Space
+from ..algebra.states import DensityOperator
 from ..maps import EvolutionInterval, OperatorMap
-from ..numerics.coordinates import Lowerer, ket
-from ..numerics.operator_space import OperatorSpace
-from ..numerics.states import STATE_TOL, State, density_from_array, norm2, state_array
+from ..numerics.lowering import numeric_value
+from ..numerics.operator_space import OperatorSpace, pack, unpack
+from ..numerics.states import State, state_data
 from .backend import Backend, CompiledDynamics
 from .model import Dynamics
 from .preparation import dynamics_context, operator_flow, prepare_dynamics
@@ -22,8 +21,8 @@ def compile(model: Dynamics | OperatorMap, *, backend: Backend | None = None, sp
             layout: OperatorSpace | None = None) -> CompiledDynamics | OperatorMap:
     """Prepare a generator or map for repeated execution, without materializing a map.
 
-    A layout supplies the space if omitted. Native is the default for blocked
-    layouts, and QuTiP otherwise. Choose a map's backend in its evolution terms.
+    A layout supplies the space if omitted. Uses the configured execution
+    environment unless an explicit dynamics backend was requested.
     """
     if isinstance(model, OperatorMap):
         if backend is not None:
@@ -39,10 +38,13 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     stop = start + duration
     if duration < 0 or not isfinite(stop) or (duration and stop <= start):
         raise ValueError("duration must be nonnegative and representable at the start time")
-    rtol, atol = real(rtol, "rtol"), real(atol, "atol")
+    if rtol is not None:
+        rtol = real(rtol, "rtol")
+    if atol is not None:
+        atol = real(atol, "atol")
     if max_step is not None:
         max_step = real(max_step, "max_step")
-    if rtol <= 0 or atol <= 0 or (max_step is not None and max_step <= 0):
+    if any(value is not None and value <= 0 for value in (rtol, atol, max_step)):
         raise ValueError("solver tolerances and max_step must be positive")
     breaks = tuple(sorted({real(t, "breakpoint") for t in breakpoints}))
     if any(not start < t < stop for t in breaks):
@@ -55,7 +57,7 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
 def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
                   space: Space | None = None, layout: OperatorSpace | None = None,
                   no_jump: Iterable[Operator] = (), max_step: float | None = None,
-                  rtol: float = 1e-9, atol: float = 1e-11, backend: Backend | None = None) -> OperatorMap:
+                  rtol: float | None = None, atol: float | None = None, backend: Backend | None = None) -> OperatorMap:
     """The linear density map for one continuous interval, without normalization.
 
     With no_jump, omit recycling in the selected collapse terms and keep their
@@ -68,69 +70,66 @@ def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start:
     return OperatorMap._from_terms("evolution", (interval,), source=source)
 
 
-def _normalized(result, shape, rtol, atol):
-    value = np.asarray(result, dtype=np.complex128)
-    if value.shape != shape or not np.isfinite(value).all():
-        raise RuntimeError("backend returned an invalid state")
-    # This checks integration drift, not global solution error or positivity.
-    budget = min(0.05, max(STATE_TOL, 32 * (rtol + sqrt(value.size) * atol)))
-    if value.ndim == 1:
-        weight = norm2(value)
-        if weight <= 0 or abs(weight - 1) > budget:
-            raise RuntimeError("integration lost ket normalization; tighten solver tolerances")
-        return value / sqrt(weight)
-    mass = np.trace(value)
-    defect = np.max(np.abs(value - value.conj().T), initial=0.0)
-    if mass.real <= 0 or abs(mass - 1) > budget or defect > budget:
-        raise RuntimeError("integration lost density normalization or Hermiticity; tighten solver tolerances")
-    return (value + value.conj().T) / (2 * mass.real)
-
-
-def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, rng, layout=None):
+def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend,
+           sample, rng, layout=None):
+    if not isinstance(state, (Ket, DensityOperator)):
+        raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
     times, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
-    coords = state_array(state, Lowerer())
     compiled = prepare_dynamics(model, backend, state.space, layout)
+    exe, space = compiled.execution, state.space
+    r = exe.runtime
+    default_rtol, default_atol = exe.tolerances
+    options["rtol"] = rtol = default_rtol if options["rtol"] is None else options["rtol"]
+    options["atol"] = atol = default_atol if options["atol"] is None else options["atol"]
+    coords = state_data(state, exe)
+    pure = isinstance(state, Ket)
     layout = compiled.layout or layout
-    if rng is not None and layout is not None and layout.blocks:
+    if sample and layout is not None and layout.blocks:
         raise ValueError("sampled evolution does not support blocked operator layouts")
-    sampled = rng is not None and bool(compiled.model.collapse_terms)
-    density_evolution = coords.ndim == 2 or (rng is None and (layout is not None or bool(compiled.model.collapse_terms)))
-    if density_evolution and not sampled:
-        if coords.ndim == 1:
-            coords = np.outer(coords, coords.conj())
-        layout = layout or OperatorSpace(state.space)
-        packed = layout._pack(coords)
+    sampled = sample and bool(compiled.model.collapse_terms)
+    density_evolution = not pure or (not sample and (layout is not None or bool(compiled.model.collapse_terms)))
+    if density_evolution and pure:
+        coords = r.matmul(coords, coords, False, True)
+        pure = False
+
+    def normalize(end):
+        if (end.rows, end.cols) != (coords.rows, coords.cols):
+            raise RuntimeError("backend returned an invalid state shape")
+        budget = min(0.05, max(exe.state_tolerance(space.dim), 32 * (rtol + sqrt(end.size) * atol)))
+        return r.normalized(end, pure, budget)
+
+    if sampled:
+        for left, right in zip(times, times[1:]):
+            coords = normalize(compiled._prepared.once(coords, left, right, rng=rng, mixed=not pure, **options))
+    elif density_evolution:
+        layout = layout or OperatorSpace(space)
+        packed = pack(layout, coords, exe)
         if len(times) > 1:
             flow = operator_flow(compiled, layout, ())
             for left, right in zip(times, times[1:]):
                 interval = float(duration) if len(times) == 2 else right - left
-                end = layout._unpack(flow.apply(packed, left, interval, **options))
-                coords = _normalized(end, coords.shape, options["rtol"], options["atol"])
-                packed = layout._pack(coords, check=False)
-        return density_from_array(coords, state.space)
-
-    solver = compiled._prepared.once if sampled else compiled._prepared.coherent
-    if sampled:
-        options["rng"] = rng
-    for left, right in zip(times, times[1:]):
-        output = solver(coords, left, right, **options)
-        coords = _normalized(output, coords.shape, options["rtol"], options["atol"])
-    return ket(state.space, coords) if coords.ndim == 1 else density_from_array(coords, state.space)
+                end = unpack(layout, flow.apply(packed, left, interval, **options), exe)
+                coords = normalize(end)
+                packed = pack(layout, coords, exe, check=False)
+    else:
+        for left, right in zip(times, times[1:]):
+            coords = normalize(compiled._prepared.coherent(coords, left, right, **options))
+    return numeric_value(coords, exe, None if pure else space, space, positive=not pure, normalized=True)
 
 
 def evolve(state: State, model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
            breakpoints: Iterable[float] = (), max_step: float | None = None,
-           rtol: float = 1e-9, atol: float = 1e-11, backend: Backend | None = None,
+           rtol: float | None = None, atol: float | None = None, backend: Backend | None = None,
            layout: OperatorSpace | None = None) -> State:
     """Deterministic endpoint; a compiled or explicit layout selects density evolution."""
-    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, None, layout)
+    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, False, None, layout)
 
 
 def evolve_once(state: State, model: Dynamics | CompiledDynamics, duration: float, *,
-                rng: np.random.Generator, start: float = 0, breakpoints: Iterable[float] = (),
-                max_step: float | None = None, rtol: float = 1e-9, atol: float = 1e-11,
+                rng=None, start: float = 0, breakpoints: Iterable[float] = (),
+                max_step: float | None = None, rtol: float | None = None, atol: float | None = None,
                 backend: Backend | None = None) -> State:
     """Sample one endpoint under the declared decomposition, preserving the input representation."""
-    if not isinstance(rng, np.random.Generator):
-        raise TypeError("evolve_once requires a NumPy Generator")
-    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, rng)
+    if rng is not None and not callable(getattr(rng, "random", None)):
+        raise TypeError("rng must provide random()")
+    return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, True, rng)

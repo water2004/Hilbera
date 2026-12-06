@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
-from weakref import ReferenceType, ref
-import warnings
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import numpy as np
-from numpy.typing import ArrayLike
-from scipy.linalg import LinAlgError, LinAlgWarning, get_lapack_funcs, lu_factor, lu_solve
-from scipy.sparse import hstack, kron
-
+from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag
 from .algebra.placement import factors, on, replace_factor, tensor_axes
 from .algebra.spaces import Space
+from .backends import BUILTINS
 from .dynamics.backend import Backend, CompiledDynamics
 from .dynamics.model import Dynamics
 from .dynamics.preparation import dynamics_space, operator_flow, prepare_dynamics, silent_channels, target_space
 from .measurement.instrument import Instrument, kraus_source, place_instrument, place_kraus, validate_kraus
-from .numerics.coordinates import Lowerer, frozen_matrix
-from .numerics.operator_space import (
-    OperatorSpace, kraus_action, matrix_from_action, require_layout, restore_tensor_columns, tensor_columns,
-)
+from .numerics.coordinates import export_array, frozen_matrix
+from .numerics.execution import execution
+from .numerics.lowering import lowerer, numeric_value
+from .numerics.operator_space import OperatorSpace, grouped_density, pack, require_layout, ungrouped_density, unpack
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +32,8 @@ class EvolutionInterval:
     duration: float
     no_jump: tuple[Operator, ...]
     backend: Backend | None
-    rtol: float
-    atol: float
+    rtol: float | None
+    atol: float | None
     max_step: float | None
 
     @property
@@ -60,11 +59,8 @@ class OperatorMap:
     def __init__(self, source_layout: OperatorSpace, target_layout: OperatorSpace, coefficients: ArrayLike):
         require_layout(source_layout)
         require_layout(target_layout)
-        coefficients = np.asarray(coefficients)
         expected = (target_layout.dim, source_layout.dim)
-        if coefficients.shape != expected:
-            raise ValueError(f"expected map coefficients of shape {expected}, got {coefficients.shape}")
-        self._set("coordinates", (frozen_matrix(coefficients),), source_layout, target_layout, None)
+        self._set("coordinates", (frozen_matrix(coefficients, expected),), source_layout, target_layout, None)
 
     def _set(self, kind, terms, source, target, bound):
         object.__setattr__(self, "_kind", kind)
@@ -192,14 +188,16 @@ class OperatorMap:
 
     def _prepare(self, *, space=None, layout=None):
         bound = self._bind(self._input_layout(space, layout))
-        bound.prepare()
+        bound.prepare(_map_execution(bound))
         if self._bound is bound:
             return self
         return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound)
 
     def matrix(self, *, space: Space | None = None, layout: OperatorSpace | None = None):
         """Explicitly materialize a matrix in the source and target layouts."""
-        return _coordinates(self._bind(self._input_layout(space, layout))).copy()
+        bound = self._bind(self._input_layout(space, layout))
+        exe = _map_execution(bound)
+        return export_array(exe, _coordinates(bound, exe))
 
     def _combine(self, kind, other):
         if not isinstance(other, OperatorMap):
@@ -232,7 +230,8 @@ class OperatorMap:
         bound = self._bind(self._input_layout(space))
         if bound.kind == "identity" and not bound.source.blocks:
             return other
-        return bound.target.decode(bound.apply(bound.source.encode(other)))
+        exe = _map_execution(bound)
+        return _decode(bound.target, bound.apply(_encode(bound.source, other, exe), exe), exe)
 
     def __add__(self, other: OperatorMap) -> OperatorMap:
         return self._combine("add", other)
@@ -298,8 +297,9 @@ class OperatorMap:
         bound = self._bind(source)
         if source.dim != bound.target.dim:
             raise ValueError("solve requires a square operator map")
-        coords = bound.target.encode(rhs)
-        return source.decode(lu_solve(_factor(bound), coords, check_finite=False))
+        exe = _map_execution(bound)
+        coords = _encode(bound.target, rhs, exe)
+        return _decode(source, exe.runtime.solve(_factor(bound, exe), coords), exe)
 
 
 _OPERATION_NAMES = {"compose": "composition", "add": "addition", "subtract": "subtraction"}
@@ -328,143 +328,169 @@ class _BoundMap:
     terms: tuple
     source: OperatorSpace
     target: OperatorSpace
-    _matrix: ReferenceType | None = field(default=None, init=False, repr=False)
 
-    @cached_property
-    def _numerical(self):
-        if self.kind == "evolution":
-            interval, model, silent = self.terms
-            if not interval.duration:
-                return None
-            compiled = prepare_dynamics(model, interval.backend, layout=self.source)
-            return operator_flow(compiled, self.source, silent)
-        if self.kind == "kraus":
-            lower = Lowerer()
-            operators = tuple(lower(k.expression) for k in self.terms)
-            if self.target.blocks:
-                _check_kraus_blocks(self.source, self.target, operators)
-            return operators
-        return None
-
-    def prepare(self):
+    def children(self):
         if self.kind in ("compose", "add", "subtract"):
-            for child in self.terms:
-                child.prepare()
-        elif self.kind == "local":
-            self.terms[0].prepare()
-        elif self.kind in ("evolution", "kraus"):
-            _ = self._numerical
+            return self.terms
+        return self.terms[:1] if self.kind == "local" else ()
 
-    def apply(self, coordinates):
-        if self._matrix is not None and (matrix := self._matrix()) is not None:
-            return matrix @ coordinates
+    def prepare(self, exe):
+        for child in self.children():
+            child.prepare(exe)
+        if self.kind in ("evolution", "kraus", "coordinates"):
+            _numerical(self, exe)
+
+    def apply(self, coordinates, exe):
         kind, terms = self.kind, self.terms
+        r = exe.runtime
         if kind == "identity":
             return coordinates
         if kind == "coordinates":
-            return terms[0] @ coordinates
+            return r.matmul(_numerical(self, exe), coordinates)
         if kind == "evolution":
             interval = terms[0]
-            flow = self._numerical
+            flow = _numerical(self, exe)
             return coordinates if flow is None else flow.apply(
                 coordinates, interval.start, interval.duration, **interval.options)
         if kind == "compose":
-            return terms[0].apply(terms[1].apply(coordinates))
+            return terms[0].apply(terms[1].apply(coordinates, exe), exe)
         if kind in ("add", "subtract"):
-            left, right = (term.apply(coordinates) for term in terms)
-            return left + right if kind == "add" else left - right
-        if coordinates.ndim == 2:
-            return np.column_stack([self.apply(column) for column in coordinates.T])
+            left, right = (term.apply(coordinates, exe) for term in terms)
+            return r.linear([left, right], [1, 1 if kind == "add" else -1])
         if kind == "local":
             inner, axes, output_axes = terms
-            columns = tensor_columns(coordinates, self.source.space, axes)
-            return restore_tensor_columns(inner.apply(columns), self.target.space, output_axes)
-        rho = self.source._unpack(coordinates)
-        return self.target._pack(kraus_action(self._numerical, rho), check=False)
+            columns = grouped_density(exe, coordinates, self.source.space, axes)
+            acted = inner.apply(columns, exe)
+            return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
+        assert kind == "kraus"
+        operators = _numerical(self, exe)
+        images = _kraus_images(self.source, operators, coordinates, exe)
+        columns = [pack(self.target, image, exe, check=False) for image in images]
+        return _join_columns(exe, self.target.dim, columns)
 
 
-def _block_slices(layout):
-    offset = 0
-    for block in layout.blocks or (layout.space,):
-        yield slice(offset, offset + block.dim)
-        offset += block.dim
+def _map_execution(bound):
+    # All live branches share one execution; zero intervals are identities.
+    pinned = None
+    names = set()
+    pending, seen = [bound], set()
+    while pending:
+        part = pending.pop()
+        if part in seen:
+            continue
+        seen.add(part)
+        if part.kind == "evolution":
+            interval, model, _ = part.terms
+            if not interval.duration:
+                continue
+            if interval.backend in BUILTINS.values():
+                names.add(interval.backend.name)
+            if isinstance(model, CompiledDynamics):
+                if pinned is not None and pinned is not model.execution:
+                    raise ValueError("operator map contains dynamics from different execution environments")
+                pinned = model.execution
+        else:
+            pending.extend(part.children())
+    if len(names) > 1 or (pinned is not None and names and pinned.backend not in names):
+        raise ValueError("operator map contains conflicting evolution backends")
+    return execution(next(iter(names), None)) if pinned is None else pinned
 
 
-def _check_kraus_blocks(source, target, operators):
-    # For each source block X, a forbidden output block is sum(K_a X K_b^dag).
-    # Test its coefficients as cross products of flattened K blocks, in bounded
-    # batches. Inspect the sum so independent Kraus terms may cancel leakage.
-    target_slices = tuple(_block_slices(target))
-    for columns in _block_slices(source):
-        blocks = [tuple(k[rows, columns] for k in operators) for rows in target_slices]
-        for i, a in enumerate(blocks):
-            for b in blocks[:i]:
-                overlaps = [(u, v) for u, v in zip(a, b, strict=True) if u.nnz and v.nnz]
-                if not overlaps:
-                    continue
-                left, right = zip(*overlaps, strict=True)
-                left = hstack([k.reshape((-1, 1)) for k in left], format="csr")
-                right = hstack([k.reshape((-1, 1)).conj() for k in right], format="csr").T
-                batch = max(1, 8192 // right.shape[1])
-                for first in range(0, left.shape[0], batch):
-                    if (left[first:first + batch] @ right).count_nonzero():
-                        raise ValueError("Kraus map produces off-block entries in the target layout")
+def _encode(layout, op, exe):
+    if op.expression.source is OPEN:
+        op = on(op, layout.space)
+    if op.source != layout.space or op.target != layout.space:
+        raise SpaceError("operator must act on the layout's declared space")
+    return pack(layout, lowerer(exe)(op.expression), exe)
 
 
-def _kraus_images(source, operators):
-    for columns in _block_slices(source):
-        restricted = (k[:, columns] for k in operators)
-        terms = (kron(k.conj(), k, format="csr") for k in restricted)
-        first = next(terms)
-        yield sum(terms, first)
+def _decode(layout, coords, exe):
+    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space)
+
+
+@lru_cache(maxsize=32)
+def _numerical(bound, exe):
+    kind, terms = bound.kind, bound.terms
+    if kind == "coordinates":
+        return exe.runtime.upload(bound.target.dim, bound.source.dim, terms[0])
+    if kind == "evolution":
+        interval, model, silent = terms
+        if not interval.duration:
+            return None
+        compiled = prepare_dynamics(model, interval.backend, layout=bound.source, exe=exe)
+        return operator_flow(compiled, bound.source, silent)
+    assert kind == "kraus"
+    lower = lowerer(exe)
+    operators = tuple(lower(k.expression) for k in terms)
+    if bound.target.blocks:
+        _check_kraus_blocks(bound.source, bound.target, operators, exe)
+    return operators
+
+
+def _basis_batches(exe, dim, workspace_rows):
+    r = exe.runtime
+    batch = max(1, 8192 // max(1, workspace_rows))
+    for start in range(0, dim, batch):
+        cols = min(batch, dim - start)
+        ix = r.indices(range(start, start + (dim + 1) * cols, dim + 1))
+        yield r.place([r.full(cols, 1, 1)], [ix], dim, cols)
+
+
+def _join_columns(exe, rows, parts):
+    if len(parts) == 1:
+        return parts[0]
+    r = exe.runtime
+    ix, offset = [], 0
+    for part in parts:
+        stop = offset + part.size
+        ix.append(r.indices(range(offset, stop)))
+        offset = stop
+    return r.place(parts, ix, rows, sum(part.cols for part in parts))
+
+
+def _kraus_images(source, operators, coordinates, exe):
+    n = source.space.dim
+    entries = unpack(source, coordinates, exe)
+    r = exe.runtime
+    for j in range(coordinates.cols):
+        yield r.kraus(operators, entries.view(n, n, j * n * n))
+
+
+def _check_kraus_blocks(source, target, operators, exe):
+    # Individual terms can leak while their sum is block-preserving.
+    workspace = source.space.dim**2
+    for basis in _basis_batches(exe, source.dim, workspace):
+        for image in _kraus_images(source, operators, basis, exe):
+            try:
+                pack(target, image, exe)
+            except ValueError as error:
+                raise ValueError("Kraus map produces off-block entries in the target layout") from error
 
 
 @lru_cache(maxsize=12)
-def _coordinates(bound):
+def _coordinates(bound, exe):
     kind, terms = bound.kind, bound.terms
     if kind == "coordinates":
-        value = terms[0]
-    elif kind == "identity":
-        value = np.eye(bound.source.dim, dtype=complex)
-    elif kind == "kraus":
-        value = np.empty((bound.target.dim, bound.source.dim), dtype=complex)
-        first = 0
-        for image in _kraus_images(bound.source, bound._numerical):
-            last = first + image.shape[1]
-            if bound.target.blocks:
-                image = image[bound.target.indices, :]
-            value[:, first:last] = image.toarray()
-            first = last
-    elif kind == "evolution":
+        return _numerical(bound, exe)
+    if kind == "identity":
+        return lowerer(exe).identity(bound.source.dim)
+    if kind == "evolution":
         interval = terms[0]
-        flow = bound._numerical
-        value = np.eye(bound.source.dim, dtype=complex) if flow is None else flow.matrix(
+        flow = _numerical(bound, exe)
+        return lowerer(exe).identity(bound.source.dim) if flow is None else flow.matrix(
             interval.start, interval.duration, **interval.options)
-    elif kind in ("compose", "add", "subtract"):
-        left, right = map(_coordinates, terms)
-        value = left @ right if kind == "compose" else left + right if kind == "add" else left - right
-    else:
-        value = matrix_from_action(bound.apply, bound.source.dim, bound.target.dim)
-    object.__setattr__(bound, "_matrix", ref(value))
-    return value
+    if kind in ("compose", "add", "subtract"):
+        left, right = (_coordinates(term, exe) for term in terms)
+        if kind == "compose":
+            return exe.runtime.matmul(left, right)
+        return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
+    basis = _basis_batches(exe, bound.source.dim, max(bound.source.space.dim**2, bound.target.space.dim**2))
+    return _join_columns(exe, bound.target.dim, [bound.apply(batch, exe) for batch in basis])
 
 
 @lru_cache(maxsize=4)
-def _factor(bound: _BoundMap):
-    coefficients = _coordinates(bound)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", LinAlgWarning)
-        try:
-            factor = lu_factor(coefficients, check_finite=False)
-        except LinAlgWarning as error:
-            raise LinAlgError("operator map is singular") from error
-    estimate = get_lapack_funcs("gecon", (factor[0],))
-    rcond, info = estimate(factor[0], np.linalg.norm(coefficients, 1))
-    if info != 0 or not np.isfinite(rcond) or rcond <= 0:
-        raise LinAlgError("operator map is numerically singular")
-    if rcond < np.finfo(coefficients.real.dtype).eps:
-        warnings.warn(f"operator map is ill-conditioned (rcond={rcond:g})", LinAlgWarning, stacklevel=3)
-    return factor
+def _factor(bound, exe):
+    return exe.runtime.factor(_coordinates(bound, exe))
 
 
 def identity_map(layout: OperatorSpace | None = None) -> OperatorMap:

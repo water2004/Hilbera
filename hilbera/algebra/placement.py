@@ -224,6 +224,57 @@ def local_terms(
             tuple(_on_axes(action, active_space, axes) for action in collapse))
 
 
+def independent_terms(space, coherent, collapse):
+    """Partition a bound generator into strictly disjoint tensor supports."""
+    if not isinstance(space, TensorSpace):
+        return ()
+
+    def summands(expr):
+        match expr.operation, expr.args:
+            case "add", (a, b):
+                yield from summands(a)
+                yield from summands(b)
+            case "lift", (local, axes):
+                for item in summands(local):
+                    yield tensor_lift(item, expr.source, axes)
+            case "scale", (c, operand):
+                for item in summands(operand):
+                    yield Expression("scale", (c, item), expr.source, expr.target)
+            case _:
+                yield expr
+
+    H = tuple(_tensor_action(part) for term in coherent for part in summands(term))
+    L = tuple(_tensor_action(term) for term in collapse)
+    groups = []
+    for support, _ in H + L:
+        if not support:
+            continue
+        current = set(support)
+        keep = []
+        for group in groups:
+            if current & group:
+                current |= group
+            else:
+                keep.append(group)
+        groups = [*keep, current]
+    if len(groups) < 2:
+        return ()
+
+    leaves = factors(space)
+    result = []
+    for index, group in enumerate(groups):
+        def contains(action):
+            support = action[0]
+            return set(support).issubset(group) if support else index == 0
+
+        axes = tuple(sorted(group))
+        active = reduce(and_, (leaves[i] for i in axes))
+        channel_ids = tuple(i for i, action in enumerate(L) if contains(action))
+        amplitudes = tuple(_on_axes(action, active, axes) for action in H if contains(action))
+        result.append((axes, active, amplitudes, tuple(_on_axes(L[i], active, axes) for i in channel_ids), channel_ids))
+    return tuple(result)
+
+
 def _branches(space):
     return ((space.left, space.left_space), (space.right, space.right_space))
 

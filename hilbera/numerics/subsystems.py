@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
-import numpy as np
-from scipy.sparse import csr_array
+from functools import lru_cache
 
 from ..algebra.linear import Ket, SpaceError
 from ..algebra.placement import _unique_path
 from ..algebra.spaces import Space, _replace_tensor_subtree, _tensor_nodes, factors
 from ..algebra.states import DensityOperator
-from .coordinates import Lowerer
-from .states import State, density_from_array, state_coordinates
+from .execution import execution
+from .lowering import numeric_value, permuted_indices
+from .states import State, state_data
+
+
+@lru_cache(maxsize=16)
+def _trace_indices(exe, dims, discard, pure):
+    keep = tuple(i for i in range(len(dims)) if i not in discard)
+    basis = permuted_indices(dims, keep + discard)
+    n = len(basis)
+    discarded = 1
+    for i in discard:
+        discarded *= dims[i]
+    k = n // discarded
+    if pure:
+        entries = (basis[row * discarded + s] for s in range(discarded) for row in range(k))
+    else:
+        entries = (basis[row * discarded + s] + n * basis[col * discarded + s]
+                   for col in range(k) for row in range(k) for s in range(discarded))
+    return exe.runtime.indices(list(entries))
 
 
 def partial_trace(state: State, *, over: Space | tuple[int, ...]) -> DensityOperator:
     """Discard a tensor subtree, addressed by space or a path of 0/1 child indices."""
-    coords = state_coordinates(state, Lowerer())
+    exe = execution()
+    coords = state_data(state, exe)
     space = state.space
     if isinstance(over, Space):
         try:
@@ -35,24 +53,14 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...]) -> DensityOper
         raise SpaceError("select a tensor factor by space or a nonempty tuple of 0/1 indices")
 
     dims = tuple(factor.dim for factor in factors(space))
-    discard = range(offset, offset + len(factors(discarded)))
+    discard = tuple(range(offset, offset + len(factors(discarded))))
     kept = _replace_tensor_subtree(space, path, None)
-    if isinstance(state, Ket):
-        axes = [i for i in range(len(dims)) if i not in discard] + list(discard)
-        amplitudes = coords.toarray().reshape(dims).transpose(axes).reshape(kept.dim, discarded.dim)
-        reduced = amplitudes @ amplitudes.conj().T
+    pure = isinstance(state, Ket)
+    ix = _trace_indices(exe, dims, discard, pure)
+    r = exe.runtime
+    if pure:
+        amplitudes = r.gather(coords, ix, kept.dim, discarded.dim)
+        reduced = r.matmul(amplitudes, amplitudes, False, True)
     else:
-        # Sum only entries whose discarded row and column indices agree.
-        entries = coords.tocoo()
-        row, col = np.zeros_like(entries.row), np.zeros_like(entries.col)
-        retain = np.ones(entries.nnz, dtype=bool)
-        stride = space.dim
-        for i, dim in enumerate(dims):
-            stride //= dim
-            r, c = (entries.row // stride) % dim, (entries.col // stride) % dim
-            if i in discard:
-                retain &= r == c
-            else:
-                row, col = dim * row + r, dim * col + c
-        reduced = csr_array((entries.data[retain], (row[retain], col[retain])), shape=(kept.dim, kept.dim))
-    return density_from_array(reduced, kept)
+        reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
+    return numeric_value(reduced, exe, kept, kept, normalized=True, positive=True)

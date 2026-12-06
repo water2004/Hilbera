@@ -1,111 +1,107 @@
-"""Use declared finite harmonics, without inferring frequencies from samples."""
+"""Factor timed operators into scalar coefficients and constant operators."""
 
 from fractions import Fraction
-from math import tau
-from operator import matmul
+from functools import cache
+from math import gcd, inf, lcm, tau
 
-import numpy as np
-from scipy.sparse import block_diag, csr_array, hstack, kron, vstack
-
+from ..algebra.expression import Expression, expression_timed, scalar_modes
+from ..algebra.linear import dag, from_node
 from ..algebra.placement import resolve_ambient
-from .coordinates import lift_coordinates
 
 
-def accumulate(modes, frequency, value):
-    modes[frequency] = modes[frequency] + value if frequency in modes else value
+_ONE = Expression("scalar", (1 + 0j,), None, None)
 
 
-def product_modes(a, b, operation):
-    result = {}
-    for w_a, value_a in a.items():
-        for w_b, value_b in b.items():
-            accumulate(result, w_a + w_b, operation(value_a, value_b))
-    return result
+def _zero(term):
+    return Expression("zero", (), term.source, term.target)
 
 
-def adjoint_modes(modes):
-    return {-frequency: coefficient.conj().T for frequency, coefficient in modes.items()}
+def operator_terms(expression):
+    """Return (scalar expression, constant linear expression) pairs.
+
+    Multiplication distributes without changing operator order. A direct sum
+    distributes into zero-extended terms, not tensor identity extensions.
+    """
+    timed = {}
+
+    @cache
+    def visit(expr):
+        if not expression_timed(expr, memo=timed):
+            return ((_ONE, expr),)
+        match expr.operation, expr.args:
+            case "add", (a, b):
+                return visit(a) + visit(b)
+            case "scale", (coefficient, term):
+                return tuple((product(coefficient, c), op) for c, op in visit(term))
+            case "dag", (term,):
+                return tuple((dag(from_node(c)).expression, dag(from_node(op)).expression)
+                             for c, op in visit(term))
+            case "compose" | "tensor", (a, b):
+                return combine(visit(a), visit(b), expr)
+            case "lift", (a, axes):
+                return tuple((c, Expression("lift", (op, axes), expr.source, expr.target)) for c, op in visit(a))
+            case "sum" | "stack_kets" | "stack_bras", (a, b):
+                return tuple((c, Expression(expr.operation, pair, expr.source, expr.target))
+                             for operand, first in ((a, True), (b, False)) for c, term in visit(operand)
+                             for pair in ((term, _zero(b)) if first else (_zero(a), term),))
+            case "power", (a, exponent):
+                result, terms = None, visit(a)
+                product_node = Expression("compose", (), expr.source, expr.target)
+                while exponent:
+                    if exponent & 1:
+                        result = terms if result is None else combine(result, terms, product_node)
+                    exponent >>= 1
+                    if exponent:
+                        terms = combine(terms, terms, product_node)
+                return result
+        raise ValueError(f"cannot separate time dependence of {expr.operation!r}")
+
+    def product(a, b):
+        if a is _ONE:
+            return b
+        if b is _ONE:
+            return a
+        return Expression("mul", (a, b), None, None)
+
+    def combine(a, b, expr):
+        return tuple((product(ca, cb), Expression(expr.operation, (left, right), expr.source, expr.target))
+                     for ca, left in a for cb, right in b)
+
+    return visit(resolve_ambient(expression))
 
 
-def phase(frequency, time):
-    return np.exp(1j * ((frequency * time) % tau))
-
-
-def evaluate_modes(modes, time):
-    return sum(phase(frequency, time) * value for frequency, value in modes.items())
-
-
-def _join_modes(a, b, left, right, operation):
-    zero_a = csr_array((1 if left.target is None else left.target.dim,
-                        1 if left.source is None else left.source.dim), dtype=complex)
-    zero_b = csr_array((1 if right.target is None else right.target.dim,
-                        1 if right.source is None else right.source.dim), dtype=complex)
-    return {w: operation((a.get(w, zero_a), b.get(w, zero_b)), format="csr") for w in a.keys() | b.keys()}
+def mode_terms(terms, *, resolve=None):
+    """The exact frequencies and constant terms; never sample an unknown function."""
+    by_frequency = {}
+    for coefficient, operator in terms:
+        modes = scalar_modes(coefficient, resolve=resolve)
+        if modes is None:
+            return None
+        for frequency, weight in modes.items():
+            if weight:
+                by_frequency.setdefault(frequency, []).append((weight, operator))
+    return by_frequency
 
 
 def operator_modes(expression, lower):
-    """Lower an exact Fourier polynomial, or return None for arbitrary time dependence."""
-    cache = {}
-
-    def visit(expr):
-        if expr not in cache:
-            cache[expr] = decompose(expr)
-        return cache[expr]
-
-    def decompose(expr):
-        if not lower.timed(expr):
-            return {0: lower(expr)}
-        match expr.operation, expr.args:
-            case "harmonic", (omega,):
-                # Preserve the declared float exactly so frequency sums are associative.
-                return {Fraction(omega): csr_array([[1.0 + 0j]])}
-            case "lift", (local, axes):
-                modes = visit(local)
-                if modes is not None:
-                    return {w: lift_coordinates(a, expr.source, axes) for w, a in modes.items()}
-            case "dag", (operand,):
-                modes = visit(operand)
-                return None if modes is None else adjoint_modes(modes)
-            case "add", (left, right):
-                a, b = visit(left), visit(right)
-                if a is not None and b is not None:
-                    result = dict(a)
-                    for omega, value in b.items():
-                        accumulate(result, omega, value)
-                    return result
-            case mode, (left, right) if mode in ("compose", "scale", "tensor"):
-                a, b = visit(left), visit(right)
-                if a is not None and b is not None:
-                    if mode == "compose":
-                        return product_modes(a, b, matmul)
-                    if mode == "scale":
-                        return product_modes(a, b, lambda x, y: x[0, 0] * y)
-                    return product_modes(a, b, lambda x, y: kron(x, y, format="csr"))
-            case mode, (left, right) if mode in ("sum", "stack_kets", "stack_bras"):
-                a, b = visit(left), visit(right)
-                if a is not None and b is not None:
-                    operation = {"sum": block_diag, "stack_kets": vstack, "stack_bras": hstack}[mode]
-                    return _join_modes(a, b, left, right, operation)
-            case "power", (operand, exponent):
-                base = visit(operand)
-                if base is not None:
-                    result = None
-                    while exponent:
-                        if exponent % 2:
-                            result = base if result is None else product_modes(result, base, matmul)
-                        exponent //= 2
-                        if exponent:
-                            base = product_modes(base, base, matmul)
-                    return result
-            case "reciprocal", (operand,):
-                modes = visit(operand)
-                if modes is not None:
-                    nonzero = [(w, complex(a[0, 0])) for w, a in modes.items() if a[0, 0] != 0]
-                    if not nonzero:
-                        raise ZeroDivisionError("complex division by zero")
-                    if len(nonzero) == 1:
-                        omega, value = nonzero[0]
-                        return {-omega: csr_array([[1 / value]])}
+    """Lower finite Fourier coefficients without selecting a matrix representation."""
+    def coordinate_modes(expr):
+        if not expression_timed(expr):
+            return {Fraction(0): lower.scalar(expr)}
         return None
 
-    return visit(resolve_ambient(expression))
+    modes = mode_terms(operator_terms(expression), resolve=coordinate_modes)
+    return None if modes is None else {
+        frequency: lower.runtime.linear([lower(op) for _, op in terms], [c for c, _ in terms])
+        for frequency, terms in modes.items()
+    }
+
+
+def period(frequencies):
+    nonzero = [abs(Fraction(w)) for w in frequencies if w]
+    if not nonzero:
+        return inf
+    denominator = lcm(*(w.denominator for w in nonzero))
+    numerator = gcd(*(w.numerator * (denominator // w.denominator) for w in nonzero))
+    fundamental = float(Fraction(numerator, denominator))
+    return tau / fundamental if fundamental else inf

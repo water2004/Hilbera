@@ -6,7 +6,8 @@ from functools import lru_cache
 from ..algebra.linear import Operator, SpaceError
 from ..algebra.placement import common_space
 from ..algebra.spaces import require_space
-from ..backends import NATIVE, QUTIP
+from ..backends import BUILTINS
+from ..numerics.execution import execution
 from ..numerics.operator_space import OperatorSpace
 from .backend import Backend, CompiledDynamics
 from .model import Dynamics
@@ -27,8 +28,13 @@ def target_space(space, layout):
 
 
 @lru_cache(maxsize=32)
-def _prepare(model, backend):
-    return CompiledDynamics(model, backend, backend.prepare(model))
+def _prepare(model, space, backend, exe):
+    bound = model._on(space)
+    if backend in BUILTINS.values():
+        prepared = backend.prepare(bound, execution=exe)
+    else:
+        prepared = backend.prepare(bound)
+    return CompiledDynamics(bound, backend, exe, prepared)
 
 
 def dynamics_context(model, backend, space, layout):
@@ -49,15 +55,22 @@ def dynamics_context(model, backend, space, layout):
     return space, layout
 
 
-def prepare_dynamics(model, backend=None, space=None, layout=None):
+def prepare_dynamics(model, backend=None, space=None, layout=None, *, exe=None):
     space, layout = dynamics_context(model, backend, space, layout)
     if isinstance(model, CompiledDynamics):
+        if exe is not None and model.execution is not exe:
+            raise ValueError("compiled dynamics belongs to a different execution environment")
         return model
     space = space or dynamics_space(model)
     if space is None:
         raise SpaceError("dynamics needs a space context; pass space= or layout=")
-    backend = backend or (NATIVE if layout is not None and layout.blocks else QUTIP)
-    compiled = _prepare(model._on(space), backend)
+    if exe is None:
+        name = backend.name if backend in BUILTINS.values() else None
+        exe = execution(name)
+    if backend in BUILTINS.values() and backend.name != exe.backend:
+        raise ValueError("dynamics backend does not match the execution environment")
+    backend = backend or BUILTINS[exe.backend]
+    compiled = _prepare(model, space, backend, exe)
     return compiled if layout is None else replace(compiled, layout=layout)
 
 

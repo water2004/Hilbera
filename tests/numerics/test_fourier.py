@@ -1,13 +1,15 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
-from scipy.sparse import csr_array
 
 from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, operator, time_coefficient
 from hilbera.algebra.expression import Expression
-from hilbera.backends.harmonic_flow import HarmonicFlow
-from hilbera.numerics.coordinates import Lowerer
-from hilbera.numerics.fourier import evaluate_modes, operator_modes
+from hilbera.numerics.coordinates import export_array, upload_array
+from hilbera.numerics.execution import execution
+from hilbera.numerics.fourier import operator_modes, period
+from hilbera.numerics.lowering import lowerer
+
+core = pytest.importorskip("hilbera._core")
 
 
 def space_of(dim):
@@ -15,7 +17,14 @@ def space_of(dim):
 
 
 def modes(value):
-    return operator_modes(value.expression, Lowerer())
+    exe = execution("native")
+    expression = value if isinstance(value, Expression) else value.expression
+    coefficients = operator_modes(expression, lowerer(exe))
+    return None if coefficients is None else {w: export_array(exe, array) for w, array in coefficients.items()}
+
+
+def evaluate_modes(coefficients, time):
+    return sum(np.exp(1j * float(w) * time) * value for w, value in coefficients.items())
 
 
 def test_direct_sum_keeps_rectangular_blocks_and_separate_frequencies():
@@ -26,10 +35,10 @@ def test_direct_sum_keeps_rectangular_blocks_and_separate_frequencies():
     assert coefficients.keys() == {2, -3}
     expected = np.zeros((4, 3), dtype=complex)
     expected[:1, :2] = [[2, 3j]]
-    assert_array_equal(coefficients[2].toarray(), expected)
+    assert_array_equal(coefficients[2], expected)
     expected[:] = 0
     expected[1:, 2:] = [[4], [5], [6]]
-    assert_array_equal(coefficients[-3].toarray(), expected)
+    assert_array_equal(coefficients[-3], expected)
 
 
 def test_stacked_kets_and_bras_preserve_cross_sector_modes():
@@ -39,7 +48,7 @@ def test_stacked_kets_and_bras_preserve_cross_sector_modes():
     coefficients = modes(x @ y)
     assert coefficients.keys() == {1, 2, 3}
     time = -0.53
-    assert_allclose(evaluate_modes(coefficients, time).toarray(), matrix(x @ y, time=time), atol=1e-14)
+    assert_allclose(evaluate_modes(coefficients, time), matrix(x @ y, time=time), atol=1e-14)
 
 
 @pytest.mark.parametrize("exponent", [0, 1, 2, 5])
@@ -51,7 +60,7 @@ def test_powers_use_ordered_matrix_products(exponent):
     coefficients = modes(value**exponent)
     time = 0.44
     expected = np.linalg.matrix_power(x + np.exp(2j * time) * y, exponent)
-    assert_allclose(evaluate_modes(coefficients, time).toarray(), expected, atol=1e-14)
+    assert_allclose(evaluate_modes(coefficients, time), expected, atol=1e-14)
 
 
 def test_frequency_sums_group_associatively_without_merging_neighbors():
@@ -60,7 +69,7 @@ def test_frequency_sums_group_associatively_without_merging_neighbors():
     drive = (harmonic(0.1) + harmonic(0.2) + harmonic(0.4)) * x
     coefficients = modes((drive + dag(drive))**3)
     for omega, coefficient in coefficients.items():
-        assert_array_equal(coefficient.toarray(), coefficients[-omega].toarray().conj().T)
+        assert_allclose(coefficient, coefficients[-omega].conj().T, rtol=1e-14, atol=1e-14)
 
     nearby = harmonic(1) * x + harmonic(1) * (harmonic(2**-54) * x)
     assert len(modes(nearby)) == 2
@@ -73,7 +82,7 @@ def test_sum_sector_inclusion_is_zero_extension():
     embedded = space.right @ transfer @ dag(space.left)
     coefficients = modes(embedded)
     assert coefficients.keys() == {3}
-    assert_array_equal(coefficients[3].toarray(), [[0, 0, 0], [0, 0, 0], [0, 1, 0]])
+    assert_array_equal(coefficients[3], [[0, 0, 0], [0, 0, 0], [0, 1, 0]])
 
 
 @pytest.mark.parametrize("axes", [(0, 2), (0, 1)])
@@ -84,14 +93,14 @@ def test_lift_extends_each_coefficient_in_declared_order(axes):
     diagonal = (a.basis[0] & c.basis[1]) @ dag(a.basis[0] & c.basis[1])
     value = harmonic(-3) * operator(x, source=local, target=local) + diagonal
     expression = Expression("lift", (value.expression, axes), ambient, ambient)
-    coefficients = operator_modes(expression, Lowerer())
+    coefficients = modes(expression)
     assert coefficients.keys() == {-3, 0}
     for frequency, coefficient in [(-3, x), (0, np.diag([0, 1, 0, 0]))]:
         if axes == (0, 2):
             expected = np.einsum("ikjl,mn->imkjnl", coefficient.reshape(2, 2, 2, 2), np.eye(3)).reshape(12, 12)
         else:
             expected = np.kron(coefficient, np.eye(3))
-        assert_array_equal(coefficients[frequency].toarray(), expected)
+        assert_array_equal(coefficients[frequency], expected)
 
 
 def test_unsupported_callback_is_never_sampled():
@@ -102,7 +111,7 @@ def test_unsupported_callback_is_never_sampled():
     opaque = time_coefficient(callback) * (a.basis[0] @ dag(a.basis[1]))
     value = (opaque | (harmonic(4) * (b.basis[0] @ dag(b.basis[0]))))**2
     assert modes(value) is None
-    assert_array_equal(modes(value**0)[0].toarray(), np.eye(3))
+    assert_array_equal(modes(value**0)[0], np.eye(3))
     assert_array_equal(matrix(value**0), np.eye(3))
     with pytest.raises(ValueError, match="time must be finite"):
         at_time(value**0, np.nan)
@@ -114,15 +123,18 @@ def test_scalar_reciprocal_requires_one_nonzero_frequency():
     wave = harmonic(3)
     coefficients = modes(x / ((2j * wave + harmonic(4)) - harmonic(4)))
     assert coefficients.keys() == {-3}
-    assert_array_equal(coefficients[-3].toarray(), [[-0.5j]])
+    assert_array_equal(coefficients[-3], [[-0.5j]])
     assert modes(x / (wave + 1e-15 * harmonic(4))) is None
 
 
 @pytest.mark.parametrize("duration", [0.02, 1.4])
 def test_periodic_flow_does_not_invert_a_numerically_decayed_frame(duration):
-    generator = {0: csr_array([[-50.0]]), 1: csr_array([[0.5]]), -1: csr_array([[0.5]])}
+    exe = execution("native")
+    generator = {0: -50, 1: 0.5, -1: 0.5}
+    flow = core.LinearFlow(exe.runtime, [(w, upload_array(exe, [[z]])) for w, z in generator.items()],
+                           period(generator))
     start = 5.0
-    actual = HarmonicFlow(generator).apply(np.array([[1.0, 2j]]), start, duration,
-                                           rtol=1e-10, atol=1e-12, max_step=None)
+    initial = upload_array(exe, [[1.0, 2j]])
+    actual = export_array(exe, flow.apply(initial, core.Options(start, start + duration, 1e-10, 1e-12, np.inf)))
     expected = np.exp(-50 * duration + np.sin(start + duration) - np.sin(start)) * np.array([[1.0, 2j]])
     assert_allclose(actual, expected, rtol=3e-10, atol=2e-12)

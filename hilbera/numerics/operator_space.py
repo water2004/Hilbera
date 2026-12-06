@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from math import prod
-
-import numpy as np
-from numpy.typing import ArrayLike, NDArray
+from typing import TYPE_CHECKING
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Operator, SpaceError
 from ..algebra.placement import factors
 from ..algebra.spaces import Space, SumSpace, require_space
 from .coordinates import matrix, operator
+from .lowering import column_permutation, permuted_indices
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike, NDArray
 
 
 def _covers_sum(space: Space, blocks: tuple[Space, ...]) -> bool:
@@ -57,21 +59,28 @@ class OperatorSpace:
         return sum(block.dim**2 for block in self.blocks) if self.blocks else self.space.dim**2
 
     @cached_property
-    def indices(self) -> NDArray[np.intp]:
-        """Immutable indices into the full column-stacked coordinates."""
+    def _positions(self):
         if self.blocks:
             offset = 0
             parts = []
             for block in self.blocks:
-                positions = np.arange(offset, offset + block.dim, dtype=np.intp)
-                parts.append((positions[:, None] * self.space.dim + positions).ravel())
+                positions = range(offset, offset + block.dim)
+                parts.extend(r + c * self.space.dim for c in positions for r in positions)
                 offset += block.dim
-            indices = np.concatenate(parts)
-        else:
-            indices = np.arange(self.dim, dtype=np.intp)
+            return tuple(parts)
+        return range(self.dim)
+
+    @cached_property
+    def indices(self) -> NDArray:
+        """Export the indices into full column-stacked coordinates."""
+        import numpy as np
+
+        indices = np.asarray(self._positions, dtype=np.intp)
         return np.frombuffer(indices.tobytes(), dtype=np.intp)
 
     def _pack(self, entries, *, check=True):
+        import numpy as np
+
         flat = entries.ravel(order="F")
         if not self.blocks:
             return flat
@@ -81,6 +90,8 @@ class OperatorSpace:
         return coords
 
     def _unpack(self, coords):
+        import numpy as np
+
         if coords.shape != (self.dim,):
             raise ValueError(f"expected operator coordinates of shape {(self.dim,)}, got {coords.shape}")
         if self.blocks:
@@ -90,7 +101,7 @@ class OperatorSpace:
             flat = coords
         return flat.reshape((self.space.dim, self.space.dim), order="F")
 
-    def encode(self, op: Operator, *, check: bool = True) -> NDArray[np.complex128]:
+    def encode(self, op: Operator, *, check: bool = True) -> NDArray:
         """Extract coordinates; allow off-block projection only with check=False."""
         if not isinstance(op, Operator):
             raise TypeError("encode requires an Operator")
@@ -104,51 +115,65 @@ class OperatorSpace:
 
     def decode(self, coords: ArrayLike) -> Operator:
         """Build an operator with zero off-block entries, without normalization."""
+        import numpy as np
+
         return operator(self._unpack(np.asarray(coords)), source=self.space, target=self.space)
+
+
+def pack(layout, data, exe, *, check=True):
+    n = layout.space.dim
+    values = data.view(n * n, 1)
+    if not layout.blocks:
+        return values
+    r = exe.runtime
+    ix = layout_index(layout, 1, exe)
+    result = r.gather(values, ix, layout.dim, 1)
+    if check:
+        restored = r.place([result], [ix], n * n, 1)
+        if r.max_abs(r.linear([values, restored], [1, -1])) != 0:
+            raise ValueError("operator has nonzero off-block entries")
+    return result
+
+
+def unpack(layout, data, exe):
+    n = layout.space.dim
+    if not layout.blocks:
+        return data.view(n, n) if data.cols == 1 else data
+    values = exe.runtime.place([data], [layout_index(layout, data.cols, exe)], n * n, data.cols)
+    return values.view(n, n) if data.cols == 1 else values
+
+
+@lru_cache(maxsize=24)
+def layout_index(layout, columns, exe):
+    n = layout.space.dim**2
+    return exe.runtime.indices([c * n + i for c in range(columns) for i in layout._positions])
+
+
+def grouped_density(exe, array, space, axes):
+    """Gather active operator coordinates into columns indexed by spectator pairs."""
+    perm, _, active, rest = density_permutation(exe, space, axes, array.cols)
+    return exe.runtime.gather(array, perm, active**2, rest**2 * array.cols)
+
+
+def ungrouped_density(exe, array, space, axes, columns):
+    _, inverse, _, _ = density_permutation(exe, space, axes, columns)
+    return exe.runtime.gather(array, inverse, space.dim**2, columns)
+
+
+@lru_cache(maxsize=12)
+def density_permutation(exe, space, axes, columns):
+    dims = tuple(f.dim for f in factors(space))
+    spectators = tuple(i for i in range(len(dims)) if i not in axes)
+    active = prod(dims[i] for i in axes)
+    rest = prod(dims[i] for i in spectators)
+    basis = permuted_indices(dims, axes + spectators)
+    n = space.dim
+    positions = tuple(basis[row * rest + x] + n * basis[col * rest + y]
+                      for y in range(rest) for x in range(rest)
+                      for col in range(active) for row in range(active))
+    return (*column_permutation(exe, positions, columns), active, rest)
 
 
 def require_layout(layout: OperatorSpace) -> None:
     if not isinstance(layout, OperatorSpace):
         raise TypeError("expected an OperatorSpace layout")
-
-
-def kraus_action(operators, entries):
-    """Apply the Kraus sum to dense or sparse operator coordinates."""
-    return sum((k.conj() @ (k @ entries).T).T for k in operators)
-
-
-def _tensor_geometry(space, axes):
-    dims = tuple(factor.dim for factor in factors(space))
-    n = len(dims)
-    spectators = tuple(i for i in range(n) if i not in axes)
-    active = prod(dims[i] for i in axes)
-    rest = prod(dims[i] for i in spectators)
-    order = (*axes, *(n + i for i in axes), *spectators, *(n + i for i in spectators))
-    return dims, active, rest, order
-
-
-def tensor_columns(coords, space, axes):
-    """Active operator coordinates, one column for each pair of spectator indices."""
-    dims, active, rest, order = _tensor_geometry(space, axes)
-    entries = coords.reshape((space.dim, space.dim), order="F")
-    blocks = entries.reshape(dims * 2).transpose(order)
-    return blocks.reshape((active, active, rest, rest)).reshape((active**2, rest**2), order="F")
-
-
-def restore_tensor_columns(columns, space, axes):
-    dims, active, rest, order = _tensor_geometry(space, axes)
-    blocks = columns.reshape((active, active, rest, rest), order="F")
-    entries = blocks.reshape(tuple((dims * 2)[i] for i in order)).transpose(np.argsort(order))
-    return entries.reshape((space.dim, space.dim)).ravel(order="F")
-
-
-def matrix_from_action(apply, source_dim, target_dim=None):
-    """Materialize a linear action in batches, bounding integration workspace."""
-    value = np.empty((source_dim if target_dim is None else target_dim, source_dim), dtype=complex)
-    batch = max(1, 8192 // source_dim)
-    for first in range(0, source_dim, batch):
-        last = min(first + batch, source_dim)
-        basis = np.zeros((source_dim, last - first), dtype=complex)
-        basis[np.arange(first, last), np.arange(last - first)] = 1
-        value[:, first:last] = apply(basis)
-    return value

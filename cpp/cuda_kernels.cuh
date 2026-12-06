@@ -1,0 +1,271 @@
+#pragma once
+
+#include "runtime.hpp"
+
+#include <cuda_runtime.h>
+#include <cuComplex.h>
+#include <cub/block/block_reduce.cuh>
+#include <cuda/std/complex>
+#include <curand_kernel.h>
+#include <math_constants.h>
+
+namespace hb::cuda_detail {
+
+constexpr int block_size = 256;
+constexpr int max_blocks = 256;
+constexpr int batch_size = 32;
+constexpr int uniform_batch_size = 128;
+constexpr std::size_t diagonal_tile_cols = 8;
+
+inline int blocks(std::size_t n) {
+    const auto needed = n / block_size + (n % block_size != 0);
+    return static_cast<int>(needed < max_blocks ? needed : max_blocks);
+}
+
+__device__ inline std::size_t thread_index() { return blockIdx.x * blockDim.x + threadIdx.x; }
+__device__ inline std::size_t grid_stride() { return gridDim.x * blockDim.x; }
+
+template<class Z>
+__host__ __device__ Z zcast(double re, double im) {
+    using Real = decltype(Z{}.x);
+    return {static_cast<Real>(re), static_cast<Real>(im)};
+}
+
+template<class Z> __host__ Z zcast(Complex a) { return zcast<Z>(a.real(), a.imag()); }
+
+template<class Z> __device__ Z plus(Z a, Z b) { return {a.x + b.x, a.y + b.y}; }
+
+template<class Z> __device__ Z times(Z a, Z b) {
+    return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+
+template<class Z>
+__global__ void fill_kernel(Z* out, std::size_t n, Z value) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) out[i] = value;
+}
+
+template<class Z>
+__global__ void scale_batch_kernel(Z* out, std::size_t n, std::size_t matrix_size,
+                                   std::size_t stride, Z beta) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        auto& dst = out[stride == matrix_size ? i : (i / matrix_size) * stride + i % matrix_size];
+        if (beta.y == 0) dst = beta.x == 0 ? Z{} : Z{beta.x * dst.x, beta.x * dst.y};
+        else dst = times(beta, dst);
+    }
+}
+
+template<class Z, class Rate>
+__global__ void diagonal_exp_kernel(Z* out, const Rate* rates, const Z* state,
+                                    std::size_t rows, std::size_t cols, std::size_t tiles,
+                                    double duration) {
+    for (auto i = thread_index(); i < tiles; i += grid_stride()) {
+        const auto r = i % rows, first = (i / rows) * diagonal_tile_cols;
+        const auto rest = cols - first;
+        const auto count = rest < diagonal_tile_cols ? rest : diagonal_tile_cols;
+        const auto rate = rates[r];
+        const auto factor = cuda::std::exp(cuda::std::complex<double>{rate.x * duration, rate.y * duration});
+        const auto weight = zcast<Z>(factor.real(), factor.imag());
+        for (std::size_t j = 0; j < count; ++j) {
+            const auto index = r + (first + j) * rows;
+            out[index] = times(weight, state[index]);
+        }
+    }
+}
+
+template<class Z, class Weight> struct Combination {
+    const Z* inputs[batch_size];
+    Weight weights[batch_size];
+    int size;
+};
+
+template<class Z> __device__ Z weight_at(Z w, const cuDoubleComplex*) { return w; }
+template<class Z> __device__ Z weight_at(Index w, const cuDoubleComplex* regs) {
+    const auto z = regs[w];
+    return zcast<Z>(z.x, z.y);
+}
+
+// The small descriptor travels in launch parameters, including for every RK stage.
+template<class Z, class Weight>
+__global__ void combination_kernel(Z* out, std::size_t n,
+                                   const __grid_constant__ Combination<Z, Weight> batch,
+                                   const cuDoubleComplex* regs, bool add) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        auto sum = add ? out[i] : Z{};
+        for (int j = 0; j < batch.size; ++j) {
+            const auto w = weight_at<Z>(batch.weights[j], regs);
+            if (w.x == 0 && w.y == 0) continue;
+            const auto value = batch.inputs[j][i];
+            // Keep a real scale (especially the exact copy scale 1) componentwise.
+            const auto term = w.y == 0 ? Z{w.x * value.x, w.x * value.y} : times(w, value);
+            sum = plus(sum, term);
+        }
+        out[i] = sum;
+    }
+}
+
+template<class Z>
+__global__ void transform_kernel(Z* out, const Z* a, std::size_t n, std::size_t rows,
+                                 std::size_t cols, bool transpose, bool conjugate) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        const auto j = transpose ? i / cols + (i % cols) * rows : i;
+        auto z = a[j];
+        if (conjugate) z.y = -z.y;
+        out[i] = z;
+    }
+}
+
+template<class Z>
+__global__ void kron_kernel(Z* out, const Z* a, const Z* b, std::size_t n,
+                            std::size_t rows, std::size_t ar, std::size_t br, std::size_t bc) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        const auto r = i % rows, c = i / rows;
+        out[i] = times(a[r / br + (c / bc) * ar], b[r % br + (c % bc) * br]);
+    }
+}
+
+template<class Z>
+__global__ void gather_kernel(Z* out, const Z* a, const Index* ix, std::size_t n, bool add) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        const auto j = ix[i];
+        if (j >= 0) out[i] = add ? plus(out[i], a[j]) : a[j];
+        else if (!add) out[i] = {};
+    }
+}
+
+template<class Z>
+__global__ void scatter_kernel(Z* out, const Z* a, const Index* ix, std::size_t n) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) out[ix[i]] = a[i];
+}
+
+template<class Z>
+__global__ void partial_sum_kernel(Z* out, const Z* a, const Index* ix, std::size_t n,
+                                  std::size_t terms) {
+    for (auto i = thread_index(); i < n; i += grid_stride()) {
+        Z sum{};
+        for (std::size_t j = 0; j < terms; ++j) {
+            const auto k = ix[i * terms + j];
+            if (k >= 0) sum = plus(sum, a[k]);
+        }
+        out[i] = sum;
+    }
+}
+
+struct ComplexSum {
+    __device__ cuDoubleComplex operator()(cuDoubleComplex a, cuDoubleComplex b) const {
+        return plus(a, b);
+    }
+};
+struct Maximum {
+    __device__ double operator()(double a, double b) const { return fmax(a, b); }
+};
+
+template<class T, class Read, class Combine>
+__global__ void reduce_kernel(T* out, std::size_t n, Read read, Combine combine) {
+    using Reduce = cub::BlockReduce<T, block_size>;
+    __shared__ typename Reduce::TempStorage scratch;
+    T part{};
+    for (auto i = thread_index(); i < n; i += grid_stride()) part = combine(part, read(i));
+    const auto result = Reduce(scratch).Reduce(part, combine);
+    if (threadIdx.x == 0) out[blockIdx.x] = result;
+}
+
+template<class T> struct ReadPartial {
+    const T* data;
+    __device__ T operator()(std::size_t i) const { return data[i]; }
+};
+
+template<class Z> struct ReadDot {
+    const Z* a;
+    const Z* b;
+    __device__ cuDoubleComplex operator()(std::size_t i) const {
+        const auto u = a[i], v = b[i];
+        return times(cuDoubleComplex{u.x, -u.y}, cuDoubleComplex{v.x, v.y});
+    }
+};
+
+template<class Z> struct ReadTrace {
+    const Z* a;
+    std::size_t stride;
+    __device__ cuDoubleComplex operator()(std::size_t i) const {
+        const auto z = a[i * stride];
+        return {z.x, z.y};
+    }
+};
+
+template<class Z> __device__ double magnitude(Z a) {
+    if (!isfinite(a.x) || !isfinite(a.y)) return CUDART_INF;
+    return hypot(static_cast<double>(a.x), static_cast<double>(a.y));
+}
+
+template<class Z> struct ReadAbs {
+    const Z* a;
+    __device__ double operator()(std::size_t i) const { return magnitude(a[i]); }
+};
+
+template<class Z> struct ReadError {
+    const Z* a;
+    const Z* b;
+    const Z* delta;
+    double rtol, atol;
+    __device__ double operator()(std::size_t i) const {
+        const auto x = magnitude(a[i]), y = magnitude(b[i]), d = magnitude(delta[i]);
+        if (!isfinite(x) || !isfinite(y) || !isfinite(d)) return CUDART_INF;
+        const auto scale = atol + rtol * fmax(x, y);
+        return scale == 0 ? (d == 0 ? 0 : CUDART_INF) : d / scale;
+    }
+};
+
+__device__ inline cuda::std::complex<double> scalar(const cuDoubleComplex* regs, int i) {
+    return {regs[i].x, regs[i].y};
+}
+
+__device__ inline cuda::std::complex<double> scalar_power(cuda::std::complex<double> a,
+                                                          cuda::std::complex<double> b) {
+    // Complex exp(b * log(a)) does not handle a zero base with a real exponent.
+    if (b.imag() == 0 && a.imag() == 0 && a.real() >= 0)
+        return {::pow(a.real(), b.real()), copysign(0.0, a.imag())};
+    return cuda::std::pow(a, b);
+}
+
+__global__ void evaluate_kernel(const Instruction* code, std::size_t n, double time,
+                                cuDoubleComplex* regs) {
+    using namespace cuda::std;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto op = code[i];
+        complex<double> z;
+        switch (op.op) {
+        case Op::constant: z = {op.re, op.im}; break;
+        case Op::time: z = time; break;
+        case Op::add: z = scalar(regs, op.a) + scalar(regs, op.b); break;
+        case Op::multiply: z = scalar(regs, op.a) * scalar(regs, op.b); break;
+        case Op::divide: z = scalar(regs, op.a) / scalar(regs, op.b); break;
+        case Op::negate: z = -scalar(regs, op.a); break;
+        case Op::power: z = scalar_power(scalar(regs, op.a), scalar(regs, op.b)); break;
+        case Op::conjugate: z = conj(scalar(regs, op.a)); break;
+        case Op::exp: z = exp(scalar(regs, op.a)); break;
+        case Op::sin: z = sin(scalar(regs, op.a)); break;
+        case Op::cos: z = cos(scalar(regs, op.a)); break;
+        case Op::sqrt: z = sqrt(scalar(regs, op.a)); break;
+        case Op::log: z = log(scalar(regs, op.a)); break;
+        case Op::abs: z = abs(scalar(regs, op.a)); break;
+        default: z = {CUDART_NAN, CUDART_NAN}; break; // Rejected at upload.
+        }
+        regs[i] = {z.real(), z.imag()};
+    }
+}
+
+using Rng = curandStatePhilox4_32_10_t;
+
+__global__ void seed_kernel(Rng* state, std::uint64_t seed) { curand_init(seed, 0, 0, state); }
+
+__global__ void uniform_batch_kernel(Rng* state, double* out) {
+    auto rng = *state;
+    for (int i = 0; i < uniform_batch_size; ++i) {
+        // Use 53 random bits. cuRAND's scalar double helper for Philox uses one word.
+        const std::uint64_t hi = curand(&rng), lo = curand(&rng);
+        out[i] = static_cast<double>((hi << 21) | (lo >> 11)) * 0x1p-53;
+    }
+    *state = rng;
+}
+
+} // namespace hb::cuda_detail

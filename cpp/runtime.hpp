@@ -1,0 +1,144 @@
+#pragma once
+
+#include <complex>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
+
+namespace hb {
+
+using Complex = std::complex<double>;
+using Index = std::int64_t;
+
+// Contiguous column-major storage; reshaping and selecting contiguous columns
+// do not move data. No solver assumes that storage is host-addressable.
+struct Array {
+    std::shared_ptr<void> storage;
+    std::size_t rows = 0, cols = 0, offset = 0;
+    std::size_t size() const { return rows * cols; }
+    Array view(std::size_t r, std::size_t c, std::size_t first = 0) const {
+        if (first > size() || r * c > size() - first)
+            throw std::invalid_argument("array view exceeds storage");
+        return {storage, r, c, offset + first};
+    }
+};
+
+struct Indices {
+    std::shared_ptr<void> storage;
+    std::size_t size = 0;
+};
+
+enum class Op : std::int32_t {
+    constant, time, callback, add, multiply, divide, negate, power, conjugate,
+    exp, sin, cos, sqrt, log, abs
+};
+
+struct Instruction {
+    Op op;
+    std::int32_t a = 0, b = 0;
+    double re = 0, im = 0;
+};
+
+struct Program {
+    std::shared_ptr<void> storage;
+    std::size_t size = 0;
+};
+
+struct Term {
+    Array matrix;
+    Index coefficient;
+};
+
+struct Factorization {
+    std::shared_ptr<void> storage;
+};
+
+struct SparseArray {
+    std::shared_ptr<void> storage;
+    std::size_t rows, cols, entries;
+};
+
+class Runtime {
+public:
+    const bool fp32;
+    const int device; // -1 for CPU
+    std::mutex mutex;
+
+    Runtime(bool single, int ordinal) : fp32(single), device(ordinal) {}
+    virtual ~Runtime() = default;
+
+    virtual Array empty(std::size_t rows, std::size_t cols) = 0;
+    virtual Array upload(std::size_t rows, std::size_t cols, const Complex* host) = 0;
+    virtual std::vector<Complex> download(const Array& a) = 0;
+    virtual Indices indices(const std::vector<Index>& host) = 0;
+    virtual void fill(Array& out, Complex value) = 0;
+    // out = sum_j weights[j] * arrays[j], allowing an alias at the same offset.
+    virtual void linear(Array& out, const std::vector<Array>& arrays,
+                        const std::vector<Complex>& weights) = 0;
+    // Conjugate transpose is the only transposition needed by GEMM.
+    virtual void gemm(Array& out, const Array& a, const Array& b,
+                      bool adjoint_a, bool adjoint_b, Complex alpha, Complex beta) = 0;
+    virtual void gemm_batch(Array& out, const Array& a, const Array& b, bool adjoint_a, bool adjoint_b,
+                            Complex alpha, Complex beta, std::size_t count, std::size_t stride_out,
+                            std::size_t stride_a, std::size_t stride_b) {
+        for (std::size_t i = 0; i < count; ++i) {
+            Array result{out.storage, out.rows, out.cols, out.offset + i * stride_out};
+            Array left{a.storage, a.rows, a.cols, a.offset + i * stride_a};
+            Array right{b.storage, b.rows, b.cols, b.offset + i * stride_b};
+            gemm(result, left, right, adjoint_a, adjoint_b, alpha, beta);
+        }
+    }
+    virtual void transform(Array& out, const Array& a, bool transpose, bool conjugate) = 0;
+    virtual void kron(Array& out, const Array& a, const Array& b) = 0;
+    // A negative gather index contributes zero; scatter indices are unique.
+    // partial_sum groups indices in order [output0 terms, output1 terms, ...].
+    virtual void gather(Array& out, const Array& a, const Indices& ix, bool add) = 0;
+    virtual void scatter(Array& out, const Array& a, const Indices& ix) = 0;
+    virtual void partial_sum(Array& out, const Array& a, const Indices& ix,
+                             std::size_t terms) = 0;
+    virtual SparseArray sparse(std::size_t rows, std::size_t cols, const std::vector<Index>& offsets,
+                               const std::vector<Index>& columns, const std::vector<Complex>& values) = 0;
+    virtual void spmm(Array& out, const SparseArray& a, const Array& b,
+                      Complex alpha, Complex beta) = 0;
+    virtual void diagonal_exp(Array& out, const Array& rates, const Array& state,
+                              double duration) = 0;
+
+    virtual Complex dot(const Array& a, const Array& b) = 0; // conjugate-linear in a
+    virtual Complex trace(const Array& a) = 0;
+    virtual double max_abs(const Array& a) = 0; // nonfinite values return infinity
+    virtual double error(const Array& a, const Array& b, const Array& delta,
+                         double rtol, double atol) = 0; // max scaled local error
+    virtual double lowest_eigenvalue(const Array& a) = 0; // Hermitian input
+    virtual Factorization factor(const Array& a) = 0;
+    virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
+
+    virtual Program program(const std::vector<Instruction>& code) = 0;
+    // Registers are complex128 even in fp32 runs: absolute time, phase, and
+    // cancellation in scalar envelopes are evaluated before casting to a matrix.
+    virtual void evaluate(const Program& code, double time, Array& registers) = 0;
+    virtual Array registers(std::size_t size) = 0;
+    virtual void series(Array& out, const std::vector<Term>& terms,
+                        const Array& registers) = 0;
+
+    virtual void seed(std::uint64_t value) = 0;
+    virtual double uniform() = 0;
+    virtual void synchronize() = 0;
+
+    Array copy(const Array& a) {
+        auto out = empty(a.rows, a.cols);
+        linear(out, {a}, {1});
+        return out;
+    }
+    Array zeros(std::size_t rows, std::size_t cols) {
+        auto out = empty(rows, cols);
+        fill(out, 0);
+        return out;
+    }
+};
+
+std::shared_ptr<Runtime> cpu_runtime(bool fp32, std::uint64_t seed);
+std::shared_ptr<Runtime> cuda_runtime(bool fp32, int device, std::uint64_t seed);
+
+} // namespace hb

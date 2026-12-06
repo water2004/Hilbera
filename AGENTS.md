@@ -13,6 +13,12 @@
 - Keep algebra independent of numerical libraries and solvers. Backend
   adapters consume the model; model code must not consume backend objects.
   Read [the architecture](docs/architecture.md) before crossing module layers.
+- Treat runtime, device, precision and RNG state as numerical concerns.
+  Retain numerical ownership through composed operations. Require explicit
+  export or migration; do not silently fall back or round a stored value.
+- Keep symbolic scalar evaluation and the propagation loop native on CPU and
+  CUDA. Ordinary calls prepare automatically. Use the shared scalar program
+  and proved structure instead of backend-specific physics rules.
 - Preserve map operands, evolution intervals, and selected collapse channels
   in symbolic form. Space and layout queries only bind types. Preparation
   must not materialize a superoperator; explicit matrix inspection or a
@@ -25,5 +31,6 @@
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.
 - Add focused analytic or physical contract tests where behavior changes.
-  Use both backends for shared solver properties and backend-specific tests
-  only for adapter behavior. Run `python -m pytest` before submitting.
+  Test both precisions and use CUDA where enabled; use QuTiP as an independent
+  reference. Run `python -m pytest` before submitting. Keep local artifacts,
+  performance scripts and experimental data outside the repository.

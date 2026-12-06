@@ -1,12 +1,13 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.sparse import csr_array
 
-from hilbera import HilbertSpace, Ket, SpaceError, dag, density, harmonic, identity, matrix, on, operator, partial_trace, reorder, swap
+from hilbera import HilbertSpace, Ket, SpaceError, at_time, dag, density, harmonic, identity, matrix, on, operator, partial_trace, reorder, swap
 from hilbera.algebra.linear import from_node
 from hilbera.algebra.placement import local_terms, tensor_lift
-from hilbera.numerics.coordinates import Lowerer
+from hilbera.numerics.coordinates import export_array, upload_array
+from hilbera.numerics.execution import execution
+from hilbera.numerics.lowering import DeviceLowerer
 
 
 def _space(dim):
@@ -49,11 +50,10 @@ def test_local_terms_find_same_union_for_coherent_sum_and_keep_collapse_sum():
     axes, active, (combined,), (channel,) = extract((ha + hf,))
     separate_axes, separate_active, separate, (other_channel,) = extract((ha, hf))
     assert (axes, active) == (separate_axes, separate_active) == expected_support
-    lower = Lowerer()
-    assert_allclose(lower(combined).toarray(), sum(lower(term).toarray() for term in separate))
+    assert_allclose(matrix(from_node(combined)), sum(matrix(from_node(term)) for term in separate))
     assert channel.operation == other_channel.operation == "add"
-    assert_allclose(lower(channel).toarray(), matrix((la & identity(F)) + 1j * (identity(A) & lf)))
-    assert_allclose(lower(tensor_lift(channel, joint, axes)).toarray(), matrix(collapse, space=joint))
+    assert_allclose(matrix(from_node(channel)), matrix((la & identity(F)) + 1j * (identity(A) & lf)))
+    assert_allclose(matrix(from_node(tensor_lift(channel, joint, axes))), matrix(collapse, space=joint))
 
 
 def test_local_terms_follow_nested_lifts_and_explicit_tensor_algebra():
@@ -69,10 +69,9 @@ def test_local_terms_follow_nested_lifts_and_explicit_tensor_algebra():
     tensor = on(a, pair) & (f & identity(S))
     axes, active, terms, () = local_terms(joint, (wrapped.expression, tensor.expression), ())
     assert (axes, active) == ((0, 2), A & F)
-    lower = Lowerer()
     for reduced, original in zip(terms, (wrapped, tensor), strict=True):
         assert reduced.source == reduced.target == active
-        assert_allclose(lower(tensor_lift(reduced, joint, axes), 0.4).toarray(), matrix(original, time=0.4))
+        assert_allclose(matrix(from_node(tensor_lift(reduced, joint, axes)), time=0.4), matrix(original, time=0.4))
 
 
 def test_local_terms_do_not_treat_sector_zeros_or_explicit_permutations_as_identities():
@@ -81,7 +80,7 @@ def test_local_terms_do_not_treat_sector_zeros_or_explicit_permutations_as_ident
     project = identity(A)
     axes, active, (term,), () = local_terms(sectors & S, (project.expression,), ())
     assert (axes, active) == ((0,), sectors)
-    assert_allclose(Lowerer()(term).toarray(), np.diag([1, 1, 0, 0]))
+    assert_allclose(matrix(from_node(term)), np.diag([1, 1, 0, 0]))
     assert local_terms(A & A, (swap(A, A).expression,), ()) is None
 
     # Having both a square sector transition and a rectangular replacement is ambiguous.
@@ -115,11 +114,18 @@ def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices(mon
     columns = rng.standard_normal((joint.dim, 2)) + 1j * rng.standard_normal((joint.dim, 2))
     expected = matrix(combo, time=0.35) @ columns
 
-    def no_lift(*args):
-        pytest.fail("applying to narrow columns materialized a spectator matrix")
+    evaluate = DeviceLowerer._evaluate
 
-    monkeypatch.setattr("hilbera.numerics.coordinates.lift_coordinates", no_lift)
-    assert_allclose(Lowerer().apply(combo.expression, csr_array(columns), 0.35), expected, atol=1e-10)
+    def no_lift(self, expr):
+        if expr.operation == "lift":
+            pytest.fail("applying to narrow columns materialized a spectator matrix")
+        return evaluate(self, expr)
+
+    monkeypatch.setattr(DeviceLowerer, "_evaluate", no_lift)
+    exe = execution()
+    fixed = at_time(combo, 0.35)
+    result = DeviceLowerer(exe).apply(fixed.expression, upload_array(exe, columns))
+    assert_allclose(export_array(exe, result), expected, atol=1e-10)
 
 
 def test_partial_trace_does_not_descend_into_a_direct_sum_leaf():

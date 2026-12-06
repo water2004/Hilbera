@@ -8,7 +8,7 @@ from math import isfinite
 from numbers import Integral, Number, Real
 from typing import TYPE_CHECKING
 
-from .expression import OPEN, Expression, is_endomorphism
+from .expression import OPEN, Expression, is_endomorphism, number
 
 if TYPE_CHECKING:
     from .spaces import Space
@@ -173,6 +173,34 @@ class Scalar(_Linear):
     def __rsub__(self, other: Number | Scalar) -> Scalar:
         return -self + other
 
+    def __neg__(self) -> Scalar:
+        return _scalar_unary("neg", self)
+
+    def __mul__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("mul", self, other)
+
+    def __rmul__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("mul", other, self)
+
+    def __truediv__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("div", self, other)
+
+    def __rtruediv__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("div", other, self)
+
+    def __pow__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("pow", self, other)
+
+    def __rpow__(self, other: Number | Scalar) -> Scalar:
+        return _scalar_binary("pow", other, self)
+
+    def __abs__(self) -> Scalar:
+        return _scalar_unary("abs", self)
+
+    def conjugate(self) -> Scalar:
+        """The complex conjugate of this scalar."""
+        return _scalar_unary("conj", self)
+
 
 def from_expression(source, target, operation: str, args: tuple):
     return from_node(Expression(operation, args, source, target))
@@ -227,21 +255,65 @@ def real(value, what: str) -> float:
     return value
 
 
-def number(value) -> complex:
-    if not isinstance(value, Number) or isinstance(value, bool):
-        raise TypeError("a scalar coefficient must be numeric")
-    value = complex(value)
-    if not (isfinite(value.real) and isfinite(value.imag)):
-        raise ValueError("scalar coefficient must be finite")
-    return value
-
-
 def _scalar(x):
     if isinstance(x, Scalar):
         return x
     if not isinstance(x, Number) or isinstance(x, bool):
         return NotImplemented
     return from_expression(None, None, "scalar", (number(x),))
+
+
+def _scalar_binary(operation, left, right):
+    left, right = _scalar(left), _scalar(right)
+    if left is NotImplemented or right is NotImplemented:
+        return NotImplemented
+    return from_expression(None, None, operation, (left.expression, right.expression))
+
+
+def _scalar_unary(operation, value):
+    scalar = _scalar(value)
+    if scalar is NotImplemented:
+        raise TypeError(f"{operation} requires a number or a scalar expression")
+    return from_expression(None, None, operation, (scalar.expression,))
+
+
+# Absolute solver time in microseconds.
+t: Scalar = from_expression(None, None, "time", ())
+
+
+def exp(value: Number | Scalar) -> Scalar:
+    """The complex exponential of a scalar."""
+    return _scalar_unary("exp", value)
+
+
+def sin(value: Number | Scalar) -> Scalar:
+    """The complex sine of a scalar."""
+    return _scalar_unary("sin", value)
+
+
+def cos(value: Number | Scalar) -> Scalar:
+    """The complex cosine of a scalar."""
+    return _scalar_unary("cos", value)
+
+
+def sqrt(value: Number | Scalar) -> Scalar:
+    """The principal complex square root of a scalar."""
+    return _scalar_unary("sqrt", value)
+
+
+def log(value: Number | Scalar) -> Scalar:
+    """The principal complex natural logarithm of a scalar."""
+    return _scalar_unary("log", value)
+
+
+def abs(value: Number | Scalar) -> Scalar:
+    """The magnitude of a scalar."""
+    return _scalar_unary("abs", value)
+
+
+def conjugate(value: Number | Scalar) -> Scalar:
+    """The complex conjugate of a scalar."""
+    return _scalar_unary("conj", value)
 
 
 def time_coefficient(function: Callable[[float], Number]) -> Scalar:
