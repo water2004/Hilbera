@@ -2,37 +2,53 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import pi
 
-from ..algebra.expression import Expression
-from ..algebra.linear import Operator, SpaceError, real
-from ..algebra.spaces import Space
+from ..algebra.expression import OPEN, Expression, is_endomorphism
+from ..algebra.linear import Operator, SpaceError, from_node, real
+from ..algebra.placement import common_space, place
+from ..algebra.spaces import Space, require_space
 
 
 @dataclass(frozen=True, slots=True)
 class Dynamics:
-    space: Space
+    """Coherent contributions and separate collapse channels, possibly awaiting a space."""
+
+    space: Space | None
     coherent_terms: tuple[Expression, ...]
     collapse_terms: tuple[Expression, ...]
+    _collapse_origins: tuple[Expression, ...] = field(default=(), repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        if self.space is not None:
+            require_space(self.space)
         for name in ("coherent_terms", "collapse_terms"):
             terms = tuple(getattr(self, name))
-            for expr in terms:
-                if not isinstance(expr, Expression) or expr.source != self.space or expr.target != self.space:
-                    raise SpaceError("every term must be an endomorphism on the declared space")
+            if any(not isinstance(expr, Expression) or not is_endomorphism(expr)
+                   or not (expr.source is OPEN or isinstance(expr.source, Space)) for expr in terms):
+                raise SpaceError("every evolution term must be an endomorphism")
+            if name == "collapse_terms" and not self._collapse_origins:
+                object.__setattr__(self, "_collapse_origins", terms)
+            if self.space is not None:
+                terms = tuple(place(expr, self.space) for expr in terms)
             object.__setattr__(self, name, terms)
-        if not isinstance(self.space, Space) or not (self.coherent_terms or self.collapse_terms):
-            raise TypeError("dynamics needs a space and at least one term")
+        if not (self.coherent_terms or self.collapse_terms):
+            raise TypeError("dynamics needs at least one term")
+
+    def _on(self, space: Space) -> Dynamics:
+        if self.space == space:
+            return self
+        return Dynamics(space, self.coherent_terms, self.collapse_terms,
+                        _collapse_origins=self._collapse_origins)
 
     def __add__(self, other: Dynamics) -> Dynamics:
         if not isinstance(other, Dynamics):
             return NotImplemented
-        if self.space != other.space:
-            raise SpaceError("cannot combine dynamics on different spaces; lift operators explicitly")
-        return Dynamics(self.space, self.coherent_terms + other.coherent_terms,
-                        self.collapse_terms + other.collapse_terms)
+        coherent = self.coherent_terms + other.coherent_terms
+        collapse = self.collapse_terms + other.collapse_terms
+        return Dynamics(common_space(coherent + collapse), coherent, collapse,
+                        _collapse_origins=self._collapse_origins + other._collapse_origins)
 
     def __and__(self, spectator: Operator) -> Dynamics:
         return self._tensor_identity(spectator, left=False)
@@ -43,34 +59,36 @@ class Dynamics:
     def _tensor_identity(self, spectator, *, left):
         if not isinstance(spectator, Operator):
             return NotImplemented
-        identity = spectator.expression
-        if identity.operation != "identity":
+        if spectator.expression.operation != "identity":
             raise SpaceError("tensor a generator with an explicit spectator identity")
+        if self.space is None:
+            raise SpaceError("tensoring a generator requires a known space for its terms")
         space = spectator.source & self.space if left else self.space & spectator.source
 
         def lift(expr):
-            factors = (identity, expr) if left else (expr, identity)
-            return Expression("tensor", factors, space, space)
+            op = from_node(expr)
+            return (spectator & op if left else op & spectator).expression
 
-        return Dynamics(space, tuple(map(lift, self.coherent_terms)), tuple(map(lift, self.collapse_terms)))
+        return Dynamics(space, tuple(map(lift, self.coherent_terms)), tuple(map(lift, self.collapse_terms)),
+                        _collapse_origins=self._collapse_origins)
 
 
 def _endomorphism(op: Operator) -> Expression:
-    if not isinstance(op, Operator) or op.source != op.target:
-        raise SpaceError("an evolution term must be an endomorphism on one declared space")
+    if not isinstance(op, Operator) or not is_endomorphism(op.expression):
+        raise SpaceError("an evolution term must be an endomorphism")
     return op.expression
 
 
 def coherent(H: Operator) -> Dynamics:
     """Add a Hamiltonian contribution, in rad/us."""
     expr = _endomorphism(H)
-    return Dynamics(expr.source, (expr,), ())
+    return Dynamics(None if expr.source is OPEN else expr.source, (expr,), ())
 
 
 def dissipator(L: Operator) -> Dynamics:
     """Add D[L]; L includes the square root of the rate in inverse microseconds."""
     expr = _endomorphism(L)
-    return Dynamics(expr.source, (), (expr,))
+    return Dynamics(None if expr.source is OPEN else expr.source, (), (expr,))
 
 
 def ns(value) -> float:

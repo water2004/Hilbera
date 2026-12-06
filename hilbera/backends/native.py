@@ -14,6 +14,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.linalg import expm_multiply
 
 from ..algebra.spaces import TensorSpace
+from ..algebra.placement import factors
 from ..dynamics.model import Dynamics
 from ..numerics.coordinates import Lowerer
 from ..numerics.fourier import accumulate, adjoint_modes, operator_modes, product_modes
@@ -112,29 +113,55 @@ class _Kernel:
         return HarmonicFlow(modes)
 
 
-def _local_tensor(model: Dynamics):
-    """Recognize an explicitly tensored identity. Never lift an operator."""
-    space = model.space
-    if not isinstance(space, TensorSpace):
+def _tensor_actions(term):
+    """Recognize an identity spectator, including an ordered tensor placement."""
+    if term.operation == "tensor":
+        a, b = term.args
+        if isinstance(term.source, TensorSpace):
+            split, count = len(factors(term.source.left)), len(factors(term.source))
+            if b.operation == "identity":
+                yield tuple(range(split)), a
+            if a.operation == "identity":
+                yield tuple(range(split, count)), b
+    elif term.operation == "compose":
+        left, permutation = term.args
+        if left.operation == "compose" and permutation.operation == "reorder":
+            inverse, middle = left.args
+            if inverse.operation == "dag" and inverse.args[0] is permutation:
+                order = permutation.args[1]
+                for axes, local in _tensor_actions(middle):
+                    yield tuple(order[i] for i in axes), local
+
+
+def _local_tensor(model):
+    """Remove only identities that are common spectators for every term."""
+    full_axes = tuple(range(len(factors(model.space))))
+    axes = full_axes
+    while isinstance(model.space, TensorSpace):
+        terms = model.coherent_terms + model.collapse_terms
+        options = [{(a, local.source): local for a, local in _tensor_actions(term)} for term in terms]
+        common = next((key for key in options[0] if all(key in item for item in options)), None)
+        if common is None:
+            break
+        indices, space = common
+        axes = tuple(axes[i] for i in indices)
+        local = tuple(item[common] for item in options)
+        n = len(model.coherent_terms)
+        model = Dynamics(space, local[:n], local[n:])
+    if axes == full_axes:
         return None
-    terms = model.coherent_terms + model.collapse_terms
-    for side, target in enumerate((space.left, space.right)):
-        if all(term.operation == "tensor" and term.args[1 - side].operation == "identity" for term in terms):
-            H = tuple(term.args[side] for term in model.coherent_terms)
-            L = tuple(term.args[side] for term in model.collapse_terms)
-            return side, Dynamics(target, H, L)
-    return None
+    return (*axes, *(i for i in full_axes if i not in axes)), model
 
 
 @dataclass(frozen=True, eq=False)
 class _Prepared:
     model: Dynamics
     _kernel: _Kernel
-    _side: int | None
+    _axis_order: tuple[int, ...] | None
 
     @cached_property
     def _full(self):
-        return self._kernel if self._side is None else _Kernel(self.model)
+        return self._kernel if self._axis_order is None else _Kernel(self.model)
 
     def deterministic(self, state, start, stop, *, rtol, atol, max_step):
         if state.ndim == 1:
@@ -160,20 +187,24 @@ def prepare(model: Dynamics) -> _Prepared:
     local = _local_tensor(model)
     if local is None:
         return _Prepared(model, _Kernel(model), None)
-    side, local_model = local
-    return _Prepared(model, _Kernel(local_model), side)
+    order, local_model = local
+    return _Prepared(model, _Kernel(local_model), order)
 
 
 def _view(vector, model):
-    if model._side is None:
+    order = model._axis_order
+    if order is None:
         return vector
-    space = model.model.space
-    split = vector.reshape(space.left.dim, space.right.dim)
-    return split if model._side == 0 else split.T
+    shape = tuple(s.dim for s in factors(model.model.space))
+    return vector.reshape(shape).transpose(order).reshape((model._kernel.model.space.dim, -1))
 
 
 def _unview(coords, model):
-    return (coords.T if model._side == 1 else coords).reshape(-1)
+    order = model._axis_order
+    if order is None:
+        return coords.reshape(-1)
+    shape = tuple(s.dim for s in factors(model.model.space))
+    return coords.reshape(tuple(shape[i] for i in order)).transpose(np.argsort(order)).reshape(-1)
 
 
 def _integrate(rhs, interval, value, rtol, atol, max_step, event=None):

@@ -70,12 +70,12 @@ def test_tensor_order_grouping_and_explicit_identities():
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     x = a1 @ dag(a0) + a0 @ dag(a1)
     psi = a0 & b1
-    with pytest.raises(SpaceError, match="intermediate"):
-        x @ psi
+    assert_allclose(matrix(x @ psi), matrix(a1 & b1))
     with pytest.raises(SpaceError, match="intermediate"):
         (identity(B) & x) @ psi
-    with pytest.raises(SpaceError, match="intermediate"):
-        identity(A & (B & C)) @ ((a0 & b1) & c0)
+    same = identity(A & (B & C)) @ ((a0 & b1) & c0)
+    assert same.space == (A & B) & C
+    assert_allclose(matrix(same), matrix((a0 & b1) & c0))
     associate = reorder((A & B) & C, A & (B & C))
     grouped = associate @ (((a0 & b1) & c0) + 1j * ((a1 & b0) & c1))
     assert grouped.space == A & (B & C)

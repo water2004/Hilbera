@@ -8,7 +8,7 @@ from math import isfinite
 from numbers import Integral, Number, Real
 from typing import TYPE_CHECKING
 
-from .expression import Expression
+from .expression import OPEN, Expression, is_endomorphism
 
 if TYPE_CHECKING:
     from .spaces import Space
@@ -25,11 +25,17 @@ class _Linear:
 
     @property
     def source(self) -> Space | None:
-        return self.expression.source
+        expr = self.expression
+        if expr.source is OPEN:
+            raise SpaceError("operator needs a tensor context; use on(operator, space)")
+        return expr.source
 
     @property
     def target(self) -> Space | None:
-        return self.expression.target
+        expr = self.expression
+        if expr.target is OPEN:
+            raise SpaceError("operator needs a tensor context; use on(operator, space)")
+        return expr.target
 
     @property
     def expression(self) -> Expression:
@@ -40,14 +46,14 @@ class _Linear:
     def __repr__(self) -> str:
         if self._node is None:
             return "Ket(unbound)"
+        if self._node.source is OPEN:
+            return "Operator(tensor context required)"
         return f"{type(self).__name__}({self.source!r} -> {self.target!r})"
 
     def __add__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
-        if (self.source, self.target) != (other.source, other.target):
-            raise SpaceError(f"addition requires the same source and target: {self!r}, {other!r}")
-        return from_expression(self.source, self.target, "add", (self.expression, other.expression))
+        return _binary("add", self.expression, other.expression)
 
     def __sub__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
@@ -61,7 +67,8 @@ class _Linear:
         scalar = _scalar(coefficient)
         if scalar is NotImplemented:
             return NotImplemented
-        return from_expression(self.source, self.target, "scale", (scalar.expression, self.expression))
+        expr = self.expression
+        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr))
 
     __rmul__ = __mul__
 
@@ -76,9 +83,7 @@ class _Linear:
             return NotImplemented
         if isinstance(self, Scalar) or isinstance(other, Scalar):
             raise SpaceError("use * for scalar multiplication")
-        if self.source != other.target:
-            raise SpaceError(f"composition requires the intermediate spaces to match: {self!r} @ {other!r}")
-        return from_expression(other.source, self.target, "compose", (self.expression, other.expression))
+        return _binary("compose", self.expression, other.expression)
 
     def __or__(self, other: _Linear) -> _Linear:
         return self._combine(other, "sum")
@@ -141,9 +146,10 @@ class Operator(_Linear):
     def __pow__(self, exponent: int) -> Operator:
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
             raise ValueError("operator powers require a nonnegative integer")
-        if self.source != self.target:
+        expr = self.expression
+        if not is_endomorphism(expr):
             raise SpaceError("operator powers require the same source and target space")
-        return from_expression(self.source, self.target, "power", (self.expression, int(exponent)))
+        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)))
 
 
 class Scalar(_Linear):
@@ -174,14 +180,30 @@ class Scalar(_Linear):
         return -self + other
 
 
-def from_expression(source: Space | None, target: Space | None, operation: str, args: tuple):
-    if source is None:
-        cls = Scalar if target is None else Ket
+def from_expression(source, target, operation: str, args: tuple):
+    return from_node(Expression(operation, args, source, target))
+
+
+def from_node(expr: Expression):
+    if expr.source is None:
+        cls = Scalar if expr.target is None else Ket
     else:
-        cls = Bra if target is None else Operator
+        cls = Bra if expr.target is None else Operator
     value = object.__new__(cls)
-    object.__setattr__(value, "_node", Expression(operation, args, source, target))
+    object.__setattr__(value, "_node", expr)
     return value
+
+
+def _binary(operation, left, right):
+    if left.source is not OPEN and right.source is not OPEN:
+        if operation == "add" and (left.source, left.target) == (right.source, right.target):
+            return from_expression(left.source, left.target, operation, (left, right))
+        if operation == "compose" and left.source == right.target:
+            return from_expression(right.source, left.target, operation, (left, right))
+    # Spaces use linear expressions for their explicit inclusion maps.
+    from .placement import contextual_binary
+
+    return from_node(contextual_binary(operation, left, right))
 
 
 def is_unbound(vector: Ket) -> bool:
@@ -236,4 +258,5 @@ def harmonic(omega: Real) -> Scalar:
 def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
-    return from_expression(value.target, value.source, "dag", (value.expression,))
+    expr = value.expression
+    return from_expression(expr.target, expr.source, "dag", (expr,))

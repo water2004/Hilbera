@@ -11,10 +11,10 @@ import numpy as np
 from scipy.sparse import csr_array, eye_array, hstack
 
 from ..algebra.expression import Expression
-from ..algebra.linear import Ket, SpaceError
+from ..algebra.linear import Ket
 from ..numerics.coordinates import Lowerer, ket
 from ..numerics.states import STATE_TOL, State, density_from_array, norm2, state_coordinates
-from .instrument import Instrument
+from .instrument import Instrument, place_instrument
 
 
 @lru_cache(maxsize=128)
@@ -43,25 +43,31 @@ class MeasurementOutcome:
 def _measurement_input(state: State, instrument: Instrument):
     if not isinstance(instrument, Instrument):
         raise TypeError("expected an Instrument")
-    coords = state_coordinates(state, Lowerer())
-    if state.space != instrument.source:
-        raise SpaceError("instrument does not act on the state space")
-    return coords
+    lower = Lowerer()
+    coords = state_coordinates(state, lower)
+    bound = place_instrument(instrument, state.space)
+    return coords, bound, lower
 
 
-def _weights(coords, instrument, *, is_ket):
+def _weights(coords, instrument, local, lower, *, is_ket):
     # The flat order is unchanged by refinement, so it shares the compiled Kraus terms.
     expressions = tuple(k.expression for group in instrument.outcomes.values() for k in group)
-    matrices = iter(_compile_kraus(expressions))
+    if local.source is not None:
+        local = place_instrument(local, local.source)
+        _compile_kraus(tuple(k.expression for group in local.outcomes.values() for k in group))
+    else:
+        _compile_kraus(expressions)
+    matrices = iter(expressions if is_ket else _compile_kraus(expressions))
     # For a ket, keep K psi vectors until a conditional density is requested.
     entries = []
     for key, group in instrument.outcomes.items():
         ops = islice(matrices, len(group))
         if is_ket:
-            values = tuple(k @ coords for k in ops)
+            values = tuple(csr_array(lower.apply(k, coords)) for k in ops)
             p = sum(norm2(v) for v in values)
         else:
-            rho = csr_array((instrument.target.dim, instrument.target.dim), dtype=complex)
+            dim = 1 if instrument.target is None else instrument.target.dim
+            rho = csr_array((dim, dim), dtype=complex)
             for k in ops:
                 rho += k @ coords @ k.conj().T
             value = rho.diagonal().sum()
@@ -77,7 +83,7 @@ def _weights(coords, instrument, *, is_ket):
 
 
 def _conditioned(values, probability, space):
-    if probability == 0:
+    if probability == 0 or space is None:
         return None
     if isinstance(values, tuple):
         if len(values) == 1:
@@ -88,22 +94,22 @@ def _conditioned(values, probability, space):
 
 
 def measurement_outcomes(state: State, instrument: Instrument) -> tuple[MeasurementOutcome, ...]:
-    """Get every probability and conditional state; impossible outcomes have state=None.
+    """Get probabilities and conditional states (None if impossible or fully destructive).
 
     Kraus terms within an outcome are summed incoherently. Use instrument.refine()
     to get separate results for individual terms.
     """
-    coords = _measurement_input(state, instrument)
-    return tuple(MeasurementOutcome(key, p, _conditioned(values, p, instrument.target))
-                 for key, p, values in _weights(coords, instrument, is_ket=isinstance(state, Ket)))
+    coords, bound, lower = _measurement_input(state, instrument)
+    return tuple(MeasurementOutcome(key, p, _conditioned(values, p, bound.target))
+                 for key, p, values in _weights(coords, bound, instrument, lower, is_ket=isinstance(state, Ket)))
 
 
-def measure(state: State, instrument: Instrument, *, rng: np.random.Generator) -> tuple[Hashable, State]:
+def measure(state: State, instrument: Instrument, *, rng: np.random.Generator) -> tuple[Hashable, State | None]:
     """Draw an outcome and return its conditional state without sampling within it."""
     if not isinstance(rng, np.random.Generator):
         raise TypeError("measure requires a NumPy Generator")
-    coords = _measurement_input(state, instrument)
-    entries = _weights(coords, instrument, is_ket=isinstance(state, Ket))
+    coords, bound, lower = _measurement_input(state, instrument)
+    entries = _weights(coords, bound, instrument, lower, is_ket=isinstance(state, Ket))
     p = np.array([p for _, p, _ in entries])
     key, weight, values = entries[rng.choice(len(entries), p=p / p.sum())]
-    return key, _conditioned(values, weight, instrument.target)
+    return key, _conditioned(values, weight, bound.target)

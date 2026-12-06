@@ -9,6 +9,7 @@ from scipy.sparse import csr_array, issparse
 
 from ..algebra.expression import Expression
 from ..algebra.linear import Ket, Operator, SpaceError
+from ..algebra.placement import on
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator, density_expression
 from .coordinates import Lowerer, operator
@@ -86,7 +87,9 @@ def density_from_array(coords, space: Space) -> DensityOperator:
     return density_expression(expr, positive_by_construction=True)
 
 
-def trace(op: Operator) -> complex:
+def trace(op: Operator, *, space: Space | None = None) -> complex:
+    if space is not None:
+        op = on(op, space)
     if not isinstance(op, Operator) or op.source != op.target:
         raise SpaceError("trace requires an endomorphism")
     return complex(Lowerer()(op.expression).diagonal().sum())
@@ -95,9 +98,11 @@ def trace(op: Operator) -> complex:
 def expectation(state: State, op: Operator) -> complex:
     lower = Lowerer()
     value = state_coordinates(state, lower)
-    if not isinstance(op, Operator) or op.source != state.space or op.target != state.space:
-        raise SpaceError("observable must act on the full state space")
-    numerical = lower(op.expression)
+    if not isinstance(op, Operator):
+        raise SpaceError("observable must be an endomorphism")
+    op = on(op, state.space)
+    if op.target != state.space:
+        raise SpaceError("observable must preserve the state space")
     if isinstance(state, Ket):
-        return complex(value.conj().multiply(numerical @ value).sum())
-    return complex(value.multiply(numerical.T).sum())
+        return complex(value.conj().multiply(lower.apply(op.expression, value)).sum())
+    return complex(value.multiply(lower(op.expression).T).sum())

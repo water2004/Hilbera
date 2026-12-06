@@ -183,7 +183,7 @@ def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates():
         kraus_map([k], source=OperatorSpace(b | a))
     with pytest.raises(SpaceError, match="target layout"):
         kraus_map([k], target=OperatorSpace(b | a))
-    with pytest.raises(SpaceError, match="share"):
+    with pytest.raises(SpaceError, match="joint source layout"):
         kraus_map([k, identity(b | a)])
     with pytest.raises(ValueError, match="at least one"):
         kraus_map([])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .expression import OPEN
 from .linear import Ket, Operator, SpaceError, dag
 
 if TYPE_CHECKING:
@@ -31,7 +32,7 @@ class DensityOperator(Operator):
 
 def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator:
     """Wrap an endomorphism node with its trusted construction-time positivity."""
-    if expr.source is None or expr.source != expr.target:
+    if expr.source is None or expr.source is OPEN or expr.source != expr.target:
         raise SpaceError("a density requires an endomorphism on one declared space")
     result = object.__new__(DensityOperator)
     object.__setattr__(result, "_node", expr)

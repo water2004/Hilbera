@@ -1,6 +1,7 @@
 """Finite-dimensional quantum algebra, evolution, and measurement."""
 
 from .algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, dag, harmonic, time_coefficient
+from .algebra.placement import on
 from .algebra.spaces import Basis, HilbertSpace, Space, SumSpace, TensorSpace, identity, reorder, swap, zero
 from .algebra.states import DensityOperator, density
 from .backends import NATIVE, QUTIP
@@ -20,5 +21,5 @@ __all__ = [
     "QUTIP", "Scalar", "Space", "SpaceError", "SumSpace", "TensorSpace", "at_time", "coherent", "compile", "dag",
     "density", "density_diagnostics", "dissipator", "evolution_map", "evolve", "evolve_once", "expectation", "harmonic",
     "identity", "identity_map", "instrument_map", "ket", "kraus_map", "matrix", "measure", "measurement_outcomes",
-    "ns", "operator", "partial_trace", "reorder", "scalar_value", "swap", "time_coefficient", "trace", "zero",
+    "ns", "on", "operator", "partial_trace", "reorder", "scalar_value", "swap", "time_coefficient", "trace", "zero",
 ]

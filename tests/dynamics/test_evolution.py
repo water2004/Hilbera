@@ -31,17 +31,18 @@ def test_rectangular_transition_drives_only_after_explicit_embedding():
     assert_allclose(matrix(result), -1j * matrix(O.right @ ey), atol=1e-12)
 
 
-def test_dynamics_requires_the_full_space_in_each_role():
+def test_local_dynamics_lift_only_into_a_compatible_state():
     g, e, n = Ket(), Ket(), Ket()
     O, N = HilbertSpace(g, e), HilbertSpace(n)
     H = e @ dag(e)
     L = g @ dag(e)
     psi = e & n
+    model = coherent(H & identity(N)) + dissipator(L)
+    result = evolve(psi, model, 0.5)
+    expected = evolve(psi, coherent(H & identity(N)) + dissipator(L & identity(N)), 0.5)
+    assert_allclose(matrix(result), matrix(expected))
     with pytest.raises(SpaceError):
-        coherent(H & identity(N)) + dissipator(L)
-    for model in (coherent(H), dissipator(L)):
-        with pytest.raises(SpaceError):
-            evolve(psi, model, 0.5)
+        evolve(n, dissipator(L), 0.5)
 
 
 def test_amplitude_decay_of_a_ket_preserves_spectator_coherence():

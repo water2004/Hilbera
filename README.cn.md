@@ -1,0 +1,132 @@
+# Hilbera
+
+[English](README.md)
+
+Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下例子逐一对照物理公式和代码。
+
+安装：`python -m pip install .`。需要 Python 3.11 或更新版本。
+
+## 电子与核：从超精细哈密顿量到演化
+
+以两个自旋 $1/2$ 为例。电子和核各有一组基矢，初态为 $|e_1\rangle\otimes |n_0\rangle$。取自旋算符无量纲、频率用 MHz：
+
+$$
+\frac{H}{h} = \nu_e S_z + \nu_n I_z
++ A_\parallel S_z I_z + \frac{A_\perp}{2}(S_+I_- + S_-I_+).
+$$
+
+```python
+from hilbera import HilbertSpace, Ket, MHz, coherent, dag, evolve, matrix, ns
+
+e0, e1 = Ket(), Ket()
+electron = HilbertSpace(e0, e1)
+n0, n1 = Ket(), Ket()
+nucleus = HilbertSpace(n0, n1)
+
+Sz = (e0 @ dag(e0) - e1 @ dag(e1)) / 2
+Iz = (n0 @ dag(n0) - n1 @ dag(n1)) / 2
+Sp = e0 @ dag(e1)
+Ip = n0 @ dag(n1)
+Sm, Im = dag(Sp), dag(Ip)
+
+nu_e, nu_n = -5.0, -0.53
+A_parallel, A_perp = 2.16, 2.70
+H_mhz = (
+    nu_e * Sz + nu_n * Iz
+    + A_parallel * (Sz @ Iz)
+    + A_perp / 2 * (Sp @ Im + Sm @ Ip)
+)
+
+psi0 = e1 & n0
+psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
+H_matrix = matrix(H_mhz, space=electron & nucleus)
+```
+
+`Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到因子顺序后，`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
+
+没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。框架按基矢所属空间匹配，维数相同也不会混用；位置有歧义时，例如同一空间在 `electron & electron` 中出现两次，可以用 `Sz & identity(electron)` 指定左侧。
+
+## 自发跃迁：主方程与单条轨迹
+
+若电子和核分别发生独立跃迁，取 $L_e=\sqrt{\gamma_e}|e_0\rangle\langle e_1|$、$L_n=\sqrt{\gamma_n}|n_0\rangle\langle n_1|$：
+
+$$
+\dot\rho = -i[H/\hbar,\rho] + \mathcal D[L_e]\rho + \mathcal D[L_n]\rho,
+\qquad
+\mathcal D[L]\rho = L\rho L^\dagger - \tfrac12\{L^\dagger L,\rho\}.
+$$
+
+```python
+from math import sqrt
+import numpy as np
+from hilbera import dissipator, evolve_once, expectation
+
+L_e = sqrt(0.10) * (e0 @ dag(e1))  # 跃迁率单位为 1/µs
+L_n = sqrt(0.01) * (n0 @ dag(n1))
+dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
+
+rho = evolve(psi0, dynamics, ns(100))
+Iz_mean = expectation(rho, Iz)
+psi_shot = evolve_once(psi0, dynamics, ns(100), rng=np.random.default_rng(7))
+```
+
+两项 `dissipator` 保留两个独立跳跃通道。`evolve` 解主方程，返回平均密度算符；`evolve_once` 抽取一次随机演化，只返回末态。传入混合态时，单次演化保持密度算符表示。`expectation(rho, Iz)` 计算 $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$，只需给出核算符 `Iz`。
+
+有时变包络时，可用 `time_coefficient(f) * X` 表示 $f(t)X$。`start=` 指定绝对时间，`breakpoints=` 指定段内已知的不连续点，`max_step=` 限制积分步长。`compile(dynamics, space=electron & nucleus)` 可先绑定空间并复用求解器；默认使用 QuTiP，`backend=NATIVE` 选择 SciPy 后端。确定性密度演化可以在编译时用 `layout=` 选定其表示。
+
+## 光场测量：读出光子，留下物质态
+
+设联合态为 $|\Psi\rangle=(|e_0,0\rangle+|e_1,1\rangle)/\sqrt 2$。探测结果 $m$ 对应光场的 bra，未归一化的电子末态为：
+
+$$
+|\widetilde\psi_m\rangle = (\mathbb I_e\otimes\langle m|)|\Psi\rangle,
+\qquad p_m = \|\widetilde\psi_m\|^2.
+$$
+
+```python
+from hilbera import Instrument, density, instrument_map, measure, OperatorSpace, trace
+
+vacuum, photon = Ket(), Ket()
+field = HilbertSpace(vacuum, photon)
+joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
+read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
+
+outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
+
+click = instrument_map(read_light, 1, source=OperatorSpace(joint.space))
+weighted_electron = click @ density(joint)
+click_probability = trace(weighted_electron).real
+```
+
+`measure` 按概率抽样，返回结果和归一化的条件态。这里只有光场被测掉，所以 `electron_after` 仍在原来的电子空间。最后三行直接计算分支 $\mathcal I_1(\rho)=K_1\rho K_1^\dagger$，保留迹 $p_1=1/2$；在有反馈的序列里可以先组合这些带权重的映射，再决定何时归一化。若一个记录结果对应多个 Kraus 项，Hilbera 对这些项的条件密度求和，不额外抽取某一项。
+
+## 基态与激发态：直和中的光学跃迁
+
+设 $G=\operatorname{span}\{|g\rangle\}$、$E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$。偶极 $D_{eg}=|e_y\rangle\langle g|$ 从 $G$ 映到 $E$。要构造作用在 $G\oplus E$ 上的驱动，先用左右嵌入 $J_g,J_e$ 给它指定矩阵块：
+
+$$
+D=J_eD_{eg}J_g^\dagger,
+\qquad \frac{H_{\rm opt}}{h}=\frac{\Omega}{2}(D+D^\dagger).
+$$
+
+```python
+g, ex, ey = Ket(), Ket(), Ket()
+G = HilbertSpace(g)
+E = HilbertSpace(ex, ey)
+optical = G | E
+
+D_eg = ey @ dag(g)
+Jg, Je = optical.left, optical.right
+D = Je @ D_eg @ dag(Jg)
+Omega = 10.0  # MHz
+H_opt_mhz = Omega / 2 * (D + dag(D))
+psi_exciting = evolve(Jg @ g, coherent(MHz(H_opt_mhz)), ns(25))
+```
+
+直和使用显式的分支嵌入。比如 `Jg @ H_ground @ dag(Jg)` 在激发块上为零；`H_ground | identity(E)` 则在激发块上是单位算符。这是两个不同的物理算符。
+
+## 开发
+
+运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`。
+空间推断的规则、两种后端的职责见 [架构文档](docs/architecture.md)。
+许可证：[MIT](LICENSE)。

@@ -5,9 +5,11 @@
 - Define new physics with spaces, operators, generators, and instruments
   first. Add a core operation only when a general mathematical operation is
   missing. No detector, counting, feedback, or protocol execution APIs.
-- Preserve strict space identity, map direction and tensor layout. Lifts,
-  permutations and rebracketing must be explicit. Keep deterministic and
-  sampled evolution separate; never replace a mixed state with a sampled ket.
+- Preserve space identity and map direction. Infer a tensor lift only when
+  a declared context determines its position and factor order uniquely.
+  Require explicit maps for ambiguous factors, changes in factor order,
+  and direct-sum embeddings. Keep deterministic and sampled evolution
+  separate; never replace a mixed state with a sampled ket.
 - Keep algebra independent of numerical libraries and solvers. Backend
   adapters consume the model; model code must not consume backend objects.
   Read [the architecture](docs/architecture.md) before crossing module layers.

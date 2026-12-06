@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from math import isfinite, sqrt
 
 import numpy as np
 
 from ..algebra.linear import Operator, SpaceError, real
+from ..algebra.placement import common_space
+from ..algebra.spaces import Space, require_space
 from ..backends import NATIVE, QUTIP
 from ..maps import OperatorMap, OperatorSpace, identity_map
 from ..numerics.coordinates import Lowerer, ket
@@ -25,13 +27,50 @@ class CompiledDynamics:
     model: Dynamics
     backend: Backend
     _prepared: Prepared = field(repr=False)
+    layout: OperatorSpace | None = None
 
 
-def compile(model: Dynamics, *, backend: Backend = QUTIP) -> CompiledDynamics:
-    """Prepare a single generator for repeated numerical use on one backend."""
-    if not isinstance(model, Dynamics) or not isinstance(backend, Backend):
-        raise TypeError("compile requires a Dynamics model and a Backend")
+def _target_space(space, layout):
+    if space is not None:
+        require_space(space)
+    if layout is not None:
+        if not isinstance(layout, OperatorSpace) or (space is not None and space != layout.space):
+            raise SpaceError("the operator space must describe the full dynamical system")
+        return layout.space
+    return space
+
+
+@lru_cache(maxsize=32)
+def _prepare(model, space, backend):
+    model = model._on(space)
     return CompiledDynamics(model, backend, backend.prepare(model))
+
+
+def compile(model: Dynamics, *, backend: Backend | None = None, space: Space | None = None,
+            layout: OperatorSpace | None = None) -> CompiledDynamics:
+    """Prepare a generator on a known space, optionally with a reusable density layout.
+
+    A layout supplies the space if omitted. Native is the default for block
+    layouts, and QuTiP otherwise. Layout invariance is checked by the density
+    flow, since it can depend on the selected channels and on time.
+    """
+    compiled = _compile(model, backend, space, layout)
+    return compiled if layout is None else replace(compiled, layout=layout)
+
+
+def _compile(model, backend, space, layout):
+    if not isinstance(model, Dynamics) or (backend is not None and not isinstance(backend, Backend)):
+        raise TypeError("compile requires a Dynamics model and a Backend")
+    space = _target_space(space, layout)
+    if space is None:
+        space = model.space
+    if space is None:
+        space = common_space(model.coherent_terms + model.collapse_terms)
+    if space is None:
+        raise SpaceError("dynamics needs a tensor context; pass space= or layout=")
+    if backend is None:
+        backend = NATIVE if layout is not None and layout.blocks else QUTIP
+    return _prepare(model, space, backend)
 
 
 def _time_options(duration, start, breakpoints, max_step, rtol, atol):
@@ -52,56 +91,63 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     return times, dict(rtol=rtol, atol=atol, max_step=max_step)
 
 
-def _prepared_model(model, backend, layout):
+def _prepared_model(model, backend, layout, space):
     if isinstance(model, CompiledDynamics):
         if backend is not None and backend is not model.backend:
             raise ValueError("dynamics were compiled for a different backend")
+        space = _target_space(space, layout)
+        if space is not None and space != model.model.space:
+            raise SpaceError("compiled dynamics must act on the requested full space")
+        if layout is not None and model.layout is not None and layout != model.layout:
+            raise SpaceError("dynamics were compiled for a different operator layout")
         return model
-    if backend is None:
-        backend = NATIVE if isinstance(layout, OperatorSpace) and layout.blocks else QUTIP
-    return compile(model, backend=backend)
+    return _compile(model, backend, space, layout)
 
 
 @lru_cache(maxsize=32)
-def _operator_flow(compiled, layout, silent=()):
+def _operator_flow(compiled, layout, silent):
     build = getattr(compiled._prepared, "operator_flow", None)
     if build is None:
         raise NotImplementedError(f"{compiled.backend.name} does not provide linear density propagation")
     return build(np.asarray(layout.indices, dtype=np.intp), silent)
 
 
-def _operator_space(compiled, layout):
-    if layout is None:
-        return OperatorSpace(compiled.model.space)
-    if not isinstance(layout, OperatorSpace) or layout.space != compiled.model.space:
-        raise SpaceError("the operator space must describe the full dynamical system")
-    return layout
+def _silent_channels(model, no_jump):
+    channels = model.collapse_terms
+    silent = []
+    for collapse in no_jump:
+        matches = []
+        if isinstance(collapse, Operator):
+            expr = collapse.expression
+            matches = [term for term, origin in zip(channels, model._collapse_origins, strict=True)
+                       if expr is term or expr is origin]
+        # The adapters select by expression identity, so a repeated bound
+        # expression is ambiguous even if only one of its origins matched.
+        if len(matches) != 1 or channels.count(matches[0]) != 1 or matches[0] in silent:
+            raise ValueError("each no-jump operator must identify one distinct collapse term in the model")
+        silent.append(matches[0])
+    return tuple(silent)
 
 
 def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
-                  layout: OperatorSpace | None = None, no_jump: Iterable[Operator] = (),
+                  space: Space | None = None, layout: OperatorSpace | None = None,
+                  no_jump: Iterable[Operator] = (),
                   max_step: float | None = None, rtol: float = 1e-9, atol: float = 1e-11,
                   backend: Backend | None = None) -> OperatorMap:
     """Return the linear density map for one continuous interval.
 
     With no_jump, condition on no jump in the specified channels, while
     summing over all other records. Keep their total loss and omit only their
-    recycling terms. The returned map never renormalizes. Use the same
-    collapse operator objects that were passed to dissipator.
+    recycling terms. The returned map never renormalizes. Select channels by
+    their original collapse operators or their resolved expressions.
     """
     times, options = _time_options(duration, start, (), max_step, rtol, atol)
-    compiled = _prepared_model(model, backend, layout)
-    layout = _operator_space(compiled, layout)
-    silent = []
-    for collapse in no_jump:
-        channels = compiled.model.collapse_terms
-        if (not isinstance(collapse, Operator) or channels.count(collapse.expression) != 1
-                or collapse.expression in silent):
-            raise ValueError("each no-jump operator must identify one distinct collapse term in the model")
-        silent.append(collapse.expression)
+    compiled = _prepared_model(model, backend, layout, space)
+    layout = compiled.layout or layout or OperatorSpace(compiled.model.space)
+    silent = _silent_channels(compiled.model, no_jump)
     if len(times) == 1:
         return identity_map(layout)
-    flow = _operator_flow(compiled, layout, tuple(silent))
+    flow = _operator_flow(compiled, layout, silent)
     return OperatorMap(layout, layout, flow.matrix(times[0], float(duration), **options))
 
 
@@ -125,18 +171,20 @@ def _normalized(result, shape, rtol, atol):
 
 def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, rng, layout=None):
     times, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
-    compiled = _prepared_model(model, backend, layout)
     coords = state_array(state, Lowerer())
-    if state.space != compiled.model.space:
-        raise SpaceError("dynamics must act on the entire state space")
+    compiled = _prepared_model(model, backend, layout, state.space)
+    layout = compiled.layout or layout
+    if rng is not None and layout is not None:
+        if layout.blocks:
+            raise ValueError("sampled evolution does not support blocked operator layouts")
+        layout = None  # A full layout imposes no restrictions on trajectories.
     if layout is not None:
-        layout = _operator_space(compiled, layout)
         if coords.ndim == 1:
             coords = np.outer(coords, coords.conj())
         packed = layout.encode(density_from_array(coords, state.space))
         if len(times) == 1:
             return density_from_array(coords, state.space)
-        flow = _operator_flow(compiled, layout)
+        flow = _operator_flow(compiled, layout, ())
         indices = np.asarray(layout.indices, dtype=np.intp)
         for left, right in zip(times, times[1:]):
             interval = float(duration) if len(times) == 2 else right - left
@@ -164,7 +212,7 @@ def evolve(state: State, model: Dynamics | CompiledDynamics, duration: float, *,
            breakpoints: Iterable[float] = (), max_step: float | None = None,
            rtol: float = 1e-9, atol: float = 1e-11, backend: Backend | None = None,
            layout: OperatorSpace | None = None) -> State:
-    """Deterministic endpoint; an explicit operator layout selects density evolution."""
+    """Deterministic endpoint; a compiled or explicit layout selects density evolution."""
     return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, None, layout)
 
 

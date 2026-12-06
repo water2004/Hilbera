@@ -6,10 +6,11 @@ from math import prod, tau
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.sparse import block_diag, csr_array, eye_array, hstack, kron, vstack
+from scipy.sparse import block_diag, csr_array, eye_array, hstack, issparse, kron, vstack
 
-from ..algebra.expression import Expression
+from ..algebra.expression import OPEN, Expression
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, number, real
+from ..algebra.placement import on
 from ..algebra.spaces import Basis, Space, require_space
 
 
@@ -65,6 +66,8 @@ class Lowerer:
         return self._time_dependent[expr]
 
     def __call__(self, expr: Expression, time: float | None = None) -> csr_array:
+        if expr.source is OPEN:
+            raise SpaceError("supply the joint tensor space before evaluating this operator")
         if self.timed(expr):
             if time is None:
                 raise ValueError("supply time to evaluate a time-dependent expression")
@@ -80,6 +83,31 @@ class Lowerer:
                 raise ValueError("non-finite expression")
             cache[expr] = value
         return cache[expr]
+
+    def apply(self, expr: Expression, columns, time: float | None = None):
+        """Apply to a few vectors without expanding spectator identities."""
+        count = columns.shape[1]
+        if count <= 16:  # for wide operators the sparse product can be cheaper
+            match expr.operation, expr.args:
+                case "identity", _:
+                    return columns
+                case "compose", (a, b):
+                    return self.apply(a, self.apply(b, columns, time), time)
+                case "add", (a, b):
+                    return self.apply(a, columns, time) + self.apply(b, columns, time)
+                case "scale", (c, a):
+                    return self(c, time)[0, 0] * self.apply(a, columns, time)
+                case "tensor", (a, b) if a.operation == "identity" or b.operation == "identity":
+                    values = columns.toarray() if issparse(columns) else columns
+                    if b.operation == "identity":
+                        n = b.source.dim
+                        result = self.apply(a, values.reshape((-1, n * count)), time)
+                        return result.reshape((-1, count))
+                    n = a.source.dim
+                    rhs = values.reshape((n, -1, count)).transpose((1, 0, 2)).reshape((-1, n * count))
+                    result = self.apply(b, rhs, time)
+                    return result.reshape((-1, n, count)).transpose((1, 0, 2)).reshape((-1, count))
+        return self(expr, time) @ columns
 
     def _evaluate(self, expr: Expression, time: float | None):
         def get(a):
@@ -129,7 +157,7 @@ class Lowerer:
             case "reciprocal", (a,):
                 return [[1 / complex(get(a)[0, 0])]]
             case "compose", (a, b):
-                return get(a) @ get(b)
+                return self.apply(a, get(b), time)
             case "power", (a, exponent):
                 base = get(a)
                 value = eye_array(base.shape[0], dtype=complex, format="csr")
@@ -160,11 +188,13 @@ def _basis_matrix(basis: Basis, space, lower: Lowerer, time: float | None):
     return change
 
 
-def matrix(value: Ket | Bra | Operator, *, source_basis: Basis | None = None, target_basis: Basis | None = None,
-           time: float | None = None):
+def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
+           target_basis: Basis | None = None, time: float | None = None):
     """Inspect coordinates; this is never a prerequisite for an algebraic operation."""
     if not isinstance(value, (Ket, Bra, Operator)):
         raise TypeError("matrix requires a ket, bra, or operator")
+    if space is not None:
+        value = on(value, space)
     if time is not None:
         time = real(time, "time")
     lower = Lowerer()
@@ -182,10 +212,12 @@ def scalar_value(value: Scalar, *, time: float | None = None) -> complex:
     return complex(Lowerer()(value.expression, None if time is None else real(time, "time"))[0, 0])
 
 
-def at_time(value: Operator, time: float) -> Operator:
+def at_time(value: Operator, time: float, *, space: Space | None = None) -> Operator:
     """Evaluate a time-dependent linear operator at a specified time."""
     if not isinstance(value, Operator):
         raise TypeError("at_time requires an Operator")
+    if space is not None:
+        value = on(value, space)
     lower = Lowerer()
     if not lower.timed(value.expression):
         return value

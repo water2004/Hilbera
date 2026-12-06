@@ -1,117 +1,132 @@
 # Hilbera
 
-Hilbera is a Python library for typed, finite-dimensional quantum algebra,
-evolution, and measurement. Install this checkout with `python -m pip install .`
-and import `hilbera`. Python 3.11 or later is required.
+[中文](README.cn.md)
 
-## Hilbert-Space Algebra
+Hilbera is a finite-dimensional quantum mechanics library. The examples below put the physical equation next to the corresponding code.
 
-`Ket()` creates an unbound ket. `HilbertSpace(g, e)` binds those kets as
-an ordered orthonormal basis. A ket carries its space; an operator carries
-both source and target. `dag(x)` takes the adjoint, `@` composes maps or forms
-inner and outer products, `|` forms a direct sum, and `&` forms a tensor product.
-Addition requires matching signatures. Equal dimensions do not make distinct
-spaces interchangeable.
+Install this checkout with `python -m pip install .`. Python 3.11 or later is required.
 
-Tensor order and grouping matter. Use `A & identity(S)` to act on the first
-factor of a product with `S`, and `swap(S, N)` to map `S & N` to `N & S`.
-`reorder((A & B) & C, A & (B & C))` changes only grouping. To change order,
-specify source leaf indices, for example
-`reorder((A & B) & C, C & (A & B), order=(2, 0, 1))`.
-Use the explicit `left` and `right` injections of a direct sum to embed its
-summands. Hilbera does not insert identities, reorder factors, or infer lifts.
+## Electron–nuclear hyperfine Hamiltonian
 
-`ket(space, coordinates)` and `operator(entries, source=..., target=...)`
-import coordinates without normalizing them. `density(psi)` wraps a ket as
-its pure density, and `density(op)` designates a square operator as a density
-on its space. `DensityOperator` is an `Operator` subtype: the designation
-does not certify physicality. Numerical operations that consume it as a state
-check Hermiticity and unit trace. External operators are checked for positive
-semidefiniteness on first use. Hilbera's state operations use the positivity
-of the mathematical map, rather than diagonalizing each output again. Use
-`density_diagnostics(rho)` when a full numerical positivity check is needed.
+For two spin-$1/2$ degrees of freedom, define the electronic and nuclear spin operators in their own spaces. Use dimensionless spin operators and frequencies in MHz:
 
-## Evolution
+$$
+\frac{H}{h} = \nu_e S_z + \nu_n I_z
++ A_\parallel S_z I_z + \frac{A_\perp}{2}(S_+ I_- + S_- I_+).
+$$
 
-Build a model from `coherent(H) + dissipator(L)`, adding one `dissipator(L)`
-per collapse channel. Use arbitrary operators on the full declared state
-space: the assembled Hamiltonian must be Hermitian and in rad/us, and each
-collapse operator includes the square root of its rate (rates are in 1/us).
-`MHz` converts MHz to rad/us and `ns` converts nanoseconds to microseconds.
+~~~python
+from hilbera import HilbertSpace, Ket, MHz, coherent, dag, evolve, matrix, ns
 
-```python
+e0, e1 = Ket(), Ket()
+electron = HilbertSpace(e0, e1)
+n0, n1 = Ket(), Ket()
+nucleus = HilbertSpace(n0, n1)
+
+Sz = (e0 @ dag(e0) - e1 @ dag(e1)) / 2
+Iz = (n0 @ dag(n0) - n1 @ dag(n1)) / 2
+Sp = e0 @ dag(e1)
+Ip = n0 @ dag(n1)
+Sm, Im = dag(Sp), dag(Ip)
+
+nu_e, nu_n = -5.0, -0.53
+A_parallel, A_perp = 2.16, 2.70
+H_mhz = (
+    nu_e * Sz + nu_n * Iz
+    + A_parallel * (Sz @ Iz)
+    + A_perp / 2 * (Sp @ Im + Sm @ Ip)
+)
+
+psi0 = e1 & n0
+psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
+H_matrix = matrix(H_mhz, space=electron & nucleus)
+~~~
+
+The input state $|e_1\rangle\otimes|n_0\rangle$ establishes the factor order. In that space, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
+
+Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Space identity, rather than dimension, determines which factor an operator acts on. If the same space occurs twice, use an explicit placement such as `Sz & identity(electron)` to select the left factor.
+
+## Independent decay channels
+
+Take $L_e=\sqrt{\gamma_e}|e_0\rangle\langle e_1|$ and $L_n=\sqrt{\gamma_n}|n_0\rangle\langle n_1|$. The Lindblad equation is
+
+$$
+\dot\rho = -i[H/\hbar,\rho] + \mathcal D[L_e]\rho + \mathcal D[L_n]\rho,
+\qquad
+\mathcal D[L]\rho = L\rho L^\dagger - \tfrac12\{L^\dagger L,\rho\}.
+$$
+
+~~~python
+from math import sqrt
 import numpy as np
-from hilbera import HilbertSpace, Ket, coherent, dag, dissipator, evolve, evolve_once
+from hilbera import dissipator, evolve_once, expectation
 
-g, e = Ket(), Ket()
-atom = HilbertSpace(g, e)
-down = g @ dag(e)
-H = 0.5 * (down + dag(down))
-L = np.sqrt(0.2) * down
-model = coherent(H) + dissipator(L)
-rho = evolve(e, model, 1.0)
-shot = evolve_once(e, model, 1.0, rng=np.random.default_rng(7))
-```
+L_e = sqrt(0.10) * (e0 @ dag(e1))  # Rate in inverse microseconds
+L_n = sqrt(0.01) * (n0 @ dag(n1))
+dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
 
-`evolve(state, model, dt)` is deterministic. It accepts a `Ket` or a
-`DensityOperator`. With dissipation it returns a `DensityOperator`, treating
-a ket as its initial pure density. With coherent dynamics a ket stays a ket,
-and a density stays a density. `evolve_once(state, model, dt, rng=...)` draws
-one realization of the specified collapse decomposition and returns only its
-endpoint. A mixed input stays in the density representation: it is conditioned
-on the sampled realization without drawing an initial pure state.
+rho = evolve(psi0, dynamics, ns(100))
+Iz_mean = expectation(rho, Iz)
+psi_shot = evolve_once(psi0, dynamics, ns(100), rng=np.random.default_rng(7))
+~~~
 
-Use `time_coefficient(f) * operator` for a time-dependent operator term.
-The callable receives global time in microseconds. Use `start=` to place the
-segment on that clock; Hilbera does not advance it between calls. Specify
-known interior discontinuities with `breakpoints=(...)` in absolute time, or
-end one explicit segment and start another at the discontinuity. For rapid
-continuous variations, set `max_step=` in microseconds. Tolerance alone cannot
-resolve a feature that the solver never evaluates. The endpoint corrects
-small trace/norm and Hermiticity drift; it does not project onto the positive
-cone.
+Each `dissipator(...)` adds its own channel. `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
 
-QuTiP is the default evolution backend. `compile(model, backend=NATIVE)`
-selects the SciPy reference backend for the same model. `compile(model)`
-prepares reusable numerical dynamics without specifying a state or time
-interval. A prepared model is bound to its backend. Both backends return
-Hilbera states and take an explicit NumPy `Generator` for random evolution;
-equal seeds need not give identical realizations across backends.
+Write a time-dependent term $f(t)X$ as `time_coefficient(f) * X`, with $t$ in microseconds. Use `start=` for absolute time, `breakpoints=` for known discontinuities, and `max_step=` to bound the integration step. Use `compile(dynamics, space=electron & nucleus)` to prepare a model for repeated calls. QuTiP is the default backend; pass `backend=NATIVE` to select SciPy. For deterministic density evolution, `layout=` can be set at compilation.
 
-Counting belongs in the caller's model. For example, add a count register as
-a tensor factor, update it through the chosen collapse channels, and measure
-it at the endpoint. When truncating that register, model overflow explicitly
-and preserve the complete collapse decomposition, including transitions at
-the cutoff. Dropping them changes the dissipative dynamics.
-For a saturated counter, use separate increment and overflow operators whose
-`dag(S_up) @ S_up + dag(S_overflow) @ S_overflow` represents the counter
-identity. Putting both transitions into a single collapse operator
-can introduce cross terms at the overflow boundary.
+## Photon measurement and conditional state
 
-## Measurement and Inspection
+For $|\Psi\rangle=(|e_0,0\rangle+|e_1,1\rangle)/\sqrt 2$, a photon-number measurement contracts only the field factor:
 
-`Instrument({label: (K, ...)})` groups Kraus operators by outcome for one
-measurement. All Kraus operators share a source and target, and the sum of
-`dag(K) @ K` over all operators and labels must equal the source identity.
-Lift local Kraus operators explicitly when measuring a subsystem of a
-composite state. `measurement_outcomes(state, instrument)` returns each
-label's probability and normalized conditional state (`None` at zero
-probability). `measure(state, instrument, rng=...)` draws one outcome and
-returns `(label, conditional_state)`.
-For a ket input, one Kraus operator for a recorded result returns a ket.
-Multiple Kraus operators under the same label return the density of that
-unresolved result. If the finer decomposition is intended, use
-`instrument.refine()` to measure outcomes labelled `(label, kraus_index)`.
+$$
+|\widetilde\psi_m\rangle=(\mathbb I_e\otimes\langle m|)|\Psi\rangle,
+\qquad p_m=\|\widetilde\psi_m\|^2.
+$$
 
-`partial_trace(state, over=...)` returns a reduced `DensityOperator`. Select
-the tensor factor or subtree by its unique space or by a tuple path (0 for
-left, 1 for right); use a path when a space occurs more than once.
-`expectation(state, op)` evaluates an operator on the full state space.
-`matrix(expr)` inspects coordinates in the declared bases, or in explicit
-`source_basis=` and `target_basis=` overrides for the same spaces.
+~~~python
+from hilbera import Instrument, OperatorSpace, density, instrument_map, measure, trace
+
+vacuum, photon = Ket(), Ket()
+field = HilbertSpace(vacuum, photon)
+joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
+read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
+
+outcome, electron_after = measure(joint, read_light, rng=np.random.default_rng(7))
+
+click = instrument_map(read_light, 1, source=OperatorSpace(joint.space))
+weighted_electron = click @ density(joint)
+click_probability = trace(weighted_electron).real
+~~~
+
+`measure` samples an outcome and normalizes the remaining electron state. The three last lines instead compute the weighted branch $\mathcal I_1(\rho)=K_1\rho K_1^\dagger$, whose trace is $p_1=1/2$. Weighted maps can be composed before normalization. An outcome with several Kraus terms sums their conditional densities without sampling a Kraus index.
+
+## Optical driving across a direct sum
+
+Let $G=\operatorname{span}\{|g\rangle\}$ and $E=\operatorname{span}\{|e_x\rangle,|e_y\rangle\}$. The dipole $D_{eg}=|e_y\rangle\langle g|$ maps $G$ to $E$. With the canonical inclusions $J_g$ and $J_e$ into $G\oplus E$,
+
+$$
+D=J_eD_{eg}J_g^\dagger,
+\qquad \frac{H_{\rm opt}}h=\frac{\Omega}{2}(D+D^\dagger).
+$$
+
+~~~python
+g, ex, ey = Ket(), Ket(), Ket()
+G = HilbertSpace(g)
+E = HilbertSpace(ex, ey)
+optical = G | E
+
+D_eg = ey @ dag(g)
+Jg, Je = optical.left, optical.right
+D = Je @ D_eg @ dag(Jg)
+Omega = 10.0  # MHz
+H_opt_mhz = Omega / 2 * (D + dag(D))
+psi_exciting = evolve(Jg @ g, coherent(MHz(H_opt_mhz)), ns(25))
+~~~
+
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Direct-sum placement is explicit: `Jg @ H_ground @ dag(Jg)` is zero on the excited block, whereas `H_ground | identity(E)` is the identity there.
 
 ## Development
 
 Run `python -m pip install -e ".[tests]"` and `python -m pytest`.
-See [the architecture](docs/architecture.md) for the backend contract.
+See [the architecture](docs/architecture.md) for the placement rules and backend contract.
 Hilbera is distributed under the [MIT License](LICENSE).
