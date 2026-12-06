@@ -22,7 +22,7 @@ def operator_terms(expression):
     Multiplication distributes without changing operator order. A direct sum
     distributes into zero-extended terms, not tensor identity extensions.
     """
-    timed = {}
+    timed, scalar_order = {}, {}
 
     @cache
     def visit(expr):
@@ -30,7 +30,7 @@ def operator_terms(expression):
             return ((_ONE, expr),)
         match expr.operation, expr.args:
             case "add", (a, b):
-                return visit(a) + visit(b)
+                return grouped((*visit(a), *visit(b)))
             case "scale", (coefficient, term):
                 return tuple((product(coefficient, c), op) for c, op in visit(term))
             case "dag", (term,):
@@ -41,9 +41,11 @@ def operator_terms(expression):
             case "lift", (a, axes):
                 return tuple((c, Expression("lift", (op, axes), expr.source, expr.target)) for c, op in visit(a))
             case "sum" | "stack_kets" | "stack_bras", (a, b):
-                return tuple((c, Expression(expr.operation, pair, expr.source, expr.target))
-                             for operand, first in ((a, True), (b, False)) for c, term in visit(operand)
-                             for pair in ((term, _zero(b)) if first else (_zero(a), term),))
+                left = [(c, Expression(expr.operation, (term, _zero(b)), expr.source, expr.target))
+                        for c, term in visit(a)]
+                right = [(c, Expression(expr.operation, (_zero(a), term), expr.source, expr.target))
+                         for c, term in visit(b)]
+                return grouped(left + right)
             case "power", (a, exponent):
                 result, terms = None, visit(a)
                 product_node = Expression("compose", (), expr.source, expr.target)
@@ -56,16 +58,40 @@ def operator_terms(expression):
                 return result
         raise ValueError(f"cannot separate time dependence of {expr.operation!r}")
 
+    @cache
+    def factors(node):
+        if node is _ONE:
+            return ()
+        if node.operation == "mul":
+            return factors(node.args[0]) + factors(node.args[1])
+        scalar_order.setdefault(node, len(scalar_order))
+        return (node,)
+
+    @cache
+    def multiplication(operands):
+        if not operands:
+            return _ONE
+        if len(operands) == 1:
+            return operands[0]
+        i = len(operands) // 2
+        return Expression("mul", (multiplication(operands[:i]), multiplication(operands[i:])), None, None)
+
     def product(a, b):
-        if a is _ONE:
-            return b
-        if b is _ONE:
-            return a
-        return Expression("mul", (a, b), None, None)
+        # Scalars commute. Combine identical coefficient products, keeping
+        # the order of the noncommuting matrix factors in each contribution.
+        return multiplication(tuple(sorted(factors(a) + factors(b), key=scalar_order.__getitem__)))
+
+    def grouped(terms):
+        by_scalar = {}
+        for coefficient, matrix in terms:
+            if coefficient in by_scalar:
+                matrix = Expression("add", (by_scalar[coefficient], matrix), matrix.source, matrix.target)
+            by_scalar[coefficient] = matrix
+        return tuple(by_scalar.items())
 
     def combine(a, b, expr):
-        return tuple((product(ca, cb), Expression(expr.operation, (left, right), expr.source, expr.target))
-                     for ca, left in a for cb, right in b)
+        return grouped((product(ca, cb), Expression(expr.operation, (left, right), expr.source, expr.target))
+                       for ca, left in a for cb, right in b)
 
     return visit(resolve_ambient(expression))
 

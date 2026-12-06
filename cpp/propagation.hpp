@@ -44,6 +44,7 @@ public:
     Array apply(const Array& state, const Options& options) const;
 
 private:
+    friend class NoJumpFlow;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -62,6 +63,23 @@ public:
     Array apply(const Array& state, const Options& options) const;
 
 private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class NoJumpFlow {
+public:
+    // Modes must equal the Generator's -i H - sum(L^dagger L)/2 on the same
+    // runtime and in the same basis. Supply a finite period only if proved.
+    NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> amplitude_modes,
+               double period = std::numeric_limits<double>::infinity());
+    ~NoJumpFlow();
+
+    NoJumpFlow(const NoJumpFlow&) = delete;
+    NoJumpFlow& operator=(const NoJumpFlow&) = delete;
+
+private:
+    friend class Generator;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -88,7 +106,8 @@ public:
     // Returns -i H or -i H - sum(L^dagger L)/2, without exposing cached storage.
     Array constant_generator(bool no_jump = false) const;
 
-    // The members below lock the runtime. Callbacks must not reenter it.
+    // The members below lock the runtime. A callback must not restart the
+    // same prepared generator while it is already executing.
     Array coherent(const Array& state, const Options& options) const;
     // Column-major vectorizations of d-by-d matrices, one per column.
     // Silent channels contribute loss but no recycling. No normalization.
@@ -105,7 +124,7 @@ public:
     // A ket batch (d-by-columns) represents one pure state with spectators.
     // A mixed trajectory takes and returns a square density matrix.
     Array once(const Array& state, const Options& options, bool mixed = false,
-               UniformCallback uniform = {}) const;
+               UniformCallback uniform = {}, const NoJumpFlow* waiting_flow = nullptr) const;
 
 private:
     struct Impl;

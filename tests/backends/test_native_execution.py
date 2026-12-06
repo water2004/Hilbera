@@ -3,12 +3,13 @@ import math
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
-from scipy.sparse import diags
+from scipy.sparse import csr_array, diags
 
 import hilbera as hb
 
 
-@pytest.fixture(params=[("native", "fp64"), ("native", "fp32"), ("cuda", "fp64"), ("cuda", "fp32")])
+@pytest.fixture(params=[("native", "fp64"), ("native", "fp32"), ("cuda", "fp64"), ("cuda", "fp32")],
+                ids=lambda pair: "-".join(pair))
 def environment(request):
     backend, precision = request.param
     try:
@@ -136,3 +137,125 @@ def test_precision_and_device_switch_do_not_move_existing_state(environment):
         hb.configure(backend="cuda", precision=precision)
         with pytest.raises(ValueError, match="CUDA does not evaluate Python time callbacks"):
             hb.compile(hb.coherent(hb.time_coefficient(lambda t: t) * X))
+
+
+def test_weighted_map_solve_and_refinement_use_the_active_device(environment):
+    _, precision = environment
+    g, e = hb.Ket(), hb.Ket()
+    space = hb.HilbertSpace(g, e)
+    ground, excited = g @ hb.dag(g), e @ hb.dag(e)
+    weighted = hb.kraus_map([math.sqrt(0.2) * hb.identity(space)])
+    evolve_map = hb.evolution_map(hb.dissipator(g @ hb.dag(e)), 0.4)
+    equation = hb.identity_map() - (weighted @ evolve_map)
+    rhs = 0.3 * hb.density(e)
+    solution = equation.solve(rhs)
+    eps = 3e-6 if precision == "fp32" else 2e-10
+    assert hb.trace(solution).real == pytest.approx(0.3 / 0.8, abs=eps)
+    assert_allclose(hb.matrix(equation @ solution), hb.matrix(rhs), atol=eps)
+
+    psi = (g + e) / math.sqrt(2)
+    instrument = hb.Instrument({"label": [ground, excited]})
+    _, state = hb.measure(psi, instrument)
+    assert isinstance(state, hb.DensityOperator)
+    assert_allclose(hb.matrix(state), np.eye(2) / 2, atol=eps)
+    refined, pure = hb.measure(psi, instrument.refine())
+    assert refined[0] == "label"
+    assert isinstance(pure, hb.Ket)
+
+
+def test_local_kraus_keeps_spectator_coherence_without_joint_operators(environment, monkeypatch):
+    from hilbera.numerics.lowering import DeviceLowerer
+
+    _, precision = environment
+    a, b, f, n0, n1, x, y = (hb.Ket() for _ in range(7))
+    hb.HilbertSpace(a, b, f)
+    counter = hb.HilbertSpace(n0, n1)
+    hb.HilbertSpace(x, y)
+    psi = (((a & n0) & x) + 1j * ((b & n1) & y)) / math.sqrt(2)
+    P0, P1 = n0 @ hb.dag(n0), n1 @ hb.dag(n1)
+    keep = hb.Instrument({0: [P0, P1]})
+    discard = hb.Instrument({0: [hb.dag(n0), hb.dag(n1)]})
+    ket_terms = [(a & n0) & x, (b & n1) & y]
+    expected_joint = sum((hb.matrix(hb.density(term)) for term in ket_terms)) / 2
+    expected_reduced = (hb.matrix(hb.density(a & x)) + hb.matrix(hb.density(b & y))) / 2
+    weighted = hb.instrument_map(discard, 0)
+    evaluate = DeviceLowerer._evaluate
+
+    def local_only(lower, expr):
+        if expr.operation == "tensor" and expr.source == psi.space:
+            pytest.fail("a local Kraus operator was expanded to the joint Hilbert space")
+        return evaluate(lower, expr)
+
+    tol = 2e-6 if precision == "fp32" else 2e-12
+    monkeypatch.setattr(DeviceLowerer, "_evaluate", local_only)
+    for state in (psi, hb.density(psi)):
+        assert_allclose(hb.matrix(hb.measure(state, keep)[1]), expected_joint, atol=tol)
+        assert_allclose(hb.matrix(hb.measure(state, discard)[1]), expected_reduced, atol=tol)
+    assert_allclose(hb.matrix(weighted @ hb.density(psi)), expected_reduced, atol=tol)
+
+
+def test_rare_coarse_outcome_normalizes_amplitudes_before_forming_density(environment):
+    g, e = hb.Ket(), hb.Ket()
+    space = hb.HilbertSpace(g, e)
+    P, Q = g @ hb.dag(g), e @ hb.dag(e)
+    amplitude = 1e-20
+    instrument = hb.Instrument({
+        0: [math.sqrt(1 - amplitude**2) * hb.identity(space)],
+        1: [amplitude * P, amplitude * Q],
+    })
+    _, rare = hb.measurement_outcomes((g + e) / math.sqrt(2), instrument)
+    assert rare.probability == pytest.approx(amplitude**2, rel=2e-6, abs=0)
+    assert isinstance(rare.state, hb.DensityOperator)
+    assert_allclose(hb.matrix(rare.state), np.eye(2) / 2, atol=2e-6)
+
+
+def test_small_cross_block_coupling_is_not_treated_as_zero(environment):
+    g, e = hb.Ket(), hb.Ket()
+    ground, excited = hb.HilbertSpace(g), hb.HilbertSpace(e)
+    space = ground | excited
+    layout = hb.OperatorSpace(space, blocks=(ground, excited))
+    transition = g @ hb.dag(e)
+    model = hb.coherent(1e-16 * (transition + hb.dag(transition)))
+    with pytest.raises(ValueError, match="not invariant"):
+        hb.evolve(space.left @ g, hb.compile(model, layout=layout), 0.2)
+
+
+def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(environment):
+    from hilbera._core import SpectralDensity
+    from hilbera.numerics.execution import execution
+
+    runtime = execution().runtime
+    if not runtime.eigenbasis_limit:
+        pytest.skip("this build has no general eigensolver for spectral acceleration")
+    tol = 1e-9
+
+    def prepare(generator):
+        sparse = csr_array(generator)
+        csr = runtime.sparse(*sparse.shape, sparse.indptr.tolist(), sparse.indices.tolist(), sparse.data.tolist())
+        return SpectralDensity(runtime, csr)
+
+    # Decay between the two energy eigenstates gives four distinct modes.
+    omega = 500
+    rate = 0.8
+    I, X = np.eye(2), np.array([[0, 1], [1, 0]])
+    U = np.array([[1, 1], [1, -1]]) / math.sqrt(2)
+    generator = -1j * omega * (np.kron(I, X) - np.kron(X, I))
+    jump = math.sqrt(rate) * np.outer(U[:, 0], U[:, 1])
+    loss = jump.T @ jump
+    generator += np.kron(jump, jump) - 0.5 * (np.kron(I, loss) + np.kron(loss, I))
+    rho = runtime.upload(4, 1, np.array([1, 0, 0, 0], dtype=np.complex128).tobytes())
+    flow = prepare(generator)
+    for duration in (0.87, 0.53):
+        out = flow.apply(rho, duration, tol)
+        assert out is not None
+        actual = np.frombuffer(runtime.download(out), dtype=np.complex128)
+        p = math.exp(-rate * duration) / 2
+        coherence = np.exp((-rate / 2 - 2j * omega) * duration) / 2
+        expected = U @ np.array([[1-p, coherence], [coherence.conjugate(), p]]) @ U.T
+        assert_allclose(actual, expected.ravel(order="F"), atol=tol)
+
+    # A trace-preserving three-state cascade with repeated decay rates
+    # has a Jordan block. Its evolution is valid, but not via eigenvectors.
+    defective = prepare([[0, 1, 0], [0, -1, 1], [0, 0, -1]])
+    population = runtime.upload(3, 1, np.array([0, 0, 1], dtype=np.complex128).tobytes())
+    assert defective.apply(population, 0.4, tol) is None

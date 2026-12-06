@@ -16,6 +16,8 @@ python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON
 
 Windows 使用 CUDA 工具链支持的 MSVC，并确保进程能加载工具链 DLL（通常通过 `CUDA_PATH`）。为别的显卡构建时，将 `native` 换成目标架构列表。
 
+大型 CPU 矩阵乘法可在构建时通过 `--config-settings cmake.define.HILBERA_BLAS=ON` 使用系统中的 [LP64 BLAS](https://cmake.org/cmake/help/latest/module/FindBLAS.html)。非标准安装路径可用 CMake 的 `CMAKE_PREFIX_PATH` 指定。Windows 下可将 `HILBERA_BLAS_DLL_DIR` 指向相应 DLL 目录。
+
 ```python
 import hilbera as hb
 
@@ -173,4 +175,5 @@ psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 
 运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`；CUDA 检查需要对应扩展和可用设备。
 空间推断、数值执行和缓存的职责见 [架构文档](docs/architecture.md)。
+CPU 与 CUDA 的实测时耗、误差和适用规模见 [性能报告](docs/performance.md)。
 许可证：[MIT](LICENSE)。

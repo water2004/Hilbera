@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <numeric>
+#include <type_traits>
 #include <utility>
 
 namespace hb {
@@ -236,6 +238,12 @@ public:
     template<class Action, class Weight>
     Result run(const Array& state, double elapsed, const Clock& clock, Action action,
                Weight weight, double threshold = -1) {
+        const auto measure = [&](const Array& value, double time) {
+            if constexpr (std::is_invocable_v<Weight, const Array&, double>)
+                return weight(value, time);
+            else
+                return weight(value);
+        };
         copy_to(rt_, current_, state);
         action(slopes_[0], current_, clock.at(elapsed));
         const double magnitude = rt_.max_abs(current_), slope = rt_.max_abs(slopes_[0]);
@@ -263,14 +271,14 @@ public:
             if (!std::isfinite(error))
                 growth = 0.2;
             if (accept) {
-                if (threshold >= 0 && weight(next_) <= threshold) {
+                if (threshold >= 0 && measure(next_, end) <= threshold) {
                     double low = elapsed, high = end;
                     for (int i = 0; i < 64; ++i) {
                         const double mid = low + (high - low) * 0.5;
                         if (mid == low || mid == high)
                             break;
                         interpolate((mid - elapsed) / h, h);
-                        if (weight(stage_) <= threshold)
+                        if (measure(stage_, mid) <= threshold)
                             high = mid;
                         else
                             low = mid;
@@ -293,6 +301,45 @@ public:
         throw std::runtime_error("propagation exceeded the adaptive step limit");
     }
 };
+
+template<class Apply, class Weight>
+Integrator::Result exact_wait(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
+                              double initial_weight, double threshold, Apply apply, Weight weight) {
+    const double remaining = clock.duration - elapsed;
+    apply(waiting, remaining, elapsed == 0);
+    const double survival = weight(waiting);
+    if (survival > initial_weight * (1 + std::max(64 * epsilon(rt), 16 * clock.rtol)))
+        throw std::runtime_error("non-physical no-jump survival probability");
+    if (threshold < 0 || survival > threshold)
+        return {waiting, clock.duration, false};
+
+    double lo = 0, hi = remaining, wlo = initial_weight, whi = survival;
+    for (int i = 0; i < 96; ++i) {
+        if (hi - lo <= 8 * std::numeric_limits<double>::epsilon() * hi)
+            break;
+        // Interpolate in log-survival (exact for a single decay rate).
+        const double fraction = whi > 0 && wlo > whi && threshold > 0
+            ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
+            : (wlo - threshold) / (wlo - whi);
+        const double mid = lo + (hi - lo) * (std::isfinite(fraction)
+            ? std::clamp(fraction, 0.1, 0.9) : 0.5);
+        if (mid == lo || mid == hi)
+            break;
+        apply(waiting, mid, false);
+        const double w = weight(waiting);
+        if (w > threshold) {
+            lo = mid;
+            wlo = w;
+        } else {
+            hi = mid;
+            whi = w;
+            if (threshold - w <= 16 * epsilon(rt) * threshold)
+                break;
+        }
+    }
+    apply(waiting, hi, false);
+    return {waiting, elapsed + hi, true};
+}
 
 bool unary(Op op) {
     switch (op) {
@@ -364,6 +411,74 @@ Array taylor_action(Runtime& rt, const Array& state, double bound, double durati
     return out;
 }
 
+struct TaylorPlan {
+    int chunks = 0, degree = 0;
+};
+
+TaylorPlan plan_taylor(double norm_time, std::size_t rows, double rtol, double radius, int minimum_chunks = 1) {
+    TaylorPlan best;
+    int cost = 32000;
+    for (double fraction : {1.0, 0.75, 0.5}) {
+        const double chunks = std::ceil(norm_time / (radius * fraction));
+        if (chunks > 1024)
+            continue;
+        const auto count = std::max(minimum_chunks, static_cast<int>(chunks));
+        const double norm = norm_time / count;
+        const double log_norm = std::log(norm);
+        const double target = std::log(rtol) - std::log(double(rows)) - std::log(double(count)) - std::log(64.0);
+        for (int order = 2; order <= 64 && order * count < cost; ++order) {
+            // ||exp(-X) T_m(X) - I|| <= exp(2 ||X||) ||X||^(m+1)/(m+1)!.
+            // The polynomial commutes with X, so this bounds the accumulated
+            // relative truncation error even for nonnormal generators.
+            if (2 * norm + (order + 1) * log_norm - std::lgamma(order + 2) <= target) {
+                best = {count, order};
+                cost = order * count;
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+template<class Action>
+Array controlled_taylor_action(Runtime& rt, const Array& state, double bound, const Clock& clock, Action apply) {
+    const double norm_time = bound * clock.duration;
+    if (!std::isfinite(norm_time) || norm_time == 0)
+        return {};
+
+    // Restrict each polynomial's norm to avoid large intermediate terms.
+    const double radius = rt.fp32 ? 2 : 4;
+    const auto primary = plan_taylor(norm_time, state.rows, clock.rtol, radius);
+    const auto check = plan_taylor(norm_time, state.rows, clock.rtol, radius / 2, primary.chunks + 1);
+    if (!primary.chunks || !check.chunks)
+        return {};
+
+    auto term = rt.empty(state.rows, state.cols), scratch = rt.empty(state.rows, state.cols);
+    const auto evaluate = [&](TaylorPlan plan) {
+        const double step = clock.duration / plan.chunks;
+        auto current = rt.copy(state);
+        for (int chunk = 0; chunk < plan.chunks; ++chunk) {
+            copy_to(rt, term, current);
+            // Horner evaluation avoids accumulating the largest terms first.
+            for (int k = plan.degree; k != 0; --k) {
+                apply(scratch, term, step / k);
+                rt.linear(scratch, {current, scratch}, {1, 1});
+                std::swap(term, scratch);
+            }
+            std::swap(current, term);
+        }
+        return current;
+    };
+
+    const auto primary_result = evaluate(primary);
+    auto refined = evaluate(check);
+    rt.linear(scratch, {primary_result, refined}, {1, -1});
+    // Compare at the requested endpoint tolerance, not a per-step budget.
+    if (rt.error(primary_result, refined, scratch, clock.rtol, clock.atol) <= 1)
+        return refined;
+    return {};
+}
+
 } // namespace
 
 struct LinearFlow::Impl {
@@ -388,7 +503,6 @@ struct LinearFlow::Impl {
         : runtime(std::move(rt)), period(p) {
         if (!runtime || !(period > 0))
             throw std::invalid_argument("linear flow requires a runtime and a positive period or infinity");
-        std::lock_guard lock(runtime->mutex);
         std::map<double, Array> merged;
         for (const auto& [frequency, value] : input) {
             if (!std::isfinite(frequency) || !value.storage || !value.rows || value.rows != value.cols ||
@@ -560,9 +674,9 @@ struct LinearFlow::Impl {
         return result;
     }
 
-    Array exact(const Array& state, const Clock& clock) {
+    Array exact(const Array& state, double start, double duration) {
         auto& rt = *runtime;
-        const auto propagator = endpoint(clock.duration);
+        const auto propagator = endpoint(duration);
         auto out = rt.empty(state.rows, state.cols);
         if (propagator.base.storage)
             rt.gemm(out, propagator.base, state, false, false, 1, 0);
@@ -577,7 +691,7 @@ struct LinearFlow::Impl {
             }
             for (std::size_t i = 0; i < propagator.transfer.size(); ++i) {
                 rt.gemm(correction, propagator.transfer[i], inputs, false, false,
-                        phase(frequencies[i], clock.start), i ? 1 : 0);
+                        phase(frequencies[i], start), i ? 1 : 0);
             }
             for (std::size_t col = 0; col < state.cols; ++col) {
                 auto column = correction.view(target.size, 1, col * target.size);
@@ -623,6 +737,8 @@ struct LinearFlow::Impl {
 
     Array powered(Array power, std::uint64_t cycles, const Array& state) {
         auto& rt = *runtime;
+        if (cycles > 1)
+            power = rt.copy(power);
         auto out = rt.copy(state), work = rt.empty(state.rows, state.cols);
         auto square = rt.empty(dim, dim);
         while (cycles) {
@@ -678,8 +794,12 @@ struct LinearFlow::Impl {
     }
 };
 
-LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period)
-    : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
+LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period) {
+    if (!runtime)
+        throw std::invalid_argument("linear flow requires a runtime");
+    std::lock_guard lock(runtime->mutex);
+    impl_ = std::make_unique<Impl>(runtime, modes, period);
+}
 
 LinearFlow::~LinearFlow() = default;
 
@@ -695,7 +815,7 @@ Array LinearFlow::apply(const Array& state, const Options& options) const {
         return rt.copy(state);
     Array out;
     if (!impl.feed_blocks.empty() || (impl.modes.empty() && impl.dim <= exponential_limit)) {
-        out = impl.exact(state, clock);
+        out = impl.exact(state, clock.start, clock.duration);
     } else if (impl.modes.empty()) {
         const auto apply = [&](Array& target, const Array& in, double scale) {
             rt.gemm(target, impl.base, in, false, false, scale, 0);
@@ -765,9 +885,12 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
 
     Array result;
     if (!impl.fastest && impl.bounded) {
-        result = taylor_action(rt, state, impl.bound, clock.duration, [&](Array& out, const Array& in, double scale) {
+        const auto action = [&](Array& out, const Array& in, double scale) {
             impl.action(out, in, 0, scale);
-        });
+        };
+        result = taylor_action(rt, state, impl.bound, clock.duration, action);
+        if (!result.storage)
+            result = controlled_taylor_action(rt, state, impl.bound, clock, action);
     }
     if (!result.storage) {
         if (impl.fastest)
@@ -781,6 +904,428 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
     check_finite(rt, result);
     return result;
 }
+
+struct NoJumpFlow::Impl {
+    struct Block {
+        std::unique_ptr<LinearFlow::Impl> flow;
+        Indices positions;
+        Array id;
+        double carrier = 0;
+        std::size_t offset = 0;
+        bool exact = false;
+    };
+
+    struct PeriodMap {
+        double start, rtol, atol, max_step;
+        std::uint64_t count;
+        std::vector<std::pair<Array, Array>> blocks;
+    };
+
+    std::shared_ptr<Runtime> runtime;
+    std::size_t dim = 0, compact_size = 0;
+    double period, fastest = 0, driven_fastest = 0;
+    double scalar_loss = -1;
+    bool useful = false;
+    Indices diagonal_positions;
+    Array diagonal_ones, compact_identity;
+    std::vector<double> diagonal_frequencies;
+    std::vector<Array> diagonal_rates;
+    std::vector<Block> blocks;
+    std::vector<PeriodMap> period_cache;
+
+    Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& modes, double p)
+        : runtime(std::move(rt)), period(p) {
+        if (!runtime || !(period > 0))
+            throw std::invalid_argument("no-jump flow requires a runtime and a positive period or infinity");
+        for (const auto& [w, matrix] : modes) {
+            if (!std::isfinite(w) || !matrix.storage || !matrix.rows || matrix.rows != matrix.cols ||
+                (dim && dim != matrix.rows))
+                throw std::invalid_argument("no-jump modes require finite frequencies and matching square matrices");
+            dim = matrix.rows;
+            fastest = std::max(fastest, std::abs(w));
+        }
+        constexpr std::size_t entry_limit = 512 * 1024;
+        if (!dim || dim > 192 || modes.size() > entry_limit / (dim * dim))
+            return;
+
+        auto& r = *runtime;
+        std::lock_guard lock(r.mutex);
+        std::map<double, std::vector<Complex>> host;
+        for (const auto& [w, matrix] : modes) {
+            auto entries = r.download(matrix);
+            if (auto [it, inserted] = host.try_emplace(w, std::move(entries)); !inserted) {
+                for (std::size_t i = 0; i < entries.size(); ++i)
+                    it->second[i] += entries[i];
+            }
+        }
+
+        // If A + A^dagger is one constant scalar, the original global
+        // threshold already determines the waiting time without a root solve.
+        const auto base = host.find(0);
+        const double loss = base == host.end() ? 0 : -2 * base->second[0].real();
+        bool scalar = std::isfinite(loss) && loss >= 0;
+        for (const auto& [w, entries] : host) {
+            const auto dual = host.find(-w);
+            for (std::size_t j = 0; j < dim && scalar; ++j) {
+                for (std::size_t i = 0; i < dim && scalar; ++i) {
+                    const auto adjoint = dual == host.end() ? Complex{} : std::conj(dual->second[j + i * dim]);
+                    scalar = entries[i + j * dim] + adjoint == Complex(w == 0 && i == j ? -loss : 0);
+                }
+            }
+        }
+        if (scalar)
+            scalar_loss = loss;
+
+        std::vector<std::size_t> parent(dim);
+        std::iota(parent.begin(), parent.end(), 0);
+        const auto root = [&](std::size_t i) {
+            while (parent[i] != i) {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        };
+        for (const auto& [w, entries] : host) {
+            for (std::size_t j = 0; j < dim; ++j) {
+                for (std::size_t i = 0; i < dim; ++i) {
+                    const auto value = entries[i + j * dim];
+                    if (!finite(value))
+                        throw std::invalid_argument("no-jump mode matrices must be finite");
+                    if (value != Complex{})
+                        parent[root(i)] = root(j);
+                }
+            }
+        }
+        std::vector<std::vector<std::size_t>> connected(dim);
+        for (std::size_t i = 0; i < dim; ++i)
+            connected[root(i)].push_back(i);
+
+        std::vector<std::size_t> diagonal;
+        for (const auto& rows : connected) {
+            const std::size_t n = rows.size();
+            if (n == 0)
+                continue;
+            if (n == 1) {
+                diagonal.push_back(rows.front());
+                continue;
+            }
+            if (n > exponential_limit)
+                return;
+
+            Block block;
+            std::vector<std::pair<double, Array>> local;
+            std::vector<Index> positions;
+            for (auto j : rows)
+                for (auto i : rows)
+                    positions.push_back(static_cast<Index>(i + j * dim));
+            for (const auto& [w, entries] : host) {
+                std::vector<Complex> values;
+                for (auto i : positions)
+                    values.push_back(entries[i]);
+                if (w == 0) {
+                    double low = values[0].imag(), high = low;
+                    for (std::size_t i = 1; i < n; ++i) {
+                        low = std::min(low, values[i + i * n].imag());
+                        high = std::max(high, values[i + i * n].imag());
+                    }
+                    block.carrier = low / 2 + high / 2;
+                    for (std::size_t i = 0; i < n; ++i)
+                        values[i + i * n] -= Complex(0, block.carrier);
+                }
+                if (std::any_of(values.begin(), values.end(), [](Complex z) { return z != Complex{}; }))
+                    local.emplace_back(w, r.upload(n, n, values.data()));
+            }
+            block.flow = std::make_unique<LinearFlow::Impl>(runtime, local, period);
+            block.positions = r.indices(positions);
+            block.id = identity(r, n);
+            block.exact = block.flow->modes.empty() || !block.flow->feed_blocks.empty();
+            if (!block.exact) {
+                block.offset = compact_size;
+                compact_size += n * n;
+                driven_fastest = std::max(driven_fastest, block.flow->fastest);
+            }
+            blocks.push_back(std::move(block));
+        }
+
+        if (!diagonal.empty()) {
+            std::vector<Index> positions;
+            for (auto i : diagonal)
+                positions.push_back(static_cast<Index>(i + i * dim));
+            diagonal_positions = r.indices(positions);
+            diagonal_ones = r.empty(diagonal.size(), 1);
+            r.fill(diagonal_ones, 1);
+            for (const auto& [w, entries] : host) {
+                std::vector<Complex> values;
+                for (auto i : positions)
+                    values.push_back(entries[i]);
+                if (std::any_of(values.begin(), values.end(), [](Complex z) { return z != Complex{}; })) {
+                    diagonal_frequencies.push_back(w);
+                    diagonal_rates.push_back(r.upload(diagonal.size(), 1, values.data()));
+                }
+            }
+        }
+
+        useful = !compact_size || !diagonal.empty() || blocks.size() > 1 ||
+                 blocks.front().carrier != 0 || std::isfinite(period);
+        if (useful && compact_size) {
+            compact_identity = r.empty(compact_size, 1);
+            for (const auto& block : blocks) {
+                if (!block.exact) {
+                    auto target = compact_identity.view(block.id.rows, block.id.cols, block.offset);
+                    copy_to(r, target, block.id);
+                }
+            }
+        }
+    }
+
+    struct Workspace {
+        Impl& owner;
+        bool mixed;
+        Array amplitude, integral, diagonal, sandwich;
+        std::vector<Complex> weights;
+
+        Workspace(Impl& impl, bool is_mixed)
+            : owner(impl), mixed(is_mixed), amplitude(impl.runtime->empty(impl.dim, impl.dim)) {
+            if (owner.diagonal_positions.size) {
+                integral = owner.runtime->empty(owner.diagonal_positions.size, 1);
+                diagonal = owner.runtime->empty(integral.rows, 1);
+                weights.resize(owner.diagonal_frequencies.size());
+            }
+        }
+
+        void apply(Array& out, const Array& in, const Array& compact, double start, double duration) {
+            auto& rt = *owner.runtime;
+            rt.fill(amplitude, 0);
+            const auto& frequencies = owner.diagonal_frequencies;
+            if (owner.diagonal_positions.size) {
+                if (frequencies.empty()) {
+                    rt.scatter(amplitude, owner.diagonal_ones, owner.diagonal_positions);
+                } else if (frequencies.size() == 1 && frequencies[0] == 0) {
+                    rt.diagonal_exp(diagonal, owner.diagonal_rates.front(), owner.diagonal_ones, duration);
+                    rt.scatter(amplitude, diagonal, owner.diagonal_positions);
+                } else {
+                    for (std::size_t i = 0; i < frequencies.size(); ++i) {
+                        const double w = frequencies[i], half = w * (duration * 0.5);
+                        const double scale = half == 0 ? duration : duration * (std::sin(half) / half);
+                        weights[i] = scale * phase(w, start) * phase(w, duration * 0.5);
+                    }
+                    rt.linear(integral, owner.diagonal_rates, weights);
+                    rt.diagonal_exp(diagonal, integral, owner.diagonal_ones, 1);
+                    rt.scatter(amplitude, diagonal, owner.diagonal_positions);
+                }
+            }
+            for (auto& block : owner.blocks) {
+                const auto n = block.id.rows;
+                auto transition = block.exact ? block.flow->exact(block.id, start, duration)
+                                              : compact.view(n, n, block.offset);
+                if (block.carrier != 0) {
+                    auto shifted = rt.empty(n, n);
+                    rt.linear(shifted, {transition}, {phase(block.carrier, duration)});
+                    transition = std::move(shifted);
+                }
+                rt.scatter(amplitude, transition, block.positions);
+            }
+            if (mixed)
+                apply_sandwich(rt, out, in, amplitude, amplitude, true, sandwich, 0);
+            else
+                rt.gemm(out, amplitude, in, false, false, 1, 0);
+        }
+    };
+
+    const PeriodMap& period_map(double start, const Clock& clock, std::uint64_t count) {
+        for (const auto& memo : period_cache) {
+            if (memo.start == start && memo.count == count && memo.rtol == clock.rtol && memo.atol == clock.atol &&
+                memo.max_step == clock.max_step)
+                return memo;
+        }
+        PeriodMap maps{start, clock.rtol, clock.atol, clock.max_step, count, {}};
+        for (auto& block : blocks) {
+            if (block.exact)
+                continue;
+            std::vector<Complex> anchors;
+            for (double w : block.flow->frequencies)
+                anchors.push_back(phase(w, start));
+            const auto solve = [&](double factor) {
+                const double rtol = clock.rtol * factor / count;
+                const double atol = std::max(std::numeric_limits<double>::min(), clock.atol * factor / count);
+                return block.flow->adaptive(block.id, Clock({0, period, rtol, atol, clock.max_step}, *runtime), anchors);
+            };
+            maps.blocks.emplace_back(solve(0.5), solve(0.0625));
+        }
+        if (period_cache.size() == 4)
+            period_cache.erase(period_cache.begin());
+        period_cache.push_back(std::move(maps));
+        return period_cache.back();
+    }
+
+    template<class Weight>
+    std::pair<double, Array> periodic_prefix(Workspace& work, const Array& state, const Clock& clock,
+                                            double elapsed, double threshold, Weight weight) {
+        // Reuse the same monodromy for repeated preparations at the initial phase.
+        // After a jump the phase is generally different, so let the localizer run.
+        const double whole = std::floor(clock.duration / period);
+        if (elapsed != 0 || whole < 4 || whole > 1e9)
+            return {};
+        const auto count = static_cast<std::uint64_t>(whole);
+        std::uint64_t budget = 1;
+        while (budget < count)
+            budget *= 2;
+        if (clock.rtol * 0.5 / budget < 8 * epsilon(*runtime))
+            return {};
+        for (const auto& block : blocks) {
+            if (!block.exact) {
+                for (double w : block.flow->frequencies) {
+                    const double at_end = clock.start + whole * period;
+                    if (!std::isfinite(w * period) || !std::isfinite(w * at_end) ||
+                        whole * std::abs(phase(w, period) - Complex(1)) > clock.rtol * 0.05 ||
+                        std::abs(phase(w, at_end) - phase(w, clock.start)) > clock.rtol * 0.125)
+                        return {};
+                }
+            }
+        }
+        try {
+            auto& rt = *runtime;
+            // Bucket the tolerance budget so different waiting times at the
+            // same starting phase normally reuse a pair of period matrices.
+            const auto& memo = period_map(clock.start, clock, budget);
+            auto frames = rt.empty(compact_size, 1), coarse = rt.empty(state.rows, state.cols);
+            auto fine = rt.empty(state.rows, state.cols), error = rt.empty(state.rows, state.cols);
+            const auto trial = [&](Array& out, std::uint64_t n, bool refined) {
+                std::size_t i = 0;
+                for (auto& block : blocks) {
+                    if (block.exact)
+                        continue;
+                    const auto& pair = memo.blocks[i++];
+                    auto matrix = block.flow->powered(refined ? pair.second : pair.first, n, block.id);
+                    auto into = frames.view(block.id.rows, block.id.cols, block.offset);
+                    copy_to(rt, into, matrix);
+                }
+                work.apply(out, state, frames, clock.start, double(n) * period);
+            };
+            std::uint64_t lo = 0, hi = count + 1, n = count;
+            Array last;
+            const double margin = 64 * epsilon(rt) * weight(state);
+            // Only skip whole periods with both an endpoint error check and
+            // survival above threshold. The crossing itself stays adaptive.
+            while (n > lo && n < hi) {
+                if (double(n) * period > clock.duration)
+                    return {};
+                trial(coarse, n, false);
+                trial(fine, n, true);
+                rt.linear(error, {coarse, fine}, {1, -1});
+                if (!(rt.error(coarse, fine, error, clock.rtol, clock.atol) <= 0.125))
+                    return {};
+                const double a = weight(coarse), b = weight(fine);
+                if (threshold < 0 || std::min(a, b) > threshold + 8 * std::abs(a - b) + margin) {
+                    lo = n;
+                    if (!last.storage)
+                        last = rt.empty(state.rows, state.cols);
+                    copy_to(rt, last, fine);
+                } else {
+                    hi = n;
+                }
+                n = lo + (hi - lo) / 2;
+            }
+            return {double(lo) * period, last};
+        } catch (const std::runtime_error&) {
+            return {};
+        }
+    }
+
+    template<class Weight>
+    Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
+                            double initial_weight, double threshold, Weight weight) {
+        auto& rt = *runtime;
+        bool known_jump = false;
+        if (scalar_loss >= 0 && threshold >= 0) {
+            if (scalar_loss > 0 && threshold > 0) {
+                const double logarithm = threshold >= initial_weight * 0.5
+                    ? -std::log1p((threshold - initial_weight) / initial_weight)
+                    : std::log(initial_weight) - std::log(threshold);
+                const double delay = logarithm / scalar_loss;
+                if (delay <= clock.duration - elapsed) {
+                    clock.duration = elapsed + delay;
+                    if (!(clock.duration > elapsed))
+                        throw std::runtime_error("jump time could not be resolved at this precision");
+                    known_jump = true;
+                }
+            }
+            threshold = -1;
+        }
+        Workspace workspace(*this, mixed);
+        auto out = rt.empty(state.rows, state.cols);
+        if (!compact_size) {
+            const auto exact = [&](Array& target, double duration, bool) {
+                workspace.apply(target, state, {}, clock.start + elapsed, duration);
+            };
+            auto result = exact_wait(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
+            result.jumped = result.jumped || known_jump;
+            return result;
+        }
+
+        if (threshold >= 0) {
+            // Survival errors are converted to time errors, which can affect
+            // relative phases between fast exact blocks and driven blocks.
+            clock.rtol = std::max(8 * epsilon(rt), clock.rtol * 0.125);
+            clock.atol = std::max(std::numeric_limits<double>::min(), clock.atol * 0.125);
+        }
+
+        auto [prefix, advanced] = periodic_prefix(workspace, state, clock, elapsed, threshold, weight);
+        const double begin = elapsed + prefix;
+        const Array& input = advanced.storage ? advanced : state;
+        if (begin >= clock.duration)
+            return {input, clock.duration, known_jump};
+
+        struct Driven {
+            const Block& block;
+            Array matrix;
+            std::vector<Array> terms;
+            std::vector<Complex> coefficients;
+        };
+        std::vector<Driven> driven;
+        for (const auto& block : blocks) {
+            if (block.exact)
+                continue;
+            auto terms = block.flow->modes;
+            if (block.flow->base.storage)
+                terms.push_back(block.flow->base);
+            driven.push_back({block, rt.empty(block.id.rows, block.id.cols), terms,
+                              std::vector<Complex>(terms.size(), 1)});
+        }
+        double previous = std::numeric_limits<double>::quiet_NaN();
+        const auto rhs = [&](Array& slope, const Array& frames, double time) {
+            for (auto& active : driven) {
+                const auto& block = active.block;
+                if (time != previous) {
+                    for (std::size_t i = 0; i < block.flow->frequencies.size(); ++i)
+                        active.coefficients[i] = phase(block.flow->frequencies[i], time);
+                    rt.linear(active.matrix, active.terms, active.coefficients);
+                }
+                const auto n = block.id.rows;
+                auto target = slope.view(n, n, block.offset);
+                rt.gemm(target, active.matrix, frames.view(n, n, block.offset), false, false, 1, 0);
+            }
+            previous = time;
+        };
+        const auto reconstruct = [&](const Array& frames, double time) {
+            workspace.apply(out, input, frames, clock.start + begin, time - begin);
+        };
+        auto local = clock;
+        local.max_step = std::min(clock.max_step, quarter_pi / driven_fastest);
+        Integrator integrator(rt, compact_identity);
+        auto result = integrator.run(compact_identity, begin, local, rhs, [&](const Array& frames, double time) {
+            reconstruct(frames, time);
+            return weight(out);
+        }, threshold);
+        reconstruct(result.state, result.time);
+        return {out, result.time, result.jumped || known_jump};
+    }
+};
+
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period)
+    : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
+
+NoJumpFlow::~NoJumpFlow() = default;
 
 struct Generator::Impl {
     struct Group {
@@ -890,6 +1435,20 @@ struct Generator::Impl {
     }
 
     Runtime& rt() const { return *runtime; }
+
+    bool uses_callbacks() const { return !coherent_vm.callbacks.empty() || !full_vm.callbacks.empty(); }
+
+    void begin_operation() {
+        if (!uses_callbacks())
+            return;
+        // Mutable user closures can produce a different result at the same time
+        // in the next public operation. Keep only truly constant groups ready.
+        coherent_time = full_time = std::numeric_limits<double>::quiet_NaN();
+        for (auto& group : groups) {
+            if (group.timed)
+                group.ready = false;
+        }
+    }
 
     void ensure(Array& a) {
         if (!a.storage)
@@ -1110,6 +1669,7 @@ bool Generator::verify_hamiltonian(double time, double tolerance) const {
         throw std::invalid_argument("Hamiltonian verification requires finite time and nonnegative tolerance");
     auto& impl = *impl_;
     std::lock_guard lock(impl.rt().mutex);
+    impl.begin_operation();
     if (impl.groups.front().terms.empty())
         return true;
     if (impl.stale(impl.groups.front(), time)) {
@@ -1124,6 +1684,7 @@ Array Generator::constant_generator(bool no_jump) const {
     if (no_jump ? impl.timed : impl.groups.front().timed)
         throw std::invalid_argument("a time-dependent generator has no constant amplitude matrix");
     std::lock_guard lock(impl.rt().mutex);
+    impl.begin_operation();
     if (!impl.dim)
         return impl.rt().empty(0, 0);
     const auto& g = impl.generator(no_jump, 0);
@@ -1137,6 +1698,7 @@ Array Generator::coherent(const Array& state, const Options& options) const {
     if (!state.rows || (impl.dim && state.rows != impl.dim))
         throw std::invalid_argument("coherent propagation requires d-by-columns input");
     std::lock_guard lock(impl.rt().mutex);
+    impl.begin_operation();
     check_finite(impl.rt(), state);
     return impl.deterministic(state, clock, Flow::coherent, {});
 }
@@ -1149,6 +1711,7 @@ Array Generator::density(const Array& state, const Options& options, const std::
         throw std::invalid_argument("density propagation requires d*d-by-columns input");
     const auto recycle = recycle_mask(channel_count(), silent);
     std::lock_guard lock(impl.rt().mutex);
+    impl.begin_operation();
     check_finite(impl.rt(), state);
     return impl.deterministic(state, clock, Flow::density, recycle);
 }
@@ -1160,6 +1723,7 @@ Array Generator::density_action(const Array& state, double time, const std::vect
         throw std::invalid_argument("density action requires finite time and d*d-by-columns input");
     const auto recycle = recycle_mask(channel_count(), silent);
     std::lock_guard lock(impl.rt().mutex);
+    impl.begin_operation();
     check_finite(impl.rt(), state);
     auto out = impl.rt().empty(state.rows, state.cols);
     if (!state.cols)
@@ -1190,6 +1754,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
         throw std::invalid_argument("active indices must be distinct full density coordinates");
 
     std::lock_guard lock(rt.mutex);
+    impl.begin_operation();
     check_finite(rt, state);
     if (!state.cols || clock.duration == 0 || !impl.dim)
         return rt.copy(state);
@@ -1241,9 +1806,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
                 if (restricted)
                     rt.scatter(column, zeros, index);
             }
-            const double tolerance = rt.fp32 ? std::max(1e-12, 16 * epsilon(rt) * std::min(1.0, magnitude))
-                                              : 1e-12;
-            if (restricted && rt.max_abs(output) > tolerance)
+            if (restricted && rt.max_abs(output) != 0)
                 throw std::invalid_argument("density coordinate layout is not invariant: generator leakage");
             first += count;
         }
@@ -1287,14 +1850,16 @@ Array Generator::density_projected(const Array& state, const Options& options,
     return result;
 }
 
-Array Generator::once(const Array& state, const Options& options, bool mixed, UniformCallback uniform) const {
+Array Generator::once(const Array& state, const Options& options, bool mixed, UniformCallback uniform,
+                      const NoJumpFlow* waiting_flow) const {
     auto& impl = *impl_;
     auto& rt = impl.rt();
-    const Clock clock(options, rt);
+    Clock clock(options, rt);
     const auto d = state.rows;
     if (!d || !state.cols || (impl.dim && d != impl.dim) || (mixed && state.cols != d))
         throw std::invalid_argument("trajectory propagation requires ket columns or a square density matrix");
     std::lock_guard lock(rt.mutex);
+    impl.begin_operation();
     check_finite(rt, state);
     if (clock.duration == 0)
         return rt.copy(state);
@@ -1319,6 +1884,16 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
         return u;
     };
 
+    auto* prepared = waiting_flow ? waiting_flow->impl_.get() : nullptr;
+    if (prepared && (prepared->runtime.get() != &rt || (prepared->dim && prepared->dim != d)))
+        throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
+    const bool structured = prepared && prepared->useful && impl.timed && !impl.uses_callbacks() &&
+                            (impl.verified_hamiltonian || !impl.groups.front().timed);
+    if (structured && !impl.verified_hamiltonian)
+        impl.generator(false, clock.left); // A constant H still needs its usual check.
+    if (!structured && prepared && prepared->fastest)
+        clock.max_step = std::min(clock.max_step, quarter_pi / prepared->fastest);
+
     const std::vector<bool> no_recycle;
     Impl::Action action(impl, Flow::no_jump, mixed, no_recycle);
     const bool small = impl.dim && !impl.timed && impl.small_exponential(action);
@@ -1331,7 +1906,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
 
     auto waiting = small ? rt.empty(flat.rows, flat.cols) : Array{};
     std::unique_ptr<Integrator> integrator;
-    if (!small)
+    if (!small && !structured)
         integrator = std::make_unique<Integrator>(rt, flat);
     Array candidate;
     std::vector<double> probabilities(channel_count());
@@ -1346,41 +1921,13 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
                        std::nextafter(initial_weight, 0.0))
             : -1;
         Integrator::Result end;
-        if (small) {
-            const double remaining = clock.duration - elapsed;
-            impl.small_flow(waiting, initial, action, remaining, elapsed == 0);
-            const double survival = weight(waiting);
-            if (survival > initial_weight * (1 + std::max(64 * epsilon(rt), 16 * clock.rtol)))
-                throw std::runtime_error("non-physical no-jump survival probability");
-            end = {waiting, clock.duration, false};
-            if (threshold >= 0 && survival <= threshold) {
-                double lo = 0, hi = remaining, wlo = initial_weight, whi = survival;
-                // Interpolate in log-survival when usable (exact for a single decay rate).
-                for (int i = 0; i < 96; ++i) {
-                    if (hi - lo <= 8 * std::numeric_limits<double>::epsilon() * hi)
-                        break;
-                    const double fraction = whi > 0 && wlo > whi && threshold > 0
-                        ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
-                        : (wlo - threshold) / (wlo - whi);
-                    const double mid = lo + (hi - lo) * (std::isfinite(fraction)
-                        ? std::clamp(fraction, 0.1, 0.9) : 0.5);
-                    if (mid == lo || mid == hi)
-                        break;
-                    impl.small_flow(waiting, initial, action, mid, false);
-                    const double w = weight(waiting);
-                    if (w > threshold) {
-                        lo = mid;
-                        wlo = w;
-                    } else {
-                        hi = mid;
-                        whi = w;
-                        if (threshold - w <= 16 * epsilon(rt) * threshold)
-                            break;
-                    }
-                }
-                impl.small_flow(waiting, initial, action, hi, false);
-                end = {waiting, elapsed + hi, true};
-            }
+        if (structured) {
+            end = prepared->wait(initial, mixed, elapsed, clock, initial_weight, threshold, weight);
+        } else if (small) {
+            const auto apply = [&](Array& out, double duration, bool remember) {
+                impl.small_flow(out, initial, action, duration, remember);
+            };
+            end = exact_wait(rt, waiting, elapsed, clock, initial_weight, threshold, apply, weight);
         } else {
             end = integrator->run(initial, elapsed, clock, std::ref(action), weight, threshold);
         }

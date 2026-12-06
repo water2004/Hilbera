@@ -142,3 +142,30 @@ def test_harmonic_native_trajectory_matches_time_dependent_reference():
         results.append(evolve_once(initial, dynamics, 0.12, start=0.31,
                                    rng=np.random.default_rng(93), backend=NATIVE))
     np.testing.assert_allclose(matrix(results[0]), matrix(results[1]), atol=1e-8, rtol=0)
+
+
+def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
+    from hilbera import operator
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    upper = e @ dag(e)
+    rate = [1.]
+
+    def amplitude(_):
+        # A scalar inspection inside an opaque coefficient must not deadlock.
+        return rate[0] * trace(upper)
+
+    channel = time_coefficient(amplitude) * (g @ dag(e))
+    quiet = evolution_map(dissipator(channel), 0.3, no_jump=(channel,))
+    fixed = compile(quiet, space=space)
+    before = fixed.matrix()
+    assert trace(fixed @ density(e)).real == pytest.approx(exp(-.3))
+    rhs = operator([[.1, 0], [0, .4]], source=space, target=space)
+    first = fixed.solve(rhs)
+    rate[0] = 2.
+    after = fixed.matrix()
+    assert not np.allclose(before, after)
+    assert trace(fixed @ density(e)).real == pytest.approx(exp(-1.2))
+    second = fixed.solve(rhs)
+    assert trace(second).real > trace(first).real

@@ -17,7 +17,7 @@ class Execution:
         self.backend, self.device, self.precision = backend, device, precision
         self.fp32 = precision == "fp32"
         self.epsilon = 2.0**(-23 if self.fp32 else -52)
-        core = import_module("hilbera._core")
+        core = _core_module()
         seed = randbits(64)
         if backend == "cuda":
             cuda = _cuda_module()
@@ -52,6 +52,15 @@ _dll_directories = []
 
 
 @lru_cache(maxsize=1)
+def _core_module():
+    if name == "nt" and (directory := environ.get("HILBERA_BLAS_DLL_DIR")):
+        from os import add_dll_directory
+
+        _dll_directories.append(add_dll_directory(directory))
+    return import_module("hilbera._core")
+
+
+@lru_cache(maxsize=1)
 def _cuda_module():
     if name == "nt" and (toolkit := environ.get("CUDA_PATH")):
         from os import add_dll_directory
@@ -75,6 +84,10 @@ def _execution(backend, device, precision):
         if error.name != "hilbera._core":
             raise
         raise RuntimeError("Hilbera's native extension is not built; install the package before computing") from error
+    except ImportError as error:
+        if error.name != "hilbera._core":
+            raise
+        raise RuntimeError("Hilbera's native extension could not load its runtime libraries") from error
 
 
 _selection = ("native", None, "fp64")
@@ -106,8 +119,11 @@ def configure(*, backend="native", device=None, precision="fp64", seed=None):
     global _selection, _selected
     with _lock:
         chosen = _selected if key == _selection and _selected is not None else _execution(*key)
-        if seed is not None:
-            chosen.runtime.seed(int(seed))
+    if seed is not None:
+        # Do not hold the configuration lock while waiting for an active CPU
+        # generator: its coefficient may inspect the current environment.
+        chosen.runtime.seed(int(seed))
+    with _lock:
         _selection, _selected = key, chosen
 
 

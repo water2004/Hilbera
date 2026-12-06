@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
+from math import isqrt
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
-from .algebra.expression import OPEN
+from .algebra.expression import OPEN, expression_has_callback
 from .algebra.linear import Bra, Operator, SpaceError, dag
 from .algebra.placement import factors, on, replace_factor, tensor_axes
 from .algebra.spaces import Space
@@ -15,11 +17,13 @@ from .backends import BUILTINS
 from .dynamics.backend import Backend, CompiledDynamics
 from .dynamics.model import Dynamics
 from .dynamics.preparation import dynamics_space, operator_flow, prepare_dynamics, silent_channels, target_space
-from .measurement.instrument import Instrument, kraus_source, place_instrument, place_kraus, validate_kraus
+from .measurement.instrument import (
+    Instrument, kraus_endpoints, kraus_source, kraus_tensor_factors, place_instrument, place_kraus, validate_kraus,
+)
 from .numerics.coordinates import export_array, frozen_matrix
 from .numerics.execution import execution
 from .numerics.lowering import lowerer, numeric_value
-from .numerics.operator_space import OperatorSpace, grouped_density, pack, require_layout, ungrouped_density, unpack
+from .numerics.operator_space import OperatorSpace, basis_batches, grouped_density, pack, require_layout, ungrouped_density, unpack
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -165,9 +169,13 @@ class OperatorMap:
         if kind in ("kraus", "instrument"):
             try:
                 if kind == "kraus":
+                    local = terms
+                    endpoints = kraus_endpoints(terms)
                     operators, output = place_kraus(terms, source.space)
                 else:
                     instrument, outcome = terms
+                    local = instrument.outcomes[outcome]
+                    endpoints = instrument.source, instrument.target
                     placed = place_instrument(instrument, source.space)
                     operators, output = placed.outcomes[outcome], placed.target
             except SpaceError as error:
@@ -177,7 +185,9 @@ class OperatorMap:
             target = self._target or OperatorSpace(output)
             if target.space != output:
                 raise SpaceError("Kraus target layout does not match the output space")
-            return _BoundMap("kraus", operators, source, target)
+            placement = (kraus_tensor_factors(*endpoints, source.space)
+                         if endpoints is not None and not source.blocks and not target.blocks else None)
+            return _BoundMap("kraus", (operators, None) if placement is None else (local, placement), source, target)
 
         left, right = terms
         right = right._bind(source)
@@ -303,6 +313,10 @@ class OperatorMap:
 
 
 _OPERATION_NAMES = {"compose": "composition", "add": "addition", "subtract": "subtraction"}
+_WORKSPACE_ENTRIES = 8192
+_CROSS_PRODUCT_BATCH = 16
+_MAX_CACHED_MATRIX_BYTES = 16 * 2**20
+_MAX_CACHED_FACTOR_BYTES = 64 * 2**20
 
 
 def _instrument_terms(instrument):
@@ -334,6 +348,24 @@ class _BoundMap:
             return self.terms
         return self.terms[:1] if self.kind == "local" else ()
 
+    @cached_property
+    def has_callback(self):
+        if self.kind != "evolution":
+            return any(child.has_callback for child in self.children())
+        interval, model, _ = self.terms
+        if not interval.duration:
+            return False
+        if isinstance(model, CompiledDynamics):
+            model = model.model
+        return any(expression_has_callback(term) for term in model.coherent_terms + model.collapse_terms)
+
+    def coordinate_bytes(self, exe):
+        return self.source.dim * self.target.dim * (8 if exe.fp32 else 16)
+
+    @cached_property
+    def materialized(self):
+        return WeakValueDictionary()
+
     def prepare(self, exe):
         for child in self.children():
             child.prepare(exe)
@@ -343,6 +375,8 @@ class _BoundMap:
     def apply(self, coordinates, exe):
         kind, terms = self.kind, self.terms
         r = exe.runtime
+        if (matrix := self.materialized.get(exe)) is not None:
+            return r.matmul(matrix, coordinates)
         if kind == "identity":
             return coordinates
         if kind == "coordinates":
@@ -364,9 +398,17 @@ class _BoundMap:
             return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
         assert kind == "kraus"
         operators = _numerical(self, exe)
+        _, placement = terms
+        if placement is not None:
+            axes, output_axes = placement
+            columns = grouped_density(exe, coordinates, self.source.space, axes)
+            acted = r.kraus_columns(operators, columns)
+            return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
+        if not self.source.blocks and not self.target.blocks:
+            return r.kraus_columns(operators, coordinates)
         images = _kraus_images(self.source, operators, coordinates, exe)
         columns = [pack(self.target, image, exe, check=False) for image in images]
-        return _join_columns(exe, self.target.dim, columns)
+        return r.join_columns(self.target.dim, columns)
 
 
 def _map_execution(bound):
@@ -408,8 +450,18 @@ def _decode(layout, coords, exe):
     return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space)
 
 
-@lru_cache(maxsize=32)
 def _numerical(bound, exe):
+    if bound.kind == "coordinates" and bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
+        return _prepare_numerical(bound, exe)
+    return _cached_numerical(bound, exe)
+
+
+@lru_cache(maxsize=32)
+def _cached_numerical(bound, exe):
+    return _prepare_numerical(bound, exe)
+
+
+def _prepare_numerical(bound, exe):
     kind, terms = bound.kind, bound.terms
     if kind == "coordinates":
         return exe.runtime.upload(bound.target.dim, bound.source.dim, terms[0])
@@ -421,31 +473,10 @@ def _numerical(bound, exe):
         return operator_flow(compiled, bound.source, silent)
     assert kind == "kraus"
     lower = lowerer(exe)
-    operators = tuple(lower(k.expression) for k in terms)
+    operators = tuple(lower(k.expression) for k in terms[0])
     if bound.target.blocks:
         _check_kraus_blocks(bound.source, bound.target, operators, exe)
     return operators
-
-
-def _basis_batches(exe, dim, workspace_rows):
-    r = exe.runtime
-    batch = max(1, 8192 // max(1, workspace_rows))
-    for start in range(0, dim, batch):
-        cols = min(batch, dim - start)
-        ix = r.indices(range(start, start + (dim + 1) * cols, dim + 1))
-        yield r.place([r.full(cols, 1, 1)], [ix], dim, cols)
-
-
-def _join_columns(exe, rows, parts):
-    if len(parts) == 1:
-        return parts[0]
-    r = exe.runtime
-    ix, offset = [], 0
-    for part in parts:
-        stop = offset + part.size
-        ix.append(r.indices(range(offset, stop)))
-        offset = stop
-    return r.place(parts, ix, rows, sum(part.cols for part in parts))
 
 
 def _kraus_images(source, operators, coordinates, exe):
@@ -456,22 +487,74 @@ def _kraus_images(source, operators, coordinates, exe):
         yield r.kraus(operators, entries.view(n, n, j * n * n))
 
 
+def _block_ranges(layout):
+    start = 0
+    for space in layout.blocks or (layout.space,):
+        stop = start + space.dim
+        yield range(start, stop)
+        start = stop
+
+
+def _cross_leaks(runtime, pairs):
+    left, right = pairs[0]
+    left_width = min(left.rows, isqrt(_WORKSPACE_ENTRIES))
+    right_width = _WORKSPACE_ENTRIES // left_width
+    for i in range(0, left.rows, left_width):
+        rows = min(left_width, left.rows - i)
+        for j in range(0, right.rows, right_width):
+            cols = min(right_width, right.rows - j)
+            total = None
+            # Round separate outer products before summing; fused GEMM can
+            # leave a residual even for exactly opposite channel contributions.
+            for start in range(0, len(pairs), _CROSS_PRODUCT_BATCH):
+                terms = [] if total is None else [total]
+                for a, b in pairs[start:start + _CROSS_PRODUCT_BATCH]:
+                    terms.append(runtime.matmul(a.view(rows, 1, i), b.view(cols, 1, j), False, True))
+                total = terms[0] if len(terms) == 1 else runtime.linear(terms, [1] * len(terms))
+            if runtime.max_abs(total) != 0:
+                return True
+    return False
+
+
 def _check_kraus_blocks(source, target, operators, exe):
-    # Individual terms can leak while their sum is block-preserving.
-    workspace = source.space.dim**2
-    for basis in _basis_batches(exe, source.dim, workspace):
-        for image in _kraus_images(source, operators, basis, exe):
-            try:
-                pack(target, image, exe)
-            except ValueError as error:
-                raise ValueError("Kraus map produces off-block entries in the target layout") from error
+    # For a source block X, the forbidden block is sum(K_a X K_b^dag).
+    # Its coefficients are the cross-products of the flattened subblocks.
+    r, stride = exe.runtime, target.space.dim
+    for columns in _block_ranges(source):
+        previous = []
+        for rows in _block_ranges(target):
+            ix = r.indices([row + stride * col for col in columns for row in rows])
+            width = len(rows) * len(columns)
+            active = {}
+            for j, k in enumerate(operators):
+                block = r.gather(k, ix, width, 1)
+                if r.max_abs(block) != 0:
+                    active[j] = block
+            for other in previous:
+                pairs = [(a, other[j]) for j, a in active.items() if j in other]
+                if pairs and _cross_leaks(r, pairs):
+                    raise ValueError("Kraus map produces off-block entries in the target layout")
+            if active:
+                previous.append(active)
+
+
+def _coordinates(bound, exe):
+    if bound.kind == "coordinates":
+        return _numerical(bound, exe)
+    if bound.has_callback or bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
+        return _materialize_coordinates(bound, exe)
+    return _cached_coordinates(bound, exe)
 
 
 @lru_cache(maxsize=12)
-def _coordinates(bound, exe):
+def _cached_coordinates(bound, exe):
+    value = _materialize_coordinates(bound, exe)
+    bound.materialized[exe] = value
+    return value
+
+
+def _materialize_coordinates(bound, exe):
     kind, terms = bound.kind, bound.terms
-    if kind == "coordinates":
-        return _numerical(bound, exe)
     if kind == "identity":
         return lowerer(exe).identity(bound.source.dim)
     if kind == "evolution":
@@ -484,12 +567,18 @@ def _coordinates(bound, exe):
         if kind == "compose":
             return exe.runtime.matmul(left, right)
         return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
-    basis = _basis_batches(exe, bound.source.dim, max(bound.source.space.dim**2, bound.target.space.dim**2))
-    return _join_columns(exe, bound.target.dim, [bound.apply(batch, exe) for batch in basis])
+    basis = basis_batches(exe, bound.source.dim, max(bound.source.space.dim**2, bound.target.space.dim**2))
+    return exe.runtime.join_columns(bound.target.dim, [bound.apply(batch, exe) for batch in basis])
+
+
+def _factor(bound, exe):
+    if bound.has_callback or bound.coordinate_bytes(exe) > _MAX_CACHED_FACTOR_BYTES:
+        return exe.runtime.factor(_coordinates(bound, exe))
+    return _cached_factor(bound, exe)
 
 
 @lru_cache(maxsize=4)
-def _factor(bound, exe):
+def _cached_factor(bound, exe):
     return exe.runtime.factor(_coordinates(bound, exe))
 
 

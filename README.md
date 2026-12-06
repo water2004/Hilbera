@@ -22,6 +22,12 @@ On Windows use an MSVC toolchain supported by your CUDA toolkit and make its
 DLLs available (usually via `CUDA_PATH`). For distributable builds replace
 `native` with the target CUDA architecture list.
 
+For larger CPU matrix products, a source build can use an installed
+[LP64 BLAS](https://cmake.org/cmake/help/latest/module/FindBLAS.html) via
+`--config-settings cmake.define.HILBERA_BLAS=ON`. Set CMake's
+`CMAKE_PREFIX_PATH` if the installation is outside the default search path.
+On Windows, `HILBERA_BLAS_DLL_DIR` can point to its runtime DLL directory.
+
 ~~~python
 import hilbera as hb
 
@@ -194,4 +200,5 @@ The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_op
 Run `python -m pip install -e ".[tests]"` and `python -m pytest` (CUDA checks
 run when the CUDA extension and device are available).
 See [the architecture](docs/architecture.md) for the placement rules and backend contract.
+See [native performance and accuracy](docs/performance.md) for measured CPU and CUDA timings.
 Hilbera is distributed under the [MIT License](LICENSE).

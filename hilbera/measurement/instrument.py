@@ -10,8 +10,8 @@ from types import MappingProxyType
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError
-from ..algebra.placement import common_space, on
-from ..algebra.spaces import Space
+from ..algebra.placement import common_space, on, tensor_axes
+from ..algebra.spaces import Space, factors
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -77,6 +77,23 @@ def place_kraus(operators, space):
     if endpoints is None or endpoints[0] != space:
         raise SpaceError("Kraus operators must share source and target spaces after placement")
     return bound, endpoints[1]
+
+
+def kraus_tensor_factors(source, target, joint):
+    """Find the input and output factors of an exact tensor-local Kraus action."""
+    if source is None or source == joint:
+        return None
+    try:
+        axes = tensor_axes(source, joint, exact=target != source)
+    except SpaceError:
+        return None
+    if target is None:
+        output = ()
+    elif target == source:
+        output = axes
+    else:
+        output = tuple(range(axes[0], axes[0] + len(factors(target))))
+    return axes, output
 
 
 @lru_cache(maxsize=128)

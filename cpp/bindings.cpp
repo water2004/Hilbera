@@ -1,9 +1,12 @@
 #include "runtime.hpp"
 #include "propagation.hpp"
+#include "measurement.hpp"
+#include "spectral.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/function.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/tuple.h>
@@ -55,12 +58,10 @@ Array placed(Runtime& runtime, const std::vector<Array>& arrays, const std::vect
 Array kraus_action(Runtime& runtime, const std::vector<Array>& kraus, const Array& rho) {
     if (kraus.empty())
         throw std::invalid_argument("a Kraus group cannot be empty");
-    auto out = runtime.zeros(kraus[0].rows, kraus[0].rows);
-    for (const auto& k : kraus) {
-        auto left = product(runtime, k, rho);
-        runtime.gemm(out, left, k, false, true, 1, 1);
-    }
-    return out;
+    if (rho.rows != rho.cols)
+        throw std::invalid_argument("Kraus input must be an endomorphism");
+    const auto d = kraus[0].rows;
+    return kraus_columns(runtime, kraus, rho.view(rho.size(), 1)).view(d, d);
 }
 
 Array adjoint(Runtime& r, const Array& a) {
@@ -102,112 +103,6 @@ void validate(Runtime& r, const Array& a, bool pure, bool positivity, double tol
     }
 }
 
-struct Branch {
-    double probability;
-    Array value;
-    bool pure;
-};
-
-class Measurement {
-public:
-    Measurement(std::shared_ptr<Runtime> engine, std::vector<std::vector<Array>> groups, double tol)
-        : runtime_(std::move(engine)), groups_(std::move(groups)), tol_(tol) {
-        std::lock_guard lock(runtime_->mutex);
-        const auto n = groups_.at(0).at(0).cols;
-        auto defect = runtime_->zeros(n, n);
-        std::vector<Index> diagonal(n);
-        for (std::size_t i = 0; i < n; ++i)
-            diagonal[i] = static_cast<Index>(i * (n + 1));
-        auto negative_identity = runtime_->empty(n, 1);
-        runtime_->fill(negative_identity, -1);
-        runtime_->scatter(defect, negative_identity, runtime_->indices(diagonal));
-        for (const auto& group : groups_)
-            for (const auto& k : group)
-                runtime_->gemm(defect, k, k, true, false, 1, 1);
-        if (runtime_->max_abs(defect) > tol_)
-            throw std::invalid_argument("incomplete instrument: the sum of K^dagger K must equal identity");
-    }
-
-    std::vector<std::tuple<double, Array, bool>> outcomes(const Array& state, bool pure) {
-        std::lock_guard lock(runtime_->mutex);
-        auto branches = probabilities(state, pure);
-        std::vector<std::tuple<double, Array, bool>> result;
-        for (auto& branch : branches) {
-            normalize(branch);
-            result.emplace_back(branch.probability, std::move(branch.value), branch.pure);
-        }
-        return result;
-    }
-
-    std::tuple<std::size_t, Array, bool> sample(const Array& state, bool pure, double draw) {
-        std::lock_guard lock(runtime_->mutex);
-        auto branches = probabilities(state, pure);
-        double total = 0;
-        for (const auto& branch : branches)
-            total += branch.probability;
-        const double threshold = (draw < 0 ? runtime_->uniform() : draw) * total;
-        double cumulative = 0;
-        std::size_t index = 0, last = branches.size();
-        for (; index < branches.size(); ++index) {
-            if (branches[index].probability > 0)
-                last = index;
-            cumulative += branches[index].probability;
-            if (threshold < cumulative)
-                break;
-        }
-        if (index == branches.size())
-            index = last;
-        auto& branch = branches.at(index);
-        normalize(branch);
-        return {index, std::move(branch.value), branch.pure};
-    }
-
-private:
-    std::vector<Branch> probabilities(const Array& state, bool pure) {
-        std::vector<Branch> branches;
-        double total = 0;
-        for (const auto& group : groups_) {
-            Branch branch{0, {}, pure && group.size() == 1};
-            if (!pure) {
-                branch.value = kraus_action(*runtime_, group, state);
-                const auto weight = runtime_->trace(branch.value);
-                if (!std::isfinite(weight.real()) || std::abs(weight.imag()) > tol_ || weight.real() < -tol_)
-                    throw std::invalid_argument("invalid measurement probability");
-                branch.probability = std::max(weight.real(), 0.0);
-            } else if (branch.pure) {
-                branch.value = product(*runtime_, group.front(), state);
-                branch.probability = runtime_->dot(branch.value, branch.value).real();
-            } else {
-                auto columns = runtime_->empty(group.front().rows, group.size());
-                for (std::size_t i = 0; i < group.size(); ++i) {
-                    auto column = columns.view(columns.rows, 1, i * columns.rows);
-                    runtime_->gemm(column, group[i], state, false, false, 1, 0);
-                }
-                branch.probability = runtime_->dot(columns, columns).real();
-                branch.value = product(*runtime_, columns, columns, false, true);
-            }
-            if (!std::isfinite(branch.probability) || branch.probability < 0)
-                throw std::invalid_argument("invalid measurement probability");
-            total += branch.probability;
-            branches.push_back(std::move(branch));
-        }
-        if (std::abs(total - 1) > tol_)
-            throw std::invalid_argument("measurement probabilities do not sum to one");
-        return branches;
-    }
-
-    void normalize(Branch& branch) {
-        if (branch.probability > 0) {
-            double weight = branch.pure ? std::sqrt(branch.probability) : branch.probability;
-            runtime_->linear(branch.value, {branch.value}, {1 / weight});
-        }
-    }
-
-    std::shared_ptr<Runtime> runtime_;
-    std::vector<std::vector<Array>> groups_;
-    double tol_;
-};
-
 } // namespace hb
 
 NB_MODULE(_core, module) {
@@ -217,7 +112,7 @@ NB_MODULE(_core, module) {
     using Single = std::complex<float>;
     static_assert(sizeof(Single) == 2 * sizeof(float));
 
-    nb::class_<Array>(module, "Array")
+    nb::class_<Array>(module, "Array", nb::is_weak_referenceable())
         .def_prop_ro("rows", [](const Array& a) { return a.rows; })
         .def_prop_ro("cols", [](const Array& a) { return a.cols; })
         .def_prop_ro("size", &Array::size)
@@ -236,10 +131,12 @@ NB_MODULE(_core, module) {
             return Options{start, stop, rtol, atol, max_step};
         }))
         .def_ro("start", &Options::start)
-        .def_ro("stop", &Options::stop);
+        .def_ro("stop", &Options::stop)
+        .def_ro("rtol", &Options::rtol);
     nb::class_<Runtime>(module, "Runtime")
         .def_ro("fp32", &Runtime::fp32)
         .def_ro("device", &Runtime::device)
+        .def_prop_ro("eigenbasis_limit", &Runtime::eigenbasis_limit)
         .def("upload", [](Runtime& r, std::size_t rows, std::size_t cols, nb::bytes host) {
             const std::size_t count = rows * cols;
             if (host.size() != count * sizeof(Complex))
@@ -288,6 +185,24 @@ NB_MODULE(_core, module) {
         .def("place", [](Runtime& r, const std::vector<Array>& a, const std::vector<Indices>& ix,
                          std::size_t rows, std::size_t cols) {
             std::lock_guard lock(r.mutex); return placed(r, a, ix, rows, cols);
+        }, nogil())
+        .def("join_columns", [](Runtime& r, std::size_t rows, const std::vector<Array>& values) {
+            if (values.size() == 1 && values[0].rows == rows)
+                return values[0];
+            std::size_t columns = 0;
+            for (const auto& a : values) {
+                if (a.rows != rows) throw std::invalid_argument("column batches have different row counts");
+                columns += a.cols;
+            }
+            std::lock_guard lock(r.mutex);
+            auto out = r.empty(rows, columns);
+            std::size_t first = 0;
+            for (const auto& a : values) {
+                auto part = out.view(rows, a.cols, first);
+                r.linear(part, {a}, {1});
+                first += a.size();
+            }
+            return out;
         }, nogil())
         .def("gather", [](Runtime& r, const Array& a, const Indices& ix, std::size_t rows, std::size_t cols) {
             if (ix.size != rows * cols)
@@ -346,6 +261,9 @@ NB_MODULE(_core, module) {
         .def("kraus", [](Runtime& r, const std::vector<Array>& ops, const Array& rho) {
             std::lock_guard lock(r.mutex); return kraus_action(r, ops, rho);
         }, nogil())
+        .def("kraus_columns", [](Runtime& r, const std::vector<Array>& ops, const Array& rho) {
+            std::lock_guard lock(r.mutex); return kraus_columns(r, ops, rho);
+        }, nogil())
         .def("normalized", [](Runtime& r, const Array& a, bool pure, double budget) {
             std::lock_guard lock(r.mutex); return normalized(r, a, pure, budget);
         }, nogil())
@@ -363,9 +281,11 @@ NB_MODULE(_core, module) {
         }, nogil());
 
     nb::class_<Measurement>(module, "Measurement")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::vector<Array>>, double>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::vector<Array>>, double, std::size_t>(), nogil())
         .def("outcomes", &Measurement::outcomes, nogil())
         .def("sample", &Measurement::sample, nogil());
+    nb::class_<NoJumpFlow>(module, "NoJumpFlow")
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil());
     nb::class_<Generator>(module, "Generator")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,
                       std::vector<std::vector<Term>>, std::vector<ScalarCallback>, bool>(), nogil())
@@ -375,13 +295,17 @@ NB_MODULE(_core, module) {
         .def("density", &Generator::density, nogil())
         .def("density_action", &Generator::density_action, nogil())
         .def("density_projected", &Generator::density_projected, nogil())
-        .def("once", &Generator::once, "state"_a, "options"_a, "mixed"_a, "uniform"_a.none() = nb::none(), nogil());
+        .def("once", &Generator::once, "state"_a, "options"_a, "mixed"_a, "uniform"_a.none() = nb::none(),
+             "waiting_flow"_a.none() = nb::none(), nogil());
     nb::class_<LinearFlow>(module, "LinearFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
         .def("apply", &LinearFlow::apply, nogil());
     nb::class_<SparseFlow>(module, "SparseFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::tuple<double, SparseArray, double>>>(), nogil())
         .def("apply", &SparseFlow::apply, nogil());
+    nb::class_<SpectralDensity>(module, "SpectralDensity")
+        .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&>(), nogil())
+        .def("apply", &SpectralDensity::apply, nogil());
     module.def("cpu_runtime", &cpu_runtime, nogil());
     module.def("device_runtime", [](nb::capsule capsule) {
         return *static_cast<std::shared_ptr<Runtime>*>(capsule.data("hilbera.Runtime"));

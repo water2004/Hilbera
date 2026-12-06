@@ -1,19 +1,18 @@
 """Prepare structure once; run the same native solver on CPU and CUDA."""
 
-from functools import cached_property, lru_cache
+from functools import cached_property
 from math import inf, tau
 
-from .._core import Generator, Instruction, Options, Term
+from .._core import Generator, Instruction, NoJumpFlow, Options, Term
 from ..algebra.expression import expression_timed, scalar_is_real, scalar_programs
 from ..algebra.linear import from_node
 from ..algebra.placement import independent_terms, local_terms
-from ..algebra.spaces import factors
 from ..dynamics.model import Dynamics
 from ..numerics.execution import execution as select, uniform
-from ..numerics.fourier import mode_terms, operator_terms
-from ..numerics.lowering import column_permutation, lowerer, permuted_indices
-from ..numerics.operator_space import OperatorSpace, grouped_density, ungrouped_density
-from .structured_density import prepare_structured
+from ..numerics.fourier import mode_terms, operator_terms, period
+from ..numerics.lowering import lowerer, storage_owners
+from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ket_permutation, ungrouped_density
+from .structured_density import closed_unitary_blocks, prepare_structured
 
 
 _OPCODES = dict(zip(("const", "time", "callback", "add", "mul", "div", "neg", "pow", "conj",
@@ -98,6 +97,42 @@ class _Kernel:
             return None
         return (self._matrix_h, *(self._assemble_modes(modes) for modes in self.modes[1:]))
 
+    @cached_property
+    def amplitude_modes(self):
+        if self.matrix_modes is None:
+            return None
+        r = self.exe.runtime
+        h, *channels = self.matrix_modes
+        terms = {w: [(a, -1j)] for w, a in h.items()}
+        for channel in channels:
+            for w, a in channel.items():
+                for v, b in channel.items():
+                    terms.setdefault(w - v, []).append((r.matmul(b, a, True), -0.5))
+        return {w: r.linear([a for a, _ in terms], [c for _, c in terms]) for w, terms in terms.items()}
+
+    @cached_property
+    def waiting_flow(self):
+        if self.amplitude_modes is None:
+            return None
+        modes = [(w, a) for w, a in self.amplitude_modes.items() if self.exe.runtime.max_abs(a)]
+        return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
+
+    @cached_property
+    def amplitude_scale(self):
+        if self._matrix_h:
+            return max(self.exe.runtime.max_abs(h) for h in self._matrix_h.values())
+        return 0
+
+    def waiting(self, duration):
+        phase_only = not self.max_frequency and any(modes and any(modes) for modes in self.modes)
+        if (not self.max_frequency and not phase_only) or (self.exe.backend == "cuda" and any(
+            storage_owners(expr) for group in self.groups for _, expr in group
+        )):
+            return None
+        if not phase_only and duration * max(self.amplitude_scale, float(self.max_frequency)) < 24:
+            return None
+        return self.waiting_flow
+
     def _assemble_modes(self, modes):
         lower = lowerer(self.exe)
         return {w: lower.runtime.linear([lower(expr) for _, expr in terms], [z for z, _ in terms])
@@ -135,15 +170,19 @@ class _Kernel:
 class _DensityFlow:
     def __init__(self, kernel, layout, silent):
         self.kernel, self.layout, self.silent = kernel, layout, silent
+        self.closed = closed_unitary_blocks(kernel, layout)
         # Small static full layouts already have a native constant-generator path.
+        timed_modes = any(modes and any(modes) for modes in kernel.modes)
         self.linear = (prepare_structured(kernel, layout, silent)
-                       if layout.blocks or kernel.max_frequency or layout.dim > 64 else None)
+                       if layout.blocks or timed_modes or layout.dim > 64 else None)
         if self.linear is None:
             _ = kernel.core
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):
         kernel = self.kernel
         options = _options(kernel.exe, start, start + duration, rtol, atol, max_step, kernel.max_frequency)
+        if self.closed is not None and (result := self.closed.apply(coords, options)) is not None:
+            return result
         if self.linear is not None:
             return self.linear.apply(coords, options)
         if self.layout.blocks:
@@ -151,7 +190,11 @@ class _DensityFlow:
         return kernel.core.density(coords, options, self.silent)
 
     def matrix(self, start, duration, **options):
-        return self.apply(lowerer(self.kernel.exe).identity(self.layout.dim), start, duration, **options)
+        if hasattr(self.linear, "matrix"):
+            materialized = self.linear.matrix(_options(self.kernel.exe, start, start + duration, **options))
+            if materialized is not None:
+                return materialized
+        return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
 
 
 class _LocalDensityFlow:
@@ -166,7 +209,7 @@ class _LocalDensityFlow:
         return ungrouped_density(exe, result, space, axes, coords.cols)
 
     def matrix(self, start, duration, **options):
-        return self.apply(lowerer(self.exe).identity(self.layout.dim), start, duration, **options)
+        return _materialize(self, self.exe, self.layout, start, duration, options)
 
 
 class _ProductDensityFlow:
@@ -180,17 +223,12 @@ class _ProductDensityFlow:
 
     def matrix(self, start, duration, **options):
         first = self.flows[0]
-        return self.apply(lowerer(first.exe).identity(first.layout.dim), start, duration, **options)
+        return _materialize(self, first.exe, first.layout, start, duration, options)
 
 
-@lru_cache(maxsize=16)
-def _ket_permutation(exe, space, axes, active):
-    dims = tuple(s.dim for s in factors(space))
-    spectators = tuple(i for i in range(len(dims)) if i not in axes)
-    rest = space.dim // active
-    basis = permuted_indices(dims, axes + spectators)
-    return (*column_permutation(exe, tuple(basis[i * rest + j] for j in range(rest)
-                                           for i in range(active)), 1), active, rest)
+def _materialize(flow, exe, layout, start, duration, options):
+    batch = basis_batches(exe, layout.dim, layout.space.dim**2)
+    return exe.runtime.join_columns(layout.dim, [flow.apply(eye, start, duration, **options) for eye in batch])
 
 
 class _Prepared:
@@ -231,7 +269,7 @@ class _Prepared:
             if not axes:
                 state = kernel.core.coherent(state, options)
             else:
-                first, last, d, rest = _ket_permutation(exe, space, axes, kernel.model.space.dim)
+                first, last, d, rest = ket_permutation(exe, space, axes)
                 grouped = exe.runtime.gather(state, first, d, rest)
                 state = exe.runtime.gather(kernel.core.coherent(grouped, options), last, state.rows, 1)
         return state
@@ -242,11 +280,12 @@ class _Prepared:
         kernel, exe = (self.full if mixed else self._kernel), self.exe
         options = _options(exe, start, stop, rtol, atol, max_step, kernel.max_frequency)
         draw = None if rng is None else lambda: uniform(rng)
+        waiting = kernel.waiting(stop - start)
         if mixed or not self.axes:
-            return kernel.core.once(state, options, mixed, draw)
-        first, last, d, rest = _ket_permutation(exe, self.model.space, self.axes, kernel.model.space.dim)
+            return kernel.core.once(state, options, mixed, draw, waiting)
+        first, last, d, rest = ket_permutation(exe, self.model.space, self.axes)
         grouped = exe.runtime.gather(state, first, d, rest)
-        result = kernel.core.once(grouped, options, False, draw)
+        result = kernel.core.once(grouped, options, False, draw, waiting)
         return exe.runtime.gather(result, last, state.rows, 1)
 
     def operator_flow(self, layout, silent):

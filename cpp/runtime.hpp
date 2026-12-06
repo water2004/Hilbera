@@ -60,11 +60,16 @@ struct SparseArray {
     std::size_t rows, cols, entries;
 };
 
+struct Eigenbasis {
+    Array values, vectors;
+};
+
 class Runtime {
 public:
     const bool fp32;
     const int device; // -1 for CPU
-    std::mutex mutex;
+    // An opaque CPU coefficient may inspect another operator on the same runtime.
+    std::recursive_mutex mutex;
 
     Runtime(bool single, int ordinal) : fp32(single), device(ordinal) {}
     virtual ~Runtime() = default;
@@ -108,11 +113,19 @@ public:
     virtual Complex dot(const Array& a, const Array& b) = 0; // conjugate-linear in a
     virtual Complex trace(const Array& a) = 0;
     virtual double max_abs(const Array& a) = 0; // nonfinite values return infinity
+    virtual double one_norm(const Array& a) = 0;
     virtual double error(const Array& a, const Array& b, const Array& delta,
                          double rtol, double atol) = 0; // max scaled local error
     virtual double lowest_eigenvalue(const Array& a) = 0; // Hermitian input
     virtual Factorization factor(const Array& a) = 0;
     virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
+    // An empty basis means that general eigenvectors are not available from
+    // this library or that the decomposition failed to converge.
+    virtual std::size_t eigenbasis_limit() const noexcept { return 0; }
+    virtual Eigenbasis eigenbasis(const Array&) { return {}; }
+    virtual Array absolute_column_sums(const Array& a) = 0;
+    virtual double spectral_residual(const Array& residuals, const Array& eigenvalues,
+                                     const Array& projected, double duration) = 0;
 
     virtual Program program(const std::vector<Instruction>& code) = 0;
     // Registers are complex128 even in fp32 runs: absolute time, phase, and

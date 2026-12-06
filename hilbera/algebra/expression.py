@@ -62,6 +62,20 @@ def expression_timed(expr: Expression, *, memo: dict[Expression, bool] | None = 
     return memo[expr]
 
 
+def expression_has_callback(expr: Expression) -> bool:
+    """Identify input whose values can change without a new expression."""
+    seen, pending = set(), [expr]
+    while pending:
+        node = pending.pop()
+        if node in seen or (node.operation == "power" and node.args[1] == 0):
+            continue
+        seen.add(node)
+        if node.operation == "time" and node.args:
+            return True
+        pending.extend(arg for arg in node.args if isinstance(arg, Expression))
+    return False
+
+
 def number(value) -> complex:
     if not isinstance(value, Number) or isinstance(value, bool):
         raise TypeError("a scalar coefficient must be numeric")

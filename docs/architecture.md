@@ -80,7 +80,9 @@ ordered direct-sum partition; its numeric indices are generated only when
 needed. `compile(map, space=...)` attaches reusable actions. Kraus actions
 use their operators directly, and evolution actions use the backend's
 linear density flow. A declared blocked layout is validated on the entire
-selected operator space, including cancellations between Kraus terms.
+selected operator space, including cancellations between Kraus terms. Local
+Kraus actions group spectator indices instead of constructing tensor products
+with spectator identities, including when the output loses a tensor factor.
 
 `map.matrix()` explicitly constructs the coordinate matrix.
 `map.solve(rhs)` uses the right-hand side to infer the source when the
@@ -112,13 +114,16 @@ and CUDA storage and arithmetic are complex64 or complex128 as selected.
 Absolute time, scalar registers, and probability control use double precision.
 
 Ordinary calls bind and prepare automatically, caching by model, Hilbert
-space, execution and layout. An explicitly compiled object pins its
-environment. A prepared dynamics supplies `coherent` for ket endpoints,
+space, execution and layout. Explicitly compiled dynamics pins its
+environment; a symbolic map can be prepared in a new environment unless its
+terms pin one. A prepared dynamics supplies `coherent` for ket endpoints,
 `once` for sampled endpoints, and `operator_flow(layout, silent)` for linear
 density propagation. The density action is shared by evolution and maps.
 `silent` contains indices in the original collapse list: it removes
 recycling only. Endpoint caches are separate from preparation; they include
-absolute phase and solver options where necessary. A constant generator
+absolute phase and solver options where necessary. Opaque callbacks can
+change their result at the same time, so cache only their preparation,
+never the endpoint or a factorization derived from it. A constant generator
 and an exactly separated feed-forward block can cache by duration alone.
 
 The C++ solver integrates matrices or vectors using adaptive
@@ -126,13 +131,27 @@ Dormand–Prince steps. The scalar VM is native, with shared registers for
 common coefficient expressions. CPU can call a user-supplied opaque scalar
 function; CUDA rejects it. Known finite modes enable proved diagonal
 propagation, bounded dense propagators, sparse exponential actions, checked
-feed-forward blocks and periodic reuse. Sparse preparations inspect
-constant operator coefficients once and assemble only the supported density
-coordinates. Eigen executes CPU linear algebra; CUDA uses cuBLAS, cuSPARSE,
+feed-forward blocks and periodic reuse. The no-jump amplitude flow can reuse
+closed-sector structure while sampling from the original channels. Sparse
+preparations inspect constant operator coefficients once and assemble only the
+supported density coordinates. Constant blocked dynamics can propagate
+occupied, closed Hamiltonian sectors without integrating the unused ones;
+this requires exactly zero weight in the other sectors. Eigen executes CPU
+linear algebra, optionally linked to BLAS/LAPACK; CUDA uses cuBLAS, cuSPARSE,
 cuSOLVER and custom kernels, sharing the integrator and trajectory algorithm
 with CPU. Larger or dense time-dependent generators use matrix-free
 commutator and Kraus products. Blocked dynamics checks for leakage before or
-during propagation. QuTiP supports full layouts only.
+during propagation; a small nonzero cross-block element does not make a
+layout invariant. QuTiP supports full layouts only.
+
+A stiff, constant FP64 sparse density generator can additionally prepare an
+eigenbasis, up to 2,048 active coordinates, with LAPACK or CUDA 13.2+.
+The shortcut checks the eigenvector and inverse residuals against the original
+operator. For a few input columns it weights each mode's residual by its
+amplitude and decay; a poorly conditioned or insufficiently accurate candidate
+uses the general sparse flow on the same device. Two recent factorizations
+are retained independently of the input state and elapsed time. No spectral
+cache is built at `compile` time. The FP32 path uses the sparse flow directly.
 
 On independent tensor factors the deterministic propagators commute at all
 times, so they can act consecutively on the joint state. Common spectator
@@ -153,7 +172,8 @@ Preparation consumes no draws. Calls on the same runtime serialize access
 to its resources; for reproducibility use a fixed order of stochastic
 calls. The host receives sampled labels or scalar acceptance decisions,
 not a downloaded state. A coarse Kraus outcome retains its mixed conditional
-state.
+state. For a ket input, normalize the selected Kraus amplitudes before forming
+their density. This avoids underflow in the raw density of a rare outcome.
 
 When a trajectory is split at a breakpoint, the next numerical segment starts
 from the sampled conditional state. Reinitializing the survival threshold at

@@ -402,6 +402,21 @@ class CudaRuntime final : public Runtime {
         });
     }
 
+    template<class Read>
+    double max_column_sum(std::size_t rows, std::size_t cols, Read read) {
+        if (!rows || !cols) return 0;
+        const auto count = static_cast<int>((std::min)(cols, std::size_t{max_blocks}));
+        auto* work = static_cast<double*>(partial_.get());
+        auto* out = static_cast<double*>(scalar_.get());
+        column_sum_kernel<true><<<count, block_size, 0, stream()>>>(count == 1 ? out : work, read, rows, cols);
+        if (count > 1) {
+            const auto initial = -std::numeric_limits<double>::infinity();
+            reduce_kernel<<<1, block_size, 0, stream()>>>(out, count, ReadPartial<double>{work}, Maximum{}, initial);
+        }
+        launch_check();
+        return read_scalar(out);
+    }
+
     int* info_ptr() { return static_cast<int*>(info_.get()); }
 
     void check_info(const char* operation, const char* positive) {
@@ -843,6 +858,42 @@ public:
         return state_max_abs(a);
     }
 
+    double one_norm(const Array& a) override {
+        Call call(*this);
+        return precision([&](auto z) {
+            using Z = decltype(z);
+            return max_column_sum(a.rows, a.cols, ReadAbs<Z>{ptr<Z>(a)});
+        });
+    }
+
+    Array absolute_column_sums(const Array& a) override {
+        Call call(*this);
+        check_array(a, state_kind());
+        auto result = make_state(1, a.cols);
+        if (!a.cols) return result;
+        const auto count = static_cast<int>((std::min)(a.cols, std::size_t{max_blocks}));
+        precision([&](auto z) {
+            using Z = decltype(z);
+            column_sum_kernel<false><<<count, block_size, 0, stream()>>>(
+                ptr<Z>(result), ReadAbs<Z>{ptr<Z>(a)}, a.rows, a.cols);
+            launch_check();
+        });
+        return result;
+    }
+
+    double spectral_residual(const Array& residuals, const Array& eigenvalues,
+                             const Array& projected, double duration) override {
+        Call call(*this);
+        return precision([&](auto z) {
+            using Z = decltype(z);
+            const ReadSpectralResidual<Z> read{ptr<Z>(residuals), ptr<Z>(eigenvalues), ptr<Z>(projected), duration};
+            require(residuals.size() == projected.rows && eigenvalues.size() == projected.rows,
+                    "CUDA spectral residual size mismatch");
+            if (!std::isfinite(duration)) return std::numeric_limits<double>::infinity();
+            return max_column_sum(projected.rows, projected.cols, read);
+        });
+    }
+
     double error(const Array& a, const Array& b, const Array& delta,
                  double rtol, double atol) override {
         Call call(*this);
@@ -886,6 +937,62 @@ public:
         if (fp32) result = single;
         if (!std::isfinite(result)) throw std::runtime_error("nonfinite CUDA eigenvalue");
         return result;
+    }
+
+    std::size_t eigenbasis_limit() const noexcept override {
+#if CUDART_VERSION >= 13020
+        return fp32 ? 0 : 2048;
+#else
+        return 0;
+#endif
+    }
+
+    Eigenbasis eigenbasis(const Array& a) override {
+#if CUDART_VERSION >= 13020
+        Call call(*this);
+        require(a.rows == a.cols, "CUDA eigenbasis requires a square matrix");
+        if (!a.rows || a.rows > eigenbasis_limit()) return {};
+        const auto* input = state_ptr(a);
+        auto matrix = make_state(a.rows, a.cols);
+        Eigenbasis basis{make_state(a.rows, 1), make_state(a.rows, a.cols)};
+        const auto n = dimension(a.rows);
+        const auto type = state_type();
+        constexpr auto left = CUSOLVER_EIG_MODE_NOVECTOR;
+        constexpr auto right = CUSOLVER_EIG_MODE_VECTOR;
+        const auto unsupported = [](cusolverStatus_t status) {
+            return status == CUSOLVER_STATUS_NOT_SUPPORTED || status == CUSOLVER_STATUS_ARCH_MISMATCH;
+        };
+        std::size_t device_bytes = 0, host_bytes = 0;
+        const auto query = cusolverDnXgeev_bufferSize(
+            lib_.solver, lib_.params, left, right, n, type, matrix.storage.get(), n,
+            type, basis.values.storage.get(), type, nullptr, 1, type, basis.vectors.storage.get(), n,
+            type, &device_bytes, &host_bytes);
+        if (unsupported(query)) return {};
+        check(query, "query cuSOLVER general eigensolver workspace");
+
+        auto device_work = device_bytes ? allocate(device_bytes, 1) : std::shared_ptr<void>{};
+        void* host_ptr = nullptr;
+        if (host_bytes) check(cudaMallocHost(&host_ptr, host_bytes), "allocate cuSOLVER pinned host workspace");
+        const std::unique_ptr<void, decltype(&cudaFreeHost)> host_work(host_ptr, cudaFreeHost);
+        copy_state(matrix.storage.get(), input, a.size());
+        const auto status = cusolverDnXgeev(
+            lib_.solver, lib_.params, left, right, n, type, matrix.storage.get(), n,
+            type, basis.values.storage.get(), type, nullptr, 1, type, basis.vectors.storage.get(), n,
+            type, device_work.get(), device_bytes, host_work.get(), host_bytes, info_ptr());
+        if (status != CUSOLVER_STATUS_SUCCESS) {
+            synchronize_stream(); // Keep the pinned workspace alive until any queued work is done.
+            if (unsupported(status)) return {};
+            check(status, "cuSOLVER general eigensolve");
+        }
+        const auto info = read_scalar(info_ptr());
+        if (info > 0) return {};
+        if (info < 0)
+            throw std::runtime_error("cuSOLVER general eigensolve: invalid argument " + std::to_string(-info));
+        return basis;
+#else
+        (void)a;
+        return {};
+#endif
     }
 
     Factorization factor(const Array& a) override {

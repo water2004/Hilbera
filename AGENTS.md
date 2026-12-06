@@ -26,7 +26,8 @@
 - Reuse resolved tensor support and the same linear density action for
   deterministic endpoints and maps. Preserve structure-based shortcuts
   only where their mathematical conditions are verified; leave room for
-  direct, sparse, and explicitly materialized algorithms.
+  direct, sparse, and bounded reusable factorizations. A performance comparison
+  must include CUDA synchronization and an error check at the same endpoint.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

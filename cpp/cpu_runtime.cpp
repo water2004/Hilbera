@@ -12,6 +12,25 @@
 #include <utility>
 #include <variant>
 
+#ifdef HILBERA_LAPACK
+// LP64 Fortran ABI, including the trailing lengths of the two character arguments.
+static_assert(sizeof(int) == 4);
+static_assert(sizeof(std::complex<float>) == 2 * sizeof(float));
+static_assert(sizeof(std::complex<double>) == 2 * sizeof(double));
+extern "C" {
+void cgeev_(const char* jobvl, const char* jobvr, const int* n,
+            std::complex<float>* a, const int* lda, std::complex<float>* w,
+            std::complex<float>* vl, const int* ldvl, std::complex<float>* vr, const int* ldvr,
+            std::complex<float>* work, const int* lwork, float* rwork, int* info,
+            std::size_t jobvl_len, std::size_t jobvr_len);
+void zgeev_(const char* jobvl, const char* jobvr, const int* n,
+            std::complex<double>* a, const int* lda, std::complex<double>* w,
+            std::complex<double>* vl, const int* ldvl, std::complex<double>* vr, const int* ldvr,
+            std::complex<double>* work, const int* lwork, double* rwork, int* info,
+            std::size_t jobvl_len, std::size_t jobvr_len);
+}
+#endif
+
 namespace hb {
 namespace {
 
@@ -90,6 +109,7 @@ class CpuRuntime final : public Runtime {
     std::vector<C> scratch_complex_;
     std::vector<C> gemm_a_, gemm_b_;
     std::vector<C> diagonal_factors_;
+    std::vector<double> spectral_weights_;
     Eigen::SelfAdjointEigenSolver<Matrix<Real>> eigen_real_;
     Eigen::SelfAdjointEigenSolver<Matrix<C>> eigen_complex_;
 
@@ -105,6 +125,13 @@ class CpuRuntime final : public Runtime {
         if (auto* data = std::get_if<std::vector<C>>(&storage(a)))
             return {nullptr, offset_data(*data, a.offset), true};
         return {offset_data(std::get<std::vector<Real>>(storage(a)), a.offset), nullptr, false};
+    }
+
+    static double absolute_column_sum(const Input& src, std::size_t offset, std::size_t rows) {
+        double sum = 0;
+        for (std::size_t i = 0; i < rows; ++i)
+            sum += src.abs(offset + i);
+        return sum;
     }
 
     static Complex* register_data(const Array& a) {
@@ -568,6 +595,63 @@ public:
         return largest;
     }
 
+    double one_norm(const Array& a) override {
+        if (a.size() == 0) return 0;
+        const auto src = input(a);
+        double largest = 0;
+        for (std::size_t j = 0; j < a.cols; ++j) {
+            const auto sum = absolute_column_sum(src, j * a.rows, a.rows);
+            if (!std::isfinite(sum)) return infinity;
+            largest = (std::max)(largest, sum);
+        }
+        return largest;
+    }
+
+    Array absolute_column_sums(const Array& a) override {
+        auto out = empty(1, a.cols);
+        if (a.size() == 0) return out;
+        const auto src = input(a);
+        auto* sums = data<Real>(out);
+        for (std::size_t j = 0; j < a.cols; ++j) {
+            const auto sum = absolute_column_sum(src, j * a.rows, a.rows);
+            sums[j] = sum <= (std::numeric_limits<Real>::max)() ? static_cast<Real>(sum)
+                                                               : std::numeric_limits<Real>::infinity();
+        }
+        return out;
+    }
+
+    double spectral_residual(const Array& residuals, const Array& eigenvalues,
+                             const Array& projected, double duration) override {
+        const auto n = projected.rows;
+        require(residuals.size() == n && eigenvalues.size() == n, "spectral residual dimension mismatch");
+        if (!std::isfinite(duration)) return infinity;
+        if (projected.size() == 0) return 0;
+
+        const auto errors = input(residuals), rates = input(eigenvalues), coeffs = input(projected);
+        if (spectral_weights_.size() < n) spectral_weights_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto residual = errors.template get<Complex>(i), rate = rates.template get<Complex>(i);
+            if (!std::isfinite(residual.real()) || residual.real() < 0 || residual.imag() != 0 ||
+                !std::isfinite(rate.real()) || !std::isfinite(rate.imag())) return infinity;
+            const auto x = rate.real() * duration;
+            // The time-scaled form also preserves the limit for subnormal x.
+            const auto integral = x == 0 ? duration :
+                std::abs(x) < 1 ? duration * (std::expm1(x) / x) : std::expm1(x) / rate.real();
+            spectral_weights_[i] = residual.real() * integral;
+            if (!std::isfinite(spectral_weights_[i])) return infinity;
+        }
+
+        double largest = -infinity;
+        for (std::size_t j = 0; j < projected.cols; ++j) {
+            double sum = 0;
+            for (std::size_t i = 0; i < n; ++i)
+                sum += coeffs.abs(j * n + i) * spectral_weights_[i];
+            if (!std::isfinite(sum)) return infinity;
+            largest = (std::max)(largest, sum);
+        }
+        return largest;
+    }
+
     double error(const Array& a, const Array& b, const Array& delta,
                  double rtol, double atol) override {
         require(a.size() == b.size() && a.size() == delta.size(), "local error size mismatch");
@@ -641,6 +725,56 @@ public:
         }
         return out;
     }
+
+    std::size_t eigenbasis_limit() const noexcept override {
+#ifdef HILBERA_LAPACK
+        return fp32 ? 0 : 2048; // Stiff phase accumulation uses the sparse action in FP32.
+#else
+        return 0;
+#endif
+    }
+
+#ifdef HILBERA_LAPACK
+    Eigenbasis eigenbasis(const Array& a) override {
+        require(a.rows == a.cols, "eigenbasis requires a square matrix");
+        if (a.rows == 0 || a.rows > eigenbasis_limit()) return {};
+        const auto n = static_cast<int>(a.rows);
+        const auto src = input(a);
+        // GEEV overwrites A; copy into native-precision complex storage.
+        auto matrix = src.is_complex ? std::vector<C>(src.complex, src.complex + a.size())
+                                     : std::vector<C>(src.real, src.real + a.size());
+        const auto finite = [](C z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); };
+        if (!std::all_of(matrix.begin(), matrix.end(), finite)) return {};
+
+        Array values{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.rows), a.rows, 1};
+        Array vectors{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
+        auto* w = data<C>(values);
+        auto* vr = data<C>(vectors);
+        const char jobvl = 'N', jobvr = 'V';
+        const int ldvl = 1;
+        C vl{}, query{};
+        int info = 0, lwork = -1;
+        std::vector<Real> rwork(2 * a.rows);
+        const auto geev = [&](C* work) {
+            if constexpr (std::is_same_v<Real, float>)
+                cgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, w, &vl, &ldvl, vr, &n,
+                       work, &lwork, rwork.data(), &info, 1, 1);
+            else
+                zgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, w, &vl, &ldvl, vr, &n,
+                       work, &lwork, rwork.data(), &info, 1, 1);
+        };
+        geev(&query);
+        const auto recommended = std::ceil(static_cast<double>(query.real()));
+        if (info != 0 || !std::isfinite(recommended) || recommended < 1 ||
+            recommended > (std::numeric_limits<int>::max)()) return {};
+        lwork = (std::max)(2 * n, static_cast<int>(recommended));
+        std::vector<C> work(lwork);
+        geev(work.data());
+        if (info != 0 || !std::all_of(w, w + a.rows, finite) || !std::all_of(vr, vr + a.size(), finite))
+            return {};
+        return {std::move(values), std::move(vectors)};
+    }
+#endif
 
     Program program(const std::vector<Instruction>& code) override {
         return {std::make_shared<std::vector<Instruction>>(code), code.size()};

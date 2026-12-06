@@ -160,10 +160,10 @@ struct Maximum {
 };
 
 template<class T, class Read, class Combine>
-__global__ void reduce_kernel(T* out, std::size_t n, Read read, Combine combine) {
+__global__ void reduce_kernel(T* out, std::size_t n, Read read, Combine combine, T initial = {}) {
     using Reduce = cub::BlockReduce<T, block_size>;
     __shared__ typename Reduce::TempStorage scratch;
-    T part{};
+    T part = initial;
     for (auto i = thread_index(); i < n; i += grid_stride()) part = combine(part, read(i));
     const auto result = Reduce(scratch).Reduce(part, combine);
     if (threadIdx.x == 0) out[blockIdx.x] = result;
@@ -199,7 +199,52 @@ template<class Z> __device__ double magnitude(Z a) {
 
 template<class Z> struct ReadAbs {
     const Z* a;
-    __device__ double operator()(std::size_t i) const { return magnitude(a[i]); }
+    __device__ double operator()(std::size_t i, std::size_t = 0) const { return magnitude(a[i]); }
+};
+
+template<bool Max, class Out, class Read>
+__global__ void column_sum_kernel(Out* out, Read read, std::size_t rows, std::size_t cols) {
+    using Reduce = cub::BlockReduce<double, block_size>;
+    __shared__ typename Reduce::TempStorage scratch;
+    double maximum = -CUDART_INF;
+    for (std::size_t col = blockIdx.x; col < cols; col += gridDim.x) {
+        double sum = 0;
+        for (std::size_t row = threadIdx.x; row < rows; row += blockDim.x)
+            sum += read(row + col * rows, row);
+        const auto total = Reduce(scratch).Sum(sum);
+        if (threadIdx.x == 0) {
+            const auto value = isfinite(total) ? total : CUDART_INF;
+            if constexpr (Max) maximum = fmax(maximum, value);
+            else out[col] = zcast<Out>(value, 0);
+        }
+        __syncthreads(); // Reuse the block reduction storage for the next column.
+    }
+    if constexpr (Max) {
+        if (threadIdx.x == 0) out[blockIdx.x] = maximum;
+    }
+}
+
+template<class Z> struct ReadSpectralResidual {
+    const Z* residuals;
+    const Z* eigenvalues;
+    const Z* projected;
+    double duration;
+
+    __device__ double operator()(std::size_t i, std::size_t row) const {
+        const auto residual = residuals[row];
+        const auto eigenvalue = eigenvalues[row];
+        const auto amplitude = magnitude(projected[i]);
+        if (!isfinite(amplitude) || !isfinite(residual.x) || residual.x < 0 || residual.y != 0 ||
+            !isfinite(eigenvalue.x) || !isfinite(eigenvalue.y)) return CUDART_INF;
+
+        const double rate = eigenvalue.x;
+        const double exponent = rate * duration;
+        // Scale by time near zero so subnormal exponents do not lose relative accuracy.
+        const double integral = exponent == 0 ? duration :
+            fabs(exponent) < 1 ? duration * (expm1(exponent) / exponent) : expm1(exponent) / rate;
+        const double contribution = amplitude * (static_cast<double>(residual.x) * integral);
+        return isfinite(contribution) ? contribution : CUDART_INF;
+    }
 };
 
 template<class Z> struct ReadError {

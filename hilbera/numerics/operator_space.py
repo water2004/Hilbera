@@ -13,7 +13,7 @@ from ..algebra.linear import Operator, SpaceError
 from ..algebra.placement import factors
 from ..algebra.spaces import Space, SumSpace, require_space
 from .coordinates import matrix, operator
-from .lowering import column_permutation, permuted_indices
+from .lowering import column_permutation, invert_indices, permuted_indices
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
@@ -143,6 +143,16 @@ def unpack(layout, data, exe):
     return values.view(n, n) if data.cols == 1 else values
 
 
+def basis_batches(exe, dim, workspace_rows):
+    """Columns of a coordinate identity with bounded application workspace."""
+    r = exe.runtime
+    batch = max(1, 8192 // max(1, workspace_rows))
+    for start in range(0, dim, batch):
+        cols = min(batch, dim - start)
+        ix = r.indices(range(start, start + (dim + 1) * cols, dim + 1))
+        yield r.place([r.full(cols, 1, 1)], [ix], dim, cols)
+
+
 @lru_cache(maxsize=24)
 def layout_index(layout, columns, exe):
     n = layout.space.dim**2
@@ -160,13 +170,34 @@ def ungrouped_density(exe, array, space, axes, columns):
     return exe.runtime.gather(array, inverse, space.dim**2, columns)
 
 
-@lru_cache(maxsize=12)
-def density_permutation(exe, space, axes, columns):
+@lru_cache(maxsize=32)
+def tensor_geometry(space, axes):
     dims = tuple(f.dim for f in factors(space))
     spectators = tuple(i for i in range(len(dims)) if i not in axes)
     active = prod(dims[i] for i in axes)
     rest = prod(dims[i] for i in spectators)
-    basis = permuted_indices(dims, axes + spectators)
+    return permuted_indices(dims, axes + spectators), active, rest
+
+
+@lru_cache(maxsize=16)
+def ket_permutation(exe, space, axes):
+    basis, active, rest = tensor_geometry(space, axes)
+    indices = tuple(basis[i * rest + j] for j in range(rest) for i in range(active))
+    return (*column_permutation(exe, indices, 1), active, rest)
+
+
+@lru_cache(maxsize=16)
+def grouped_projector_index(exe, space, axes):
+    """Reindex a density formed from columns of grouped ket amplitudes."""
+    basis, active, rest = tensor_geometry(space, axes)
+    forward = [basis[i * rest + j] for j in range(rest) for i in range(active)]
+    positions = invert_indices(forward)
+    return exe.runtime.indices([row + space.dim * col for col in positions for row in positions])
+
+
+@lru_cache(maxsize=12)
+def density_permutation(exe, space, axes, columns):
+    basis, active, rest = tensor_geometry(space, axes)
     n = space.dim
     positions = tuple(basis[row * rest + x] + n * basis[col * rest + y]
                       for y in range(rest) for x in range(rest)

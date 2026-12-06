@@ -9,8 +9,9 @@ from functools import lru_cache
 from ..algebra.linear import Ket
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import lowerer, numeric_value
+from ..numerics.operator_space import grouped_density, grouped_projector_index, ket_permutation, ungrouped_density
 from ..numerics.states import State, state_data
-from .instrument import Instrument, place_instrument
+from .instrument import Instrument, kraus_tensor_factors, place_instrument
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,12 +22,12 @@ class MeasurementOutcome:
 
 
 @lru_cache(maxsize=32)
-def _compile(instrument, exe):
+def _compile(instrument, exe, spectators=1):
     from .._core import Measurement
 
     lower = lowerer(exe)
     groups = [[lower(k.expression) for k in group] for group in instrument.outcomes.values()]
-    return Measurement(exe.runtime, groups, exe.state_tolerance(instrument.source.dim))
+    return Measurement(exe.runtime, groups, exe.state_tolerance(instrument.source.dim), spectators)
 
 
 def _prepared(state, instrument):
@@ -34,21 +35,43 @@ def _prepared(state, instrument):
         raise TypeError("expected an Instrument")
     exe = execution()
     coords = state_data(state, exe)
-    instrument = place_instrument(instrument, state.space)
-    return coords, instrument, exe, _compile(instrument, exe)
+    placed = place_instrument(instrument, state.space)
+    geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space)
+    spectators = state.space.dim // instrument.source.dim if geometry is not None else 1
+    if spectators == 1:
+        return coords, placed, exe, _compile(placed, exe), None
+    axes, output_axes = geometry
+    if isinstance(state, Ket):
+        gather, _, active, rest = ket_permutation(exe, state.space, axes)
+        coords = exe.runtime.gather(coords, gather, active, rest)
+    else:
+        coords = grouped_density(exe, coords.view(state.space.dim**2, 1), state.space, axes)
+    return coords, placed, exe, _compile(instrument, exe, spectators), output_axes
 
 
-def _conditional(values, pure, target, exe):
+def _conditional(values, pure, target, exe, axes, input_pure):
     if target is None:
         return None
+    if axes is not None:
+        r, d = exe.runtime, target.dim
+        if not axes:
+            values = values.view(d, 1) if pure else values.view(d, d)
+        elif pure:
+            _, restore, _, _ = ket_permutation(exe, target, axes)
+            values = r.gather(values, restore, d, 1)
+        elif input_pure:
+            values = r.gather(values, grouped_projector_index(exe, target, axes), d, d)
+        else:
+            values = ungrouped_density(exe, values, target, axes, 1).view(d, d)
     return numeric_value(values, exe, None if pure else target, target, normalized=True, positive=not pure)
 
 
 def measurement_outcomes(state: State, instrument: Instrument) -> tuple[MeasurementOutcome, ...]:
     """Return probabilities and conditioned states; impossible outcomes have no state."""
-    coords, instrument, exe, prepared = _prepared(state, instrument)
-    numerical = prepared.outcomes(coords, isinstance(state, Ket))
-    return tuple(MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe) if p else None)
+    coords, instrument, exe, prepared, axes = _prepared(state, instrument)
+    input_pure = isinstance(state, Ket)
+    numerical = prepared.outcomes(coords, input_pure)
+    return tuple(MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe, axes, input_pure) if p else None)
                  for key, (p, a, pure) in zip(instrument.outcomes, numerical, strict=True))
 
 
@@ -56,7 +79,8 @@ def measure(state: State, instrument: Instrument, *, rng=None) -> tuple[Hashable
     """Sample an outcome from the continuing stream; do not refine it implicitly."""
     if rng is not None and not callable(getattr(rng, "random", None)):
         raise TypeError("rng must provide random()")
-    coords, instrument, exe, prepared = _prepared(state, instrument)
+    coords, instrument, exe, prepared, axes = _prepared(state, instrument)
     draw = -1 if rng is None else uniform(rng)
-    index, value, pure = prepared.sample(coords, isinstance(state, Ket), draw)
-    return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe)
+    input_pure = isinstance(state, Ket)
+    index, value, pure = prepared.sample(coords, input_pure, draw)
+    return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe, axes, input_pure)
