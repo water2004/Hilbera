@@ -13,7 +13,8 @@ from scipy.sparse import csr_array, eye_array, hstack
 from ..algebra.expression import Expression
 from ..algebra.linear import Ket, SpaceError
 from ..algebra.placement import tensor_axes
-from ..numerics.coordinates import Lowerer, ket
+from ..numerics.coordinates import Lowerer, ket, sparse_max_abs
+from ..numerics.operator_space import kraus_action
 from ..numerics.states import STATE_TOL, State, density_from_array, norm2, state_coordinates
 from .instrument import Instrument, place_instrument
 
@@ -29,7 +30,7 @@ def _compile_kraus(expressions: tuple[Expression, ...]) -> tuple[csr_array, ...]
             buffer.flags.writeable = False
         effect += a.conj().T @ a
     delta = effect - eye_array(dim, dtype=complex, format="csr")
-    if not np.max(np.abs(delta.data), initial=0) <= 1e-10:
+    if not sparse_max_abs(delta) <= 1e-10:
         raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
     return matrices
 
@@ -76,10 +77,7 @@ def _weights(coords, instrument, local, lower, *, is_ket):
             values = tuple(csr_array(lower.apply(k, coords)) for k in ops)
             p = sum(norm2(v) for v in values)
         else:
-            dim = 1 if instrument.target is None else instrument.target.dim
-            rho = csr_array((dim, dim), dtype=complex)
-            for k in ops:
-                rho += k @ coords @ k.conj().T
+            rho = kraus_action(ops, coords)
             value = rho.diagonal().sum()
             if abs(value.imag) > STATE_TOL:
                 raise ValueError("invalid measurement probability")

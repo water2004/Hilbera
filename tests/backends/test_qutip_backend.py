@@ -4,7 +4,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 pytest.importorskip("qutip")
 
-from hilbera import HilbertSpace, Ket, coherent, dag, dissipator, identity, time_coefficient
+from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, identity, time_coefficient
 from hilbera.backends.qutip import prepare
 
 
@@ -22,13 +22,13 @@ def test_static_hamiltonian_is_checked_as_a_sum_in_flat_coordinate_order():
 
     backend = prepare(coherent(transfer) + coherent(dag(transfer)))
     state = np.array([1, 2j, 0, 0]) / np.sqrt(5)
-    result = backend.deterministic(state, -2.0, -2.0 + np.pi / 2, **OPTIONS)
+    result = backend.coherent(state, -2.0, -2.0 + np.pi / 2, **OPTIONS)
     assert_allclose(result, np.array([0, 0, -1j, 2]) / np.sqrt(5), atol=1e-9)
 
 
 def test_timed_master_equation_uses_each_intervals_interior_and_absolute_time():
     g, e = Ket(), Ket()
-    HilbertSpace(g, e)
+    space = HilbertSpace(g, e)
     projector = e @ dag(e)
     left, right = 0.5, 1.0
     seen = []
@@ -41,7 +41,8 @@ def test_timed_master_equation_uses_each_intervals_interior_and_absolute_time():
     collapse = time_coefficient(amplitude) * projector
     backend = prepare(coherent(collapse) + coherent(dag(collapse)) + dissipator(collapse))
     assert not seen
-    initial = np.ones((2, 2)) / 2
+    flow = backend.operator_flow(OperatorSpace(space), ())
+    initial = np.ones(4) / 2
 
     for left, right in ((0.5, 1.0), (1.0, 1.5), (0.5, 1.0)):
         seen.clear()
@@ -50,7 +51,8 @@ def test_timed_master_equation_uses_each_intervals_interior_and_absolute_time():
         loss = (scale**2 * (right**3 - left**3) / 3 + (right - left) / 4) / 2
         off_diag = np.exp(1j * phase - loss)
         expected = np.array([[1, off_diag], [off_diag.conjugate(), 1]]) / 2
-        assert_allclose(backend.deterministic(initial, left, right, **OPTIONS), expected, atol=1e-9)
+        result = flow.apply(initial, left, right - left, **OPTIONS)
+        assert_allclose(result.reshape((2, 2), order="F"), expected, atol=1e-9)
         assert seen[0] == np.nextafter(left, right)
 
 
@@ -63,10 +65,10 @@ def test_assembled_hamiltonian_is_checked_again_on_each_timed_interval():
     ground = np.array([1, 0])
     expected = np.array([np.cos(0.5), -1j * np.sin(0.5)])
 
-    assert_allclose(backend.deterministic(ground, 0.5, 1.0, **OPTIONS), expected, atol=1e-9)
+    assert_allclose(backend.coherent(ground, 0.5, 1.0, **OPTIONS), expected, atol=1e-9)
     with pytest.raises(ValueError, match="total Hamiltonian must be Hermitian"):
-        backend.deterministic(ground, 1.0, 1.5, **OPTIONS)
-    assert_allclose(backend.deterministic(ground, 0.5, 1.0, **OPTIONS), expected, atol=1e-9)
+        backend.coherent(ground, 1.0, 1.5, **OPTIONS)
+    assert_allclose(backend.coherent(ground, 0.5, 1.0, **OPTIONS), expected, atol=1e-9)
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -125,7 +127,8 @@ def test_one_dimensional_states_keep_their_shape():
     space = HilbertSpace(g)
     h = coherent(2 * identity(space))
     psi, rho = np.ones(1), np.ones((1, 1))
-    assert_allclose(prepare(h).deterministic(psi, 0, 1, **OPTIONS), np.exp(-2j) * psi)
+    assert_allclose(prepare(h).coherent(psi, 0, 1, **OPTIONS), np.exp(-2j) * psi)
     backend = prepare(h + dissipator(identity(space)))
-    assert_allclose(backend.deterministic(rho, 0, 1, **OPTIONS), rho)
+    flow = backend.operator_flow(OperatorSpace(space), ())
+    assert_allclose(flow.apply(rho.ravel(), 0, 1, **OPTIONS), rho.ravel())
     assert_allclose(backend.once(rho, 0, 1, rng=np.random.default_rng(42), **OPTIONS), rho)

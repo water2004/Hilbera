@@ -100,7 +100,17 @@ p_click = trace(rho_click).real
 
 `measure` samples an outcome and normalizes the remaining electron state. In the last three lines, the input density supplies the joint space. The click map removes the field and returns $\rho_{\rm click}=\mathcal I_1(\rho)$ on the electron space, with trace $p_1=1/2$. An outcome with several Kraus terms sums their contributions without sampling a Kraus index.
 
-A follow-up map `E = evolution_map(model, duration)` can be composed as `(E @ click) @ density(joint)`. It receives the weighted electron state on the surviving space. For repeated calculations on a fixed space, use `compile(E @ click, space=joint.space)`; specify an `OperatorSpace` only when a particular coordinate layout is needed.
+A follow-up decay acts on the electron space returned by `click`, with the click probability still in the trace:
+
+~~~python
+from hilbera import compile, evolution_map
+
+wait = evolution_map(dissipator(L_e), ns(20))
+read_then_wait = compile(wait @ click, space=joint.space)
+rho_after_wait = read_then_wait @ density(joint)
+~~~
+
+The map retains its Kraus operators, evolution intervals, and composition. Once the context is known, `source` and `target` describe the Hilbert spaces without running a solver. `compile` prepares reusable actions; use `read_then_wait.matrix()` only when you explicitly need the superoperator matrix. For a square map, `E.solve(rhs)` uses a coordinate factorization. If the output cannot determine the input space uniquely, pass `space=` or `layout=`. An `OperatorSpace` selects coordinates, such as invariant direct-sum blocks.
 
 ## Optical driving across a direct sum
 

@@ -11,17 +11,18 @@ result. A new experiment should compose these parts using ordinary Python.
 | --- | --- | --- |
 | `algebra/expression.py` | Typed symbolic nodes | Space types for annotation only |
 | `algebra/linear.py` | Kets, bras, maps, scalar expressions and algebra | Expressions and contextual placement for mismatched endpoints |
-| `algebra/spaces.py` | Primitive spaces, composites, bases and explicit space maps | Linear maps |
-| `algebra/placement.py` | Deferred operator expressions and structural space placement | Spaces and expressions |
+| `algebra/spaces.py` | Primitive spaces, composites, bases, tensor traversal and explicit space maps | Linear maps |
+| `algebra/placement.py` | Space placement and active tensor support analysis | Spaces and expressions |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
 | `numerics/coordinates.py` | Coordinate import, expression lowering and inspection | Algebra |
-| `numerics/fourier.py` | Lower declared finite harmonics without sampling | Algebra and coordinates |
+| `numerics/fourier.py`, `lindblad.py` | Exact structural Fourier analysis, Hamiltonian validation, and shared numerical collapse channels | Algebra and coordinates |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
-| `maps.py` | Linear maps on operators, Kraus maps and optional direct-sum operator layouts | Algebra, coordinates and instrument declarations |
+| `numerics/operator_space.py` | Full and blocked operator coordinates, tensor blocks and Kraus action | Spaces and coordinates |
+| `maps.py` | Operator-map expressions, layout binding, preparation and explicit coordinate solves | Algebra, instruments, numerical coordinates, and prepared density flows |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
-| `dynamics/backend.py` | Endpoint adapter contract | Dynamics model |
-| `backends/` | Solver-library conversion, integration and prepared caches | Dynamics model and numerical coordinates |
-| `dynamics/evolution.py` | Public evolution, time boundaries, state/result checks and dispatch | Backend contract, built-in adapters, numerical states |
+| `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
+| `backends/` | Solver-library conversion and propagation algorithms | Backend contract, bound model and numerical analysis |
+| `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
 | `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
 | `measurement/operations.py` | Completeness, probabilities, conditional states and sampling | Instrument and numerical states |
 
@@ -48,69 +49,83 @@ subtree; a bra can remove it. If the context is a square generator term,
 both endpoints must belong to an allowed square placement in that space.
 States are never embedded implicitly. Missing or ambiguous placements fail,
 including repeated axes or sectors. Binding neither permutes the declared
-factors nor distributes tensor products over direct sums. It builds symbolic
-inclusions, identities and compositions. Kraus probabilities, observables
-and both evolution backends consume the same resolved types. A generator
-resolves each collapse channel independently.
+factors nor distributes tensor products over direct sums. A resolved tensor
+lift retains the local term and its ordered ambient axes. Direct-sum
+extensions retain explicit inclusion maps. Active support analysis combines
+proven tensor supports through addition and composition without inspecting
+matrix entries. The same analysis handles a sum inside one Hamiltonian term
+or the same sum written as separate coherent contributions. A sum inside a
+collapse term stays one channel. Partial trace shares tensor traversal with
+placement, and does not descend into a direct-sum leaf.
 
 ## Linear Density Maps
 
-`evolution_map`, `kraus_map`, and `instrument_map` return linear maps on
-operators. Without a numerical layout, each primitive retains its terms
-until application; composition uses the output space of one map as the input
-to the next. For example, a destructive field measurement sends only the
-surviving matter operator to a subsequent map. Its trace still carries the
-outcome probability. Addition and subtraction act on the same input and
-require matching output spaces. A difference of maps need not be positive.
-An explicitly selected no-jump branch omits recycling in named terms but
-keeps their loss. The caller chooses when to normalize.
+An `OperatorMap` is an expression: a Kraus group or instrument outcome,
+an evolution interval with its model and selected collapse channels,
+identity, a composition, a sum or difference, or explicit coordinates.
+Binding checks the source and target spaces and chooses layouts. It passes
+the resulting target of one map to the next, so a destructive measurement
+can remove a tensor factor without normalizing the surviving operator.
+Arithmetic branches must agree on input and output layouts. A difference
+of maps need not be positive. A no-jump selection keeps loss and omits only
+the selected recycling terms.
 
-Use `compile(map, space=...)` to materialize a composed map for repeated
-application or a linear solve. An `OperatorSpace` optionally declares the
-source coordinate layout; compiled maps check their intermediate layouts.
-The backend checks that a blocked density generator does not leak outside
-that layout. A full local coordinate map may act on the blocks of a joint
-operator indexed by its tensor spectators. A reduced block layout does not
-define how to evolve discarded coordinates.
+The Hilbert endpoints, numerical layouts, and executable preparations are
+separate. `source`, `target`, `source_layout`, and `target_layout` do not
+lower operators or construct solvers. An `OperatorSpace` may specify an
+ordered direct-sum partition; its numeric indices are generated only when
+needed. `compile(map, space=...)` attaches reusable actions. Kraus actions
+use their operators directly, and evolution actions use the backend's
+linear density flow. A declared blocked layout is validated on the entire
+selected operator space, including cancellations between Kraus terms.
 
-`harmonic(omega)` is the scalar coefficient `exp(i * omega * t)`, and
-`at_time` evaluates a time-dependent operator at a boundary. A model may
-use these to specify a unitary change of coordinates, but the model is
+`map.matrix()` explicitly constructs the coordinate matrix.
+`map.solve(rhs)` uses the right-hand side to infer the source when the
+endpoint relation permits it. For ambiguous relations, such as an
+unbound destructive operation, the caller supplies the source. Explicit
+materialization and solves can reuse combined endpoint matrices and LU
+factorizations. A full local map can act on joint operator blocks indexed
+by spectator pairs, preserving their coherences; a reduced block layout
+does not define an action on discarded coordinates.
+
+`harmonic(omega)` is the scalar coefficient `exp(i * omega * t)`. At a
+boundary, `at_time` fixes timed scalars while retaining the operator
+expression. A model may use these to specify a unitary change of coordinates, but is
 responsible for transforming the state, Hamiltonian, and collapse terms.
 There is no coordinate-frame variant of the evolution API.
 
 ## Numerical Boundary
 
-Hilbera checks spaces before calculation and keeps the collapse decomposition
-in `Dynamics`. `compile(model, backend=...)` attaches an adapter's prepared
-implementation without adding a state or timeline. The adapter factory
-receives `Dynamics` and returns an object with `deterministic` and `once`
-endpoint methods. Each method receives numerical state coordinates, the
-absolute start and stop of one continuous interval, tolerances and an optional
-maximum step. `once` also receives a NumPy generator. No solver objects or
-event records are part of the result contract. New backends can be supplied
-as a `Backend(name, prepare)` without changing model code or registering plugins.
+`Backend(name, prepare)` receives bound `Dynamics`, including the original
+collapse decomposition in its declared order. The prepared adapter supplies
+`coherent` for ket endpoints, `once` for sampled endpoints, and
+`operator_flow(layout, silent)` for linear density propagation. Here
+`silent` contains selected collapse indices in that decomposition. A density
+flow applies to column-stacked operators without normalization and can
+materialize its action on request. Adapters support full layouts; blocked
+layouts may be rejected. Ket and sampled endpoints use absolute start and
+stop; density flows use absolute start and relative duration. The public
+front end keeps solver objects and coordinate formats out of physical models.
 
-The QuTiP adapter is the default. It keeps prepared operators and solver
-instances, flattens coordinates for QuTiP while retaining Hilbera space
-identity outside the adapter, and converts endpoints back to coordinates.
-Full linear maps use QuTiP by default; explicitly blocked maps use Native.
-Native additionally
-supports declared invariant blocks, caches constant density propagators,
-and integrates exact finite-harmonic feed-forward generators using their
-verified structure. Its sampled solver can evolve disconnected no-jump
-components independently and reuse periodic linear flows. Other generators
-take the error-controlled general path rather than dropping couplings.
-For a mixed conditional realization it supplies the coherent Liouvillian
-and the original collapse operators to QuTiP, so that QuTiP evolves one
-conditional density rather than drawing from a decomposition of the input.
-For a shared identity spectator, the Native adapter groups ket amplitudes
-into columns and evolves them with the active generator. Its active axes
-can be the union of several terms' supports, including at nonadjacent tensor
-positions. The columns still describe the joint state.
-Joint interactions use the joint generator. Coordinate lowering can apply
-a tensor with identity to a small number of vectors without building its
-Kronecker matrix.
+Both adapters share Hamiltonian validation, operator lowering, and collapse
+ordering. Ordinary deterministic density evolution and operator maps use
+the same prepared flow. QuTiP is the default for full layouts and reuses
+its prepared solver objects. For a mixed trajectory it uses the coherent
+Liouvillian and original collapse operators to propagate one conditional
+density. Native also supports invariant blocks and chooses between
+matrix-free integration for expensive full generators and sparse
+Liouville-space propagation when its structural estimate is favorable.
+Constant propagators, sparse exponential actions, verified harmonic
+feed-forward blocks and ordinary error-controlled integration remain
+distinct numerical algorithms.
+
+For proven common spectators, Native groups ket amplitudes or pairs of
+density indices into columns and propagates the active part in batch.
+Joint interactions retain their joint generator. Finite Fourier modes
+come from declared operations, including direct sums, powers and tensor
+lifts. The solver does not estimate a spectrum from an opaque callback.
+The sampled Native solver can reuse independent constant or periodic
+no-jump components when their numerical conditions are met.
 
 The evolution layer splits at caller-supplied absolute breakpoints and checks
 the returned state on every segment. Its trace/norm and Hermiticity correction

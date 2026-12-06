@@ -5,7 +5,7 @@ from numpy.testing import assert_allclose
 
 import hilbera.maps as maps
 from hilbera import (
-    HilbertSpace, Instrument, Ket, Operator, OperatorMap, OperatorSpace, SpaceError,
+    HilbertSpace, Instrument, Ket, Operator, OperatorSpace, SpaceError, compile,
     dag, density, identity, identity_map, instrument_map, kraus_map, matrix, operator, trace,
 )
 
@@ -22,10 +22,10 @@ def test_destructive_map_composes_on_surviving_space_in_either_tensor_order(monk
     chain = replace @ (finish @ click)
     regrouped = (replace @ finish) @ click
 
-    def unexpected_compile(*args):
-        pytest.fail("applying a layout-free Kraus expression compiled its superoperator")
+    def unexpected_matrix(*args):
+        pytest.fail("preparing or applying Kraus expressions materialized a superoperator")
 
-    monkeypatch.setattr(maps, "_compile_kraus", unexpected_compile)
+    monkeypatch.setattr(maps, "_coordinates", unexpected_matrix)
 
     for psi, surviving, expected in (
         (((a0 & f0) & c0) + 2j * ((a1 & f1) & c0), a1 & c0, a0 & d0),
@@ -36,7 +36,7 @@ def test_destructive_map_composes_on_surviving_space_in_either_tensor_order(monk
         assert weighted.source == surviving.space
         assert_allclose(matrix(weighted), matrix(4 * density(surviving)))
 
-        for expr in (chain, regrouped):
+        for expr in (chain, regrouped, compile(chain, space=psi.space)):
             result = expr @ density(psi)
             assert result.source == result.target == expected.space
             assert_allclose(matrix(result), matrix(4 * density(expected)))
@@ -108,32 +108,57 @@ def test_kraus_and_instrument_resolve_cross_sector_terms_in_declared_sum():
     assert_allclose(matrix(compiled @ layout.decode([1, 4, 0, 0, 0])), matrix(jump @ state))
 
 
-def test_deferred_callbacks_have_distinct_application_and_numerical_paths():
-    a0, f0 = Ket(), Ket()
-    a, f = HilbertSpace(a0), HilbertSpace(f0)
-    calls = []
+def test_solve_resolves_the_joint_rhs_instead_of_using_the_local_default():
+    a0, a1, f0, f1 = (Ket() for _ in range(4))
+    a, f = HilbertSpace(a0, a1), HilbertSpace(f0, f1)
+    residual = kraus_map([2 * identity(a)]) - identity_map()
+    assert residual.source is a
+    weighted = 3j * density((a0 & f0) + (a1 & f1))
+    result = residual.solve(weighted)
+    assert result.source == result.target == a & f
+    assert_allclose(matrix(result), matrix(weighted) / 3)
+    rhs = 2 * identity(a) + identity(f)
+    assert_allclose(matrix(residual.solve(rhs, space=a & f)), matrix(rhs, space=a & f) / 3)
 
-    def apply(value):
-        calls.append(("apply", value.source))
-        return 2 * value
 
-    def prepare(layout):
-        calls.append(("prepare", layout))
-        return OperatorMap(layout, layout, 2 * identity_map(layout)._coefficients)
+def test_solve_with_a_compiled_rectangular_kraus_map_recovers_the_input_factor():
+    a0, a1, b0, b1, f0, f1 = (Ket() for _ in range(6))
+    a, b, f = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(f0, f1)
+    change = b1 @ dag(a0) + 1j * (b0 @ dag(a1))
+    channel = compile(kraus_map([change]))
+    rho = density((f0 & a0) + 2j * (f1 & a1))
+    rhs = channel @ rho
+    assert rhs.source == f & b
+    recovered = channel.solve(rhs)
+    assert recovered.source == f & a
+    assert_allclose(matrix(recovered), matrix(rho))
 
-    flow = OperatorMap._deferred(a, apply, prepare)
-    click = kraus_map([dag(f0)])
-    assert trace((flow @ click) @ density(3 * (a0 & f0))) == 18
-    assert calls == [("apply", a)]
 
-    residual = flow - kraus_map([identity(a)])
-    assert trace(residual.solve(-3j * identity(a))) == -3j
-    assert_allclose(residual._coefficients, [[1]])
-    assert calls == [("apply", a), ("prepare", OperatorSpace(a))]
-    assert trace(residual @ identity(a & f)) == 1
-    assert calls[-1] == ("apply", a & f)
-    with pytest.raises(ValueError):
-        residual._coefficients.setflags(write=True)
+def test_compiled_local_maps_can_compose_after_receiving_a_joint_context():
+    a0, a1, b0, b1 = (Ket() for _ in range(4))
+    a, b = HilbertSpace(a0, a1), HilbertSpace(b0, b1)
+    za = a0 @ dag(a0) - a1 @ dag(a1)
+    xb = b1 @ dag(b0) + b0 @ dag(b1)
+    flip, phase = compile(kraus_map([xb])), compile(kraus_map([za]))
+    chain = flip @ phase
+    psi = (a0 & b0) + 2j * (a1 & b1)
+    expected = (a0 & b1) - 2j * (a1 & b0)
+    assert_allclose(matrix(chain @ density(psi)), matrix(density(expected)))
+    assert_allclose(matrix(compile(chain, space=a & b) @ density(psi)), matrix(density(expected)))
+    summed = (flip + phase) @ density(psi)
+    assert_allclose(matrix(summed), matrix(density((za & identity(b)) @ psi) + density((identity(a) & xb) @ psi)))
+
+
+def test_destructive_solve_does_not_guess_the_missing_factor_position():
+    a0, a1, f0 = Ket(), Ket(), Ket()
+    a, f = HilbertSpace(a0, a1), HilbertSpace(f0)
+    discard = kraus_map([dag(f0)])
+    rhs = 2 * density(a1)
+    with pytest.raises(SpaceError, match="explicit joint source"):
+        discard.solve(rhs)
+    restored = discard.solve(rhs, space=f & a)
+    assert restored.source == f & a
+    assert_allclose(matrix(restored), matrix(2 * density(f0 & a1)))
 
 
 def test_compiled_block_layouts_are_propagated_but_not_inferred_from_values():
@@ -146,6 +171,9 @@ def test_compiled_block_layouts_are_propagated_but_not_inferred_from_values():
     assert chain.source_layout is blocked
     assert chain.target_layout == full
     assert_allclose(matrix(chain @ x), matrix(x))
+    keep_layout = identity_map(blocked) @ identity_map()
+    assert keep_layout.source_layout is keep_layout.target_layout is blocked
+    assert_allclose(matrix(keep_layout.solve(x)), matrix(x))
     with pytest.raises(ValueError, match="off-block"):
         chain @ operator([[2, 1], [0, 3]], source=joint, target=joint)
     with pytest.raises(SpaceError, match="intermediate"):

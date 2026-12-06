@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from numbers import Integral
 
 from .linear import Ket, Operator, SpaceError, bind_basis_vector, from_expression, is_unbound
@@ -124,12 +124,32 @@ def zero(space: Space) -> Operator:
     return from_expression(space, space, "zero", (space.dim,))
 
 
-def _tensor_factors(space: Space) -> Iterator[Space]:
+@lru_cache(maxsize=256)
+def factors(space: Space) -> tuple[Space, ...]:
+    """Tensor leaves in declared order, with each direct sum kept whole."""
     if isinstance(space, TensorSpace):
-        yield from _tensor_factors(space.left)
-        yield from _tensor_factors(space.right)
-    else:
-        yield space
+        return factors(space.left) + factors(space.right)
+    return (space,)
+
+
+def _tensor_nodes(space, path=(), offset=0):
+    """Traverse tensor subtrees with their paths and first leaf positions."""
+    yield path, space, offset
+    if isinstance(space, TensorSpace):
+        yield from _tensor_nodes(space.left, (*path, 0), offset)
+        yield from _tensor_nodes(space.right, (*path, 1), offset + len(factors(space.left)))
+
+
+def _replace_tensor_subtree(space, path, replacement):
+    """Replace a resolved subtree, or remove it when replacement is None."""
+    if not path:
+        return replacement
+    side, *rest = path
+    if side == 0:
+        left = _replace_tensor_subtree(space.left, rest, replacement)
+        return space.right if left is None else left & space.right
+    right = _replace_tensor_subtree(space.right, rest, replacement)
+    return space.left if right is None else space.left & right
 
 
 def reorder(source: Space, target: Space, *, order: tuple[int, ...] | None = None) -> Operator:
@@ -139,8 +159,8 @@ def reorder(source: Space, target: Space, *, order: tuple[int, ...] | None = Non
     """
     require_space(source)
     require_space(target)
-    factors = tuple(_tensor_factors(source))
-    positions = tuple(range(len(factors)))
+    leaves = factors(source)
+    positions = tuple(range(len(leaves)))
     if order is None:
         order = positions
     elif not isinstance(order, tuple):
@@ -153,15 +173,15 @@ def reorder(source: Space, target: Space, *, order: tuple[int, ...] | None = Non
         raise ValueError("order must be a permutation of the source factor indices")
     else:
         order = tuple(map(int, order))
-    if tuple(factors[i] for i in order) != tuple(_tensor_factors(target)):
+    if tuple(leaves[i] for i in order) != factors(target):
         raise SpaceError("reorder requires exact tensor factors in the specified order")
-    return from_expression(source, target, "reorder", (tuple(factor.dim for factor in factors), order))
+    return from_expression(source, target, "reorder", (tuple(factor.dim for factor in leaves), order))
 
 
 def swap(left: Space, right: Space) -> Operator:
     """Explicitly map left & right to right & left."""
     require_space(left)
     require_space(right)
-    split = sum(1 for _ in _tensor_factors(left))
-    count = split + sum(1 for _ in _tensor_factors(right))
+    split = len(factors(left))
+    count = split + len(factors(right))
     return reorder(left & right, right & left, order=(*range(split, count), *range(split)))

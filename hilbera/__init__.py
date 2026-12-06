@@ -5,13 +5,14 @@ from .algebra.placement import on
 from .algebra.spaces import Basis, HilbertSpace, Space, SumSpace, TensorSpace, identity, reorder, swap, zero
 from .algebra.states import DensityOperator, density
 from .backends import NATIVE, QUTIP
-from .dynamics.backend import Backend
-from .dynamics.evolution import CompiledDynamics, compile, evolution_map, evolve, evolve_once
+from .dynamics.backend import Backend, CompiledDynamics
+from .dynamics.evolution import compile, evolution_map, evolve, evolve_once
 from .dynamics.model import Dynamics, MHz, coherent, dissipator, ns
 from .measurement.instrument import Instrument
 from .measurement.operations import MeasurementOutcome, measure, measurement_outcomes
-from .maps import OperatorMap, OperatorSpace, identity_map, instrument_map, kraus_map
+from .maps import OperatorMap, identity_map, instrument_map, kraus_map
 from .numerics.coordinates import at_time, ket, matrix, operator, scalar_value
+from .numerics.operator_space import OperatorSpace
 from .numerics.states import density_diagnostics, expectation, trace
 from .numerics.subsystems import partial_trace
 

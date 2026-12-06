@@ -75,10 +75,10 @@ def test_contextual_decay_channels_remain_independent(backend):
         assert trace(quiet) == pytest.approx(survival)
     for selectors in ((a0 @ dag(a1),), (l_a, bound_a)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            evolution_map(compiled, 0, no_jump=selectors)
+            compile(evolution_map(compiled, 0, no_jump=selectors))
     duplicate = compile(dissipator(l_a) + dissipator(bound_a), backend=backend)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(duplicate, 0, no_jump=(l_a,))
+        compile(evolution_map(duplicate, 0, no_jump=(l_a,)))
 
 
 def test_local_trajectory_preserves_spectator_coherence(backend):
@@ -143,9 +143,6 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
     def prepare(bound):
         term, = bound.coherent_terms
         assert term.source == term.target == bound.space
-        assert term.operation == "tensor"
-        assert term.args[0] is h.expression
-        assert term.args[1].operation == "identity"
         result = NATIVE.prepare(bound)
         assert result._kernel.model.space == h.source
         preparations.append(bound.space)
@@ -188,14 +185,16 @@ def test_compiled_layout_is_shared_by_deterministic_evolution_and_maps(backend, 
     original = prepared_type.operator_flow
     built = []
 
-    def operator_flow(prepared, indices, silent):
+    def operator_flow(prepared, layout, silent):
         built.append(prepared)
-        return original(prepared, indices, silent)
+        return original(prepared, layout, silent)
 
     monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
     initial = a1 & b0
     op_map = evolution_map(compiled, 0.4)
     assert op_map.source_layout is op_map.target_layout is layout
+    assert not built
+    op_map = compile(op_map)
     assert_allclose(matrix(evolve(initial, compiled, 0.4)), matrix(op_map @ density(initial)), atol=2e-9)
     assert built == [compiled._prepared]
     assert isinstance(evolve_once(initial, compiled, 0.4, rng=np.random.default_rng(0)), Ket)
@@ -227,3 +226,27 @@ def test_compiled_block_layout_checks_state_and_generator_without_projecting():
     coupled = compile(coherent(a @ dag(b) + b @ dag(a)), layout=layout)
     with pytest.raises(ValueError, match="not invariant"):
         evolve(a, coupled, 0.2)
+
+def test_native_full_density_uses_local_support_for_either_coherent_spelling(monkeypatch):
+    _, a0, a1 = _qubit()
+    _, b0, b1 = _qubit()
+    _, f0, f1 = _qubit()
+    h_a = 0.8 * (a0 @ dag(a1) + a1 @ dag(a0))
+    h_f = -0.3 * (f0 @ dag(f1) + f1 @ dag(f0))
+    c = dissipator(a0 @ dag(a1))
+    psi = ((a0 & b0 & f0) + 1j * (a1 & b1 & f1)) / sqrt(2)
+    expected = matrix(evolve(density(psi), coherent(h_a + h_f) + c, 0.4, backend=QUTIP))
+
+    from hilbera.backends import native
+
+    flow = native.OperatorFlow
+    active_space = a0.space & f0.space
+
+    def only_active(operators, *args, **kwargs):
+        assert operators.model.space == active_space
+        return flow(operators, *args, **kwargs)
+
+    monkeypatch.setattr(native, "OperatorFlow", only_active)
+    for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c):
+        assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
+        assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)

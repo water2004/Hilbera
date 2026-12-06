@@ -13,6 +13,14 @@
 - Keep algebra independent of numerical libraries and solvers. Backend
   adapters consume the model; model code must not consume backend objects.
   Read [the architecture](docs/architecture.md) before crossing module layers.
+- Preserve map operands, evolution intervals, and selected collapse channels
+  in symbolic form. Space and layout queries only bind types. Preparation
+  must not materialize a superoperator; explicit matrix inspection or a
+  coordinate solve may. Keep unnormalized branch weights.
+- Reuse resolved tensor support and the same linear density action for
+  deterministic endpoints and maps. Preserve structure-based shortcuts
+  only where their mathematical conditions are verified; leave room for
+  direct, sparse, and explicitly materialized algorithms.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

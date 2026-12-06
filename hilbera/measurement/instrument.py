@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 from types import MappingProxyType
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError
-from ..algebra.placement import on
+from ..algebra.placement import common_space, on
 from ..algebra.spaces import Space
 
 
@@ -26,14 +27,13 @@ class Instrument:
         if not ops or any(not group for group in ops.values()):
             raise ValueError("each instrument outcome must have at least one Kraus operator")
         kraus = tuple(k for group in ops.values() for k in group)
-        if any(not isinstance(k, (Operator, Bra)) for k in kraus):
-            raise TypeError("Kraus operators must be operators or destructive bras")
-        endpoints = {(k.expression.source, k.expression.target) for k in kraus}
-        source, target = kraus[0].expression.source, kraus[0].expression.target
-        if len(endpoints) != 1 or source is OPEN:
+        validate_kraus(kraus)
+        endpoints = kraus_endpoints(kraus)
+        if endpoints is None:
             if any(isinstance(k, Bra) for k in kraus):
                 raise SpaceError("destructive bras must share source and target spaces")
-            source = target = None
+            endpoints = None, None
+        source, target = endpoints
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "outcomes", MappingProxyType(ops))
@@ -47,12 +47,43 @@ class Instrument:
         })
 
 
+def validate_kraus(operators):
+    if not operators:
+        raise ValueError("a Kraus group needs at least one operator")
+    if any(not isinstance(k, (Operator, Bra)) for k in operators):
+        raise TypeError("Kraus operators must be operators or destructive bras")
+
+
+def kraus_endpoints(operators):
+    expressions = tuple(k.expression for k in operators)
+    endpoints = expressions[0].source, expressions[0].target
+    if endpoints[0] is not OPEN and all((k.source, k.target) == endpoints for k in expressions):
+        return endpoints
+    return None
+
+
+def kraus_source(operators):
+    endpoints = kraus_endpoints(operators)
+    if endpoints is not None:
+        return endpoints[0]
+    if not any(isinstance(k, Bra) for k in operators):
+        return common_space(tuple(k.expression for k in operators))
+    return None
+
+
+def place_kraus(operators, space):
+    bound = tuple(on(k, space) for k in operators)
+    endpoints = kraus_endpoints(bound)
+    if endpoints is None or endpoints[0] != space:
+        raise SpaceError("Kraus operators must share source and target spaces after placement")
+    return bound, endpoints[1]
+
+
 @lru_cache(maxsize=128)
 def place_instrument(instrument: Instrument, space: Space) -> Instrument:
     if instrument.source == space:
         return instrument
-    bound = Instrument({outcome: tuple(on(k, space) for k in group)
-                        for outcome, group in instrument.outcomes.items()})
-    if bound.source != space:
-        raise SpaceError("Kraus operators must share source and target spaces after placement")
-    return bound
+    operators = tuple(k for group in instrument.outcomes.values() for k in group)
+    bound, _ = place_kraus(operators, space)
+    ordered = iter(bound)
+    return Instrument({outcome: tuple(islice(ordered, len(group))) for outcome, group in instrument.outcomes.items()})

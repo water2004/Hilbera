@@ -100,7 +100,17 @@ p_click = trace(rho_click).real
 
 `measure` 按概率抽样，返回结果和归一化的条件态。最后三行从输入密度算符取得联合空间，测掉光场后返回电子空间中的 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。同一结果有多个 Kraus 项时，各项的贡献相加。
 
-若点击后还要演化，可以先定义 `E = evolution_map(model, duration)`，再写 `(E @ click) @ density(joint)`。演化接收的是保留了点击权重的电子态。要在固定空间上重复计算，可以用 `compile(E @ click, space=joint.space)`；需要指定分块时再传入 `OperatorSpace`。
+点击后只剩电子空间。可以接上一段电子自发衰减，演化过程中仍保留点击的概率权重：
+
+```python
+from hilbera import compile, evolution_map
+
+wait = evolution_map(dissipator(L_e), ns(20))
+read_then_wait = compile(wait @ click, space=joint.space)
+rho_after_wait = read_then_wait @ density(joint)
+```
+
+映射保留 Kraus 算符、演化时间和组合关系。确定上下文后，查询 `source` 和 `target` 只解析空间，不运行求解器。`compile` 准备可复用的计算；确实需要超算符矩阵时，再调用 `read_then_wait.matrix()`。对于坐标维度相同的映射，`E.solve(rhs)` 通过矩阵分解求解；若无法从右侧算符唯一确定输入空间，就传入 `space=` 或 `layout=`。`OperatorSpace` 用来指定坐标布局，例如直和空间中的不变分块。
 
 ## 基态与激发态：直和中的光学跃迁
 

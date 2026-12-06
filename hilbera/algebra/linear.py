@@ -214,7 +214,7 @@ def is_unbound(vector: Ket) -> bool:
 
 def bind_basis_vector(vector: Ket, space: Space, index: int) -> None:
     if not is_unbound(vector):
-        raise SpaceError("ket already belongs to a space; use with_basis to change coordinates")
+        raise SpaceError("ket already belongs to a space; choose an explicit coordinate basis")
     object.__setattr__(vector, "_node", Expression("basis", (space.dim, index), None, space))
 
 

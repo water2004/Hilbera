@@ -10,27 +10,16 @@ from scipy.linalg import LinAlgError, eig, expm, inv
 from scipy.sparse import csr_array, eye_array, kron
 from scipy.sparse.linalg import expm_multiply
 
-from ..dynamics.model import Dynamics
-from ..numerics.coordinates import Lowerer
-from ..numerics.fourier import operator_modes
+from ..dynamics.backend import interior_bounds
+from ..numerics.coordinates import sparse_max_abs
+from ..numerics.fourier import accumulate, phase
+from ..numerics.operator_space import kraus_action, matrix_from_action
 
 
 _CHECK_TOL = 1e-12
 _CACHE_BYTES = 128 * 1024**2
 _CACHE_ENTRIES = 16
-
-
-def _accumulate(modes, frequency, matrix):
-    modes[frequency] = modes[frequency] + matrix if frequency in modes else matrix
-
-
-def _max_abs(matrix):
-    return np.max(np.abs(matrix.data), initial=0.0)
-
-
-def _require_hermitian(a, adjoint):
-    if _max_abs(a - adjoint) > _CHECK_TOL * (1 + max(_max_abs(a), _max_abs(adjoint))):
-        raise ValueError("the total Hamiltonian must be Hermitian")
+_SPARSE_BUDGET = 500_000
 
 
 def _block(matrix, rows, columns):
@@ -50,50 +39,75 @@ def _reachable(edges, seeds):
     return seen
 
 
-def _phase(frequency, time):
-    return np.exp(1j * ((frequency * time) % tau))
+def _sparse_size_bound(dimension, modes, recycled):
+    """Conservative count of entries built before summing Fourier terms."""
+    h, channels = modes
+    count = 2 * dimension * sum(value.nnz for value in h.values())
+    for channel, recycle in zip(channels, recycled, strict=True):
+        counts = tuple(value.nnz for value in channel.values())
+        count += sum(counts)**2 if recycle else 0
+        if count > _SPARSE_BUDGET:
+            break
+        loss = sum(min(dimension**2, left * right) for left in counts for right in counts)
+        # Tighten the bound using the actual support of C^dag C, still on Hilbert space.
+        if loss and count + 2 * dimension * loss > _SPARSE_BUDGET:
+            loss = sum((right.conj().T @ left).nnz for left in channel.values() for right in channel.values())
+        count += 2 * dimension * loss
+        if count > _SPARSE_BUDGET:
+            break
+    return count
 
 
 class OperatorFlow:
     """Propagate column-stacked density coordinates in the order of ``indices``.
 
-    ``silent`` contains collapse expressions from the model, matched by identity.
+    ``silent`` contains indices in the declared collapse decomposition.
     Their loss is retained, but their recycling is omitted. Returned maps and
     states are not normalized. ``apply`` also accepts a batch of column vectors.
     """
 
-    def __init__(self, model: Dynamics, indices, silent=()):
-        dim = model.space.dim
-        indices = np.asarray(indices if isinstance(indices, np.ndarray) else tuple(indices))
-        if (indices.ndim != 1 or indices.size == 0 or indices.dtype.kind not in "iu"
-                or np.any(indices >= dim**2) or np.any(indices < 0)
-                or np.unique(indices).size != indices.size):
-            raise ValueError("indices must be distinct full density coordinates")
-        self._indices = indices.astype(np.intp, copy=True)
-        self._outside = np.setdiff1d(np.arange(dim**2), self._indices)
-        self._ordered_full = not self._outside.size and np.all(self._indices == np.arange(dim**2))
-        self._size = indices.size
-        self._identity = eye_array(dim, dtype=complex, format="csr")
-        self._lower = Lowerer()
+    def __init__(self, operators, indices, silent=()):
+        dim = operators.model.space.dim
+        if indices is None:
+            self._indices, self._outside = None, None
+            self._ordered_full, self._size = True, dim**2
+        else:
+            indices = np.asarray(indices if isinstance(indices, np.ndarray) else tuple(indices))
+            if (indices.ndim != 1 or indices.size == 0 or indices.dtype.kind not in "iu"
+                    or np.any(indices >= dim**2) or np.any(indices < 0)
+                    or np.unique(indices).size != indices.size):
+                raise ValueError("indices must be distinct full density coordinates")
+            self._indices = indices.astype(np.intp, copy=True)
+            self._outside = np.setdiff1d(np.arange(dim**2), self._indices)
+            self._ordered_full = not self._outside.size and np.all(self._indices == np.arange(dim**2))
+            self._size = indices.size
+        self._operators = operators
         self._cache = OrderedDict()
         self._cache_bytes = 0
 
-        silent = tuple(silent)
-        if any(not any(expr is collapse for collapse in model.collapse_terms) for expr in silent):
-            raise ValueError("silent expressions must be collapse terms of the model")
-        self._coherent = model.coherent_terms
-        self._channels = tuple((expr, not any(expr is item for item in silent))
-                               for expr in model.collapse_terms)
+        count = len(operators.static_collapse)
+        if any(type(i) is not int or not 0 <= i < count for i in silent):
+            raise ValueError("silent indices must identify collapse terms of the model")
+        self._recycle = tuple(i not in silent for i in range(count))
 
-        modes = self._generator_modes()
+        modes = operators.modes
+        # Block invariance needs a coordinate generator; large full problems can
+        # apply the commutator and channels without their Kronecker matrices.
+        self._direct = self._ordered_full and (
+            modes is None or (dim > 16 and _sparse_size_bound(dim, modes, self._recycle) > _SPARSE_BUDGET)
+        )
         self._harmonics = {}
         self._feeds = None
+        self._base = None
+        if self._direct:
+            return
+        self._identity = eye_array(dim, dtype=complex, format="csr")
         if modes is None:
             # An arbitrary callback may cancel another term's leakage or
             # non-Hermiticity. Check the complete generator at evaluation time.
             self._prepare_callbacks()
-            self._base = None
         else:
+            modes = self._generator_modes(*modes)
             self._base = modes.pop(0.0, csr_array((self._size, self._size), dtype=complex))
             self._harmonics = {w: g for w, g in modes.items() if g.nnz}
             if self._harmonics:
@@ -109,7 +123,7 @@ class OperatorFlow:
             compressed = generator
         else:
             columns = generator[:, self._indices]
-            if self._outside.size and _max_abs(columns[self._outside, :]) > _CHECK_TOL:
+            if self._outside.size and sparse_max_abs(columns[self._outside, :]) > _CHECK_TOL:
                 raise ValueError("density coordinate layout is not invariant: generator leakage")
             compressed = columns[self._indices, :]
         compressed.eliminate_zeros()
@@ -127,59 +141,46 @@ class OperatorFlow:
             value += kron(right_adjoint.T, left, format="csr")
         return value
 
-    def _generator_modes(self):
-        h_modes = {}
-        for expr in self._coherent:
-            modes = operator_modes(expr, self._lower)
-            if modes is None:
-                return None
-            for frequency, h in modes.items():
-                _accumulate(h_modes, frequency, h)
-        channels = []
-        for expr, recycle in self._channels:
-            modes = operator_modes(expr, self._lower)
-            if modes is None:
-                return None
-            channels.append((modes, recycle))
-
-        zero = csr_array(self._identity.shape, dtype=complex)
+    def _generator_modes(self, h_modes, channels):
         generator = {}
         for frequency, h in h_modes.items():
-            _require_hermitian(h, h_modes.get(-frequency, zero).conj().T)
-            _accumulate(generator, frequency, self._commutator(h))
-        for modes, recycle in channels:
+            accumulate(generator, frequency, self._commutator(h))
+        for modes, recycle in zip(channels, self._recycle, strict=True):
             for left_frequency, left in modes.items():
                 for right_frequency, right in modes.items():
-                    _accumulate(generator, left_frequency - right_frequency,
-                                self._dissipation(left, right.conj().T, recycle))
+                    accumulate(generator, left_frequency - right_frequency,
+                               self._dissipation(left, right.conj().T, recycle))
         return {frequency: self._compress(g) for frequency, g in generator.items()}
 
     def _prepare_callbacks(self):
-        zero = csr_array(self._identity.shape, dtype=complex)
-        self._timed_h = tuple(expr for expr in self._coherent if self._lower.timed(expr))
-        self._static_h = sum((self._lower(expr) for expr in self._coherent
-                             if not self._lower.timed(expr)), zero)
-        if not self._timed_h:
-            _require_hermitian(self._static_h, self._static_h.conj().T)
-        self._timed_channels = tuple((expr, recycle) for expr, recycle in self._channels
-                                     if self._lower.timed(expr))
-        self._static_generator = self._commutator(self._static_h)
-        for expr, recycle in self._channels:
-            if not self._lower.timed(expr):
-                c = self._lower(expr)
+        self._static_generator = self._commutator(self._operators.static_h)
+        for c, recycle in zip(self._operators.static_collapse, self._recycle, strict=True):
+            if c is not None:
                 self._static_generator += self._dissipation(c, c.conj().T, recycle)
 
     def _callback_generator(self, time):
         generator = self._static_generator
-        if self._timed_h:
-            extra = sum(self._lower(expr, time) for expr in self._timed_h)
-            h = self._static_h + extra
-            _require_hermitian(h, h.conj().T)
-            generator = generator + self._commutator(extra)
-        for expr, recycle in self._timed_channels:
-            c = self._lower(expr, time)
-            generator = generator + self._dissipation(c, c.conj().T, recycle)
+        if self._operators.timed_h:
+            generator = generator + self._commutator(self._operators.hamiltonian_increment(time))
+        for i, (static, recycle) in enumerate(zip(self._operators.static_collapse, self._recycle, strict=True)):
+            if static is None:
+                c = self._operators.collapse(i, time)
+                generator = generator + self._dissipation(c, c.conj().T, recycle)
         return self._compress(generator)
+
+    def _direct_action(self, coordinates, time):
+        h, channels, loss = self._operators.at(time)
+        g = -1j * h - 0.5 * loss
+        recycled = tuple(c for c, recycle in zip(channels, self._recycle, strict=True) if recycle)
+
+        def action(column):
+            rho = column.reshape(h.shape, order="F")
+            out = g @ rho + (g.conj() @ rho.T).T + kraus_action(recycled, rho)
+            return out.ravel(order="F")
+
+        if coordinates.ndim == 1:
+            return action(coordinates)
+        return np.column_stack([action(column) for column in coordinates.T])
 
     def _feed_blocks(self):
         rows, cols = zip(*(g.nonzero() for g in self._harmonics.values()), strict=True)
@@ -238,6 +239,8 @@ class OperatorFlow:
             values, vectors, inverse = self._spectrum
             factors = np.exp(duration * values)
             return vectors @ ((factors if coords.ndim == 1 else factors[:, None]) * (inverse @ coords))
+        if self._size > 2048:
+            return expm_multiply(scaled, coords)
         return self._base_matrix(duration) @ coords
 
     @cached_property
@@ -272,27 +275,33 @@ class OperatorFlow:
                 generator[diagonal, diagonal] += 1j * (frequency * duration)
                 transfer = expm(generator)[:split, split:].copy()
                 self._remember(key, transfer)
-            yield target, source, _phase(frequency, start), transfer
+            yield target, source, phase(frequency, start), transfer
 
     def _integrate(self, coords, start, duration, rtol, atol, max_step):
         stop = start + duration
-        left, right = np.nextafter(start, stop), np.nextafter(stop, start)
+        left, right = interior_bounds(start, stop)
         shape = coords.shape
         if self._harmonics:
             # Avoid stepping over a full oscillation even if sampled slopes
             # would happen to be similar at the solver's trial points.
             max_step = min(max_step, (tau / 8) / max(map(abs, self._harmonics)))
+        elif self._direct and self._operators.modes is not None:
+            h, channels = self._operators.modes
+            fastest_h = max(map(abs, h), default=0)
+            fastest_l = max((max(m) - min(m) for m in channels), default=0)
+            if fastest := max(fastest_h, fastest_l):
+                max_step = min(max_step, (tau / 8) / fastest)
 
         def rhs(elapsed, flat):
-            time = start + elapsed
-            if left <= right:
-                time = float(min(max(time, left), right))
+            time = float(min(max(start + elapsed, left), right))
             value = flat.reshape(shape)
+            if self._direct:
+                return self._direct_action(value, time).ravel()
             if self._base is None:
                 return (self._callback_generator(time) @ value).ravel()
             out = self._base @ value
             for frequency, g in self._harmonics.items():
-                out += _phase(frequency, time) * (g @ value)
+                out += phase(frequency, time) * (g @ value)
             return out.ravel()
 
         result = solve_ivp(rhs, (0, duration), coords.ravel(), method="DOP853", t_eval=[duration],
@@ -305,7 +314,8 @@ class OperatorFlow:
     def _options(start, duration, rtol, atol, max_step):
         start, duration = float(start), float(duration)
         max_step = np.inf if max_step is None else float(max_step)
-        if not isfinite(start) or not isfinite(duration) or duration < 0 or not isfinite(start + duration):
+        if (not isfinite(start) or not isfinite(duration) or duration < 0 or not isfinite(start + duration)
+                or (duration and start + duration <= start)):
             raise ValueError("start and duration must give a finite, forward interval")
         if not (isfinite(rtol) and rtol > 0 and isfinite(atol) and atol > 0 and max_step > 0):
             raise ValueError("solver tolerances and max_step must be positive")
@@ -336,14 +346,7 @@ class OperatorFlow:
         cached = self._cached(key)
         if cached is not None:
             return cached
-        value = np.empty((self._size, self._size), dtype=complex)
-        # Bound the solver workspace rather than integrating N^2 variables at once.
-        batch = max(1, 8192 // self._size)
-        for first in range(0, self._size, batch):
-            last = min(first + batch, self._size)
-            basis = np.zeros((self._size, last - first), dtype=complex)
-            basis[np.arange(first, last), np.arange(last - first)] = 1
-            value[:, first:last] = self._integrate(basis, start, duration, *options)
+        value = matrix_from_action(lambda coords: self._integrate(coords, start, duration, *options), self._size)
         return self._remember(key, value)
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):

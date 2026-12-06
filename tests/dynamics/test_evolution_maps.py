@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from hilbera import (
-    NATIVE, QUTIP, HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, compile, dag, density,
-    dissipator, evolution_map, evolve, evolve_once, harmonic, identity, identity_map, instrument_map, matrix, trace,
+    NATIVE, QUTIP, Backend, HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, compile, dag, density,
+    dissipator, evolution_map, evolve, evolve_once, harmonic, identity, identity_map, instrument_map, matrix,
+    time_coefficient, trace,
 )
 
 
@@ -51,6 +52,43 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     np.testing.assert_allclose(matrix(decay @ off_diagonal), exp(-0.35) * matrix(off_diagonal), atol=2e-9)
 
 
+def test_map_types_do_not_prepare_a_solver_and_compile_does_not_materialize(monkeypatch):
+    from hilbera import maps
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    prepared_spaces = []
+    evaluated_times = []
+
+    def prepare(bound):
+        prepared_spaces.append(bound.space)
+        return NATIVE.prepare(bound)
+
+    def coefficient(t):
+        evaluated_times.append(t)
+        return t
+
+    backend = Backend("recorded Native", prepare)
+    L = time_coefficient(coefficient) * (g @ dag(e))
+    model = dissipator(L)
+    first = evolution_map(model, 0.2, start=0.4, no_jump=(L,), backend=backend)
+    second = evolution_map(model, 0.3, start=0.8, no_jump=(L,), backend=backend)
+    composed = second @ first
+    assert composed.source is composed.target is space
+    assert composed.source_layout == composed.target_layout == OperatorSpace(space)
+    assert not prepared_spaces and not evaluated_times
+
+    def no_matrix(*args):
+        pytest.fail("compilation or application materialized the endpoint matrix")
+
+    monkeypatch.setattr(maps, "_coordinates", no_matrix)
+    compiled = compile(composed)
+    assert prepared_spaces == [space] and not evaluated_times
+    remaining = exp(-(0.6**3 - 0.4**3 + 1.1**3 - 0.8**3) / 3)
+    np.testing.assert_allclose(matrix(compiled @ density(e)), matrix(remaining * density(e)), atol=2e-9)
+    assert prepared_spaces == [space]
+
+
 def test_harmonic_coefficient_can_be_sampled_as_an_ordinary_operator():
     a, b = Ket(), Ket()
     space = HilbertSpace(a, b)
@@ -61,11 +99,36 @@ def test_harmonic_coefficient_can_be_sampled_as_an_ordinary_operator():
     np.testing.assert_allclose(matrix(dag(at_boundary) @ at_boundary), np.eye(2), atol=1e-13)
 
 
+def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(monkeypatch):
+    from hilbera.numerics.coordinates import Lowerer
+
+    a, b, x, y = (Ket() for _ in range(4))
+    A, B = HilbertSpace(a, b), HilbertSpace(x, y)
+    seen = []
+
+    def coefficient(t):
+        seen.append(t)
+        return 0.4 + 2j * t
+
+    wave = time_coefficient(coefficient)
+    timed = wave * (a @ dag(b)) + wave * (y @ dag(x))
+    evaluate = Lowerer._evaluate
+
+    def scalar_only(lower, expr, time):
+        assert expr.source is expr.target is None
+        return evaluate(lower, expr, time)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Lowerer, "_evaluate", scalar_only)
+        fixed = at_time(timed, .3)
+    assert seen == [.3]
+    expected = (0.4 + .6j) * (((a @ dag(b)) & identity(B)) + (identity(A) & (y @ dag(x))))
+    np.testing.assert_allclose(matrix(fixed, space=A & B), matrix(expected), atol=1e-13)
+
+
 def test_harmonic_native_trajectory_matches_time_dependent_reference():
     a, b, spectator = Ket(), Ket(), Ket()
     HilbertSpace(a, b, spectator)
-    from hilbera import time_coefficient
-
     exchange = a @ dag(b)
     h_fast = 2200 * (spectator @ dag(spectator))
     radiative = np.sqrt(0.8) * (a @ dag(spectator))

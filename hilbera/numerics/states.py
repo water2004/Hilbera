@@ -7,12 +7,11 @@ from weakref import WeakSet
 import numpy as np
 from scipy.sparse import csr_array, issparse
 
-from ..algebra.expression import Expression
 from ..algebra.linear import Ket, Operator, SpaceError
 from ..algebra.placement import place_square, resolve_ambient
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator, density_expression
-from .coordinates import Lowerer, operator
+from .coordinates import Lowerer, operator, sparse_max_abs
 
 State = Ket | DensityOperator
 STATE_TOL = 1e-8
@@ -26,7 +25,7 @@ def norm2(vector) -> float:
 
 
 def _hermiticity_error(coords) -> float:
-    return float(np.max(np.abs((coords - coords.conj().T).data), initial=0.0))
+    return float(sparse_max_abs(coords - coords.conj().T))
 
 
 def _minimum_eigenvalue(coords) -> float:
@@ -70,21 +69,9 @@ def density_diagnostics(state: DensityOperator) -> dict[str, complex | float]:
     }
 
 
-def _frozen_copy(array):
-    return np.frombuffer(array.tobytes(), dtype=array.dtype)
-
-
 def density_from_array(coords, space: Space) -> DensityOperator:
     """Wrap the result of a known state operation, retaining sparse coordinates."""
-    if issparse(coords):
-        sparse = csr_array(coords, copy=True)
-        sparse.sum_duplicates()
-        sparse.eliminate_zeros()
-        args = tuple(_frozen_copy(x) for x in (sparse.data, sparse.indices, sparse.indptr)) + (sparse.shape,)
-        expr = Expression("csr", args, space, space)
-    else:
-        expr = operator(coords, source=space, target=space).expression
-    return density_expression(expr, positive_by_construction=True)
+    return density_expression(operator(coords, source=space, target=space).expression, positive_by_construction=True)
 
 
 def trace(op: Operator, *, space: Space | None = None) -> complex:

@@ -1,10 +1,9 @@
-from dataclasses import FrozenInstanceError
-
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.linalg import LinAlgError
 
+from hilbera import compile
 from hilbera.algebra.linear import Ket, Operator, SpaceError, dag
 from hilbera.algebra.spaces import HilbertSpace, identity
 from hilbera.algebra.states import density
@@ -99,12 +98,9 @@ def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
     f = OperatorMap(s, t, coeffs)
     g = OperatorMap(OperatorSpace(t.space, blocks=t.blocks), u, [[2, -1]])
     coeffs[:] = 0
-    with pytest.raises(ValueError):
-        f._coefficients[0, 0] = 0
-    with pytest.raises(ValueError):
-        f._coefficients.setflags(write=True)
-    with pytest.raises(FrozenInstanceError):
-        f._coefficients = coeffs
+    materialized = f.matrix()
+    materialized[:] = 17
+    assert_array_equal(f.matrix(), [[1, 2j, 0, 3], [0, 0, -1, 2]])
 
     x = s.decode([2, 3, 5, 7])
     assert_array_equal(matrix(f @ x), np.diag([23 + 6j, 9]))
@@ -169,20 +165,28 @@ def test_rectangular_complex_kraus_map_matches_operator_algebra():
     assert_allclose(matrix(compiled @ x), matrix(k @ x @ dag(k) + l @ x @ dag(l)))
 
 
-def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates():
+def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates(monkeypatch):
+    from hilbera import maps
+
+    def no_superoperator(*args, **kwargs):
+        pytest.fail("checking Kraus block invariance built a Kronecker superoperator")
+
+    monkeypatch.setattr(maps, "kron", no_superoperator)
     a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
     space = a | b
     layout = OperatorSpace(space, blocks=(a, b))
     k = operator([[1, 1], [1, -1]], source=space, target=space)
     l = operator([[1, 1], [-1, 1]], source=space, target=space)
+    invalid = kraus_map([k], source=layout, target=layout)
+    assert invalid.source_layout is invalid.target_layout is layout
     with pytest.raises(ValueError, match="off-block"):
-        kraus_map([k], source=layout, target=layout)
+        compile(invalid)
     with pytest.raises(ValueError, match="off-block"):
-        kraus_map([identity(space)], target=layout)
+        compile(kraus_map([identity(space)], target=layout))
     with pytest.raises(SpaceError, match="source layout"):
-        kraus_map([k], source=OperatorSpace(b | a))
+        compile(kraus_map([k], source=OperatorSpace(b | a)))
     with pytest.raises(SpaceError, match="target layout"):
-        kraus_map([k], target=OperatorSpace(b | a))
+        compile(kraus_map([k], target=OperatorSpace(b | a)))
     unbound = kraus_map([k, identity(b | a)])
     with pytest.raises(SpaceError, match="joint source layout"):
         _ = unbound.source_layout

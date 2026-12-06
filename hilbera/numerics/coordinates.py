@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from math import prod, tau
 
 import numpy as np
@@ -9,12 +10,12 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import block_diag, csr_array, eye_array, hstack, issparse, kron, vstack
 
 from ..algebra.expression import Expression
-from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, number, real
-from ..algebra.placement import on, resolve_ambient
-from ..algebra.spaces import Basis, Space, require_space
+from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, number, real
+from ..algebra.placement import local_terms, on, resolve_ambient, tensor_lift
+from ..algebra.spaces import Basis, Space, factors, require_space
 
 
-def _frozen_array(data: ArrayLike) -> NDArray[np.complex128]:
+def frozen_matrix(data: ArrayLike) -> NDArray[np.complex128]:
     array = np.asarray(data)
     if array.dtype.kind not in "iufc":
         raise TypeError("matrix entries must be numeric")
@@ -24,24 +25,62 @@ def _frozen_array(data: ArrayLike) -> NDArray[np.complex128]:
     return np.frombuffer(array.tobytes(), dtype=np.complex128).reshape(array.shape)
 
 
+def sparse_max_abs(matrix):
+    return np.max(np.abs(matrix.data), initial=0.0)
+
+
+def _sparse_coordinates(entries):
+    if entries.dtype.kind not in "iufc":
+        raise TypeError("matrix entries must be numeric")
+    coordinates = csr_array(entries, dtype=np.complex128, copy=True)
+    coordinates.sum_duplicates()
+    coordinates.eliminate_zeros()
+    if not np.isfinite(coordinates.data).all():
+        raise ValueError("matrix entries must be finite")
+    return tuple(np.frombuffer(v.tobytes(), dtype=v.dtype)
+                 for v in (coordinates.data, coordinates.indices, coordinates.indptr)) + (coordinates.shape,)
+
+
 def ket(space: Space, coordinates: ArrayLike) -> Ket:
     """Import a ket in the declared basis of space, without normalization."""
     require_space(space)
     array = np.asarray(coordinates)
     if array.shape != (space.dim,):
         raise ValueError(f"expected ket coordinates of shape {(space.dim,)}, got {array.shape}")
-    return from_expression(None, space, "array", (_frozen_array(array[:, None]),))
+    return from_expression(None, space, "array", (frozen_matrix(array[:, None]),))
 
 
-def operator(entries: ArrayLike, *, source: Space, target: Space) -> Operator:
+def operator(entries: ArrayLike | csr_array, *, source: Space, target: Space) -> Operator:
     """Import a matrix with explicit domain and codomain, in their declared bases."""
     require_space(source)
     require_space(target)
-    array = np.asarray(entries)
+    array = entries if issparse(entries) else np.asarray(entries)
     expected = (target.dim, source.dim)
     if array.shape != expected:
         raise ValueError(f"expected operator matrix of shape {expected}, got {array.shape}")
-    return from_expression(source, target, "array", (_frozen_array(array),))
+    if issparse(array):
+        return from_expression(source, target, "csr", _sparse_coordinates(array))
+    return from_expression(source, target, "array", (frozen_matrix(array),))
+
+
+def _lift_layout(space, axes):
+    dims = tuple(factor.dim for factor in factors(space))
+    spectators = tuple(i for i in range(len(dims)) if i not in axes)
+    order = axes + spectators
+    inverse = tuple(order.index(i) for i in range(len(dims)))
+    return dims, order, inverse, prod(dims[i] for i in spectators)
+
+
+def lift_coordinates(local, space, axes):
+    """Extend a local matrix with spectator identities in ambient leaf order."""
+    dims, order, inverse, spectators = _lift_layout(space, axes)
+    if len(axes) == len(dims):
+        return local
+    grouped = kron(local, eye_array(spectators, dtype=complex, format="csr"), format="csr")
+    if order == tuple(range(len(dims))):
+        return grouped
+    indices = np.arange(space.dim).reshape(tuple(dims[i] for i in order)).transpose(inverse).ravel()
+    return grouped[indices, :][:, indices]
 
 
 class Lowerer:
@@ -60,9 +99,12 @@ class Lowerer:
 
     def timed(self, expr: Expression) -> bool:
         if expr not in self._time_dependent:
-            self._time_dependent[expr] = expr.operation in ("time", "harmonic") or any(
-                self.timed(arg) for arg in expr.args if isinstance(arg, Expression)
-            )
+            if expr.operation == "power" and expr.args[1] == 0:
+                self._time_dependent[expr] = False
+            else:
+                self._time_dependent[expr] = expr.operation in ("time", "harmonic") or any(
+                    self.timed(arg) for arg in expr.args if isinstance(arg, Expression)
+                )
         return self._time_dependent[expr]
 
     def __call__(self, expr: Expression, time: float | None = None) -> csr_array:
@@ -85,28 +127,57 @@ class Lowerer:
 
     def apply(self, expr: Expression, columns, time: float | None = None):
         """Apply to a few vectors without expanding spectator identities."""
-        count = columns.shape[1]
-        if count <= 16:  # for wide operators the sparse product can be cheaper
-            match expr.operation, expr.args:
-                case "identity", _:
-                    return columns
-                case "compose", (a, b):
-                    return self.apply(a, self.apply(b, columns, time), time)
-                case "add", (a, b):
-                    return self.apply(a, columns, time) + self.apply(b, columns, time)
-                case "scale", (c, a):
-                    return self(c, time)[0, 0] * self.apply(a, columns, time)
-                case "tensor", (a, b) if a.operation == "identity" or b.operation == "identity":
-                    values = columns.toarray() if issparse(columns) else columns
-                    if b.operation == "identity":
-                        n = b.source.dim
-                        result = self.apply(a, values.reshape((-1, n * count)), time)
-                        return result.reshape((-1, count))
-                    n = a.source.dim
-                    rhs = values.reshape((n, -1, count)).transpose((1, 0, 2)).reshape((-1, n * count))
-                    result = self.apply(b, rhs, time)
-                    return result.reshape((-1, n, count)).transpose((1, 0, 2)).reshape((-1, count))
+        expr = resolve_ambient(expr)
+        if columns.shape[1] <= 16:  # for wide operators the sparse product can be cheaper
+            return self._apply(expr, columns, time)
         return self(expr, time) @ columns
+
+    def _apply(self, expr, columns, time, adjoint=False):
+        count = columns.shape[1]
+        match expr.operation, expr.args:
+            case "identity", _:
+                return columns
+            case "dag", (a,):
+                return self._apply(a, columns, time, not adjoint)
+            case "compose", (a, b):
+                if adjoint:
+                    a, b = b, a
+                return self._apply(a, self._apply(b, columns, time, adjoint), time, adjoint)
+            case "add", (a, b):
+                return self._apply(a, columns, time, adjoint) + self._apply(b, columns, time, adjoint)
+            case "scale", (c, a):
+                coefficient = self(c, time)[0, 0]
+                return (coefficient.conjugate() if adjoint else coefficient) * self._apply(a, columns, time, adjoint)
+            case "lift", (a, axes):
+                values = columns.toarray() if issparse(columns) else columns
+                dims, order, inverse, spectators = _lift_layout(expr.source, axes)
+                grouped = values.reshape((*dims, count)).transpose((*order, len(dims)))
+                result = self._apply(a, grouped.reshape((a.source.dim, spectators * count)), time, adjoint)
+                return result.reshape((*(dims[i] for i in order), count)).transpose((*inverse, len(dims))).reshape(
+                    (expr.source.dim, count))
+            case "tensor", (a, b):
+                values = columns.toarray() if issparse(columns) else columns
+                a_in, b_in = (arg.target if adjoint else arg.source for arg in (a, b))
+                n, m = (space.dim if space is not None else 1 for space in (a_in, b_in))
+                if b.operation == "identity":
+                    result = self._apply(a, values.reshape((n, m * count)), time, adjoint)
+                    return result.reshape((result.shape[0] * m, count))
+                rhs = values.reshape((n, m, count)).transpose((1, 0, 2)).reshape((m, n * count))
+                result = self._apply(b, rhs, time, adjoint)
+                p = result.shape[0]
+                rhs = result.reshape((p, n, count)).transpose((1, 0, 2)).reshape((n, p * count))
+                result = self._apply(a, rhs, time, adjoint)
+                return result.reshape((result.shape[0] * p, count))
+            case "power", (_, 0):
+                return columns
+            case "power", _:
+                # Exponentiate only the active matrix, keeping logarithmic cost in the exponent.
+                action = local_terms(expr.source, (expr,), ())
+                if action is not None:
+                    axes, _, (local,), _ = action
+                    return self._apply(tensor_lift(local, expr.source, axes), columns, time, adjoint)
+        matrix = self(expr, time)
+        return (matrix.conj().T if adjoint else matrix) @ columns
 
     def _evaluate(self, expr: Expression, time: float | None):
         def get(a):
@@ -158,6 +229,8 @@ class Lowerer:
             case "compose", (a, b):
                 return self.apply(a, get(b), time)
             case "power", (a, exponent):
+                if exponent == 0:
+                    return eye_array(expr.source.dim, dtype=complex, format="csr")
                 base = get(a)
                 value = eye_array(base.shape[0], dtype=complex, format="csr")
                 while exponent:
@@ -169,6 +242,8 @@ class Lowerer:
                 return value
             case "tensor", (a, b):
                 return kron(get(a), get(b), format="csr")
+            case "lift", (a, axes):
+                return lift_coordinates(get(a), expr.source, axes)
             case "stack_kets", (a, b):
                 return vstack((get(a), get(b)), format="csr")
             case "stack_bras", (a, b):
@@ -212,16 +287,23 @@ def scalar_value(value: Scalar, *, time: float | None = None) -> complex:
 
 
 def at_time(value: Operator, time: float, *, space: Space | None = None) -> Operator:
-    """Evaluate a time-dependent linear operator at a specified time."""
+    """Fix the time of scalar coefficients without expanding the operator."""
     if not isinstance(value, Operator):
         raise TypeError("at_time requires an Operator")
+    time = real(time, "time")
     if space is not None:
         value = on(value, space)
     lower = Lowerer()
     if not lower.timed(value.expression):
         return value
-    coordinates = lower(value.expression, real(time, "time"))
-    data = np.frombuffer(coordinates.data.tobytes(), dtype=coordinates.data.dtype)
-    indices = np.frombuffer(coordinates.indices.tobytes(), dtype=coordinates.indices.dtype)
-    indptr = np.frombuffer(coordinates.indptr.tobytes(), dtype=coordinates.indptr.dtype)
-    return from_expression(value.source, value.target, "csr", (data, indices, indptr, coordinates.shape))
+
+    @cache
+    def freeze(expr):
+        if not lower.timed(expr):
+            return expr
+        if expr.source is None and expr.target is None:
+            return Expression("scalar", (complex(lower(expr, time)[0, 0]),), None, None)
+        args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
+        return Expression(expr.operation, args, expr.source, expr.target)
+
+    return from_node(freeze(value.expression))
