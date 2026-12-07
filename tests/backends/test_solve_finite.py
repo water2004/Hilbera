@@ -19,7 +19,7 @@ def max_real(request):
             pytest.skip(str(error))
         raise
     yield float(np.finfo(np.float32 if precision == "fp32" else np.float64).max)
-    hb.configure()
+    hb.configure(backend="native", precision="fp64")
 
 
 @pytest.mark.parametrize("pivot,phase", [(0.25, 1), (0.25, 1j), (0.25j, 1)],

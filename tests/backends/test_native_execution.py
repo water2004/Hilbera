@@ -21,7 +21,7 @@ def environment(request):
             pytest.skip(str(error))
         raise
     yield backend, precision
-    hb.configure()
+    hb.configure(backend="native", precision="fp64")
 
 
 def test_cpu_thread_setting_is_shared_across_execution_environments():
@@ -96,7 +96,7 @@ def test_trajectory_and_measurement_share_a_continuing_stream(environment):
 
     first = outcomes()
     hb.configure(backend=backend, precision=precision, seed=24)
-    hb.compile(model)
+    hb.evolution_map(model, 0.16) @ hb.density(e)
     second = outcomes()
     assert first == second
     assert {b for _, b in first} == {0, 1}
@@ -161,7 +161,7 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
     emission = math.sqrt(2) * (g0 @ hb.dag(e0)) + math.sqrt(10) * (g1 @ hb.dag(e1))
     H = coupling * (e0 @ hb.dag(e1) + e1 @ hb.dag(e0)) + .4 * (g1 @ hb.dag(g1))
     initial = ((e0 & s0) + (e1 & s1)) / math.sqrt(2)
-    prepared = hb.compile(hb.coherent(H) + hb.dissipator(emission), space=initial.space)
+    model = hb.coherent(H) + hb.dissipator(emission)
 
     duration, jump_time = .3, .1
     # At coupling=2 the two eigenvectors of this drift coalesce.
@@ -176,7 +176,7 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
         class Draws:
             random = staticmethod(iter((threshold, .4, .5)).__next__)
 
-        final = hb.evolve_once(initial, prepared, duration, rng=Draws(), rtol=rtol)
+        final = hb.evolve_once(initial, model, duration, rng=Draws(), rtol=rtol)
         assert_allclose(hb.matrix(final).reshape(expected.shape), expected, rtol=0,
                         atol=2e-5 if precision == "fp32" else 3e-11)
 
@@ -216,6 +216,9 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
 
 
 def test_product_waiting_preserves_the_collective_jump_and_spectator(environment):
+    from hilbera.dynamics.preparation import prepare_dynamics
+    from hilbera.numerics.execution import execution
+
     _, precision = environment
     A, B = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (12, 11))
     gA, eA, *_ = A.basis
@@ -232,15 +235,14 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     write = (LA & (a @ hb.dag(vac))) + (LB & (b @ hb.dag(vac)))
     model = hb.coherent(H) + hb.dissipator(write) + hb.dissipator(LA & occupied) + hb.dissipator(LB & occupied)
     initial = (((eA & gB) & vac) & s0) + (((gA & eB) & vac) & s1)
-    prepared = hb.compile(model, space=initial.space)
     if precision == "fp64":
         # The full active space is too large for the small direct-sum propagator.
-        assert prepared._prepared._kernel.drift_factors
+        assert prepare_dynamics(model, initial.space, execution()).generator._kernel.drift_factors
 
     class Draws:
         random = staticmethod(iter((math.exp(-gamma * jump_time), .68, .31)).__next__)
 
-    state = hb.evolve_once(initial / math.sqrt(2), prepared, .4, rng=Draws())
+    state = hb.evolve_once(initial / math.sqrt(2), model, .4, rng=Draws())
     expected = (
         np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0)
         + np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1)
@@ -292,16 +294,17 @@ def test_precision_and_device_switch_do_not_move_existing_state(environment):
     destination = "fp64" if precision == "fp32" else "fp32"
     hb.configure(backend="native", precision=destination)
     assert_array_equal(hb.matrix(state), before)
-    with pytest.raises(ValueError, match="use transfer"):
-        hb.evolve(state, model, 0.25)
+    inherited = hb.evolve(state, model, 0.25)
+    assert hb.matrix(inherited).dtype == before.dtype
     converted = hb.transfer(state)
-    end = hb.evolve(converted, model, 0.25, start=0.25)
+    end = hb.evolve(state, model, 0.25, start=0.25, backend="native", precision=destination)
     assert_allclose(hb.matrix(end), [[math.cos(0.5)], [-1j * math.sin(0.5)]], atol=4e-6)
+    assert hb.matrix(end).dtype == hb.matrix(converted).dtype
 
     if backend == "cuda":
         hb.configure(backend="cuda", precision=precision)
         with pytest.raises(ValueError, match="CUDA does not evaluate Python time callbacks"):
-            hb.compile(hb.coherent(hb.time_coefficient(lambda t: t) * X))
+            hb.evolve(g, hb.coherent(hb.time_coefficient(lambda t: t) * X), 0.25)
 
 
 def test_weighted_map_solve_and_refinement_use_the_active_device(environment):
@@ -382,7 +385,7 @@ def test_small_cross_block_coupling_is_not_treated_as_zero(environment):
     transition = g @ hb.dag(e)
     model = hb.coherent(1e-16 * (transition + hb.dag(transition)))
     with pytest.raises(ValueError, match="not invariant"):
-        hb.evolve(space.left @ g, hb.compile(model, layout=layout), 0.2)
+        hb.evolve(space.left @ g, model, 0.2, layout=layout)
 
 
 def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(environment):

@@ -5,10 +5,12 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, QUTIP, HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, compile, dag,
+    NATIVE, QUTIP, HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, dag,
     density, dissipator, evolution_map, evolve, evolve_once, identity, matrix, on, reorder, trace,
 )
 from hilbera.dynamics.backend import Backend
+from hilbera.dynamics.preparation import prepare_dynamics
+from hilbera.numerics.execution import execution
 
 
 @pytest.fixture(params=(NATIVE, QUTIP), ids=lambda backend: backend.name)
@@ -32,21 +34,16 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
     expected = -1j * ((a1 & b1 & c0) + 1j * (a0 & b0 & c1)) / sqrt(2)
 
     assert model.space is None
-    with pytest.raises(SpaceError, match="space context"):
-        compile(model, backend=backend)
-    compiled = compile(model, space=psi.space, backend=backend)
-    assert compiled.model.space == psi.space
-    assert compiled.model.coherent_terms[0].source == psi.space
-    assert compiled.model.coherent_terms[0].target == psi.space
+    with pytest.raises(SpaceError, match="source layout"):
+        _ = evolution_map(model, 1).source_layout
     for endpoint in (evolve(psi, model, 1, backend=backend),
-                     evolve_once(psi, model, 1, backend=backend, rng=np.random.default_rng(42)),
-                     evolve(psi, compiled, 1)):
+                     evolve_once(psi, model, 1, backend=backend, rng=np.random.default_rng(42))):
         assert isinstance(endpoint, Ket)
         assert endpoint.space == psi.space
         assert_allclose(matrix(endpoint), matrix(expected), rtol=0, atol=2e-9)
 
     with pytest.raises(SpaceError):
-        evolve(b0 & a0, compile(model, space=A & B, backend=backend), 0)
+        evolution_map(model, 0, space=A & B, backend=backend) @ density(b0 & a0)
 
 
 def test_contextual_decay_channels_remain_independent(backend):
@@ -61,8 +58,7 @@ def test_contextual_decay_channels_remain_independent(backend):
     expected = np.diag([decay**2, decay * survival, survival * decay, survival**2])
 
     assert model.space is None
-    compiled = compile(model, space=A & B, backend=backend)
-    assert len(compiled.model.collapse_terms) == 2
+    assert len(model.collapse_terms) == 2
     assert_allclose(matrix(evolve(initial, model, duration, backend=backend)), expected, atol=2e-9)
     assert_allclose(matrix(evolution_map(model, duration, space=A & B, backend=backend)
                            @ density(initial)), expected, atol=2e-9)
@@ -70,15 +66,15 @@ def test_contextual_decay_channels_remain_independent(backend):
     # Selecting A alone leaves B's recycling intact, and does not normalize.
     bound_a = on(l_a, A & B)
     for selector in (l_a, bound_a):
-        quiet = evolution_map(compiled, duration, no_jump=(selector,)) @ density(initial)
+        quiet = evolution_map(model, duration, no_jump=(selector,), backend=backend) @ density(initial)
         assert_allclose(matrix(quiet), np.diag([0, 0, survival * decay, survival**2]), atol=2e-9)
         assert trace(quiet) == pytest.approx(survival)
     for selectors in ((a0 @ dag(a1),), (l_a, bound_a)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            compile(evolution_map(compiled, 0, no_jump=selectors))
-    duplicate = compile(dissipator(l_a) + dissipator(bound_a), backend=backend)
+            evolution_map(model, 0, no_jump=selectors).on(A & B)
+    duplicate = dissipator(l_a) + dissipator(bound_a)
     with pytest.raises(ValueError, match="distinct collapse"):
-        compile(evolution_map(duplicate, 0, no_jump=(l_a,)))
+        evolution_map(duplicate, 0, no_jump=(l_a,)).on(A & B)
 
 
 def test_local_trajectory_preserves_spectator_coherence(backend):
@@ -108,7 +104,7 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
         with pytest.raises(SpaceError):
             evolve_once(state, model, 0, backend=backend, rng=np.random.default_rng(0))
     with pytest.raises(SpaceError):
-        compile(coherent(h_a & identity(B)), space=B & A, backend=backend)
+        evolution_map(coherent(h_a & identity(B)), 0).on(B & A)
     with pytest.raises(SpaceError):
         evolution_map(model, 0, space=A, layout=OperatorSpace(B), backend=backend)
     for factory in (coherent, dissipator):
@@ -140,20 +136,23 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
     model = coherent(h)
     preparations = []
 
-    def prepare(bound):
+    def prepare(bound, *, execution):
         term, = bound.coherent_terms
         assert term.source == term.target == bound.space
-        result = NATIVE.prepare(bound)
+        result = NATIVE.prepare(bound, execution=execution)
         assert result._kernel.model.space == h.source
-        preparations.append(bound.space)
+        preparations.append((bound.space, execution.precision))
         return result
 
     backend = Backend("recorded Native", prepare)
     evolve(a0 & b0, model, 0.2, backend=backend)
-    compile(model, space=a0.space & B, backend=backend)
+    bound_map = evolution_map(model, 0.2, backend=backend).on(a0.space & B)
+    bound_map @ density(a0 & b0)
     evolve_once(a1 & b0, model, 0.2, backend=backend, rng=np.random.default_rng(0))
     evolve(a0 & c0, model, 0.2, backend=backend)
-    assert preparations == [a0.space & B, a0.space & C]
+    evolve(a0 & b0, model, 0.2, backend=backend, precision="fp32")
+    evolve(a0 & b0, model, 0.2, backend=backend, precision="fp64")
+    assert preparations == [(a0.space & B, "fp64"), (a0.space & C, "fp64"), (a0.space & B, "fp32")]
 
 
 def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
@@ -163,25 +162,26 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     optical = G | E
     D = g @ dag(e)
     model = coherent(D + dag(D)) + dissipator(D & (photon @ dag(vacuum)))
-    full = compile(model, space=(optical & S) & F, backend=NATIVE)
-    assert full._prepared._kernel.model.space == optical & F
+    full = prepare_dynamics(model, (optical & S) & F, execution(NATIVE))
+    assert full.generator._kernel.model.space == optical & F
 
     # The same trajectory on matter and field leaves the spectator's phase intact.
     gg = optical.left @ g
     spectator = (s0 + 1j * s1) / sqrt(2)
-    run = evolve_once((gg & spectator) & vacuum, full, 0.7, rng=np.random.default_rng(17))
+    run = evolve_once((gg & spectator) & vacuum, model, 0.7, rng=np.random.default_rng(17), backend=NATIVE)
     local = evolve_once(gg & vacuum, model, 0.7, backend=NATIVE, rng=np.random.default_rng(17))
     lift = reorder((optical & F) & S, (optical & S) & F, order=(0, 2, 1))
     assert_allclose(matrix(run), matrix(lift @ (local & spectator)), atol=2e-9)
 
 
-def test_compiled_layout_is_shared_by_deterministic_evolution_and_maps(backend, monkeypatch):
+def test_layout_is_shared_by_deterministic_evolution_and_maps(backend, monkeypatch):
     A, a0, a1 = _qubit()
     B, b0, _ = _qubit()
     l_a = a0 @ dag(a1)
     layout = OperatorSpace(A & B)
-    compiled = compile(dissipator(l_a), layout=layout, backend=backend)
-    prepared_type = type(compiled._prepared)
+    model = dissipator(l_a)
+    generator = prepare_dynamics(model, layout.space, execution(backend)).generator
+    prepared_type = type(generator)
     original = prepared_type.operator_flow
     built = []
 
@@ -191,41 +191,35 @@ def test_compiled_layout_is_shared_by_deterministic_evolution_and_maps(backend, 
 
     monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
     initial = a1 & b0
-    op_map = evolution_map(compiled, 0.4)
+    op_map = evolution_map(model, 0.4, layout=layout, backend=backend)
     assert op_map.source_layout is op_map.target_layout is layout
     assert not built
-    op_map = compile(op_map)
-    assert_allclose(matrix(evolve(initial, compiled, 0.4)), matrix(op_map @ density(initial)), atol=2e-9)
-    assert built == [compiled._prepared]
-    assert isinstance(evolve_once(initial, compiled, 0.4, rng=np.random.default_rng(0)), Ket)
+    assert_allclose(matrix(evolve(initial, model, 0.4, layout=layout, backend=backend)),
+                    matrix(op_map @ density(initial)), atol=2e-9)
+    assert built == [generator]
+    assert isinstance(evolve_once(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
 
 
-def test_compiled_block_layout_checks_state_and_generator_without_projecting():
+def test_block_layout_checks_state_and_generator_without_projecting():
     A, a0, _ = _qubit()
     B, b0, _ = _qubit()
     space = A | B
     layout = OperatorSpace(space, blocks=(A, B))
     a, b = space.left @ a0, space.right @ b0
     model = coherent(a @ dag(a))
-    compiled = compile(model, layout=layout)
-    assert compiled.backend is NATIVE
-    result = evolve(a, compiled, 0.2)
-    op_map = evolution_map(compiled, 0.2)
+    result = evolve(a, model, 0.2, layout=layout)
+    op_map = evolution_map(model, 0.2, layout=layout)
     assert op_map.source_layout is layout
     assert_allclose(matrix(result), matrix(op_map @ density(a)), atol=1e-12)
 
     with pytest.raises(ValueError, match="off-block"):
-        evolve((a + b) / sqrt(2), compiled, 0.2)
-    with pytest.raises(ValueError, match="blocked"):
-        evolve_once(a, compiled, 0.2, rng=np.random.default_rng(0))
-    with pytest.raises(SpaceError, match="different operator layout"):
-        evolution_map(compiled, 0.2, layout=OperatorSpace(space))
-    with pytest.raises(ValueError, match="different backend"):
-        evolve(a, compiled, 0.2, backend=QUTIP)
+        evolve((a + b) / sqrt(2), model, 0.2, layout=layout)
+    with pytest.raises(SpaceError, match="discard coordinates"):
+        op_map.on(layout=OperatorSpace(space))
 
-    coupled = compile(coherent(a @ dag(b) + b @ dag(a)), layout=layout)
+    coupled = coherent(a @ dag(b) + b @ dag(a))
     with pytest.raises(ValueError, match="not invariant"):
-        evolve(a, coupled, 0.2)
+        evolve(a, coupled, 0.2, layout=layout)
 
 def test_native_full_density_uses_local_support_for_either_coherent_spelling(monkeypatch):
     _, a0, a1 = _qubit()

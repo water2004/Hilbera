@@ -11,7 +11,6 @@ from .model import Dynamics
 
 if TYPE_CHECKING:
     from .._core import Array
-    from ..numerics.execution import Execution
     from ..numerics.operator_space import OperatorSpace
 
 
@@ -43,22 +42,10 @@ class Prepared(Protocol):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Backend:
-    """A named adapter factory selected independently of model construction."""
+    """An adapter factory called with the bound model and `execution=`."""
 
     name: str
-    prepare: Callable[[Dynamics], Prepared] = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class CompiledDynamics:
-    """One generator prepared for one backend and optionally a density layout."""
-
-    model: Dynamics
-    backend: Backend
-    execution: Execution
-    _prepared: Prepared = field(repr=False)
-    layout: OperatorSpace | None = None
-    _flows: dict[tuple[OperatorSpace, tuple[int, ...]], DensityFlow] = field(default_factory=dict, repr=False)
+    prepare: Callable[..., Prepared] = field(repr=False)
 
 
 def interior_bounds(start, stop):

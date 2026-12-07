@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache
 from importlib import import_module
 from math import isfinite
 from numbers import Integral
@@ -10,6 +10,8 @@ from os import environ, name
 from pathlib import Path
 from secrets import randbits
 from threading import RLock
+
+from ..backends import BUILTINS
 
 
 class Execution:
@@ -34,24 +36,26 @@ class Execution:
     def tolerances(self):
         return (3e-5, 3e-7) if self.fp32 else (1e-9, 1e-11)
 
-    def state_tolerance(self, dim):
+    def state_tolerance(self, dim, *, single_history=False):
         # Reductions use scaled sums; roundoff grows with their reduction depth.
-        return max(1e-8, 16 * self.epsilon * max(1, dim.bit_length() / 4))
-
-    def describe(self):
-        target = f"cuda:{self.device}" if self.backend == "cuda" else self.backend
-        return f"{target}/{self.precision}"
+        epsilon = 2.0**-23 if single_history else self.epsilon
+        return max(1e-8, 16 * epsilon * max(1, dim.bit_length() / 4))
 
     def compatible(self, owner):
         # The optional QuTiP adapter uses the same host storage ABI. CUDA
         # arrays additionally belong to the stream that owns their storage.
         return owner is self or (self.device is None and owner.device is None and self.precision == owner.precision)
 
+    def import_array(self, owner, values):
+        if self.compatible(owner):
+            return values
+        return self.runtime.copy_from(owner.runtime, values)
+
 
 _dll_directories = []
 
 
-@lru_cache(maxsize=1)
+@cache
 def _core_module():
     if name == "nt" and (directory := environ.get("HILBERA_BLAS_DLL_DIR")):
         from os import add_dll_directory
@@ -60,7 +64,7 @@ def _core_module():
     return import_module("hilbera._core")
 
 
-@lru_cache(maxsize=1)
+@cache
 def _cuda_module():
     try:
         companion = import_module("hilbera_cuda")
@@ -89,8 +93,10 @@ def _cuda_module():
     return cuda
 
 
-@lru_cache(maxsize=4)
+@cache
 def _execution(backend, device, precision):
+    # Keep one continuing RNG and CUDA stream per available device/precision.
+    # Unavailable device ordinals fail construction and are never cached.
     try:
         return Execution(backend, device, precision)
     except ModuleNotFoundError as error:
@@ -103,51 +109,63 @@ def _execution(backend, device, precision):
         raise RuntimeError("Hilbera's native extension could not load its runtime libraries") from error
 
 
-_selection = ("native", None, "fp64")
-_selected = None
+_defaults = ("native", 0, "fp64")
 _lock = RLock()
 
 
-def configure(*, backend="native", device=None, precision="fp64", seed=None, cpu_threads=None):
-    """Select the defaults for subsequent calculations, optionally reseeding.
+def backend_name(backend):
+    if backend is None:
+        return None
+    if isinstance(backend, str) and backend in BUILTINS:
+        return backend
+    for name, builtin in BUILTINS.items():
+        if backend is builtin:
+            return name
+    raise ValueError("backend must be 'native', 'cuda', or 'qutip' (or its backend constant)")
 
-    Previously evaluated objects retain their original storage and precision.
-    cpu_threads sets a process-wide limit for Hilbera's OpenBLAS instance.
-    None leaves the current limit unchanged. Initially it follows OpenBLAS's
-    startup default, capped at the number of available processors.
-    The Windows wheel starts workers at the first parallel BLAS call, so set
-    the limit before numerical work to control the initial pool size.
-    """
-    if backend not in ("native", "cuda", "qutip"):
-        raise ValueError("backend must be 'native', 'cuda', or 'qutip'")
-    if precision not in ("fp32", "fp64"):
+
+def validate_selection(backend, device, precision):
+    name = backend_name(backend)
+    if precision is not None and precision not in ("fp32", "fp64"):
         raise ValueError("precision must be 'fp32' or 'fp64'")
-    if backend == "qutip" and precision != "fp64":
+    if name == "qutip" and precision == "fp32":
         raise ValueError("QuTiP supports fp64 only")
-    if backend == "cuda":
-        device = 0 if device is None else device
+    if device is not None:
+        if name is not None and name != "cuda":
+            raise ValueError("device is only specified for the CUDA backend")
         if isinstance(device, bool) or not isinstance(device, Integral) or device < 0:
             raise ValueError("CUDA device must be a nonnegative ordinal")
-        device = int(device)
-    elif device is not None:
-        raise ValueError("device is only specified for the CUDA backend")
+    return name
+
+
+def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threads=None):
+    """Update only the supplied defaults, optionally reseeding the chosen stream.
+
+    Previously evaluated objects retain their environment. cpu_threads sets a
+    process-wide limit for Hilbera's own OpenBLAS instance.
+    """
+    name = validate_selection(backend, device, precision)
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**64):
         raise ValueError("seed must be an unsigned 64-bit integer")
     if cpu_threads is not None and (isinstance(cpu_threads, bool) or not isinstance(cpu_threads, Integral)
                                     or not 0 < cpu_threads < 2**31):
         raise ValueError("cpu_threads must be a positive 32-bit signed integer")
-    key = backend, device, precision
-    global _selection, _selected
+    global _defaults
     with _lock:
-        chosen = _selected if key == _selection and _selected is not None else _execution(*key)
-    if cpu_threads is not None:
-        _core_module().set_cpu_threads(int(cpu_threads))
+        update = name is not None or device is not None or precision is not None or seed is not None
+        if update:
+            name = name or _defaults[0]
+            precision = precision or _defaults[2]
+            validate_selection(name, device, precision)
+            ordinal = _defaults[1] if device is None else int(device)
+            chosen = _execution(name, ordinal if name == "cuda" else None, precision)
+        if cpu_threads is not None:
+            _core_module().set_cpu_threads(int(cpu_threads))
+        if update:
+            _defaults = name, ordinal, precision
     if seed is not None:
-        # Do not hold the configuration lock while waiting for an active CPU
-        # generator: its coefficient may inspect the current environment.
+        # A CPU solver callback may inspect the current defaults while running.
         chosen.runtime.seed(int(seed))
-    with _lock:
-        _selection, _selected = key, chosen
 
 
 def cpu_threads():
@@ -155,22 +173,41 @@ def cpu_threads():
     return _core_module().cpu_threads()
 
 
-def execution(backend=None):
-    global _selected
+def execution_defaults():
+    return _defaults
+
+
+def _inherit(attribute, value, owners, fallback):
+    if value is not None:
+        return value
+    choices = {getattr(owner, attribute) for owner in owners}
+    if len(choices) > 1:
+        raise ValueError(f"conflicting numerical {attribute} values; specify {attribute}= explicitly")
+    return next(iter(choices), fallback)
+
+
+def execution(backend=None, *, device=None, precision=None, owners=(), defaults=None):
+    """Resolve each unspecified attribute from resident inputs, then the defaults."""
+    default_name, default_device, default_precision = _defaults if defaults is None else defaults
+    if backend is device is precision is None:
+        if not owners:
+            with _lock:
+                return _execution(default_name, default_device if default_name == "cuda" else None, default_precision)
+        if len(owners) == 1:
+            return next(iter(owners))
+    name = backend_name(backend)
+    name = _inherit("backend", "cuda" if name is None and device is not None else name, owners, default_name)
+    precision = _inherit("precision", precision, owners, default_precision)
+    validate_selection(name, device, precision)
+    if name == "cuda":
+        device = _inherit("device", device, tuple(o for o in owners if o.backend == "cuda"), default_device)
     with _lock:
-        if _selected is None:
-            _selected = _execution(*_selection)
-        if backend is None or backend == _selected.backend:
-            return _selected
-        precision = _selected.precision
-        if backend == "qutip" and precision != "fp64":
-            raise ValueError("QuTiP supports fp64 only")
-        return _execution(backend, 0 if backend == "cuda" else None, precision)
+        return _execution(name, None if device is None else int(device), precision)
 
 
-def synchronize():
+def synchronize(*, backend=None, device=None, precision=None):
     """Wait for queued numerical work in the selected environment."""
-    execution().runtime.synchronize()
+    execution(backend, device=device, precision=precision).runtime.synchronize()
 
 
 def uniform(rng):

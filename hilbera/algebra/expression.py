@@ -25,7 +25,7 @@ class _Ambient(Enum):
 OPEN = _Ambient.REQUIRED
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Expression:
     """None is a scalar endpoint; OPEN on both ends is a contextual endomorphism."""
 

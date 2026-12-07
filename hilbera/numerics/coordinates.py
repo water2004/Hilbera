@@ -11,8 +11,7 @@ from ..algebra.expression import Expression, evaluate_scalar, expression_timed
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
 from ..algebra.placement import on
 from ..algebra.spaces import Basis, Space, require_space
-from .execution import execution
-from .lowering import lowerer, storage_owners
+from .lowering import execution_for, lowerer, move_value, single_history
 
 
 def _numpy():
@@ -128,14 +127,6 @@ def operator(entries, *, source: Space, target: Space) -> Operator:
     return from_expression(source, target, "array", (data,))
 
 
-def _owner(expressions):
-    owners = set().union(*(storage_owners(expr) for expr in expressions))
-    owner = next(iter(owners)) if owners else execution()
-    if any(not owner.compatible(other) for other in owners if other is not owner):
-        raise ValueError("numerical values belong to different executions; use transfer() explicitly")
-    return owner
-
-
 def _freeze_at_time(time, resolve):
     timed = {}
 
@@ -169,14 +160,15 @@ def _basis_matrix(expressions, lower, freeze, exe):
     change = r.place(columns, positions, size, size)
     gram = r.matmul(change, change, adjoint_a=True)
     error = r.max_abs(r.linear([gram, lower.identity(size)], [1, -1]))
-    tolerance = 16 * exe.epsilon if exe.fp32 else 1e-12
+    tolerance = 16 * 2.0**-23 if exe.fp32 or single_history(*expressions) else 1e-12
     if not error <= tolerance:
         raise ValueError("coordinate basis kets must be orthonormal")
     return change
 
 
 def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
-           target_basis: Basis | None = None, time: float | None = None):
+           target_basis: Basis | None = None, time: float | None = None,
+           backend=None, device=None, precision=None):
     """Explicitly download coordinates, preserving any existing storage precision."""
     if not isinstance(value, (Ket, Bra, Operator)):
         raise TypeError("matrix requires a ket, bra, or operator")
@@ -187,7 +179,7 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
     expr = value.expression
     source = () if source_basis is None else _basis_expressions(source_basis, value.source)
     target = () if target_basis is None else _basis_expressions(target_basis, value.target)
-    exe = _owner((expr, *source, *target))
+    exe = execution_for(expr, *source, *target, backend=backend, device=device, precision=precision)
     lower = lowerer(exe)
     freeze = _freeze_at_time(time, lower.scalar)
     array_value = lower(freeze(expr))
@@ -201,7 +193,7 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
     return result
 
 
-def scalar_value(value: Scalar, *, time: float | None = None) -> complex:
+def scalar_value(value: Scalar, *, time: float | None = None, backend=None, device=None, precision=None) -> complex:
     """Inspect a scalar; coordinate-derived terms reduce on their owning runtime."""
     if not isinstance(value, Scalar):
         raise TypeError("scalar_value requires a scalar expression")
@@ -210,13 +202,21 @@ def scalar_value(value: Scalar, *, time: float | None = None) -> complex:
     expr = value.expression
 
     @cache
+    def select():
+        return execution_for(expr, backend=backend, device=device, precision=precision)
+
+    if not (backend is device is precision is None):
+        select()
+
+    @cache
     def resolve(node):
-        return lowerer(_owner((expr,))).scalar(node)
+        return lowerer(select()).scalar(node)
 
     return evaluate_scalar(_freeze_at_time(time, resolve)(expr), resolve=resolve)
 
 
-def at_time(value: Operator, time: float, *, space: Space | None = None) -> Operator:
+def at_time(value: Operator, time: float, *, space: Space | None = None, backend=None, device=None,
+            precision=None) -> Operator:
     """Fix the time of scalar coefficients without expanding the operator."""
     if not isinstance(value, Operator):
         raise TypeError("at_time requires an Operator")
@@ -226,8 +226,13 @@ def at_time(value: Operator, time: float, *, space: Space | None = None) -> Oper
     expr = value.expression
 
     @cache
+    def select():
+        return execution_for(expr, backend=backend, device=device, precision=precision)
+
+    @cache
     def resolve(node):
-        return lowerer(_owner((expr,))).scalar(node)
+        return lowerer(select()).scalar(node)
 
     fixed = _freeze_at_time(time, resolve)(expr)
-    return value if fixed is expr else from_node(fixed)
+    result = value if fixed is expr else from_node(fixed)
+    return result if backend is device is precision is None else move_value(result, select())

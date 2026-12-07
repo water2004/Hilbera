@@ -6,9 +6,9 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import solve_ivp
 
-from hilbera import CUDA, NATIVE, HilbertSpace, Ket, OperatorSpace, coherent, compile, dag, dissipator, evolution_map
+from hilbera import CUDA, NATIVE, HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, evolution_map
 from hilbera import harmonic, matrix, operator, t, time_coefficient
-from hilbera.dynamics.preparation import operator_flow
+from hilbera.dynamics.preparation import operator_flow, prepare_dynamics
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.execution import _core_module, execution
 
@@ -33,9 +33,8 @@ def blocks_of(*dims):
 
 class HostFlow:
     def __init__(self, model, layout, silent):
-        compiled = compile(model, backend=NATIVE, layout=layout)
-        self.exe = compiled.execution
-        self.flow = operator_flow(compiled, layout, silent)
+        self.exe = execution(NATIVE)
+        self.flow = operator_flow(prepare_dynamics(model, layout.space, self.exe), layout, silent)
 
     def apply(self, columns, start, duration, **options):
         columns = np.asarray(columns)
@@ -373,8 +372,7 @@ def test_cuda_compiles_symbolic_source_when_device_is_available():
     space = HilbertSpace(g, e)
     projector = e @ dag(e)
     model = coherent(0.9 * t**2 * projector)
-    compiled = compile(model, space=space, backend=CUDA)
     start, duration = 0.2, 0.4
-    value = evolution_map(compiled, duration, start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
+    value = evolution_map(model, duration, space=space, backend=CUDA, start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
     expected = np.exp(0.3j * ((start + duration)**3 - start**3))
     assert_allclose(matrix(value), [[1, expected], [expected.conjugate(), 1]], atol=2e-10)

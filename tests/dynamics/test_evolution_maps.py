@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from hilbera import (
-    NATIVE, QUTIP, Backend, HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, compile, dag, density,
+    NATIVE, QUTIP, Backend, HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, dag, density,
     dissipator, evolution_map, evolve, evolve_once, harmonic, identity, identity_map, instrument_map, matrix,
     time_coefficient, trace,
 )
@@ -44,25 +44,25 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     expected = (exp(-0.7) * density(ee) + (1 - exp(-0.7)) * density(gg)) / 2
     assert chain.source == chain.target == optical
     np.testing.assert_allclose(matrix(chain), matrix(expected), atol=2e-9)
-    compiled = compile(decay @ click, space=joint.space)
-    np.testing.assert_allclose(matrix(compiled @ density(joint)), matrix(expected), atol=2e-9)
+    bound = (decay @ click).on(joint.space)
+    np.testing.assert_allclose(matrix(bound @ density(joint)), matrix(expected), atol=2e-9)
 
     # The same evolution map is linear even on an unnormalized coherence.
     off_diagonal = ee @ dag(gg)
     np.testing.assert_allclose(matrix(decay @ off_diagonal), exp(-0.35) * matrix(off_diagonal), atol=2e-9)
 
 
-def test_map_types_do_not_prepare_a_solver_and_compile_does_not_materialize(monkeypatch):
-    from hilbera import maps
+def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
+    from hilbera.numerics import map_execution
 
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
     prepared_spaces = []
     evaluated_times = []
 
-    def prepare(bound):
+    def prepare(bound, *, execution):
         prepared_spaces.append(bound.space)
-        return NATIVE.prepare(bound)
+        return NATIVE.prepare(bound, execution=execution)
 
     def coefficient(t):
         evaluated_times.append(t)
@@ -79,13 +79,13 @@ def test_map_types_do_not_prepare_a_solver_and_compile_does_not_materialize(monk
     assert not prepared_spaces and not evaluated_times
 
     def no_matrix(*args):
-        pytest.fail("compilation or application materialized the endpoint matrix")
+        pytest.fail("binding or application materialized the endpoint matrix")
 
-    monkeypatch.setattr(maps, "_coordinates", no_matrix)
-    compiled = compile(composed)
-    assert prepared_spaces == [space] and not evaluated_times
+    monkeypatch.setattr(map_execution, "coordinates", no_matrix)
+    bound = composed.on()
+    assert not prepared_spaces and not evaluated_times
     remaining = exp(-(0.6**3 - 0.4**3 + 1.1**3 - 0.8**3) / 3)
-    np.testing.assert_allclose(matrix(compiled @ density(e)), matrix(remaining * density(e)), atol=2e-9)
+    np.testing.assert_allclose(matrix(bound @ density(e)), matrix(remaining * density(e)), atol=2e-9)
     assert prepared_spaces == [space]
 
 
@@ -158,7 +158,7 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
 
     channel = time_coefficient(amplitude) * (g @ dag(e))
     quiet = evolution_map(dissipator(channel), 0.3, no_jump=(channel,))
-    fixed = compile(quiet, space=space)
+    fixed = quiet.on(space)
     before = fixed.matrix()
     assert trace(fixed @ density(e)).real == pytest.approx(exp(-.3))
     rhs = operator([[.1, 0], [0, .4]], source=space, target=space)

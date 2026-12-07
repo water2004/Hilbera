@@ -5,8 +5,8 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, DensityOperator, HilbertSpace, Ket, SpaceError, coherent, compile, dag, density,
-    dissipator, evolve, evolve_once, expectation, identity, matrix, partial_trace,
+    NATIVE, DensityOperator, HilbertSpace, Ket, SpaceError, coherent, dag, density,
+    dissipator, evolution_map, evolve, evolve_once, expectation, identity, matrix, partial_trace,
     time_coefficient, trace,
 )
 
@@ -19,10 +19,9 @@ def test_rectangular_transition_drives_in_the_declared_sum():
     transition = ey @ dag(g)
     # The sum is Hermitian even though neither contribution is on its own.
     dynamics = coherent(pi / 2 * transition) + coherent(pi / 2 * dag(transition))
-    with pytest.raises(SpaceError, match="space context"):
-        compile(dynamics)
-    model = compile(dynamics, space=O)
-    result = evolve(O.left @ g, model, 1.0)
+    with pytest.raises(SpaceError, match="source layout"):
+        _ = evolution_map(dynamics, 1.0).source_layout
+    result = evolve(O.left @ g, dynamics, 1.0)
     assert isinstance(result, Ket)
     assert result.space == O
     assert_allclose(matrix(result), -1j * matrix(O.right @ ey), atol=1e-12)
@@ -78,7 +77,7 @@ def test_timed_hamiltonian_and_collapse_use_absolute_solver_time():
     start, duration = 0.6, 0.7
     end = start + duration
     psi = (a + b) / sqrt(2)
-    result = evolve(psi, compile(model), duration, start=start, rtol=1e-10, atol=1e-12)
+    result = evolve(psi, model, duration, start=start, rtol=1e-10, atol=1e-12)
 
     # H_bb = 2t and L_bb = t + i/2, so rho_ab' = (2it - |L_bb|^2/2) rho_ab.
     phase = end**2 - start**2
@@ -93,7 +92,7 @@ def test_sampled_decay_endpoints_agree_with_analytic_and_lindblad_survival():
     S = HilbertSpace(g, e)
     excited = e @ dag(e)
     rate, duration = 1.3, 0.75
-    model = compile(dissipator(sqrt(rate) * (g @ dag(e))))
+    model = dissipator(sqrt(rate) * (g @ dag(e)))
     rng = np.random.default_rng(153)
     shots = 1024
     survived = 0
@@ -122,7 +121,7 @@ def test_single_shot_can_carry_multiple_transitions_during_coherent_drive():
     HilbertSpace(g, e)
     x = g @ dag(e) + e @ dag(g)
     excited = e @ dag(e)
-    model = compile(coherent(pi / 2 * x) + dissipator(sqrt(3) * x))
+    model = coherent(pi / 2 * x) + dissipator(sqrt(3) * x)
     rng = np.random.default_rng(204)
     observed = np.mean([expectation(evolve_once(g, model, 1, rng=rng), excited).real
                         for _ in range(192)])
@@ -140,13 +139,13 @@ def test_timed_single_shot_uses_the_conditional_no_jump_state():
     psi = (g + e) / sqrt(2)
     H = time_coefficient(lambda t: 2 * t) * (e @ dag(e))
     L = time_coefficient(lambda t: t) * (g @ dag(e))
-    model = compile(coherent(H) + dissipator(L), backend=NATIVE)
+    model = coherent(H) + dissipator(L)
     # On [.5, 1.5] the integrated rate is 13/12 and the excited-state
     # phase is 2 rad. One seed survives; the other crosses the norm threshold.
     amplitude = np.exp(-13 / 24 - 2j)
     expected = (g + amplitude * e) / sqrt(1 + abs(amplitude)**2)
-    no_jump = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(0))
-    decay = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(4))
+    no_jump = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(0), backend=NATIVE)
+    decay = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(4), backend=NATIVE)
     assert_allclose(matrix(no_jump), matrix(expected), atol=2e-9)
     assert abs(expectation(decay, g @ dag(g)) - 1) < 2e-9
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 from ..algebra.expression import OPEN
@@ -99,16 +100,14 @@ class OperatorSpace:
             flat = coords
         return flat.reshape((self.space.dim, self.space.dim), order="F")
 
-    def encode(self, op: Operator, *, check: bool = True) -> NDArray:
+    def encode(self, op: Operator, *, check: bool = True, backend=None, device=None, precision=None) -> NDArray:
         """Extract coordinates; allow off-block projection only with check=False."""
         if not isinstance(op, Operator):
             raise TypeError("encode requires an Operator")
-        if op.expression.source is OPEN:
-            entries = matrix(op, space=self.space)
-        else:
-            if op.source != self.space or op.target != self.space:
-                raise SpaceError("operator must act on the layout's declared space")
-            entries = matrix(op)
+        space = self.space if op.expression.source is OPEN else None
+        if space is None and (op.source != self.space or op.target != self.space):
+            raise SpaceError("operator must act on the layout's declared space")
+        entries = matrix(op, space=space, backend=backend, device=device, precision=precision)
         return self._pack(entries, check=check)
 
     def decode(self, coords: ArrayLike) -> Operator:
@@ -131,6 +130,34 @@ def pack(layout, data, exe, *, check=True):
         if r.max_abs(r.linear([values, restored], [1, -1])) != 0:
             raise ValueError("operator has nonzero off-block entries")
     return result
+
+
+def includes_layout(target, source):
+    """Whether every coordinate in source is also present in target."""
+    if target.space != source.space:
+        return False
+    if not target.blocks or target == source:
+        return True
+    if not source.blocks:
+        return False
+
+    boundaries = set(accumulate(block.dim for block in source.blocks))
+    return all(end in boundaries for end in accumulate(block.dim for block in target.blocks))
+
+
+def expand_layout(source, target, columns, exe):
+    """Embed a narrower layout into a compatible one, with zero new entries."""
+    if not target.blocks:
+        return unpack(source, columns, exe).view(target.dim, columns.cols)
+    ix = _layout_embedding(source, target, columns.cols, exe)
+    return exe.runtime.place([columns], [ix], target.dim, columns.cols)
+
+
+@lru_cache(maxsize=24)
+def _layout_embedding(source, target, columns, exe):
+    positions = {index: row for row, index in enumerate(target._positions)}
+    rows = [positions[index] for index in source._positions]
+    return exe.runtime.indices([col * target.dim + row for col in range(columns) for row in rows])
 
 
 def pack_columns(layout, columns, exe):

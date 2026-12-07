@@ -1,15 +1,16 @@
 """Bind dynamics and reuse numerical preparations across endpoint operations."""
 
-from dataclasses import replace
-from functools import lru_cache
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from functools import cache, lru_cache
 
 from ..algebra.linear import Operator, SpaceError
 from ..algebra.placement import common_space
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
-from ..numerics.execution import execution
+from ..numerics.lowering import storage_owners
 from ..numerics.operator_space import OperatorSpace
-from .backend import Backend, CompiledDynamics
+from .backend import Backend, Prepared
 from .model import Dynamics
 
 
@@ -27,61 +28,51 @@ def target_space(space, layout):
     return space
 
 
-@lru_cache(maxsize=32)
-def _prepare(model, space, backend, exe):
-    bound = model._on(space)
-    if backend in BUILTINS.values():
-        prepared = backend.prepare(bound, execution=exe)
-    else:
-        prepared = backend.prepare(bound)
-    return CompiledDynamics(bound, backend, exe, prepared)
-
-
-def dynamics_context(model, backend, space, layout):
-    """Validate space, layout and backend constraints without preparing anything."""
-    if backend is not None and not isinstance(backend, Backend):
-        raise TypeError("expected a Backend")
-    space = target_space(space, layout)
-    if isinstance(model, CompiledDynamics):
-        if backend is not None and backend is not model.backend:
-            raise ValueError("dynamics were compiled for a different backend")
-        if space is not None and space != model.model.space:
-            raise SpaceError("compiled dynamics must act on the requested full space")
-        if layout is not None and model.layout is not None and layout != model.layout:
-            raise SpaceError("dynamics were compiled for a different operator layout")
-        return model.model.space, model.layout or layout
+def require_dynamics(model):
     if not isinstance(model, Dynamics):
         raise TypeError("expected a Dynamics model")
-    return space, layout
 
 
-def prepare_dynamics(model, backend=None, space=None, layout=None, *, exe=None):
-    space, layout = dynamics_context(model, backend, space, layout)
-    if isinstance(model, CompiledDynamics):
-        if exe is not None and model.execution is not exe:
-            raise ValueError("compiled dynamics belongs to a different execution environment")
-        return model
-    space = space or dynamics_space(model)
-    if space is None:
-        raise SpaceError("dynamics needs a space context; pass space= or layout=")
-    if exe is None:
-        name = backend.name if backend in BUILTINS.values() else None
-        exe = execution(name)
-    if backend in BUILTINS.values() and backend.name != exe.backend:
-        raise ValueError("dynamics backend does not match the execution environment")
-    backend = backend or BUILTINS[exe.backend]
-    compiled = _prepare(model, space, backend, exe)
-    return compiled if layout is None else replace(compiled, layout=layout)
+@lru_cache(maxsize=128)
+def dynamics_owners(model):
+    return storage_owners(*model.coherent_terms, *model.collapse_terms)
 
 
-def operator_flow(compiled, layout, silent):
+def adapter_and_backend(backend):
+    if isinstance(backend, Backend) and backend not in BUILTINS.values():
+        return backend, None
+    return None, backend
+
+
+@dataclass(eq=False, slots=True)
+class _PreparedDynamics:
+    generator: Prepared
+    flows: OrderedDict = field(default_factory=OrderedDict)
+
+
+@cache
+def _preparer(exe):
+    @lru_cache(maxsize=32)
+    def prepare(model, space, adapter):
+        return _PreparedDynamics(adapter.prepare(model._on(space), execution=exe))
+
+    return prepare
+
+
+def prepare_dynamics(model, space, exe, adapter=None):
+    return _preparer(exe)(model, space, adapter or BUILTINS[exe.backend])
+
+
+def operator_flow(prepared, layout, silent):
     key = layout, silent
-    flow = compiled._flows.get(key)
-    if flow is None:
-        flow = compiled._prepared.operator_flow(layout, silent)
-        if len(compiled._flows) >= 8:
-            compiled._flows.pop(next(iter(compiled._flows)))
-        compiled._flows[key] = flow
+    flow = prepared.flows.get(key)
+    if flow is not None:
+        prepared.flows.move_to_end(key)
+        return flow
+    flow = prepared.generator.operator_flow(layout, silent)
+    prepared.flows[key] = flow
+    if len(prepared.flows) > 8:
+        prepared.flows.popitem(last=False)
     return flow
 
 

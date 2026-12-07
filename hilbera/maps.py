@@ -2,31 +2,29 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
 
-from .algebra.expression import OPEN, expression_has_callback
+from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag
 from .algebra.placement import factors, on, replace_factor, tensor_axes
 from .algebra.spaces import Space
-from .backends import BUILTINS
-from .dynamics.backend import Backend, CompiledDynamics
+from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
-from .dynamics.preparation import dynamics_space, operator_flow, prepare_dynamics, silent_channels, target_space
-from .measurement.channels import prepare_kraus
+from .dynamics.preparation import dynamics_space, silent_channels, target_space
 from .measurement.instrument import (
     Instrument, kraus_endpoints, kraus_source, kraus_tensor_factors, place_instrument, place_kraus, validate_kraus,
 )
 from .numerics.coordinates import export_array, frozen_matrix
-from .numerics.execution import execution
-from .numerics.lowering import lowerer, numeric_value
-from .numerics.operator_space import (
-    OperatorSpace, basis_batches, grouped_density, pack, pack_columns, require_layout, ungrouped_density, unpack,
-)
+from .numerics.execution import validate_selection
+from .numerics.lowering import lowerer, numeric_value, storage_info, storage_owners
+from .numerics.map_execution import coordinates, factor, select_plan
+from .numerics.operator_space import OperatorSpace, includes_layout, pack, require_layout, unpack
+
+_UNPINNED = (None, None, None)
+
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -34,11 +32,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class EvolutionInterval:
-    model: Dynamics | CompiledDynamics
+    model: Dynamics
     start: float
     duration: float
     no_jump: tuple[Operator, ...]
-    backend: Backend | None
+    adapter: Backend | None
     rtol: float | None
     atol: float | None
     max_step: float | None
@@ -62,24 +60,26 @@ class OperatorMap:
     _source: OperatorSpace | None = field(repr=False)
     _target: OperatorSpace | None = field(repr=False)
     _bound: _BoundMap | None = field(repr=False)
+    _selection: tuple = field(repr=False)
 
     def __init__(self, source_layout: OperatorSpace, target_layout: OperatorSpace, coefficients: ArrayLike):
         require_layout(source_layout)
         require_layout(target_layout)
         expected = (target_layout.dim, source_layout.dim)
-        self._set("coordinates", (frozen_matrix(coefficients, expected),), source_layout, target_layout, None)
+        self._set("coordinates", (frozen_matrix(coefficients, expected),), source_layout, target_layout, None, _UNPINNED)
 
-    def _set(self, kind, terms, source, target, bound):
+    def _set(self, kind, terms, source, target, bound, selection):
         object.__setattr__(self, "_kind", kind)
         object.__setattr__(self, "_terms", terms)
         object.__setattr__(self, "_source", source)
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_bound", bound)
+        object.__setattr__(self, "_selection", selection)
 
     @classmethod
-    def _from_terms(cls, kind, terms=(), *, source=None, target=None, bound=None):
+    def _from_terms(cls, kind, terms=(), *, source=None, target=None, bound=None, selection=_UNPINNED):
         result = object.__new__(cls)
-        result._set(kind, terms, source, target, bound)
+        result._set(kind, terms, source, target, bound, selection)
         return result
 
     @property
@@ -104,8 +104,7 @@ class OperatorMap:
         if self._source is not None:
             return self._source
         if self._kind == "evolution":
-            model = self._terms[0].model
-            return model.model.space if isinstance(model, CompiledDynamics) else dynamics_space(model)
+            return dynamics_space(self._terms[0].model)
         if self._kind == "kraus":
             return kraus_source(self._terms)
         if self._kind == "instrument":
@@ -120,9 +119,10 @@ class OperatorMap:
         if self._kind in ("add", "subtract"):
             hints = [hint for term in self._terms if (hint := term._source_hint()) is not None]
             layouts = [hint for hint in hints if isinstance(hint, OperatorSpace)]
-            candidates = layouts or hints
-            if candidates and all(hint == candidates[0] for hint in candidates):
-                return candidates[0]
+            if layouts:
+                return _shared_source(layouts)
+            if hints and all(hint == hints[0] for hint in hints):
+                return hints[0]
         return None
 
     def _input_layout(self, space=None, layout=None):
@@ -148,9 +148,12 @@ class OperatorMap:
         """Resolve endpoints and Kraus placement without touching numerical data."""
         fixed = self._bound.source if self._bound is not None else self._source
         if fixed is not None and fixed != source:
-            if fixed.space == source.space:
-                raise SpaceError("operator map requires matching source and intermediate operator layouts")
             inner = self._bind(fixed)
+            if fixed.space == source.space:
+                if not includes_layout(fixed, source):
+                    raise SpaceError("operator map would discard coordinates from its source or intermediate layout")
+                bridge = _BoundMap("layout", (), source, fixed)
+                return _BoundMap("compose", (inner, bridge), source, inner.target)
             return _bind_local_map(inner, source)
         if self._bound is not None:
             return self._bound
@@ -160,13 +163,11 @@ class OperatorMap:
             return _BoundMap(kind, terms, source, source)
         if kind == "evolution":
             (interval,) = terms
-            model = interval.model
-            if isinstance(model, CompiledDynamics):
-                bound = model.model
-            else:
-                model = bound = model._on(source.space)
+            bound = interval.model._on(source.space)
             silent = silent_channels(bound, interval.no_jump)
-            return _BoundMap(kind, (interval, model, silent), source, source)
+            if not interval.duration and self._selection == _UNPINNED:
+                return _BoundMap("identity", (), source, source)
+            return _BoundMap(kind, (interval, silent), source, source, self._selection)
         if kind == "coordinates":
             return _BoundMap(kind, terms, source, self._target)
         if kind in ("kraus", "instrument"):
@@ -190,27 +191,41 @@ class OperatorMap:
                 raise SpaceError("Kraus target layout does not match the output space")
             placement = (kraus_tensor_factors(*endpoints, source.space)
                          if endpoints is not None and not source.blocks and not target.blocks else None)
-            return _BoundMap("kraus", (operators, None) if placement is None else (local, placement), source, target)
+            return _BoundMap("kraus", (operators, None) if placement is None else (local, placement),
+                             source, target, self._selection)
 
         left, right = terms
         right = right._bind(source)
         left = left._bind(right.target if kind == "compose" else source)
-        if kind != "compose" and left.target != right.target:
-            raise SpaceError(f"{_OPERATION_NAMES[kind]} requires matching target operator layouts")
-        return _BoundMap(kind, (left, right), source, left.target)
+        if kind == "compose":
+            if left.kind == "identity":
+                return right
+            if right.kind == "identity":
+                return left
+        target = left.target
+        if kind != "compose":
+            if target.space != right.target.space:
+                raise SpaceError(f"{_OPERATION_NAMES[kind]} requires matching target Hilbert spaces")
+            if not includes_layout(target, right.target):
+                target = right.target if includes_layout(right.target, target) else OperatorSpace(target.space)
+            left = _with_target(left, target)
+            right = _with_target(right, target)
+        return _BoundMap(kind, (left, right), source, target)
 
-    def _prepare(self, *, space=None, layout=None):
+    def on(self, space: Space | None = None, *, layout: OperatorSpace | None = None) -> OperatorMap:
+        """Bind the source space and optional block layout without numerical preparation."""
         bound = self._bind(self._input_layout(space, layout))
-        bound.prepare(_map_execution(bound))
         if self._bound is bound:
             return self
-        return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound)
+        return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound,
+                                selection=self._selection)
 
-    def matrix(self, *, space: Space | None = None, layout: OperatorSpace | None = None):
-        """Explicitly materialize a matrix in the source and target layouts."""
+    def matrix(self, *, space: Space | None = None, layout: OperatorSpace | None = None,
+               backend=None, device=None, precision=None):
+        """Materialize coordinates, respecting stage settings and the requested export environment."""
         bound = self._bind(self._input_layout(space, layout))
-        exe = _map_execution(bound)
-        return export_array(exe, _coordinates(bound, exe))
+        plan = select_plan(bound, (), backend, device, precision)
+        return export_array(plan.output, coordinates(plan))
 
     def _combine(self, kind, other):
         if not isinstance(other, OperatorMap):
@@ -220,10 +235,11 @@ class OperatorMap:
         # Full local maps can still find an enclosing tensor space at use.
         # A block restriction, in contrast, cannot be extended to spectators.
         if isinstance(left, OperatorSpace) and isinstance(right, OperatorSpace) and (left.blocks or right.blocks):
-            if kind != "compose" and left != right:
+            source = right if kind == "compose" else _shared_source((left, right))
+            if source is None:
                 raise SpaceError(f"{_OPERATION_NAMES[kind]} requires matching source operator layouts")
             try:
-                result._bind(right)
+                result._bind(source)
             except SpaceError as error:
                 raise SpaceError(f"{_OPERATION_NAMES[kind]} has incompatible intermediate or target layouts: {error}") from error
         return result
@@ -233,6 +249,12 @@ class OperatorMap:
             return self._combine("compose", other)
         if not isinstance(other, Operator):
             return NotImplemented
+        return self.apply(other)
+
+    def apply(self, other: Operator, *, backend=None, device=None, precision=None) -> Operator:
+        """Apply the map, optionally choosing settings for unpinned stages and the result."""
+        if not isinstance(other, Operator):
+            raise SpaceError("operator map requires an endomorphism on a declared space")
         try:
             space = other.source
         except SpaceError:
@@ -241,10 +263,22 @@ class OperatorMap:
         if space != other.target:
             raise SpaceError("operator map requires an endomorphism on a declared space")
         bound = self._bind(self._input_layout(space))
-        if bound.kind == "identity" and not bound.source.blocks:
+        if bound.kind == "identity" and not bound.source.blocks and backend is device is precision is None:
             return other
-        exe = _map_execution(bound)
-        return _decode(bound.target, bound.apply(_encode(bound.source, other, exe), exe), exe)
+        owners, single = storage_info(other.expression)
+        plan = select_plan(bound, owners, backend, device, precision)
+        if plan.homogeneous:
+            values = _encode(bound.source, other, plan.output)
+            return _decode(bound.target, plan.apply(lambda _: values), plan.output, single=plan.single or single)
+
+        encoded = {}
+
+        def read(exe):
+            if exe not in encoded:
+                encoded[exe] = _encode(bound.source, other, exe)
+            return encoded[exe]
+
+        return _decode(bound.target, plan.apply(read), plan.output, single=plan.single or single)
 
     def __add__(self, other: OperatorMap) -> OperatorMap:
         return self._combine("add", other)
@@ -279,8 +313,8 @@ class OperatorMap:
                     candidates.append(term._source_for(target, layout))
                 except SpaceError:
                     continue
-            if candidates and all(candidate == candidates[0] for candidate in candidates):
-                return candidates[0]
+            if (source := _shared_source(candidates)) is not None:
+                return source
             raise SpaceError("operator map has no unique source for this rhs; pass space= or layout=")
         if kind == "instrument":
             terms = _instrument_terms(terms[0])
@@ -292,7 +326,8 @@ class OperatorMap:
             raise SpaceError(f"cannot infer the map's source for this rhs: {error}") from error
         return OperatorSpace(source)
 
-    def solve(self, rhs: Operator, *, space: Space | None = None, layout: OperatorSpace | None = None) -> Operator:
+    def solve(self, rhs: Operator, *, space: Space | None = None, layout: OperatorSpace | None = None,
+              backend=None, device=None, precision=None) -> Operator:
         """Solve self @ x = rhs without normalizing, materializing only for the solve."""
         if not isinstance(rhs, Operator):
             raise SpaceError("rhs must be an endomorphism on the map's target space")
@@ -310,18 +345,30 @@ class OperatorMap:
         bound = self._bind(source)
         if source.dim != bound.target.dim:
             raise ValueError("solve requires a square operator map")
-        exe = _map_execution(bound)
+        owners, single = storage_info(rhs.expression)
+        plan = select_plan(bound, owners, backend, device, precision)
+        exe = plan.output
         coords = _encode(bound.target, rhs, exe)
-        return _decode(source, exe.runtime.solve(_factor(bound, exe), coords), exe)
+        return _decode(source, exe.runtime.solve(factor(plan), coords), exe,
+                       single=plan.single or single)
 
 
 _OPERATION_NAMES = {"compose": "composition", "add": "addition", "subtract": "subtraction"}
-_MAX_CACHED_MATRIX_BYTES = 16 * 2**20
-_MAX_CACHED_FACTOR_BYTES = 64 * 2**20
 
 
 def _instrument_terms(instrument):
     return tuple(k for group in instrument.outcomes.values() for k in group)
+
+
+def _shared_source(layouts):
+    return next((layout for layout in layouts if all(includes_layout(other, layout) for other in layouts)), None)
+
+
+def _with_target(bound, layout):
+    if bound.target == layout:
+        return bound
+    bridge = _BoundMap("layout", (), bound.target, layout)
+    return _BoundMap("compose", (bridge, bound), bound.source, layout)
 
 
 def _bind_local_map(inner, source):
@@ -343,100 +390,7 @@ class _BoundMap:
     terms: tuple
     source: OperatorSpace
     target: OperatorSpace
-
-    def children(self):
-        if self.kind in ("compose", "add", "subtract"):
-            return self.terms
-        return self.terms[:1] if self.kind == "local" else ()
-
-    @cached_property
-    def has_callback(self):
-        if self.kind != "evolution":
-            return any(child.has_callback for child in self.children())
-        interval, model, _ = self.terms
-        if not interval.duration:
-            return False
-        if isinstance(model, CompiledDynamics):
-            model = model.model
-        return any(expression_has_callback(term) for term in model.coherent_terms + model.collapse_terms)
-
-    def coordinate_bytes(self, exe):
-        return self.source.dim * self.target.dim * (8 if exe.fp32 else 16)
-
-    @cached_property
-    def materialized(self):
-        return WeakValueDictionary()
-
-    def prepare(self, exe):
-        for child in self.children():
-            child.prepare(exe)
-        if self.kind in ("evolution", "kraus", "coordinates"):
-            _numerical(self, exe)
-
-    def apply(self, coordinates, exe):
-        kind, terms = self.kind, self.terms
-        r = exe.runtime
-        if (matrix := self.materialized.get(exe)) is not None:
-            return r.matmul(matrix, coordinates)
-        if kind == "identity":
-            return coordinates
-        if kind == "coordinates":
-            return r.matmul(_numerical(self, exe), coordinates)
-        if kind == "evolution":
-            interval = terms[0]
-            flow = _numerical(self, exe)
-            return coordinates if flow is None else flow.apply(
-                coordinates, interval.start, interval.duration, **interval.options)
-        if kind == "compose":
-            return terms[0].apply(terms[1].apply(coordinates, exe), exe)
-        if kind in ("add", "subtract"):
-            left, right = (term.apply(coordinates, exe) for term in terms)
-            return r.linear([left, right], [1, 1 if kind == "add" else -1])
-        if kind == "local":
-            inner, axes, output_axes = terms
-            columns = grouped_density(exe, coordinates, self.source.space, axes)
-            acted = inner.apply(columns, exe)
-            return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
-        assert kind == "kraus"
-        operators = _numerical(self, exe)
-        _, placement = terms
-        if placement is not None:
-            axes, output_axes = placement
-            columns = grouped_density(exe, coordinates, self.source.space, axes)
-            acted = r.kraus_columns(operators, columns)
-            return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
-        if not self.source.blocks and not self.target.blocks:
-            return r.kraus_columns(operators, coordinates)
-        columns = unpack(self.source, coordinates, exe).view(self.source.space.dim**2, coordinates.cols)
-        return pack_columns(self.target, r.kraus_columns(operators, columns), exe)
-
-
-def _map_execution(bound):
-    # All live branches share one execution; zero intervals are identities.
-    pinned = None
-    names = set()
-    pending, seen = [bound], set()
-    while pending:
-        part = pending.pop()
-        if part in seen:
-            continue
-        seen.add(part)
-        if part.kind == "evolution":
-            interval, model, _ = part.terms
-            if not interval.duration:
-                continue
-            if interval.backend in BUILTINS.values():
-                names.add(interval.backend.name)
-            if isinstance(model, CompiledDynamics):
-                if pinned is not None and pinned is not model.execution:
-                    raise ValueError("operator map contains dynamics from different execution environments")
-                pinned = model.execution
-        else:
-            pending.extend(part.children())
-    if len(names) > 1 or (pinned is not None and names and pinned.backend not in names):
-        raise ValueError("operator map contains conflicting evolution backends")
-    return execution(next(iter(names), None)) if pinned is None else pinned
-
+    selection: tuple = _UNPINNED
 
 def _encode(layout, op, exe):
     if op.expression.source is OPEN:
@@ -446,110 +400,8 @@ def _encode(layout, op, exe):
     return pack(layout, lowerer(exe)(op.expression), exe)
 
 
-def _decode(layout, coords, exe):
-    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space)
-
-
-def _numerical(bound, exe):
-    if bound.kind == "coordinates" and bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
-        return _prepare_numerical(bound, exe)
-    return _cached_numerical(bound, exe)
-
-
-@lru_cache(maxsize=32)
-def _cached_numerical(bound, exe):
-    return _prepare_numerical(bound, exe)
-
-
-def _prepare_numerical(bound, exe):
-    kind, terms = bound.kind, bound.terms
-    if kind == "coordinates":
-        return exe.runtime.upload(bound.target.dim, bound.source.dim, terms[0])
-    if kind == "evolution":
-        interval, model, silent = terms
-        if not interval.duration:
-            return None
-        compiled = prepare_dynamics(model, interval.backend, layout=bound.source, exe=exe)
-        return operator_flow(compiled, bound.source, silent)
-    assert kind == "kraus"
-    return prepare_kraus(lowerer(exe), terms[0], source=bound.source, target=bound.target)
-
-
-def _coordinates(bound, exe):
-    if bound.kind == "coordinates":
-        return _numerical(bound, exe)
-    if bound.has_callback or bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
-        return _materialize_coordinates(bound, exe)
-    return _cached_coordinates(bound, exe)
-
-
-@lru_cache(maxsize=12)
-def _cached_coordinates(bound, exe):
-    value = _materialize_coordinates(bound, exe)
-    bound.materialized[exe] = value
-    return value
-
-
-def _materialize_coordinates(bound, exe):
-    # Reuse shared operands within this calculation even when they are too
-    # large for a persistent cache. Release each after its last consumer.
-    references = Counter()
-    if not bound.has_callback and bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
-        pending = [bound]
-        while pending:
-            for child in pending.pop().children():
-                references[child] += 1
-                if references[child] == 1:
-                    pending.append(child)
-    reused = {part: count for part, count in references.items() if count > 1}
-    values = {}
-
-    def operand(part):
-        count = reused.get(part, 0)
-        value = values.get(part)
-        if value is None:
-            if references and part.kind != "coordinates" and part.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
-                value = materialize(part)
-            else:
-                value = _coordinates(part, exe)
-        if count > 1:
-            values[part] = value
-            reused[part] -= 1
-        elif count:
-            values.pop(part, None)
-            del reused[part]
-        return value
-
-    def materialize(part):
-        kind, terms = part.kind, part.terms
-        if kind == "identity":
-            return lowerer(exe).identity(part.source.dim)
-        if kind == "evolution":
-            interval = terms[0]
-            flow = _numerical(part, exe)
-            return lowerer(exe).identity(part.source.dim) if flow is None else flow.matrix(
-                interval.start, interval.duration, **interval.options)
-        if kind in ("compose", "add", "subtract"):
-            left, right = (operand(term) for term in terms)
-            if kind == "compose":
-                return exe.runtime.matmul(left, right)
-            return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
-        workspace = max(part.source.space.dim**2, part.target.space.dim**2)
-        basis = basis_batches(exe, part.source.dim, workspace)
-        return exe.runtime.join_columns(part.target.dim, [part.apply(batch, exe) for batch in basis])
-
-    return materialize(bound)
-
-
-def _factor(bound, exe):
-    if bound.has_callback or bound.coordinate_bytes(exe) > _MAX_CACHED_FACTOR_BYTES:
-        return exe.runtime.factor(_coordinates(bound, exe))
-    return _cached_factor(bound, exe)
-
-
-@lru_cache(maxsize=4)
-def _cached_factor(bound, exe):
-    return exe.runtime.factor(_coordinates(bound, exe))
+def _decode(layout, coords, exe, *, single):
+    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space, single_history=single)
 
 
 def identity_map(layout: OperatorSpace | None = None) -> OperatorMap:
@@ -560,18 +412,19 @@ def identity_map(layout: OperatorSpace | None = None) -> OperatorMap:
 
 
 def kraus_map(operators: Iterable[Operator | Bra], *, source: OperatorSpace | None = None,
-              target: OperatorSpace | None = None) -> OperatorMap:
+              target: OperatorSpace | None = None, backend=None, device=None, precision=None) -> OperatorMap:
     """Build X -> sum(K @ X @ K^dagger), without normalizing or requiring completeness."""
     operators = tuple(operators)
     validate_kraus(operators)
     for layout in (source, target):
         if layout is not None:
             require_layout(layout)
-    return OperatorMap._from_terms("kraus", operators, source=source, target=target)
+    name = validate_selection(backend, device, precision)
+    return OperatorMap._from_terms("kraus", operators, source=source, target=target, selection=(name, device, precision))
 
 
 def instrument_map(instrument: Instrument, outcome: Hashable, *, source: OperatorSpace | None = None,
-                   target: OperatorSpace | None = None) -> OperatorMap:
+                   target: OperatorSpace | None = None, backend=None, device=None, precision=None) -> OperatorMap:
     """The unnormalized operation for one outcome of an instrument."""
     if not isinstance(instrument, Instrument):
         raise TypeError("expected an Instrument")
@@ -579,4 +432,6 @@ def instrument_map(instrument: Instrument, outcome: Hashable, *, source: Operato
     for layout in (source, target):
         if layout is not None:
             require_layout(layout)
-    return OperatorMap._from_terms("instrument", (instrument, outcome), source=source, target=target)
+    name = validate_selection(backend, device, precision)
+    return OperatorMap._from_terms("instrument", (instrument, outcome), source=source, target=target,
+                                   selection=(name, device, precision))

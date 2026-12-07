@@ -160,9 +160,9 @@ Measurement::Measurement(std::shared_ptr<Runtime> engine, std::vector<std::vecto
     }
 }
 
-std::vector<std::tuple<double, Array, bool>> Measurement::outcomes(const Array& state, bool pure) {
+std::vector<std::tuple<double, Array, bool>> Measurement::outcomes(const Array& state, bool pure, double input_tol) {
     std::lock_guard lock(runtime_->mutex);
-    auto branches = probabilities(state, pure);
+    auto branches = probabilities(state, pure, input_tol);
     std::vector<std::tuple<double, Array, bool>> result;
     result.reserve(branches.size());
     for (auto& branch : branches) {
@@ -172,9 +172,9 @@ std::vector<std::tuple<double, Array, bool>> Measurement::outcomes(const Array& 
     return result;
 }
 
-std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, bool pure, double draw) {
+std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, bool pure, double draw, double input_tol) {
     std::lock_guard lock(runtime_->mutex);
-    auto branches = probabilities(state, pure);
+    auto branches = probabilities(state, pure, input_tol);
     double total = 0;
     for (const auto& branch : branches) total += branch.probability;
     const double threshold = (draw < 0 ? runtime_->uniform() : draw) * total;
@@ -240,7 +240,7 @@ Complex Measurement::mixed_trace(const Array& value, std::size_t d) {
     return runtime_->dot(plan->ones, plan->diagonal);
 }
 
-std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, bool pure) {
+std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, bool pure, double input_tol) {
     const auto rows = !pure && spectators_ != 1 ? extent(input_dim_, input_dim_) : input_dim_;
     const auto cols = pure ? spectators_ : spectators_ == 1 ? input_dim_ : extent(spectators_, spectators_);
     if (state.rows != rows || state.cols != cols)
@@ -249,6 +249,7 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
     std::vector<Branch> branches;
     branches.reserve(groups_.size());
     double total = 0;
+    const auto tolerance = std::max(tol_, input_tol);
     OperatorAction::Scratch scratch;
     for (const auto& group : groups_) {
         const auto d = group.front().rows();
@@ -259,7 +260,7 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
             if (spectators_ == 1) branch.value = branch.value.view(d, d);
             const auto weight = mixed_trace(branch.value, d);
             if (!std::isfinite(weight.real()) || !std::isfinite(weight.imag()) ||
-                std::abs(weight.imag()) > tol_ || weight.real() < -tol_)
+                std::abs(weight.imag()) > tolerance || weight.real() < -tolerance)
                 throw std::invalid_argument("invalid measurement probability");
             branch.probability = std::max(weight.real(), 0.0);
         } else if (branch.pure) {
@@ -283,7 +284,7 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
         total += branch.probability;
         branches.push_back(std::move(branch));
     }
-    if (std::abs(total - 1) > tol_)
+    if (std::abs(total - 1) > tolerance)
         throw std::invalid_argument("measurement probabilities do not sum to one");
     return branches;
 }

@@ -1,7 +1,6 @@
 import cmath
 from array import array
 from fractions import Fraction
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -201,41 +200,21 @@ def test_sparse_input_is_canonical_and_immutable():
     assert op.expression.args == ((3 + 0j, 4j), (1, 0), (0, 1, 2), (2, 2))
 
 
-def test_export_selects_stored_owner_and_preserves_its_precision(monkeypatch):
-    class Owner:
-        fp32 = True
+def test_export_selects_stored_owner_and_preserves_its_precision():
+    from hilbera.numerics.execution import execution
 
-        def __init__(self):
-            self.runtime = SimpleNamespace(upload=self.upload, download=self.download)
-            self.downloads = 0
-
-        def compatible(self, owner):
-            return owner is self
-
-        def upload(self, rows, cols, data):
-            return SimpleNamespace(rows=rows, cols=cols, values=np.frombuffer(data, dtype=np.complex128))
-
-        def download(self, values):
-            self.downloads += 1
-            return values.values.astype(np.complex64).tobytes()
-
-    def forbidden():
-        pytest.fail("matrix export must use the stored owner")
-
-    monkeypatch.setattr(coordinates, "execution", forbidden)
-    owner = Owner()
+    owner = execution("native", precision="fp32")
+    other_owner = execution("native", precision="fp64")
     original = np.array([[1, 2j], [3, 4 - 1j]])
     values = coordinates.upload_array(owner, original)
     space = HilbertSpace(Ket(), Ket())
     op = numeric_value(values, owner, space, space)
     assert at_time(op, 0.5) is op
-    assert owner.downloads == 0
     result = matrix(op)
     assert result.dtype == np.complex64
     assert result.shape == (2, 2)
     assert_allclose(result, original)
-    assert owner.downloads == 1
-
-    other = numeric_value(values, Owner(), space, space)
-    with pytest.raises(ValueError, match="different executions"):
+    other = numeric_value(coordinates.upload_array(other_owner, original), other_owner, space, space)
+    with pytest.raises(ValueError, match="conflicting numerical precision"):
         matrix(op + other)
+    assert_allclose(matrix(op + other, precision="fp64"), 2 * original)

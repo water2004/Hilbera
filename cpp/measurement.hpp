@@ -14,8 +14,8 @@ class Measurement {
 public:
     Measurement(std::shared_ptr<Runtime> engine, std::vector<std::vector<OperatorAction>> groups,
                 double tolerance, std::size_t spectators = 1, bool verified_complete = false);
-    std::vector<std::tuple<double, Array, bool>> outcomes(const Array& state, bool pure);
-    std::tuple<std::size_t, Array, bool> sample(const Array& state, bool pure, double draw);
+    std::vector<std::tuple<double, Array, bool>> outcomes(const Array& state, bool pure, double input_tol);
+    std::tuple<std::size_t, Array, bool> sample(const Array& state, bool pure, double draw, double input_tol);
     void validate_mixed(const Array& state, double tolerance) const;
 
 private:
@@ -32,7 +32,7 @@ private:
     };
 
     Complex mixed_trace(const Array& value, std::size_t d);
-    std::vector<Branch> probabilities(const Array& state, bool pure);
+    std::vector<Branch> probabilities(const Array& state, bool pure, double input_tol);
     void normalize(Branch& branch, bool input_pure);
 
     std::shared_ptr<Runtime> runtime_;

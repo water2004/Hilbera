@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from array import array
 from collections import OrderedDict
-from functools import lru_cache
+from functools import cache, lru_cache
 from threading import RLock
+from weakref import WeakKeyDictionary
 
 from ..algebra.expression import Expression, evaluate_scalar
 from ..algebra.linear import SpaceError, from_expression, from_node
@@ -17,15 +17,25 @@ from .operator_action import native_actions
 from .sparse_coordinates import number_bytes
 
 
-def numeric_value(values, exe, source, target, *, normalized=False, positive=False):
-    args = (exe, values, normalized)
+def numeric_value(values, exe, source, target, *, normalized=False, positive=False, single_history=False):
+    args = (exe, values, normalized, single_history or exe.fp32)
     if positive:
         return density_expression(Expression("buffer", args, source, target), positive_by_construction=True)
     return from_expression(source, target, "buffer", args)
 
 
-def storage_owners(expr):
+_storage = WeakKeyDictionary()
+
+
+def storage_info(expr):
+    """Return resident owners and whether coordinates carried FP32 roundoff."""
+    if expr.operation == "buffer":
+        return frozenset((expr.args[0],)), expr.args[3]
+    known = _storage.get(expr)
+    if known is not None:
+        return known
     seen, owners, pending = set(), set(), [expr]
+    single = False
     while pending:
         term = pending.pop()
         if term in seen:
@@ -33,39 +43,66 @@ def storage_owners(expr):
         seen.add(term)
         if term.operation == "buffer":
             owners.add(term.args[0])
+            single = single or term.args[3]
         else:
             pending.extend(arg for arg in term.args if isinstance(arg, Expression))
-    return owners
+    info = _storage[expr] = frozenset(owners), single
+    return info
 
 
-def transfer(value):
-    """Explicitly migrate numerical leaves into the current execution environment."""
-    exe = execution()
+def storage_owners(*expressions):
+    if len(expressions) == 1:
+        return storage_info(expressions[0])[0]
+    return frozenset(owner for expr in expressions for owner in storage_info(expr)[0])
 
+
+def single_history(*expressions):
+    return any(storage_info(expr)[1] for expr in expressions)
+
+
+def changed_precision(expr, exe):
+    return any(owner.precision != exe.precision for owner in storage_owners(expr))
+
+
+def execution_for(*expressions, backend=None, device=None, precision=None):
+    return execution(backend, device=device, precision=precision, owners=storage_owners(*expressions))
+
+
+def transfer(value, *, backend=None, device=None, precision=None):
+    """Move numerical leaves, without changing mathematical structure or normalizing.
+
+    Without a target, move to the configured defaults; otherwise inherit
+    unspecified attributes from the value's numerical leaves.
+    """
+    expr = value.expression
+    exe = (execution() if backend is device is precision is None else
+           execution_for(expr, backend=backend, device=device, precision=precision))
+    return move_value(value, exe)
+
+
+def move_value(value, exe):
     @lru_cache(maxsize=None)
     def migrate(expr):
         if expr.operation == "buffer":
-            owner, values, normalized = expr.args
-            if exe.compatible(owner):
+            owner, values, normalized, single = expr.args
+            if exe is owner:
                 return expr
-            data = owner.runtime.download(values)
-            if owner.fp32:
-                single = array("f")
-                single.frombytes(data)
-                data = array("d", single).tobytes()
-            out = exe.runtime.upload(values.rows, values.cols, data)
-            return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32),
+            out = lowerer(exe)(expr)
+            return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32, single or exe.fp32),
                               expr.source, expr.target)
         args = tuple(migrate(a) if isinstance(a, Expression) else a for a in expr.args)
         return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target)
 
     expr = migrate(value.expression)
+    if expr is value.expression:
+        return value
     if isinstance(value, DensityOperator):
-        return density_expression(expr, positive_by_construction=value.positive_by_construction)
+        positive = value.positive_by_construction and not changed_precision(value.expression, exe)
+        return density_expression(expr, positive_by_construction=positive)
     return from_node(expr)
 
 
-@lru_cache(maxsize=4)
+@cache
 def lowerer(exe):
     return DeviceLowerer(exe)
 
@@ -79,19 +116,18 @@ class DeviceLowerer:
 
     def __call__(self, expr):
         expr = resolve_ambient(expr)
-        if expr.operation == "buffer":
-            owner, values, _ = expr.args
-            if not self.exe.compatible(owner):
-                raise ValueError(f"numerical value belongs to {owner.describe()}, not "
-                                 f"{self.exe.describe()}; use transfer() explicitly")
-            return values
+        buffered = expr.operation == "buffer"
+        if buffered:
+            owner, values, *_ = expr.args
+            if self.exe.compatible(owner):
+                return values
         with self._lock:
             if expr in self._cache:
                 self._cache.move_to_end(expr)
                 return self._cache[expr]
-        out = self._evaluate(expr)
+        out = self.exe.import_array(owner, values) if buffered else self._evaluate(expr)
         size = out.size * (8 if self.exe.fp32 else 16)
-        if size <= 2**20 and not storage_owners(expr):
+        if size <= 2**20 and (buffered or not storage_owners(expr)):
             with self._lock:
                 if expr not in self._cache:
                     self._cache[expr] = out

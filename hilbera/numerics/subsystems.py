@@ -8,9 +8,8 @@ from ..algebra.linear import Ket, SpaceError
 from ..algebra.placement import _unique_path
 from ..algebra.spaces import Space, _replace_tensor_subtree, _tensor_nodes, factors
 from ..algebra.states import DensityOperator
-from .execution import execution
 from .basis_order import permuted_indices
-from .lowering import numeric_value
+from .lowering import execution_for, numeric_value, single_history
 from .states import State, state_data
 
 
@@ -31,9 +30,12 @@ def _trace_indices(exe, dims, discard, pure):
     return exe.runtime.indices(list(entries))
 
 
-def partial_trace(state: State, *, over: Space | tuple[int, ...]) -> DensityOperator:
+def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, device=None,
+                  precision=None) -> DensityOperator:
     """Discard a tensor subtree, addressed by space or a path of 0/1 child indices."""
-    exe = execution()
+    if not isinstance(state, (Ket, DensityOperator)):
+        raise TypeError("expected a Ket or DensityOperator")
+    exe = execution_for(state.expression, backend=backend, device=device, precision=precision)
     coords = state_data(state, exe)
     space = state.space
     if isinstance(over, Space):
@@ -64,4 +66,5 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...]) -> DensityOper
         reduced = r.matmul(amplitudes, amplitudes, False, True)
     else:
         reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
-    return numeric_value(reduced, exe, kept, kept, normalized=True, positive=True)
+    return numeric_value(reduced, exe, kept, kept, normalized=True, positive=True,
+                         single_history=single_history(state.expression))

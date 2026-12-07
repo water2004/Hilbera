@@ -20,7 +20,7 @@ def precision(request):
             pytest.skip(str(error))
         raise
     yield precision
-    hb.configure()
+    hb.configure(backend="native", precision="fp64")
 
 
 class ZeroDraw:

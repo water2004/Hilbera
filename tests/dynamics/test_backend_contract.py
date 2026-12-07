@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, QUTIP, DensityOperator, HilbertSpace, Instrument, Ket, coherent, compile,
+    NATIVE, QUTIP, DensityOperator, HilbertSpace, Instrument, Ket, coherent,
     dag, density, dissipator, evolve, evolve_once, identity, matrix, measure, time_coefficient,
 )
 
@@ -21,11 +21,11 @@ def test_known_breakpoints_resolve_a_two_ns_pulse(backend):
     x = g @ dag(e) + e @ dag(g)
     start, on, off = 2.0, 2.5, 2.502
     drive = time_coefficient(lambda t: pi / (2 * (off - on)) if on <= t < off else 0)
-    model = compile(coherent(drive * x) + dissipator(identity(S)), backend=backend)
-    end = evolve(g, model, 1.0, start=start, breakpoints=(on, off))
+    model = coherent(drive * x) + dissipator(identity(S))
+    end = evolve(g, model, 1.0, start=start, breakpoints=(on, off), backend=backend)
     assert_allclose(matrix(end), matrix(density(e)), atol=2e-9)
 
-    shot = evolve_once(g, model, 1.0, start=start, breakpoints=(on, off), rng=np.random.default_rng(42))
+    shot = evolve_once(g, model, 1.0, start=start, breakpoints=(on, off), rng=np.random.default_rng(42), backend=backend)
     assert_allclose(matrix(density(shot)), matrix(density(e)), atol=2e-9)
 
 
@@ -39,9 +39,9 @@ def test_max_step_is_forwarded_and_output_is_reusable(backend):
         return 2 + np.sin(t)
 
     x = g @ dag(e) + e @ dag(g)
-    model = compile(coherent(time_coefficient(amplitude) * x), backend=backend)
+    model = coherent(time_coefficient(amplitude) * x)
     assert not times
-    middle = evolve(g, model, 0.5, max_step=0.02, rtol=5e-5)
+    middle = evolve(g, model, 0.5, max_step=0.02, rtol=5e-5, backend=backend)
     assert max(np.diff(np.unique(times))) <= 0.02000001
     end = evolve(middle, model, 0.5, start=0.5, max_step=0.02, rtol=5e-5)
     angle = 3 - np.cos(1)
@@ -58,11 +58,11 @@ def test_sampled_coarse_measurement_can_continue_as_mixed(backend):
     rng = np.random.default_rng(19)
     _, state = measure((g + e) / sqrt(2), coarse, rng=rng)
     assert isinstance(state, DensityOperator)
-    model = compile(dissipator(G - E), backend=backend)
-    sampled = evolve_once(state, model, 1.0, rng=rng)
+    model = dissipator(G - E)
+    sampled = evolve_once(state, model, 1.0, rng=rng, backend=backend)
     assert isinstance(sampled, DensityOperator)
     assert sampled.space is S
     assert_allclose(matrix(sampled), np.eye(2) / 2, atol=1e-10)
 
-    with pytest.raises(ValueError, match="different backend"):
-        evolve(state, model, 1.0, backend=QUTIP if backend is NATIVE else NATIVE)
+    continued = evolve(sampled, model, 1.0, backend=QUTIP if backend is NATIVE else NATIVE)
+    assert_allclose(matrix(continued), np.eye(2) / 2, atol=1e-10)
