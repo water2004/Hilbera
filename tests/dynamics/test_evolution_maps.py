@@ -169,3 +169,28 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
     assert trace(fixed @ density(e)).real == pytest.approx(exp(-1.2))
     second = fixed.solve(rhs)
     assert trace(second).real > trace(first).real
+
+
+def test_explicit_adaptive_columns_do_not_replace_a_later_state_action(monkeypatch):
+    from hilbera import t
+    from hilbera.backends.structured_density import DensityFlow
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    transition = e @ dag(g)
+    step = evolution_map(coherent(t * (transition + dag(transition))), .8, space=space)
+    composite = step @ step
+    composite.matrix()
+
+    calls = []
+    direct = DensityFlow.apply
+
+    def count(self, coords, *args, **kwargs):
+        calls.append(coords.cols)
+        return direct(self, coords, *args, **kwargs)
+
+    monkeypatch.setattr(DensityFlow, "apply", count)
+    result = composite @ density(g)
+    expected = density(np.cos(.8**2) * g - 1j * np.sin(.8**2) * e)
+    np.testing.assert_allclose(matrix(result), matrix(expected), atol=2e-9)
+    assert calls == [1, 1]

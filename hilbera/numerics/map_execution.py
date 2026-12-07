@@ -73,6 +73,10 @@ class _MapExecution:
                 (self.bound.kind == "kraus" and _kraus_storage(self.bound)[1]))
 
     @cached_property
+    def contains_evolution(self):
+        return self.bound.kind == "evolution" or any(child.contains_evolution for child in self.children)
+
+    @cached_property
     def has_callback(self):
         if self.children:
             return any(child.has_callback for child in self.children)
@@ -91,8 +95,12 @@ class _MapExecution:
         part, exe = self.bound, self.output
         kind, terms = part.kind, part.terms
         r = exe.runtime
-        if self.homogeneous and (matrix := _matrix_cache(exe).get(self)) is not None:
-            return r.matmul(matrix, read(exe))
+        # A matrix assembled from individually integrated basis columns need
+        # not meet the error request on a new RHS. Each evolution flow owns
+        # reuse of endpoints that are accurate over the whole operator space.
+        if kind in ("add", "subtract", "compose") and self.homogeneous and not self.contains_evolution:
+            if (matrix := _matrix_cache(exe).get(self)) is not None:
+                return r.matmul(matrix, read(exe))
         if self.export:
             (child,) = self.children
             return exe.import_array(child.output, child.apply(read))
