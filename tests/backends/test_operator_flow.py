@@ -51,7 +51,7 @@ class HostFlow:
 
 def static_generator(exe, hamiltonians=(), channels=()):
     def terms(values):
-        return [core.Term(upload_array(exe, value), 0) for value in values]
+        return [core.OperatorTerm(core.OperatorAction(upload_array(exe, value)), 0, 0) for value in values]
 
     return core.Generator(exe.runtime, [core.Instruction(getattr(core.ScalarOp, "const"), 0, 0, 1)],
                           [terms(hamiltonians), *(terms((channel,)) for channel in channels)], [], False)

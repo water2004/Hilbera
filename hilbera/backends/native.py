@@ -4,17 +4,18 @@ from functools import cached_property, reduce
 from math import inf, tau
 from operator import add
 
-from .._core import Generator, Instruction, NoJumpFlow, Options, ScalarOp, Term
+from .._core import Generator, Instruction, NoJumpFlow, OperatorTerm, Options, ScalarOp
 from ..algebra.expression import expression_timed, scalar_is_real, scalar_programs
 from ..algebra.linear import dag, from_node
 from ..algebra.placement import independent_terms, local_terms
 from ..dynamics.model import Dynamics
+from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution as select, uniform
 from ..numerics.fourier import mode_terms, operator_terms, period
 from ..numerics.lowering import lowerer, storage_owners
-from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ket_permutation, ungrouped_density
+from ..numerics.operator_action import DENSE_DIM, native_actions, sparse_action
+from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
 from ..numerics.sparse_coordinates import accumulate, sparse_reader
-from .hilbert_action import DENSE_DIM, native_actions, sparse_action
 from .structured_density import closed_unitary_blocks, prepare_structured
 
 
@@ -69,8 +70,9 @@ class _Kernel:
             instructions.append(Instruction(getattr(ScalarOp, name), *arguments, payload))
         forward = iter(roots[:len(coefficients)])
         conjugate = iter(roots[len(coefficients):])
-        prepare = native_actions(exe)
-        groups = [[Term(prepare(expr), next(forward), next(conjugate)) for _, expr in group] for group in self.groups]
+        prepare = native_actions(lower)
+        groups = [[OperatorTerm(prepare(expr), next(forward), next(conjugate)) for _, expr in group]
+                  for group in self.groups]
         return Generator(exe.runtime, instructions, groups, callbacks, self.verified_hamiltonian, self.static_drift)
 
     @cached_property
@@ -139,7 +141,9 @@ class _Kernel:
     @cached_property
     def static_drift(self):
         dim = self.model.space.dim
-        if dim <= DENSE_DIM or self.drift_operators is None:
+        if dim <= DENSE_DIM or any(self.modes[0] or ()):
+            return None
+        if self.drift_operators is None:
             return None
         read = sparse_reader(lowerer(self.exe).scalar)
         constant = {}
@@ -149,7 +153,7 @@ class _Kernel:
                 return None
             if not w:
                 constant = values
-        return sparse_action(self.exe, dim, constant)
+        return sparse_action(self.exe, dim, dim, constant, bound_norm=True)
 
     @cached_property
     def waiting_flow(self):

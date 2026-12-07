@@ -7,10 +7,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from ..algebra.linear import Ket
+from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import lowerer, numeric_value
-from ..numerics.operator_space import grouped_density, grouped_projector_index, ket_permutation, ungrouped_density
+from ..numerics.operator_action import DENSE_DIM, native_actions
+from ..numerics.operator_space import grouped_density, grouped_projector_index, ungrouped_density
 from ..numerics.states import State, state_data
+from .channels import trace_preserving
 from .instrument import Instrument, kraus_tensor_factors, place_instrument
 
 
@@ -26,8 +29,15 @@ def _compile(instrument, exe, spectators=1):
     from .._core import Measurement
 
     lower = lowerer(exe)
-    groups = [[lower(k.expression) for k in group] for group in instrument.outcomes.values()]
-    return Measurement(exe.runtime, groups, exe.state_tolerance(instrument.source.dim), spectators)
+    dim = instrument.source.dim
+    tolerance = exe.state_tolerance(dim)
+    valid = (trace_preserving((k for g in instrument.outcomes.values() for k in g), lower, dim,
+                              tolerance if exe.fp32 else 1e-10) if dim > DENSE_DIM else None)
+    if valid is False:
+        raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
+    prepare = native_actions(lower)
+    groups = [[prepare(k.expression) for k in group] for group in instrument.outcomes.values()]
+    return Measurement(exe.runtime, groups, tolerance, spectators, valid is True)
 
 
 def _prepared(state, instrument):

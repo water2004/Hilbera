@@ -1,11 +1,11 @@
 #include "dynamics.hpp"
 #include "density_ops.hpp"
 #include "exponential.hpp"
+#include "sparse_exponential.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
 #include <numeric>
 
 namespace hb {
@@ -23,6 +23,62 @@ enum class Flow { coherent, no_jump, density };
 
 bool finite(Complex value) {
     return std::isfinite(value.real()) && std::isfinite(value.imag());
+}
+
+template<class Weight>
+Integrator::Result sparse_amplitude(Runtime& rt, const OperatorAction& drift, const Array& state,
+                                   double elapsed, const Clock& clock, double initial_weight,
+                                   double threshold, Weight weight) {
+    const double remaining = clock.duration - elapsed;
+    // An error in survival moves the event in time, which can amplify the
+    // phase error at the jump when the coherent motion is much faster than decay.
+    const double rtol = threshold < 0 ? clock.rtol : std::max(8 * epsilon(rt), clock.rtol / 16);
+    const auto scale = contractive_scale(remaining * drift.norm_bound(), rtol, rt.fp32);
+    OperatorAction::Scratch scratch;
+    const auto apply = [&](Array& out, const Array& in, double alpha) {
+        drift.apply(rt, out, in, false, scratch, alpha);
+    };
+    auto next = rt.empty(state.rows, state.cols);
+    if (!scale.steps) {
+        const auto propagate = [&](Array& out, double duration, bool) {
+            out = detail::sparse_exponential_action(rt, state, duration, rtol, clock.atol,
+                [&](Array& target, const Array& in) { apply(target, in, 1); });
+        };
+        if (threshold < 0) {
+            propagate(next, remaining, false);
+            return {next, clock.duration, false};
+        }
+        return exact_wait(rt, next, elapsed, clock, initial_weight, threshold, propagate, weight);
+    }
+
+    auto current = rt.copy(state);
+    double left = elapsed, left_weight = initial_weight;
+    TaylorStep polynomial(rt, state);
+    for (std::size_t j = 1; j <= scale.steps; ++j) {
+        const double right = (j == scale.steps) ? clock.duration : elapsed + remaining * (double(j) / scale.steps);
+        const double step = right - left;
+        polynomial.apply(next, current, step, scale.degree, apply);
+        if (threshold >= 0) {
+            const double survival = weight(next);
+            if (survival <= threshold) {
+                // Locate the jump from this left endpoint, not by repeatedly
+                // propagating the whole no-jump interval from its initial state.
+                Clock segment = clock;
+                segment.duration = step;
+                auto result = exact_wait(rt, next, 0, segment, left_weight, threshold,
+                    [&](Array& out, double h, bool) { polynomial.apply(out, current, h, scale.degree, apply); },
+                    weight);
+                result.time += left;
+                return result;
+            }
+            left_weight = survival;
+        }
+        std::swap(current, next);
+        left = right;
+    }
+    if (threshold >= 0 && left_weight > initial_weight * (1 + std::max(64 * epsilon(rt), 16 * clock.rtol)))
+        throw std::runtime_error("non-physical no-jump survival probability");
+    return {current, clock.duration, false};
 }
 
 std::vector<bool> recycle_mask(std::size_t count, const std::vector<Index>& silent) {
@@ -77,7 +133,7 @@ struct Vm {
 struct Generator::Impl {
     struct Group {
         std::vector<OperatorTerm> terms;
-        std::vector<Term> dense_terms, diagonal_terms;
+        std::vector<SeriesTerm> dense_terms, diagonal_terms;
         bool timed = false;
         bool ready = false;
         Array matrix, loss;
@@ -173,7 +229,6 @@ struct Generator::Impl {
             }
         }
         const auto original_size = code.size();
-        std::map<Index, Index> inferred_duals;
         const auto valid = [&](Index i) { return i >= 0 && static_cast<std::size_t>(i) < original_size; };
         groups.reserve(terms.size());
         for (auto& source : terms) {
@@ -186,19 +241,8 @@ struct Generator::Impl {
                 if (!valid(term.coefficient))
                     throw std::invalid_argument("invalid term coefficient register");
                 const auto* matrix = term.action.dense();
-                if (term.conjugate_coefficient == -1 && matrix) {
-                    auto [it, inserted] = inferred_duals.try_emplace(term.coefficient, code.size());
-                    if (inserted) {
-                        if (code.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
-                            throw std::invalid_argument("scalar program exceeds register index range");
-                        code.push_back({Op::conjugate, static_cast<std::int32_t>(term.coefficient)});
-                        const bool varies = dynamic[term.coefficient];
-                        dynamic.push_back(varies);
-                    }
-                    term.conjugate_coefficient = it->second;
-                } else if (!valid(term.conjugate_coefficient)) {
+                if (!valid(term.conjugate_coefficient))
                     throw std::invalid_argument("invalid conjugate term coefficient register");
-                }
                 if (matrix)
                     group.dense_terms.push_back({*matrix, term.coefficient});
                 if (const auto* rates = term.action.diagonal_rates())
@@ -679,12 +723,18 @@ struct Generator::Impl {
             action.sandwich(out, in, p);
     }
 
-    Array constant_action(const Array& state, Action& action, double duration) {
+    Array constant_action(const Array& state, Action& action, const Clock& clock) {
+        const double duration = clock.duration;
         if (!action.density) {
             if (const auto* rates = stationary_rates(action.flow != Flow::coherent, 0)) {
                 auto out = rt().empty(state.rows, state.cols);
                 rt().diagonal_exp(out, *rates, state, duration);
                 return out;
+            }
+            if (const auto* drift = action.proven_drift(); drift && std::isfinite(drift->norm_bound())) {
+                require_h(clock.left);
+                return sparse_amplitude(rt(), *drift, state, 0, clock, 0, -1,
+                                        [](const Array&) { return 0.; }).state;
             }
         }
         if (small_exponential(action)) {
@@ -717,7 +767,7 @@ struct Generator::Impl {
         Action action(*this, flow, flow == Flow::density, recycle);
         Array result;
         if (action.constant())
-            result = constant_action(state, action, clock.duration);
+            result = constant_action(state, action, clock);
         if (!result.storage) {
             Integrator integrator(rt(), state);
             result = integrator.run(state, 0, clock, std::ref(action), [](const Array&) { return 0.0; }).state;
@@ -976,6 +1026,11 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const bool constant = impl.dim && action.constant();
     const auto* rates = constant && !mixed ? impl.stationary_rates(true, clock.left) : nullptr;
     const bool exact = rates || (constant && impl.small_exponential(action));
+    const auto* sparse_drift = constant && !exact && !mixed ? action.proven_drift() : nullptr;
+    if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
+        sparse_drift = nullptr;
+    if (sparse_drift)
+        impl.require_h(clock.left);
     auto coords = rt.empty(flat.rows, flat.cols);
     const auto shaped = [&](const Array& value) { return mixed ? value.view(d, d) : value; };
     if (!impl.dim) {
@@ -985,7 +1040,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
 
     auto waiting = exact ? rt.empty(flat.rows, flat.cols) : Array{};
     std::unique_ptr<Integrator> integrator;
-    if (!exact && !structured)
+    if (!exact && !structured && !sparse_drift)
         integrator = std::make_unique<Integrator>(rt, flat);
     Array candidate;
     std::vector<double> probabilities(channel_count());
@@ -1000,7 +1055,9 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
                        std::nextafter(initial_weight, 0.0))
             : -1;
         Integrator::Result end;
-        if (structured && !exact) {
+        if (sparse_drift) {
+            end = sparse_amplitude(rt, *sparse_drift, initial, elapsed, clock, initial_weight, threshold, weight);
+        } else if (structured && !exact) {
             end = prepared->wait(initial, mixed, elapsed, clock, initial_weight, threshold, weight);
         } else if (exact) {
             const auto apply = [&](Array& out, double duration, bool remember) {

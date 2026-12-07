@@ -2,25 +2,35 @@
 
 #include "runtime.hpp"
 
+#include <limits>
 #include <utility>
 
 namespace hb {
 
-// Immutable, runtime-owned endomorphism. The CSR adjoint and lift permutations
+// Immutable, runtime-owned linear map. The CSR adjoint and lift permutations
 // are supplied by lowering, in the same numerical coordinates as the forward action.
 class OperatorAction {
 public:
     explicit OperatorAction(Array matrix);
-    OperatorAction(SparseArray forward, SparseArray adjoint);
     // Rates are the caller-proved diagonal of the forward CSR matrix.
-    OperatorAction(SparseArray forward, SparseArray adjoint, Array diagonal_rates);
+    OperatorAction(SparseArray forward, SparseArray adjoint, Array diagonal_rates = {},
+                   double norm_bound = std::numeric_limits<double>::infinity());
     OperatorAction(OperatorAction local, std::size_t spectators, Indices gather = {}, Indices restore = {});
     OperatorAction(OperatorAction left, OperatorAction right);
     static OperatorAction compose(OperatorAction left, OperatorAction right);
+    static OperatorAction add(OperatorAction left, OperatorAction right);
+    static OperatorAction blocks(OperatorAction left, OperatorAction right, bool split_rows, bool split_cols);
+    static OperatorAction identity(std::size_t dim);
+    static OperatorAction zero(std::size_t rows, std::size_t cols);
+    OperatorAction scaled(Complex scale) const;
+    OperatorAction dual() const;
 
+    std::size_t rows() const noexcept;
+    std::size_t cols() const noexcept;
     std::size_t dimension() const noexcept;
     const Array* dense() const noexcept;
     const Array* diagonal_rates() const noexcept;
+    double norm_bound() const noexcept;
 
     struct Scratch {
         Array input, output;
@@ -28,7 +38,8 @@ public:
     };
 
     // The caller holds the runtime lock. Input and output must not overlap.
-    void apply(Runtime& runtime, Array& out, const Array& in, bool adjoint, Scratch& scratch) const;
+    void apply(Runtime& runtime, Array& out, const Array& in, bool adjoint, Scratch& scratch,
+               Complex alpha = 1) const;
 
 private:
     struct Data;
@@ -41,9 +52,6 @@ struct OperatorTerm {
     Index coefficient;
     Index conjugate_coefficient;
 
-    OperatorTerm(Array matrix, Index coefficient)
-        : action(std::move(matrix)), coefficient(coefficient), conjugate_coefficient(-1) {}
-    OperatorTerm(Term term) : OperatorTerm(std::move(term.matrix), term.coefficient) {}
     OperatorTerm(OperatorAction action, Index coefficient, Index conjugate_coefficient)
         : action(std::move(action)), coefficient(coefficient), conjugate_coefficient(conjugate_coefficient) {}
 };

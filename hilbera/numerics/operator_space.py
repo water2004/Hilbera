@@ -5,15 +5,13 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from math import prod
 from typing import TYPE_CHECKING
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Operator, SpaceError
-from ..algebra.placement import factors
 from ..algebra.spaces import Space, SumSpace, require_space
+from .basis_order import column_permutation, invert_indices, tensor_geometry
 from .coordinates import matrix, operator
-from .lowering import column_permutation, invert_indices, permuted_indices
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
@@ -135,6 +133,13 @@ def pack(layout, data, exe, *, check=True):
     return result
 
 
+def pack_columns(layout, columns, exe):
+    """Compress a batch already proved to preserve a blocked layout."""
+    if not layout.blocks:
+        return columns
+    return exe.runtime.gather(columns, layout_index(layout, columns.cols, exe), layout.dim, columns.cols)
+
+
 def unpack(layout, data, exe):
     n = layout.space.dim
     if not layout.blocks:
@@ -168,22 +173,6 @@ def grouped_density(exe, array, space, axes):
 def ungrouped_density(exe, array, space, axes, columns):
     _, inverse, _, _ = density_permutation(exe, space, axes, columns)
     return exe.runtime.gather(array, inverse, space.dim**2, columns)
-
-
-@lru_cache(maxsize=32)
-def tensor_geometry(space, axes):
-    dims = tuple(f.dim for f in factors(space))
-    spectators = tuple(i for i in range(len(dims)) if i not in axes)
-    active = prod(dims[i] for i in axes)
-    rest = prod(dims[i] for i in spectators)
-    return permuted_indices(dims, axes + spectators), active, rest
-
-
-@lru_cache(maxsize=16)
-def ket_permutation(exe, space, axes):
-    basis, active, rest = tensor_geometry(space, axes)
-    indices = tuple(basis[i * rest + j] for j in range(rest) for i in range(active))
-    return (*column_permutation(exe, indices, 1), active, rest)
 
 
 @lru_cache(maxsize=16)

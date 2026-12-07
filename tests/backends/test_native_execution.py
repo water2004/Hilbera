@@ -335,3 +335,67 @@ def test_sparse_exponential_action_on_stiff_defective_generator(environment):
         expected.append(p)
     assert_allclose(values, np.exp(240j * duration) * np.array(expected),
                     rtol=0, atol=2e-6 if precision == "fp32" else 5e-10)
+
+
+def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch):
+    from hilbera.numerics.lowering import DeviceLowerer, shape
+
+    _, precision = environment
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(257)))
+    g, e, sink_g, sink_e, *_ = space.basis
+    omega, gamma, jump_time = 720.0, 5.0, 0.073
+    H = (omega / 2) * (g @ hb.dag(e) + e @ hb.dag(g))
+    L = math.sqrt(gamma) * (sink_g @ hb.dag(g) + sink_e @ hb.dag(e))
+    lower = DeviceLowerer.__call__
+
+    def no_full_matrix(self, expr):
+        if shape(expr) == (space.dim, space.dim):
+            pytest.fail("constant sparse propagation expanded a full operator")
+        return lower(self, expr)
+
+    monkeypatch.setattr(DeviceLowerer, "__call__", no_full_matrix)
+
+    class Draws:
+        draws = iter((math.exp(-gamma * jump_time), 0.5, 0.1))
+
+        def random(self):
+            return next(self.draws)
+
+    end = hb.evolve_once(g, hb.coherent(H) + hb.dissipator(L), 0.13, rng=Draws())
+    expected = math.cos(omega * jump_time / 2) * sink_g - 1j * math.sin(omega * jump_time / 2) * sink_e
+    assert_allclose(hb.matrix(end), hb.matrix(expected), rtol=0, atol=6e-5 if precision == "fp32" else 1e-9)
+
+
+def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinates(environment, monkeypatch):
+    from hilbera.numerics.basis_order import shape
+    from hilbera.numerics.lowering import DeviceLowerer
+
+    _, precision = environment
+    dim = 129
+    G, E, T = (hb.HilbertSpace(*(hb.Ket() for _ in range(dim))) for _ in range(3))
+    source = G | E
+    columns = np.arange(dim)
+
+    def projection(offset):
+        coordinates = csr_array((np.ones(dim), (columns, offset + columns)), shape=(dim, 2 * dim))
+        return hb.operator(coordinates, source=source, target=T)
+
+    instrument = hb.Instrument({0: [projection(0)], 1: [projection(dim)]})
+    state = ((source.left @ G.basis[3]) + 1j * (source.right @ E.basis[7])) / math.sqrt(2)
+    lower = DeviceLowerer.__call__
+
+    def no_dense_kraus(self, expr):
+        if shape(expr) == (dim, 2 * dim):
+            pytest.fail("a sparse rectangular Kraus operator was expanded")
+        return lower(self, expr)
+
+    monkeypatch.setattr(DeviceLowerer, "__call__", no_dense_kraus)
+    for outcome in hb.measurement_outcomes(state, instrument):
+        j = (3, 7)[outcome.outcome]
+        assert outcome.probability == pytest.approx(0.5)
+        assert outcome.state.space == T
+        assert abs(hb.scalar_value(hb.dag(T.basis[j]) @ outcome.state)) == pytest.approx(1)
+
+    mapped = hb.instrument_map(instrument, 1) @ hb.density(state)
+    target = 0.5 * hb.matrix(hb.density(T.basis[7]))
+    assert_allclose(hb.matrix(mapped), target, atol=2e-7 if precision == "fp32" else 2e-12)

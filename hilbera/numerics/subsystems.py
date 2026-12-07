@@ -9,7 +9,8 @@ from ..algebra.placement import _unique_path
 from ..algebra.spaces import Space, _replace_tensor_subtree, _tensor_nodes, factors
 from ..algebra.states import DensityOperator
 from .execution import execution
-from .lowering import numeric_value, permuted_indices
+from .basis_order import permuted_indices
+from .lowering import numeric_value
 from .states import State, state_data
 
 

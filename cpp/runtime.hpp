@@ -46,7 +46,7 @@ struct Program {
     std::size_t size = 0;
 };
 
-struct Term {
+struct SeriesTerm {
     Array matrix;
     Index coefficient;
 };
@@ -132,7 +132,7 @@ public:
     // cancellation in scalar envelopes are evaluated before casting to a matrix.
     virtual void evaluate(const Program& code, double time, Array& registers) = 0;
     virtual Array registers(std::size_t size) = 0;
-    virtual void series(Array& out, const std::vector<Term>& terms,
+    virtual void series(Array& out, const std::vector<SeriesTerm>& terms,
                         const Array& registers) = 0;
 
     virtual void seed(std::uint64_t value) = 0;

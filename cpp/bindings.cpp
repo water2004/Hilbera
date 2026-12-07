@@ -59,16 +59,30 @@ NB_MODULE(_core, module) {
         }), "op"_a.noconvert(), "a"_a, "b"_a, "c"_a);
     nb::class_<OperatorAction>(module, "OperatorAction")
         .def(nb::init<Array>(), "matrix"_a)
-        .def(nb::init<SparseArray, SparseArray>(), "forward"_a, "adjoint"_a)
-        .def(nb::init<SparseArray, SparseArray, Array>(), "forward"_a, "adjoint"_a, "diagonal_rates"_a)
+        .def(nb::init<SparseArray, SparseArray, Array, double>(), "forward"_a, "adjoint"_a,
+             "diagonal_rates"_a = Array{}, "norm_bound"_a = std::numeric_limits<double>::infinity())
         .def(nb::init<OperatorAction, std::size_t, Indices, Indices>(),
              "local"_a, "spectators"_a, "gather"_a, "restore"_a)
         .def(nb::init<OperatorAction, std::size_t>(), "local"_a, "spectators"_a)
         .def(nb::init<OperatorAction, OperatorAction>(), "left"_a, "right"_a)
         .def_static("compose", &OperatorAction::compose, "left"_a, "right"_a)
+        .def_static("add", &OperatorAction::add, "left"_a, "right"_a)
+        .def_static("blocks", &OperatorAction::blocks, "left"_a, "right"_a, "split_rows"_a, "split_cols"_a)
+        .def_static("identity", &OperatorAction::identity)
+        .def_static("zero", &OperatorAction::zero)
+        .def("scaled", &OperatorAction::scaled)
+        .def("dual", &OperatorAction::dual)
+        .def("apply", [](const OperatorAction& operation, Runtime& runtime, const Array& columns, bool dual) {
+            std::lock_guard lock(runtime.mutex);
+            auto out = runtime.empty(dual ? operation.cols() : operation.rows(), columns.cols);
+            OperatorAction::Scratch scratch;
+            operation.apply(runtime, out, columns, dual, scratch);
+            return out;
+        }, "runtime"_a, "columns"_a, "adjoint"_a = false, nogil())
+        .def_prop_ro("rows", &OperatorAction::rows)
+        .def_prop_ro("cols", &OperatorAction::cols)
         .def_prop_ro("dimension", &OperatorAction::dimension);
-    nb::class_<OperatorTerm>(module, "Term")
-        .def(nb::init<Array, Index>(), "array"_a, "coefficient"_a)
+    nb::class_<OperatorTerm>(module, "OperatorTerm")
         .def(nb::init<OperatorAction, Index, Index>(), "action"_a, "coefficient"_a, "conjugate_coefficient"_a);
     nb::class_<Options>(module, "Options")
         .def(nb::new_([](double start, double stop, double rtol, double atol, double max_step) {

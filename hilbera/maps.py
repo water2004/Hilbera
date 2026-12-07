@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
-from math import isqrt
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
@@ -17,13 +16,16 @@ from .backends import BUILTINS
 from .dynamics.backend import Backend, CompiledDynamics
 from .dynamics.model import Dynamics
 from .dynamics.preparation import dynamics_space, operator_flow, prepare_dynamics, silent_channels, target_space
+from .measurement.channels import prepare_kraus
 from .measurement.instrument import (
     Instrument, kraus_endpoints, kraus_source, kraus_tensor_factors, place_instrument, place_kraus, validate_kraus,
 )
 from .numerics.coordinates import export_array, frozen_matrix
 from .numerics.execution import execution
 from .numerics.lowering import lowerer, numeric_value
-from .numerics.operator_space import OperatorSpace, basis_batches, grouped_density, pack, require_layout, ungrouped_density, unpack
+from .numerics.operator_space import (
+    OperatorSpace, basis_batches, grouped_density, pack, pack_columns, require_layout, ungrouped_density, unpack,
+)
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -313,8 +315,6 @@ class OperatorMap:
 
 
 _OPERATION_NAMES = {"compose": "composition", "add": "addition", "subtract": "subtraction"}
-_WORKSPACE_ENTRIES = 8192
-_CROSS_PRODUCT_BATCH = 16
 _MAX_CACHED_MATRIX_BYTES = 16 * 2**20
 _MAX_CACHED_FACTOR_BYTES = 64 * 2**20
 
@@ -406,9 +406,8 @@ class _BoundMap:
             return ungrouped_density(exe, acted, self.target.space, output_axes, coordinates.cols)
         if not self.source.blocks and not self.target.blocks:
             return r.kraus_columns(operators, coordinates)
-        images = _kraus_images(self.source, operators, coordinates, exe)
-        columns = [pack(self.target, image, exe, check=False) for image in images]
-        return r.join_columns(self.target.dim, columns)
+        columns = unpack(self.source, coordinates, exe).view(self.source.space.dim**2, coordinates.cols)
+        return pack_columns(self.target, r.kraus_columns(operators, columns), exe)
 
 
 def _map_execution(bound):
@@ -472,70 +471,7 @@ def _prepare_numerical(bound, exe):
         compiled = prepare_dynamics(model, interval.backend, layout=bound.source, exe=exe)
         return operator_flow(compiled, bound.source, silent)
     assert kind == "kraus"
-    lower = lowerer(exe)
-    operators = tuple(lower(k.expression) for k in terms[0])
-    if bound.target.blocks:
-        _check_kraus_blocks(bound.source, bound.target, operators, exe)
-    return operators
-
-
-def _kraus_images(source, operators, coordinates, exe):
-    n = source.space.dim
-    entries = unpack(source, coordinates, exe)
-    r = exe.runtime
-    for j in range(coordinates.cols):
-        yield r.kraus(operators, entries.view(n, n, j * n * n))
-
-
-def _block_ranges(layout):
-    start = 0
-    for space in layout.blocks or (layout.space,):
-        stop = start + space.dim
-        yield range(start, stop)
-        start = stop
-
-
-def _cross_leaks(runtime, pairs):
-    left, right = pairs[0]
-    left_width = min(left.rows, isqrt(_WORKSPACE_ENTRIES))
-    right_width = _WORKSPACE_ENTRIES // left_width
-    for i in range(0, left.rows, left_width):
-        rows = min(left_width, left.rows - i)
-        for j in range(0, right.rows, right_width):
-            cols = min(right_width, right.rows - j)
-            total = None
-            # Round separate outer products before summing; fused GEMM can
-            # leave a residual even for exactly opposite channel contributions.
-            for start in range(0, len(pairs), _CROSS_PRODUCT_BATCH):
-                terms = [] if total is None else [total]
-                for a, b in pairs[start:start + _CROSS_PRODUCT_BATCH]:
-                    terms.append(runtime.matmul(a.view(rows, 1, i), b.view(cols, 1, j), False, True))
-                total = terms[0] if len(terms) == 1 else runtime.linear(terms, [1] * len(terms))
-            if runtime.max_abs(total) != 0:
-                return True
-    return False
-
-
-def _check_kraus_blocks(source, target, operators, exe):
-    # For a source block X, the forbidden block is sum(K_a X K_b^dag).
-    # Its coefficients are the cross-products of the flattened subblocks.
-    r, stride = exe.runtime, target.space.dim
-    for columns in _block_ranges(source):
-        previous = []
-        for rows in _block_ranges(target):
-            ix = r.indices([row + stride * col for col in columns for row in rows])
-            width = len(rows) * len(columns)
-            active = {}
-            for j, k in enumerate(operators):
-                block = r.gather(k, ix, width, 1)
-                if r.max_abs(block) != 0:
-                    active[j] = block
-            for other in previous:
-                pairs = [(a, other[j]) for j, a in active.items() if j in other]
-                if pairs and _cross_leaks(r, pairs):
-                    raise ValueError("Kraus map produces off-block entries in the target layout")
-            if active:
-                previous.append(active)
+    return prepare_kraus(lowerer(exe), terms[0], source=bound.source, target=bound.target)
 
 
 def _coordinates(bound, exe):

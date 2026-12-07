@@ -5,8 +5,16 @@ from collections import defaultdict
 from functools import cache
 from math import prod
 
-from .lowering import permuted_indices, shape
 from ..algebra.spaces import factors
+from .basis_order import permuted_indices, shape
+
+
+def number_bytes(values):
+    data = array("d")
+    for value in values:
+        z = complex(value)
+        data.extend((z.real, z.imag))
+    return data.tobytes()
 
 
 class _TooManyEntries(Exception):
@@ -103,7 +111,7 @@ def sparse_reader(scalar, limit=350_000):
                 return adjoint(entries(a))
             case "scale", (c, a):
                 weight = scalar(c)
-                return {key: weight * z for key, z in entries(a).items() if weight * z} if weight else {}
+                return {key: scaled for key, z in entries(a).items() if (scaled := weight * z)} if weight else {}
             case "add", (a, b):
                 result = entries(a).copy()
                 accumulate(result, entries(b))

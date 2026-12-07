@@ -646,7 +646,7 @@ public:
         return {std::make_shared<Storage>(Registers{std::vector<Complex>(checked_size(size, 1))}), size, 1};
     }
 
-    void series(Array& out, const std::vector<Term>& terms, const Array& regs) override {
+    void series(Array& out, const std::vector<SeriesTerm>& terms, const Array& regs) override {
         if (terms.empty()) {
             fill(out, 0);
             return;

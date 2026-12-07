@@ -5,19 +5,16 @@ from __future__ import annotations
 from array import array
 from collections import OrderedDict
 from functools import lru_cache
-from math import prod
 from threading import RLock
 
 from ..algebra.expression import Expression, evaluate_scalar
 from ..algebra.linear import SpaceError, from_expression, from_node
-from ..algebra.placement import resolve_ambient, tensor_lift, local_terms
-from ..algebra.spaces import factors
+from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
+from .basis_order import permuted_indices, shape
 from .execution import execution
-
-
-def shape(expr):
-    return (1 if expr.target is None else expr.target.dim, 1 if expr.source is None else expr.source.dim)
+from .operator_action import native_actions
+from .sparse_coordinates import number_bytes
 
 
 def numeric_value(values, exe, source, target, *, normalized=False, positive=False):
@@ -66,30 +63,6 @@ def transfer(value):
     if isinstance(value, DensityOperator):
         return density_expression(expr, positive_by_construction=value.positive_by_construction)
     return from_node(expr)
-
-
-def _number_bytes(values):
-    data = array("d")
-    for value in values:
-        z = complex(value)
-        data.extend((z.real, z.imag))
-    return data.tobytes()
-
-
-def permuted_indices(dims, order):
-    """The source linear index of each row in the permuted product basis."""
-    strides = tuple(prod(dims[i + 1:]) for i in range(len(dims)))
-    indices = [0]
-    for axis in order:
-        indices = [offset + i * strides[axis] for offset in indices for i in range(dims[axis])]
-    return indices
-
-
-def invert_indices(indices):
-    inverse = [0] * len(indices)
-    for row, column in enumerate(indices):
-        inverse[column] = row
-    return inverse
 
 
 @lru_cache(maxsize=4)
@@ -169,7 +142,7 @@ class DeviceLowerer:
             case "csr", (values, indices, pointers, (rows, cols)):
                 ix = r.indices([row + rows * indices[j] for row in range(rows)
                                 for j in range(pointers[row], pointers[row + 1])])
-                entries = r.upload(len(values), 1, _number_bytes(values))
+                entries = r.upload(len(values), 1, number_bytes(values))
                 return r.place([entries], [ix], rows, cols)
             case "basis", (dim, index):
                 return self._unit(dim, 1, (index,))
@@ -207,105 +180,26 @@ class DeviceLowerer:
                 return result
             case "tensor", (first, second):
                 return r.kron(self(first), self(second))
-            case "lift", (local, axes):
-                n = expr.source.dim
-                return self.apply_lift(local, axes, expr.source, self.identity(n))
+            case "lift", _:
+                action = native_actions(self, dense_below=0)(expr)
+                return action.apply(r, self.identity(expr.source.dim))
             case "sum" | "stack_kets" | "stack_bras", (first, second):
                 return self.direct_sum(self(first), self(second), op)
         raise AssertionError(f"unknown operator expression: {op}")
 
-    def apply_lift(self, local, axes, space, columns, adjoint=False):
-        r = self.runtime
-        dims = tuple(s.dim for s in factors(space))
-        active = local.source.dim
-        rest = columns.rows // active
-        if rest == 1 and axes == tuple(range(len(dims))):
-            return self.apply(local, columns, adjoint)
-        spectators = tuple(i for i in range(len(dims)) if i not in axes)
-        basis = permuted_indices(dims, axes + spectators)
-        order = [basis[a * rest + b] for b in range(rest) for a in range(active)]
-        gather, scatter = column_permutation(self.exe, tuple(order), columns.cols)
-        grouped = r.gather(columns, gather, active, rest * columns.cols)
-        acted = self.apply(local, grouped, adjoint)
-        return r.gather(acted, scatter, columns.rows, columns.cols)
+    def action(self, expr):
+        expr = resolve_ambient(expr)
+        rows, cols = shape(expr)
+        if rows * cols <= 65536 and not storage_owners(expr):
+            return _cached_action(self, expr)
+        return native_actions(self)(expr)
 
     def apply(self, expr, columns, adjoint=False):
-        r = self.runtime
-        match expr.operation, expr.args:
-            case "identity", _:
-                return columns
-            case "zero", _:
-                rows = shape(expr)[int(adjoint)]
-                return self.zeros(rows, columns.cols)
-            case "dag", (operand,):
-                return self.apply(operand, columns, not adjoint)
-            case "compose", (left, right):
-                if adjoint:
-                    left, right = right, left
-                return self.apply(left, self.apply(right, columns, adjoint), adjoint)
-            case "add", (left, right):
-                return r.linear([self.apply(left, columns, adjoint), self.apply(right, columns, adjoint)], [1, 1])
-            case "scale", (coefficient, operand):
-                value = self.scalar(coefficient)
-                return r.linear([self.apply(operand, columns, adjoint)], [value.conjugate() if adjoint else value])
-            case "lift", (local, axes):
-                return self.apply_lift(local, axes, expr.source, columns, adjoint)
-            case "tensor", (a, b):
-                axis = 0 if adjoint else 1
-                n, m = shape(a)[axis], shape(b)[axis]
-                count = columns.cols
-                acted = self.apply(b, columns.view(m, n * count), adjoint)
-                q = acted.rows
-                index, _ = column_permutation(self.exe, tuple(j + q * i for j in range(q) for i in range(n)), count)
-                grouped = r.gather(acted, index, n, q * count)
-                acted = self.apply(a, grouped, adjoint)
-                p = acted.rows
-                _, index = column_permutation(self.exe, tuple(j + q * i for j in range(q) for i in range(p)), count)
-                return r.gather(acted, index, p * q, count)
-            case "include", (rows, cols, start):
-                index = r.indices([c * rows + start + i for c in range(columns.cols) for i in range(cols)])
-                if adjoint:
-                    return r.gather(columns, index, cols, columns.cols)
-                return r.place([columns], [index], rows, columns.cols)
-            case "reorder", (dims, order):
-                indices = tuple(permuted_indices(dims, order))
-                forward, reverse = column_permutation(self.exe, indices, columns.cols)
-                return r.gather(columns, reverse if adjoint else forward, columns.rows, columns.cols)
-            case "csr", _:
-                return r.spmm(_device_sparse(self.exe, expr, adjoint), columns)
-            case "power", (_, 0):
-                return columns
-            case "power", _:
-                # The power stays on the proven active factors, not the global identity lift.
-                action = local_terms(expr.source, (expr,), ())
-                if action is not None:
-                    axes, _, (local,), _ = action
-                    return self.apply(tensor_lift(local, expr.source, axes), columns, adjoint)
-        return r.matmul(self(expr), columns, adjoint, False)
-
-
-@lru_cache(maxsize=32)
-def column_permutation(exe, indices, count):
-    n = len(indices)
-    reverse = invert_indices(indices)
-    r = exe.runtime
-    return (r.indices([c * n + i for c in range(count) for i in indices]),
-            r.indices([c * n + i for c in range(count) for i in reverse]))
+        if expr.operation == "identity":
+            return columns
+        return self.action(expr).apply(self.runtime, columns, adjoint)
 
 
 @lru_cache(maxsize=24)
-def _device_sparse(exe, expr, adjoint):
-    values, indices, offsets, (rows, cols) = expr.args
-    if adjoint:
-        transposed = [[] for _ in range(cols)]
-        for row in range(rows):
-            for i in range(offsets[row], offsets[row + 1]):
-                transposed[indices[i]].append((row, values[i].conjugate()))
-        rows, cols = cols, rows
-        values, indices, offsets = [], [], [0]
-        for column in transposed:
-            for row, value in column:
-                indices.append(row)
-                values.append(value)
-            offsets.append(len(values))
-    return exe.runtime.sparse(rows, cols, offsets, indices, values)
+def _cached_action(lower, expr):
+    return native_actions(lower)(expr)

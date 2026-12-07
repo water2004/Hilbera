@@ -911,7 +911,7 @@ public:
         return make_array(size, 1, Kind::complex64);
     }
 
-    void series(Array& out, const std::vector<Term>& terms, const Array& registers) override {
+    void series(Array& out, const std::vector<SeriesTerm>& terms, const Array& registers) override {
         Call call(*this);
         check_array(out, state_kind());
         if (terms.empty()) {

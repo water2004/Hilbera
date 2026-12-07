@@ -1,13 +1,12 @@
 """Prepare bounded sparse generators from provable Fourier structure."""
 
-from array import array
 from cmath import exp
 from functools import lru_cache
 from math import sin
 
 from ..numerics.fourier import period
 from ..numerics.lowering import lowerer
-from ..numerics.sparse_coordinates import csr_entries
+from ..numerics.sparse_coordinates import csr_entries, number_bytes
 
 
 _ENTRY_BUDGET = 350_000
@@ -74,11 +73,7 @@ def _coefficients(kernel, layout, silent):
 
 
 def _upload(exe, size, values):
-    weights = array("d")
-    for value in values:
-        z = complex(value)
-        weights.extend((z.real, z.imag))
-    return exe.runtime.upload(size, 1, weights.tobytes())
+    return exe.runtime.upload(size, 1, number_bytes(values))
 
 
 class DiagonalFlow:
@@ -108,7 +103,9 @@ class _ClosedUnitaryBlocks:
 
     @lru_cache(maxsize=12)
     def _endpoints(self, duration):
-        return [self.exe.runtime.expm(generator, duration) for _, generator in self.blocks]
+        from .._core import OperatorAction
+
+        return [OperatorAction(self.exe.runtime.expm(generator, duration)) for _, generator in self.blocks]
 
     def apply(self, coords, options):
         if coords.cols != 1:

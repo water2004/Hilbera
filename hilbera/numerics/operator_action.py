@@ -1,0 +1,133 @@
+"""Lower placed linear maps to their reusable native actions."""
+
+from functools import cache, lru_cache
+from math import inf, sqrt
+
+from ..algebra.expression import is_endomorphism
+from ..algebra.placement import local_terms
+from ..algebra.spaces import factors
+from .basis_order import ket_permutation, permuted_indices, shape
+from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader
+
+
+DENSE_DIM = 96
+
+
+def sparse_action(exe, rows, cols, entries, *, bound_norm=False):
+    from .._core import OperatorAction
+
+    runtime = exe.runtime
+    forward = runtime.sparse(rows, cols, *csr_entries(rows, entries))
+    reverse = runtime.sparse(cols, rows, *csr_entries(cols, adjoint(entries)))
+    if rows == cols and all(i == j for i, j in entries):
+        rates = runtime.upload(rows, 1, number_bytes(entries.get((i, i), 0) for i in range(rows)))
+        return OperatorAction(forward, reverse, rates)
+    bound = inf
+    if bound_norm:
+        row_sums, col_sums = [0.] * rows, [0.] * cols
+        for (i, j), value in entries.items():
+            weight = abs(value)
+            row_sums[i] += weight
+            col_sums[j] += weight
+        bound = sqrt(max(row_sums)) * sqrt(max(col_sums)) * (1 + 8 * exe.epsilon)
+    return OperatorAction(forward, reverse, norm_bound=bound)
+
+
+@lru_cache(maxsize=16)
+def _csr_pair(exe, expr):
+    values, indices, offsets, (rows, cols) = expr.args
+    transposed = [[] for _ in range(cols)]
+    for row in range(rows):
+        for k in range(offsets[row], offsets[row + 1]):
+            transposed[indices[k]].append((row, values[k].conjugate()))
+    adj_values, adj_indices, adj_offsets = [], [], [0]
+    for column in transposed:
+        for row, value in column:
+            adj_indices.append(row)
+            adj_values.append(value)
+        adj_offsets.append(len(adj_values))
+    r = exe.runtime
+    return (r.sparse(rows, cols, offsets, indices, values),
+            r.sparse(cols, rows, adj_offsets, adj_indices, adj_values))
+
+
+def native_actions(lower, *, dense_below=DENSE_DIM):
+    from .._core import OperatorAction
+
+    exe = lower.exe
+    read = sparse_reader(lower.scalar)
+
+    def lift(operand, ambient, axes):
+        inner = prepare(operand)
+        count = len(factors(ambient))
+        rest = ambient.dim // operand.source.dim
+        if axes == tuple(range(count - len(axes), count)):
+            return OperatorAction(inner, rest)
+        gather, restore, _, _ = ket_permutation(exe, ambient, axes)
+        return OperatorAction(inner, rest, gather, restore)
+
+    @cache
+    def prepare(expr):
+        rows, cols = shape(expr)
+        if expr.operation == "identity":
+            return OperatorAction.identity(rows)
+        if expr.operation == "zero":
+            return OperatorAction.zero(rows, cols)
+        if expr.operation == "csr":
+            data = read(expr)
+            if rows == cols and data is not None and all(i == j for i, j in data):
+                return sparse_action(exe, rows, cols, data)
+            return OperatorAction(*_csr_pair(exe, expr))
+        if max(rows, cols) <= dense_below or expr.operation in ("array", "buffer"):
+            return OperatorAction(lower(expr))
+        if expr.operation == "lift":
+            inner, axes = expr.args
+            return lift(inner, expr.source, axes)
+        if is_endomorphism(expr):
+            local = local_terms(expr.source, (expr,), ())
+            if local is not None:
+                axes, _, (inner,), _ = local
+                return lift(inner, expr.source, axes)
+
+        match expr.operation, expr.args:
+            case "tensor", (a, b):
+                return OperatorAction(prepare(a), prepare(b))
+            case "sum" | "stack_kets" | "stack_bras", (a, b):
+                return OperatorAction.blocks(prepare(a), prepare(b), expr.operation != "stack_bras",
+                                             expr.operation != "stack_kets")
+            case "dag", (operand,):
+                return prepare(operand).dual()
+            case "scale", (coefficient, operand):
+                return prepare(operand).scaled(lower.scalar(coefficient))
+
+        coordinates = read(expr)
+        if coordinates is not None:
+            if dense_below and max(rows, cols) <= 384 and 4 * len(coordinates) > rows * cols:
+                return OperatorAction(lower(expr))
+            return sparse_action(exe, rows, cols, coordinates)
+
+        match expr.operation, expr.args:
+            case "add", (a, b):
+                return OperatorAction.add(prepare(a), prepare(b))
+            case "compose", (a, b):
+                return OperatorAction.compose(prepare(a), prepare(b))
+            case "power", (operand, exponent):
+                base, result = prepare(operand), OperatorAction.identity(rows)
+                while exponent:
+                    if exponent & 1:
+                        result = OperatorAction.compose(result, base)
+                    exponent >>= 1
+                    if exponent:
+                        base = OperatorAction.compose(base, base)
+                return result
+            case "include", (_, _, start):
+                return sparse_action(exe, rows, cols, {(start + i, i): 1 for i in range(cols)})
+            case "reorder", (dims, order):
+                return sparse_action(exe, rows, cols, {(i, j): 1 for i, j in enumerate(permuted_indices(dims, order))})
+        # A scalar or an explicitly exported coordinate rectangle has no
+        # larger implicit Hilbert matrix to recover.
+        if min(rows, cols) == 1:
+            return OperatorAction(lower(expr))
+        raise AssertionError(f"unhandled linear expression: {expr.operation}")
+
+    return prepare

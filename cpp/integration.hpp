@@ -210,7 +210,7 @@ Integrator::Result exact_wait(Runtime& rt, Array& waiting, double elapsed, const
         } else {
             hi = mid;
             whi = w;
-            if (threshold - w <= 16 * epsilon(rt) * threshold)
+            if (threshold - w <= 2 * epsilon(rt) * threshold)
                 break;
         }
     }
