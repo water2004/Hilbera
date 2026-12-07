@@ -10,7 +10,7 @@ from weakref import ref
 from ..algebra.expression import Expression
 from ..dynamics.model import Dynamics
 from ..numerics.fourier import period
-from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support
+from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support, triangular_jordan_edge
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
 from ..numerics.retention import ByteLRU
 from ..numerics.sparse_coordinates import csr_entries, number_bytes
@@ -255,10 +255,10 @@ def closed_unitary_blocks(kernel, layout, groups):
 
 
 class _SparseDensityFlow:
-    def __init__(self, exe, layout, flow, fastest, key, prepare_feed, feed_work):
+    def __init__(self, exe, layout, flow, fastest, spectral_mode, key, prepare_feed, feed_work):
         self.exe, self.layout = exe, layout
         self.flow, self.fastest = flow, fastest
-        self.static = flow.constant_mode
+        self.spectral_mode = spectral_mode
         self.prepare_feed = prepare_feed
         self.feed_work = feed_work
         self.key = key
@@ -282,7 +282,7 @@ class _SparseDensityFlow:
 
     def spectral_action(self, coords, options):
         size = self.layout.dim
-        if self.static is None or size > self.exe.runtime.eigenbasis_limit:
+        if self.spectral_mode is None:
             return None
         bases = _spectra(self.exe)
         basis = bases.get(self.key)
@@ -300,12 +300,12 @@ class _SparseDensityFlow:
             from .._core import SpectralDensity
 
             self.accumulated_work = 0.
-            basis = SpectralDensity(self.exe.runtime, self.static, self.layout.space.dim)
+            basis = SpectralDensity(self.exe.runtime, self.spectral_mode, self.layout.space.dim)
             _retain_for_model(bases, self.key, basis, basis.storage_bytes)
         return basis.apply(coords, options.duration, options.rtol)
 
     def matrix(self, options):
-        if self.static is None:
+        if self.fastest:
             prepare = self.prepare_feed
             if prepare is not None:
                 self.feed = prepare()
@@ -350,8 +350,14 @@ def prepare_structured(kernel, layout, silent, groups):
         matrices = [(float(w), _dense(exe, size, entries)) for w, entries in modes.items()]
         return LinearFlow(r, matrices, period(modes))
 
+    spectral_mode = None
     if modes.keys() == {0}:
-        flow = SparseFlow(r, size, *csr_entries(size, modes[0]))
+        entries = modes[0]
+        flow = SparseFlow(r, size, *csr_entries(size, entries))
+        # The native eigensolvers accept FP64. The assembled dictionary
+        # holds those same coefficients, with all duplicate terms combined.
+        if size <= r.eigenbasis_limit and (exe.fp32 or not triangular_jordan_edge(entries)):
+            spectral_mode = flow.constant_mode
     else:
         operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
         flow = SparseFlow(r, operators, period=period(modes))
@@ -375,8 +381,8 @@ def prepare_structured(kernel, layout, silent, groups):
         recovered = None if hilbert is None else density_generator_modes(hilbert, layout, silent)
         return None if recovered is None else _feed_forward(exe, size, recovered, support)
 
-    return _SparseDensityFlow(exe, layout, flow, max(map(abs, modes)), _constant_key(kernel.model, layout, silent),
-                              prepare_feed if harmonic else None, feed_work)
+    return _SparseDensityFlow(exe, layout, flow, max(map(abs, modes)), spectral_mode,
+                              _constant_key(kernel.model, layout, silent), prepare_feed if harmonic else None, feed_work)
 
 
 class DensityFlow:

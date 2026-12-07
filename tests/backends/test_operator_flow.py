@@ -475,6 +475,32 @@ def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembl
     assert structured_density._endpoints(flow.exe).get(flow.flow.endpoint_key) is None
 
 
+def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(monkeypatch):
+    from scipy.sparse import diags
+    from hilbera.numerics.lindblad_structure import triangular_jordan_edge
+
+    # This upper triangular matrix is idempotent. Its directly connected
+    # zero diagonals also have an indirect path, so they do not prove defect.
+    assert not triangular_jordan_edge({(0, 1): 1., (0, 2): 1., (1, 1): 1., (1, 2): 1.})
+    assert not triangular_jordan_edge({(0, 1): 1., (1, 0): 1.})
+    assert triangular_jordan_edge({(5, 2): .3, (2, 2): -1., (5, 5): -1.})
+
+    space = space_of(7)
+    h = diags([np.arange(7.)**2 * 180], [0], format="csr")
+    lowering = diags([np.ones(6)], [1], format="csr")
+    flow = HostFlow(coherent(op(space, h)) + dissipator(op(space, lowering)), OperatorSpace(space), ())
+    monkeypatch.setattr(core, "SpectralDensity", lambda *args: pytest.fail("defective eigensystem"))
+    initial = np.zeros((7, 7))
+    initial[-1, -1] = 1.
+    coords = initial.ravel(order="F")
+    for duration in (.4, .41, .42):
+        out = flow.apply(coords, 0., duration, **OPTIONS)
+        populations = np.diag(out.reshape(initial.shape, order="F"))
+        assert populations[-1] == pytest.approx(np.exp(-duration), abs=2e-11)
+        assert populations[-2] == pytest.approx(duration * np.exp(-duration), abs=2e-11)
+    assert_allclose(flow.matrix(0., duration, **OPTIONS) @ coords, out, atol=2e-11)
+
+
 def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
     from scipy.sparse import csr_array
     from hilbera.backends.native import prepare

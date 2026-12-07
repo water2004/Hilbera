@@ -305,6 +305,29 @@ def density_generator_modes(groups, layout, silent):
     return result
 
 
+def triangular_jordan_edge(entries):
+    """Prove a nontrivial Jordan block from canonical nonzero coordinates."""
+    upper = None
+    closest = {}
+    for row, col in entries:
+        if row == col:
+            continue
+        if upper is None:
+            upper = row < col
+        elif upper != (row < col):
+            return False
+        previous = closest.get(row)
+        if previous is None or abs(row - col) < abs(row - previous):
+            closest[row] = col
+    # Along a triangular graph every off-diagonal step moves strictly in
+    # the same direction. The closest incoming edge has no indirect path
+    # from its source to its target. With equal diagonal rates lambda its
+    # exponential entry is exactly A[row,col] * t * exp(lambda*t), which
+    # a diagonalizable generator cannot produce.
+    return any(entries.get((row, row), 0j) == entries.get((col, col), 0j)
+               for row, col in closest.items())
+
+
 def _closure(edges, seed):
     reached = set(seed)
     frontier = list(reached)
