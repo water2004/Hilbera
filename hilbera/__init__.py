@@ -14,7 +14,7 @@ from .measurement.instrument import Instrument
 from .measurement.operations import MeasurementOutcome, measure, measurement_outcomes
 from .maps import OperatorMap, identity_map, instrument_map, kraus_map
 from .numerics.coordinates import at_time, ket, matrix, operator, scalar_value
-from .numerics.execution import configure, synchronize
+from .numerics.execution import configure, cpu_threads, synchronize
 from .numerics.lowering import transfer
 from .numerics.operator_space import OperatorSpace
 from .numerics.states import density_diagnostics, expectation, trace
@@ -24,7 +24,7 @@ __all__ = [
     "Backend", "Basis", "Bra", "CUDA", "CompiledDynamics", "DensityOperator", "Dynamics", "HilbertSpace",
     "Instrument", "Ket", "MHz", "MeasurementOutcome", "NATIVE", "Operator", "OperatorMap", "OperatorSpace",
     "QUTIP", "Scalar", "Space", "SpaceError", "SumSpace", "TensorSpace", "abs", "at_time", "coherent", "compile",
-    "configure", "conjugate", "cos", "dag", "density", "density_diagnostics", "dissipator", "evolution_map", "evolve",
+    "configure", "conjugate", "cos", "cpu_threads", "dag", "density", "density_diagnostics", "dissipator", "evolution_map", "evolve",
     "evolve_once", "exp", "expectation", "harmonic",
     "identity", "identity_map", "instrument_map", "ket", "kraus_map", "matrix", "measure", "measurement_outcomes",
     "log", "ns", "on", "operator", "partial_trace", "reorder", "scalar_value", "sin", "sqrt", "swap",

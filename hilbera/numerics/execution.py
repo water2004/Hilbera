@@ -95,10 +95,13 @@ _selected = None
 _lock = RLock()
 
 
-def configure(*, backend="native", device=None, precision="fp64", seed=None):
+def configure(*, backend="native", device=None, precision="fp64", seed=None, cpu_threads=None):
     """Select the defaults for subsequent calculations, optionally reseeding.
 
     Previously evaluated objects retain their original storage and precision.
+    cpu_threads sets a process-wide limit for Hilbera's OpenBLAS instance.
+    None leaves the current limit unchanged. Initially it follows OpenBLAS's
+    startup default, capped at the number of available processors.
     """
     if backend not in ("native", "cuda", "qutip"):
         raise ValueError("backend must be 'native', 'cuda', or 'qutip'")
@@ -115,16 +118,26 @@ def configure(*, backend="native", device=None, precision="fp64", seed=None):
         raise ValueError("device is only specified for the CUDA backend")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**64):
         raise ValueError("seed must be an unsigned 64-bit integer")
+    if cpu_threads is not None and (isinstance(cpu_threads, bool) or not isinstance(cpu_threads, Integral)
+                                    or not 0 < cpu_threads < 2**31):
+        raise ValueError("cpu_threads must be a positive 32-bit signed integer")
     key = backend, device, precision
     global _selection, _selected
     with _lock:
         chosen = _selected if key == _selection and _selected is not None else _execution(*key)
+    if cpu_threads is not None:
+        _core_module().set_cpu_threads(int(cpu_threads))
     if seed is not None:
         # Do not hold the configuration lock while waiting for an active CPU
         # generator: its coefficient may inspect the current environment.
         chosen.runtime.seed(int(seed))
     with _lock:
         _selection, _selected = key, chosen
+
+
+def cpu_threads():
+    """Return Hilbera's current OpenBLAS thread limit, not an active worker count."""
+    return _core_module().cpu_threads()
 
 
 def execution(backend=None):

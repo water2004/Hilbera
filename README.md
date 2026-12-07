@@ -6,8 +6,13 @@ Hilbera is a finite-dimensional quantum mechanics library. The examples below pu
 
 ## Install and configure
 
-Build the CPU backend with `python -m pip install ".[arrays]"` (Python
-3.11+, a C++17 compiler, CMake, and LP64 OpenBLAS with LAPACK enabled).
+The CPU wheels for Windows and manylinux x86-64 include LP64 OpenBLAS and
+LAPACK. They use CPython's stable ABI starting at 3.11 on regular (GIL-enabled)
+builds. See [binary distribution](docs/distribution.md) for the wheel artifacts
+and the separate CUDA build requirements.
+
+Build from source with `python -m pip install ".[arrays]"` (CPython 3.11+, a
+C++17 compiler, CMake 3.26+, and LP64 OpenBLAS with LAPACK enabled).
 Set CMake's `CMAKE_PREFIX_PATH` if OpenBLAS is outside its default search
 path. For a source build on Windows, `HILBERA_BLAS_DLL_DIR` can point to the
 OpenBLAS runtime DLL directory. The `arrays` extra enables NumPy array
@@ -39,6 +44,12 @@ across evolutions and measurements. CUDA retains evaluated states and maps
 on the selected device. `matrix` explicitly exports a copy. After switching
 devices or precision, use `hb.transfer(value)` to migrate an existing
 numerical expression; the original keeps its storage and precision.
+
+`hb.configure(cpu_threads=2)` sets the process-wide thread limit for the
+OpenBLAS instance linked to Hilbera. `hb.cpu_threads()` reports the effective
+limit. By default Hilbera keeps OpenBLAS's startup choice, capped by the process
+CPU affinity where available. Set the limit before starting parallel runs;
+for example, use `cpu_threads=1` in workers running independent trajectories.
 
 ## Electron–nuclear hyperfine Hamiltonian
 

@@ -1,4 +1,5 @@
 #include "sparse_exponential.hpp"
+#include "host_blas.hpp"
 
 #include <unsupported/Eigen/MatrixFunctions>
 
@@ -103,6 +104,7 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                 if (n == 1) {
                     exp(0, 0) = std::exp(step * projected.front());
                 } else {
+                    const std::shared_lock lock(host_blas::thread_limit);
                     exp = (step * matrix).exp();
                 }
                 if (!exp.col(0).allFinite()) {

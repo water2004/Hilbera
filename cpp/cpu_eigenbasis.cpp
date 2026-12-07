@@ -1,4 +1,5 @@
 #include "cpu_linalg.hpp"
+#include "host_blas.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,7 @@ bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values,
     Complex vl{}, query{};
     int info = 0, lwork = -1;
     std::vector<double> rwork(2 * rows);
+    const std::shared_lock lock(host_blas::thread_limit);
     const auto geev = [&](Complex* work) {
         zgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, values, &vl, &ldvl, vectors, &n,
                work, &lwork, rwork.data(), &info, 1, 1);

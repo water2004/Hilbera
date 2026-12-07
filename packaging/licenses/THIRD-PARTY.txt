@@ -1,0 +1,35 @@
+Hilbera binary distribution notices
+
+The nanobind frontend is distributed under the BSD 3-Clause license. Its
+separately installed Python backend has its own notices. The Eigen 3.4 headers
+used in the native CPU extension are available under MPL 2.0 at
+https://gitlab.com/libeigen/eigen/-/tree/3.4.1 .
+
+OpenBLAS and its bundled LAPACK are distributed under their respective BSD
+licenses (OpenBLAS.txt and LAPACK.txt). For the Windows x86-64 wheel we use the
+unmodified upstream OpenBLAS 0.3.34 LP64 release binary (only the wheel repair
+tool changes the DLL filename/imports):
+https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip
+SHA256: e9cb6134541f36c27346d5fc5995652f060fba227cebbbabcbda5a5a44d7c76b
+Source: https://github.com/OpenMathLib/OpenBLAS/tree/v0.3.34
+Build instructions: https://github.com/OpenMathLib/OpenBLAS/blob/v0.3.34/docs/install.md
+
+That Windows DLL contains statically linked GCC 9.3.0 runtime code and the
+MinGW-w64 8.0.0 runtime, including winpthreads. libgcc and libgfortran use the
+GPLv3 with the GCC Runtime Library Exception; libquadmath uses the LGPLv2.1
+or later. The accompanying license texts reproduce those terms. The upstream
+Windows ZIP also provides libopenblas.a and the export definition file; use
+them or the OpenBLAS source to relink the DLL with a modified runtime.
+GCC source: https://gcc.gnu.org/pub/gcc/releases/gcc-9.3.0/
+MinGW-w64 source: https://github.com/mingw-w64/mingw-w64/tree/v8.0.0
+
+The Windows wheel redistributes msvcp140.dll from the Microsoft Visual C++
+Redistributable, subject to the build toolchain's Microsoft license terms:
+https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
+
+The Linux wheel builds OpenBLAS 0.3.34 from the upstream source with its C
+translation of Reference LAPACK, in LP64 mode with the OpenBLAS pthread
+pool and runtime CPU dispatch. It does not require a Fortran or OpenMP
+runtime. The configuration and all build flags are in cpu-wheel-artifacts.yml.
+Source: https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34.tar.gz
+SHA256: cd7e129868320cc2d033afa920e31202dfe0b8066a5b66661900ccc0f197dfed

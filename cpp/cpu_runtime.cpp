@@ -1,4 +1,5 @@
 #include "cpu_linalg.hpp"
+#include "host_blas.hpp"
 #include "scalar.hpp"
 
 #include <Eigen/Core>
@@ -308,6 +309,7 @@ public:
                 else if (beta != Complex{1}) om *= narrow<T>(beta);
             }
             const auto multiply = [&](const auto& left, const auto& right) {
+                const std::shared_lock lock(host_blas::thread_limit);
                 if (beta == Complex{}) om.noalias() = scale * (left * right);
                 else om.noalias() += scale * (left * right);
             };
@@ -591,6 +593,7 @@ public:
         if (!std::isfinite(max_abs(a))) throw std::runtime_error("Hermitian matrix is nonfinite");
         if (a.rows == 1) return input(a).template get<Complex>(0).real();
         const auto lowest = [&](auto& eigensolver, const auto* p) -> double {
+            const std::shared_lock lock(host_blas::thread_limit);
             eigensolver.compute(cmap(p, a), Eigen::EigenvaluesOnly);
             if (eigensolver.info() != Eigen::Success || !std::isfinite(eigensolver.eigenvalues()[0]))
                 throw std::runtime_error("Hermitian eigensolver failed");
@@ -603,6 +606,7 @@ public:
     Factorization factor(const Array& a) override {
         require(a.rows == a.cols, "factorization requires a square matrix");
         if (a.rows && !std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");
+        const std::shared_lock lock(host_blas::thread_limit);
         return cpu_detail::factor_lu(input(a), a.rows);
     }
 
@@ -610,6 +614,7 @@ public:
         const bool complex = cpu_detail::complex_lu<Real>(factorization) || is_complex(rhs);
         auto out = empty(rhs.rows, rhs.cols);
         if (complex) promote(out);
+        const std::shared_lock lock(host_blas::thread_limit);
         cpu_detail::solve_lu(factorization, input(rhs), rhs.rows, rhs.cols,
                              complex ? nullptr : data<Real>(out), complex ? data<C>(out) : nullptr);
         return out;

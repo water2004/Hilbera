@@ -1,0 +1,157 @@
+name: CPU wheel artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'wheel-check-*'
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            build: cp311-win_amd64
+            platform: win_amd64
+          - runner: ubuntu-24.04
+            build: cp311-manylinux_x86_64
+            platform: manylinux_2_28_x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CIBW_BUILD: ${{ matrix.build }}
+      CIBW_ARCHS_WINDOWS: AMD64
+      CIBW_ARCHS_LINUX: x86_64
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        id: python311
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        id: python314
+        with:
+          python-version: '3.14'
+      - name: Install wheel tools
+        run: python -m pip install cibuildwheel==4.3.5 abi3audit==0.0.26
+      - name: Build and repair the Windows wheel
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP OpenBLAS-0.3.34-x64.zip
+          $root = Join-Path $env:RUNNER_TEMP hilbera-openblas
+          Invoke-WebRequest 'https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne 'e9cb6134541f36c27346d5fc5995652f060fba227cebbbabcbda5a5a44d7c76b') {
+              throw 'OpenBLAS archive does not match the pinned SHA-256'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $env:CMAKE_PREFIX_PATH = $root
+          $env:CMAKE_LIBRARY_PATH = Join-Path $root lib
+          $env:CMAKE_ARGS = '-DHILBERA_CUDA=OFF'
+          $dlls = Join-Path $root bin
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem -LiteralPath (Join-Path $vs 'VC/Redist/MSVC') -Directory |
+              Sort-Object { [version] $_.Name } -Descending |
+              ForEach-Object { Get-ChildItem -Path "$($_.FullName)/x64/Microsoft.VC*.CRT" -Directory } |
+              Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'msvcp140.dll') } |
+              Select-Object -First 1
+          if (-not $crt) { throw 'Missing x64 Visual C++ redistributable' }
+          $env:CIBW_REPAIR_WHEEL_COMMAND_WINDOWS = "delvewheel repair --add-path `"$dlls;$($crt.FullName)`" -w {dest_dir} {wheel}"
+          python -m pip install delvewheel==1.13.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m cibuildwheel --output-dir wheelhouse
+      - name: Build and repair the manylinux wheel
+        if: runner.os == 'Linux'
+        env:
+          CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05
+          CIBW_ENVIRONMENT_LINUX: >-
+            CMAKE_PREFIX_PATH=/opt/hilbera-openblas
+            CMAKE_LIBRARY_PATH=/opt/hilbera-openblas/lib
+            CMAKE_ARGS=-DHILBERA_CUDA=OFF
+            CMAKE_BUILD_PARALLEL_LEVEL=3
+          CIBW_BEFORE_ALL_LINUX: |
+            set -eu
+            cd /tmp
+            curl --fail --silent --show-error --location --retry 3 \
+              https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34.tar.gz \
+              --output OpenBLAS-0.3.34.tar.gz
+            echo 'cd7e129868320cc2d033afa920e31202dfe0b8066a5b66661900ccc0f197dfed  OpenBLAS-0.3.34.tar.gz' | sha256sum --check
+            tar -xf OpenBLAS-0.3.34.tar.gz
+            /opt/python/cp311-cp311/bin/python -m pip install cmake==4.5.1 ninja==1.13.2
+            export PATH="/opt/python/cp311-cp311/bin:$PATH"
+            cmake -S /tmp/OpenBLAS-0.3.34 -B /tmp/openblas-build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/hilbera-openblas \
+              -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF \
+              -DBUILD_TESTING=OFF -DBUILD_WITHOUT_LAPACK=OFF -DBUILD_WITHOUT_LAPACKE=ON \
+              -DC_LAPACK=ON -DNOFORTRAN=ON -DINTERFACE64=OFF \
+              -DUSE_THREAD=ON -DNUM_THREADS=64 -DUSE_OPENMP=OFF \
+              -DDYNAMIC_ARCH=ON -DDYNAMIC_OLDER=ON -DTARGET=GENERIC
+            cmake --build /tmp/openblas-build --parallel 3
+            cmake --install /tmp/openblas-build
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
+            LD_LIBRARY_PATH=/opt/hilbera-openblas/lib
+            auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_dir} {wheel}
+        run: python -m cibuildwheel --output-dir wheelhouse
+      - name: Audit and install the same wheel under CPython 3.11 and 3.14
+        shell: bash
+        env:
+          PLATFORM_TAG: ${{ matrix.platform }}
+          PY311: ${{ steps.python311.outputs.python-path }}
+          PY314: ${{ steps.python314.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=("$PWD"/wheelhouse/*.whl)
+          test "${#wheels[@]}" = 1
+          wheel="${wheels[0]}"
+          [[ "$(basename "$wheel")" == hilbera-*-cp311-abi3-*.whl ]]
+          [[ "$(basename "$wheel")" == *"$PLATFORM_TAG"* ]]
+          abi3audit --strict "$wheel"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+              delvewheel show "$wheel"
+              PY311="$(cygpath -u "$PY311")"
+              PY314="$(cygpath -u "$PY314")"
+          else
+              python -m pip install auditwheel==6.8.2
+              auditwheel show "$wheel"
+          fi
+          smoke="$PWD/tests/wheel_smoke.py"
+          cd "$(mktemp -d)"
+          unset PYTHONPATH PYTHONHOME CMAKE_PREFIX_PATH CMAKE_LIBRARY_PATH LD_LIBRARY_PATH HILBERA_BLAS_DLL_DIR CUDA_PATH
+          for host_python in "$PY311" "$PY314"; do
+              clean="$(mktemp -d)"
+              "$host_python" -I -m venv "$clean"
+              if [[ "$RUNNER_OS" == Windows ]]; then
+                  py="$clean/Scripts/python.exe"
+              else
+                  py="$clean/bin/python"
+              fi
+              "$py" -I -m pip download --only-binary=:all: --dest packages "$wheel"
+              "$py" -I -m pip install --no-index --only-binary=:all: --find-links packages "$wheel"
+              "$py" -I "$smoke" "$wheel"
+          done
+      - name: Build the source distribution
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install 'build>=1.2'
+          python -m build --sdist --outdir source-dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hilbera-cpu-${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os == 'Linux'
+        with:
+          name: hilbera-source
+          path: source-dist/*.tar.gz
+          if-no-files-found: error

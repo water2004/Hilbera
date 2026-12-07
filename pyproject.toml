@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.11", "nanobind>=2.7", "cmeel-eigen>=3.4,<4"]
+requires = ["scikit-build-core>=0.11", "nanobind>=3,<4", "cmeel-eigen>=3.4,<4"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "Typed Hilbert-space algebra, evolution, and measurement"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "packaging/licenses/*"]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["nanobind-backend>=1.0"]
 
 [project.optional-dependencies]
 arrays = ["numpy>=1.26"]
@@ -18,7 +18,8 @@ qutip = ["qutip>=5.2,<6"]
 tests = ["pytest>=8", "numpy>=1.26", "scipy>=1.12", "qutip>=5.2,<6"]
 
 [tool.scikit-build]
-cmake.version = ">=3.24"
+cmake.version = ">=3.26"
+wheel.py-api = "cp311"
 wheel.packages = ["hilbera"]
 sdist.exclude = ["build", ".venv"]
 

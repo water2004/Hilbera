@@ -24,6 +24,25 @@ def environment(request):
     hb.configure()
 
 
+def test_cpu_thread_setting_is_shared_across_execution_environments():
+    original = hb.cpu_threads()
+    try:
+        hb.configure(precision="fp64", cpu_threads=2)
+        limit = hb.cpu_threads()
+        assert 1 <= limit <= 2
+        hb.configure(precision="fp32")
+        assert hb.cpu_threads() == limit
+        hb.configure(precision="fp32", cpu_threads=1)
+        hb.configure(precision="fp64")
+        assert hb.cpu_threads() == 1
+        for invalid in (True, 0, -1, 2.5, 2**31):
+            with pytest.raises(ValueError, match="cpu_threads"):
+                hb.configure(cpu_threads=invalid)
+        assert hb.cpu_threads() == 1
+    finally:
+        hb.configure(cpu_threads=original)
+
+
 def test_symbolic_clock_and_gaussian_on_both_precisions(environment):
     _, precision = environment
     g, e = hb.Ket(), hb.Ket()

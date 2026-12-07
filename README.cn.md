@@ -6,7 +6,9 @@ Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下
 
 ## 安装与配置
 
-用 `python -m pip install ".[arrays]"` 构建原生 CPU 后端。需要 Python 3.11 或更新版本、C++17 编译器、CMake，以及启用 LAPACK 的 LP64 OpenBLAS。若 OpenBLAS 不在默认搜索路径，可用 CMake 的 `CMAKE_PREFIX_PATH` 指定安装位置。Windows 源码构建可通过 `HILBERA_BLAS_DLL_DIR` 指定运行时 DLL 目录。
+Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK。它使用 CPython 3.11 起的稳定 ABI，支持带 GIL 的常规 CPython。构建产物及独立的 CUDA 构建见[二进制分发说明](docs/distribution.md)。
+
+用 `python -m pip install ".[arrays]"` 从源码构建。需要 CPython 3.11 或更新版本、C++17 编译器、CMake 3.26 或更新版本，以及启用 LAPACK 的 LP64 OpenBLAS。若 OpenBLAS 不在默认搜索路径，可用 CMake 的 `CMAKE_PREFIX_PATH` 指定安装位置。Windows 源码构建可通过 `HILBERA_BLAS_DLL_DIR` 指定运行时 DLL 目录。
 
 `arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
 
@@ -27,6 +29,8 @@ hb.configure(backend="native", precision="fp64", seed=7)
 ```
 
 默认使用原生 CPU、FP64。配置只影响数值计算，物理模型不变。同一随机流在演化和测量中连续使用。CUDA 中已经求值的态和映射留在设备上；`matrix` 显式导出一份坐标。切换设备或精度后，用 `hb.transfer(value)` 显式迁移已有数值对象，原对象保留原来的存储和精度。
+
+`hb.configure(cpu_threads=2)` 设置 Hilbera 所链接的 OpenBLAS 实例在当前进程里的线程上限，`hb.cpu_threads()` 返回实际生效的上限。默认沿用 OpenBLAS 的启动设置，并在能取得进程 CPU 亲和性信息时检查上限。外层并行计算独立轨迹时，可以在各工作进程启动时设为 `cpu_threads=1`。
 
 ## 电子与核：从超精细哈密顿量到演化
 

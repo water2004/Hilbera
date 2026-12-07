@@ -115,6 +115,16 @@ FP64 host coordinates and converts them at its solver boundary only. CPU
 and CUDA storage and arithmetic are complex64 or complex128 as selected.
 Absolute time, scalar registers, and probability control use double precision.
 
+`configure(cpu_threads=...)` sets a limit on Hilbera's linked OpenBLAS
+instance. It is not part of the execution cache key and is not stored on
+models or runtimes. Initialization keeps OpenBLAS's environment and default
+choice, capped by the process affinity where available; the library then
+selects the workers for each call. A shared lock allows concurrent BLAS calls
+but excludes thread-limit changes during a call. Sparse actions and tiny
+products do not take that lock. Other BLAS instances are not configured by
+Hilbera; a source build that shares a system BLAS with another extension
+necessarily shares its setting.
+
 Ordinary calls bind and prepare automatically, caching by model, Hilbert
 space, execution and layout. Explicitly compiled dynamics pins its
 environment; a symbolic map can be prepared in a new environment unless its

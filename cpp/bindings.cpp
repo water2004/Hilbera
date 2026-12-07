@@ -2,6 +2,7 @@
 #include "density_ops.hpp"
 #include "dynamics.hpp"
 #include "exponential.hpp"
+#include "host_blas.hpp"
 #include "linear_flow.hpp"
 #include "measurement.hpp"
 #include "runtime_ops.hpp"
@@ -21,15 +22,12 @@
 namespace nb = nanobind;
 using namespace nb::literals;
 
-extern "C" char* openblas_get_config();
-
 NB_MODULE(_core, module) {
-    const char* blas = openblas_get_config();
-    if (std::strstr(blas, "USE64BITINT") || std::strstr(blas, "NO_LAPACK "))
-        throw nb::import_error("Hilbera requires LP64 OpenBLAS with LAPACK enabled");
-
     using namespace hb;
     using nogil = nb::call_guard<nb::gil_scoped_release>;
+    host_blas::initialize();
+    module.def("cpu_threads", &host_blas::threads, nogil());
+    module.def("set_cpu_threads", &host_blas::set_threads, "requested"_a, nogil());
     static_assert(sizeof(Complex) == 2 * sizeof(double));
     using Single = std::complex<float>;
     static_assert(sizeof(Single) == 2 * sizeof(float));
