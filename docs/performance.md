@@ -174,6 +174,10 @@ Rebasing only the proven periodic drift within its period brought the same
 late pulse to 24 ms after preparation, with a same-phase ket distance below
 $4\times10^{-13}$. Collapse operators are still evaluated at the original
 absolute event time.
+For two more pulse inputs taken from the prepared joint trajectory, the
+initial period matrices did not pass the endpoint error check. Refining the
+period before giving up reduced 1.80 and 2.06 s to 0.48 and 0.046 s, with
+phase-aligned ket distances below $6\times10^{-10}$ against direct integration.
 
 ### Stiff block regression
 

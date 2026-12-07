@@ -827,12 +827,9 @@ struct NoJumpFlow::Impl {
         }
         try {
             auto& rt = *runtime;
-            // Bucket the tolerance budget so different waiting times at the
-            // same starting phase normally reuse a pair of period matrices.
-            const auto& memo = period_map(clock.start, clock, budget);
             auto frames = rt.empty(compact_size, 1), coarse = rt.empty(state.rows, state.cols);
             auto fine = rt.empty(state.rows, state.cols), error = rt.empty(state.rows, state.cols);
-            const auto trial = [&](Array& out, std::uint64_t n, bool refined) {
+            const auto trial = [&](const PeriodMap& memo, Array& out, std::uint64_t n, bool refined) {
                 std::size_t i = 0;
                 for (auto& block : blocks) {
                     if (block.exact)
@@ -844,29 +841,37 @@ struct NoJumpFlow::Impl {
                 }
                 work.apply(out, state, frames, clock.start, double(n) * period);
             };
-            std::uint64_t lo = 0, hi = count + 1, n = count;
+            std::uint64_t lo = 0;
             Array last;
             const double margin = 64 * epsilon(rt) * weight(state);
             // Only skip whole periods with both an endpoint error check and
-            // survival above threshold. The crossing itself stays adaptive.
-            while (n > lo && n < hi) {
-                if (double(n) * period > clock.duration)
-                    return {};
-                trial(coarse, n, false);
-                trial(fine, n, true);
-                rt.linear(error, {coarse, fine}, {1, -1});
-                if (!(rt.error(coarse, fine, error, clock.rtol, clock.atol) <= 0.125))
-                    return {};
-                const double a = weight(coarse), b = weight(fine);
-                if (threshold < 0 || std::min(a, b) > threshold + 8 * std::abs(a - b) + margin) {
-                    lo = n;
-                    if (!last.storage)
-                        last = rt.empty(state.rows, state.cols);
-                    copy_to(rt, last, fine);
-                } else {
-                    hi = n;
+            // survival above threshold. Refine the reusable period rather than
+            // abandoning it when a superposition exposes a larger error.
+            while (clock.rtol * 0.5 / budget > 8 * epsilon(rt)) {
+                const auto& memo = period_map(clock.start, clock, budget);
+                std::uint64_t hi = count + 1, n = count;
+                while (n > lo && n < hi) {
+                    if (double(n) * period > clock.duration)
+                        return {};
+                    trial(memo, coarse, n, false);
+                    trial(memo, fine, n, true);
+                    rt.linear(error, {coarse, fine}, {1, -1});
+                    if (!(rt.error(coarse, fine, error, clock.rtol, clock.atol) <= 0.125))
+                        break;
+                    const double a = weight(coarse), b = weight(fine);
+                    if (threshold < 0 || std::min(a, b) > threshold + 8 * std::abs(a - b) + margin) {
+                        lo = n;
+                        if (!last.storage)
+                            last = rt.empty(state.rows, state.cols);
+                        copy_to(rt, last, fine);
+                    } else {
+                        hi = n;
+                    }
+                    n = lo + (hi - lo) / 2;
                 }
-                n = lo + (hi - lo) / 2;
+                if (n == lo || budget > std::numeric_limits<std::uint64_t>::max() / 8)
+                    break;
+                budget *= 8;
             }
             return {double(lo) * period, last};
         } catch (const std::runtime_error&) {
