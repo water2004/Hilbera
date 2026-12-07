@@ -653,8 +653,11 @@ public:
         evaluate_scalar(instructions.data(), code.size, time, register_data(regs));
     }
 
-    Array registers(std::size_t size) override {
-        return {std::make_shared<Storage>(Registers{std::vector<Complex>(checked_size(size, 1))}), size, 1};
+    Array registers(std::size_t size, const Complex* initial) override {
+        auto values = std::vector<Complex>(checked_size(size, 1));
+        if (initial)
+            std::copy_n(initial, size, values.data());
+        return {std::make_shared<Storage>(Registers{std::move(values)}), size, 1};
     }
 
     void series(Array& out, const std::vector<SeriesTerm>& terms, const Array& regs) override {

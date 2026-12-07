@@ -741,6 +741,23 @@ def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environmen
     assert_allclose(hb.matrix(final), expected, rtol=0, atol=3e-6 if environment[1] == "fp32" else 2e-12)
 
 
+def test_stationary_diagonal_keeps_source_frequencies_until_phase_evaluation(environment):
+    space = hb.HilbertSpace(hb.Ket(), hb.Ket(), hb.Ket())
+    energies = np.array([1e8, 1e8 + .125, -1e8 - .75])
+    model = hb.coherent(hb.operator(np.diag(energies), source=space, target=space))
+    psi = hb.ket(space, np.ones(3) / math.sqrt(3))
+    dt = .5
+    expected = np.exp(-1j * dt * energies) / math.sqrt(3)
+    tolerance = 2e-6 if environment[1] == "fp32" else 1e-13
+    actual = hb.evolve(psi, model, dt)
+    assert_allclose(hb.matrix(actual).ravel(), expected, rtol=0, atol=tolerance)
+
+    # A uniform loss leaves the relative phases of the surviving ket intact.
+    model += hb.dissipator(0.1 * hb.identity(space))
+    survivor = hb.evolve_once(psi, model, dt, rng=np.random.default_rng(324))
+    assert_allclose(hb.matrix(survivor).ravel(), expected, rtol=0, atol=tolerance)
+
+
 def test_exponential_carrier_and_long_interval_use_the_stored_rates(environment):
     from hilbera._core import Options, SparseFlow
     from hilbera.numerics.coordinates import export_array, upload_array

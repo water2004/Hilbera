@@ -113,6 +113,11 @@ NB_MODULE(_core, module) {
             std::lock_guard lock(r.mutex);
             return r.upload(rows, cols, aligned.data());
         })
+        .def("phase_rates", [](Runtime& r, const std::vector<Complex>& rates) {
+            nb::gil_scoped_release release;
+            std::lock_guard lock(r.mutex);
+            return r.registers(rates.size(), rates.data());
+        })
         .def("download", [](Runtime& r, const Array& a) {
             std::vector<Complex> values;
             {

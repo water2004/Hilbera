@@ -10,17 +10,21 @@ from .basis_order import ket_permutation, permuted_indices, shape
 from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader
 
 
-def sparse_action(exe, rows, cols, entries, *, bound_norm=False):
+def sparse_action(exe, rows, cols, entries, *, drift=False):
     from .._core import OperatorAction
 
     runtime = exe.runtime
     forward = runtime.sparse(rows, cols, *csr_entries(rows, entries))
     reverse = runtime.sparse(cols, rows, *csr_entries(cols, adjoint(entries)))
     if rows == cols and all(i == j for i, j in entries):
-        rates = runtime.upload(rows, 1, number_bytes(entries.get((i, i), 0) for i in range(rows)))
+        diagonal = (entries.get((i, i), 0) for i in range(rows))
+        # Stationary rates enter exp(t G) directly. Rounding them to FP32
+        # first can erase a relative phase, even for an exactly known drift.
+        rates = (runtime.phase_rates(list(diagonal)) if drift and exe.fp32 else
+                 runtime.upload(rows, 1, number_bytes(diagonal)))
         return OperatorAction(forward, reverse, rates)
     bound = inf
-    if bound_norm:
+    if drift:
         row_sums, col_sums = [0.] * rows, [0.] * cols
         for (i, j), value in entries.items():
             weight = abs(value)

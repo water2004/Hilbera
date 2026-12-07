@@ -85,12 +85,12 @@ class NativeGenerator:
     @cached_property
     def static_drift(self):
         if self.drift_factors:
-            actions = [OperatorAction(sparse_action(self.exe, n, n, entries, bound_norm=True), rest, gather, restore)
+            actions = [OperatorAction(sparse_action(self.exe, n, n, entries, drift=True), rest, gather, restore)
                        for entries, gather, restore, n, rest in self.drift_factors]
             return reduce(OperatorAction.add, actions)
         dim = self.model.space.dim
         constant = self.structure.constant_sparse_drift()
-        return None if constant is None else sparse_action(self.exe, dim, dim, constant, bound_norm=True)
+        return None if constant is None else sparse_action(self.exe, dim, dim, constant, drift=True)
 
     @cached_property
     def waiting_flow(self):

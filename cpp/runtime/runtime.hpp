@@ -136,7 +136,8 @@ public:
     // Registers are complex128 even in fp32 runs: absolute time, phase, and
     // cancellation in scalar envelopes are evaluated before casting to a matrix.
     virtual void evaluate(const Program& code, double time, Array& registers) = 0;
-    virtual Array registers(std::size_t size) = 0;
+    // A prepared diagonal can initialize phase coefficients directly from the host.
+    virtual Array registers(std::size_t size, const Complex* initial = nullptr) = 0;
     virtual void series(Array& out, const std::vector<SeriesTerm>& terms,
                         const Array& registers) = 0;
 

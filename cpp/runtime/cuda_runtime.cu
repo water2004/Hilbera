@@ -956,9 +956,12 @@ public:
         launch_check();
     }
 
-    Array registers(std::size_t size) override {
+    Array registers(std::size_t size, const Complex* initial) override {
         Call call(*this);
-        return make_array(size, 1, Kind::complex64);
+        auto out = make_array(size, 1, Kind::complex64);
+        if (initial)
+            upload_bytes(out.storage.get(), initial, size * sizeof(Complex));
+        return out;
     }
 
     void series(Array& out, const std::vector<SeriesTerm>& terms, const Array& registers) override {
