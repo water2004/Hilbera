@@ -193,12 +193,12 @@ void HarmonicFlow::allow_contractive_spectrum() {
 }
 
 HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, double spectral_budget) {
-    for (std::size_t i = 0; i < cache.size(); ++i) {
-        if (cache[i].duration == duration && cache[i].spectral_error <= spectral_budget) {
-            auto result = cache[i];
-            std::rotate(cache.begin() + i, cache.begin() + i + 1, cache.end());
-            return result;
-        }
+    const auto existing = std::find_if(cache.begin(), cache.end(),
+        [duration](const Endpoint& entry) { return entry.duration == duration; });
+    if (existing != cache.end() && existing->spectral_error <= spectral_budget) {
+        auto result = *existing;
+        std::rotate(existing, existing + 1, cache.end());
+        return result;
     }
     auto& rt = runtime;
     Endpoint result{duration, {}, {}};
@@ -233,7 +233,11 @@ HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, doub
         }
     }
     if (retain && cache_capacity) {
-        if (cache.size() == cache_capacity)
+        // A stricter result also satisfies every request that used its
+        // predecessor. Keep one phase-free matrix per duration.
+        if (existing != cache.end())
+            cache.erase(existing);
+        else if (cache.size() == cache_capacity)
             cache.erase(cache.begin());
         cache.push_back(result);
     }
