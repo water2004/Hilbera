@@ -278,7 +278,7 @@ struct NoJumpFlow::Impl {
             block.positions = r.indices(positions);
             block.id = identity(r, n);
             block.exact = block.flow->has_exact_action();
-            block.flow->prepare_contractive_spectrum();
+            block.flow->allow_contractive_spectrum();
             if (!block.exact) {
                 block.offset = compact_size;
                 compact_size += n * n;
@@ -408,7 +408,7 @@ struct NoJumpFlow::Impl {
     }
 
     std::pair<double, Array> periodic_prefix(Workspace& work, const Array& state, const Clock& clock,
-                                            double elapsed, double threshold, const SurvivalWeight& weight) {
+                                            double elapsed, double threshold, const SurvivalWeight& weight, bool retain_endpoint) {
         // Reuse the same monodromy for repeated preparations at the initial phase.
         // After a jump the phase is generally different, so let the localizer run.
         const double whole = std::floor(clock.duration / period);
@@ -445,7 +445,7 @@ struct NoJumpFlow::Impl {
                     auto into = frames.view(block.id.rows, block.id.cols, block.offset);
                     copy_to(rt, into, matrix);
                 }
-                work.apply(out, state, frames, clock.start, double(n) * period, true);
+                work.apply(out, state, frames, clock.start, double(n) * period, retain_endpoint && n == count);
             };
             std::uint64_t lo = 0;
             Array last;
@@ -552,7 +552,7 @@ struct NoJumpFlow::Impl {
         auto out = rt.empty(state.rows, state.cols);
         if (!compact_size) {
             const auto exact = [&](Array& target, double duration, bool retain) {
-                workspace.apply(target, state, {}, clock.start + elapsed, duration, retain);
+                workspace.apply(target, state, {}, clock.start + elapsed, duration, retain && !known_jump);
             };
             auto result = wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
             result.event = result.event || known_jump;
@@ -566,7 +566,7 @@ struct NoJumpFlow::Impl {
             clock.atol = std::max(std::numeric_limits<double>::min(), clock.atol * 0.125);
         }
 
-        auto [prefix, advanced] = periodic_prefix(workspace, state, clock, elapsed, threshold, weight);
+        auto [prefix, advanced] = periodic_prefix(workspace, state, clock, elapsed, threshold, weight, !known_jump);
         const double begin = elapsed + prefix;
         const Array& input = advanced.storage ? advanced : state;
         if (begin >= clock.duration)

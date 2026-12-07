@@ -180,9 +180,8 @@ void HarmonicFlow::set_feed_indices(const std::vector<Index>& inputs, const std:
     transfer_index = rt.indices(transfer);
 }
 
-void HarmonicFlow::prepare_contractive_spectrum() {
-    if (!runtime.fp32 && modes.empty() && base.storage)
-        amplitude_spectrum.emplace(runtime, base);
+void HarmonicFlow::allow_contractive_spectrum() {
+    allow_spectrum = !runtime.fp32 && modes.empty() && base.storage;
 }
 
 HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, double spectral_budget) {
@@ -202,6 +201,11 @@ HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, doub
         result.base = rt.upload(dim, dim, factors.data());
         check_finite(rt, result.base);
     } else if (base.storage) {
+        // A fixed-duration cache hit needs no eigensystem. Prepare it only
+        // when a second uncached endpoint can use the same eigenvectors.
+        if (allow_spectrum && evaluated_duration && spectral_budget > 0 && !amplitude_spectrum)
+            amplitude_spectrum.emplace(runtime, base);
+        evaluated_duration = true;
         const double defect = amplitude_spectrum ? amplitude_spectrum->error_bound(duration)
                                                   : std::numeric_limits<double>::infinity();
         if (defect <= spectral_budget) {

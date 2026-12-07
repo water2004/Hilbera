@@ -25,7 +25,7 @@ public:
     const std::vector<double>& angular_frequencies() const noexcept { return frequencies; }
 
     // Only a caller with a proof of contractivity requests the amplitude spectrum.
-    void prepare_contractive_spectrum();
+    void allow_contractive_spectrum();
     Array exact_matrix(const Array& identity, double start, double duration, bool retain,
                        double spectral_budget = 0);
     Array advance(const Array& state, const Clock& clock);
@@ -63,6 +63,7 @@ private:
     Indices source, target, transfer_index;
     std::vector<Array> feed_blocks;
     std::vector<Endpoint> cache;
+    bool allow_spectrum = false, evaluated_duration = false;
     std::optional<SpectralAmplitude> amplitude_spectrum;
 
     void prepare_feed(const std::vector<Complex>& drift);
