@@ -4,6 +4,7 @@
 
 #include <array>
 #include <functional>
+#include <utility>
 
 namespace hb {
 
@@ -62,6 +63,10 @@ Array polynomial_action(Runtime& rt, const Array& state, double duration, const 
                         ActionPolynomial polynomial);
 
 KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double polynomial_products);
+
+// The count is the prefix of RHS columns accepted before polynomial work became cheaper.
+std::pair<Array, std::size_t> krylov_action(Runtime& rt, const Array& state, double bound, double duration,
+                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan);
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
                          const ScaledAction& apply, double rtol, double atol,

@@ -149,6 +149,23 @@ KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, do
     return {basis, products * (row_cost + 2) / cycle_work};
 }
 
+std::pair<Array, std::size_t> krylov_action(Runtime& rt, const Array& state, double bound, double duration,
+                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan) {
+    // Normalize the time variable when a tiny FP32 rate could produce
+    // an unrepresentable reciprocal during Arnoldi normalization.
+    const bool rescale = rt.fp32 && (representable_scale(true, duration) != duration ||
+                                     (bound < std::numeric_limits<float>::min() && duration > 1));
+    const double factor = rescale ? duration : 1.;
+    const double part = representable_scale(rt.fp32, factor);
+    const auto action = [&](Array& out, const Array& in) {
+        apply(out, in, part);
+        if (part != factor)
+            scaled_copy(rt, out, out, factor / part);
+    };
+    return detail::sparse_exponential_action(
+        rt, state, rescale ? 1. : duration, rtol, atol, action, plan.basis, plan.cycles);
+}
+
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
                          const ScaledAction& apply, double rtol, double atol, double entries_per_row,
                          FieldExtents field) {
@@ -157,23 +174,11 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
     const auto polynomial = action_polynomial(bound, field, duration, rtol, runtime_ops::storage_epsilon(rt));
     const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
                                              : std::numeric_limits<double>::infinity();
-    const auto [basis, cycles] = krylov_plan(state.rows, entries_per_row, rtol, products);
+    const auto plan = krylov_plan(state.rows, entries_per_row, rtol, products);
     Array output;
     std::size_t completed = 0;
-    if (!polynomial.steps || cycles > 1) {
-        // Normalize the time variable when a tiny FP32 rate could produce
-        // an unrepresentable reciprocal during Arnoldi normalization.
-        const bool rescale = rt.fp32 && (representable_scale(true, duration) != duration ||
-                                         (bound < std::numeric_limits<float>::min() && duration > 1));
-        const double factor = rescale ? duration : 1.;
-        const double part = representable_scale(rt.fp32, factor);
-        const auto action = [&](Array& out, const Array& in) {
-            apply(out, in, part);
-            if (part != factor)
-                scaled_copy(rt, out, out, factor / part);
-        };
-        std::tie(output, completed) = detail::sparse_exponential_action(
-            rt, state, rescale ? 1. : duration, rtol, atol, action, basis, cycles);
+    if (!polynomial.steps || plan.cycles > 1) {
+        std::tie(output, completed) = krylov_action(rt, state, bound, duration, apply, rtol, atol, plan);
         if (completed == state.cols)
             return output;
     }

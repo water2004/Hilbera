@@ -3,6 +3,7 @@
 #include "propagation/integration.hpp"
 
 #include <functional>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -15,7 +16,7 @@ using WaitingAction = std::function<void(Array&, double, bool)>;
 // Use an existing linear action to locate a survival crossing.
 Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
                                       double initial_weight, double threshold, const WaitingAction& apply,
-                                      const SurvivalWeight& weight);
+                                      const SurvivalWeight& weight, std::optional<double> endpoint_weight = {});
 Integrator::Result diagonal_wait(Runtime& rt, Array& out, Array& scratch, const Array& rates,
                                  const Array& state, bool mixed, double elapsed, const Clock& clock,
                                  double initial_weight, double threshold);

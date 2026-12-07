@@ -16,10 +16,13 @@ using runtime_ops::storage_epsilon;
 
 Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
                                       double initial_weight, double threshold, const WaitingAction& apply,
-                                      const SurvivalWeight& weight) {
+                                      const SurvivalWeight& weight, std::optional<double> endpoint_weight) {
     const double remaining = clock.duration - elapsed;
-    apply(waiting, remaining, elapsed == 0);
-    const double survival = weight(waiting);
+    if (!endpoint_weight) {
+        apply(waiting, remaining, elapsed == 0);
+        endpoint_weight = weight(waiting);
+    }
+    const double survival = *endpoint_weight;
     if (survival > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
         throw std::runtime_error("non-physical no-jump survival probability");
     if (threshold < 0 || survival > threshold)
@@ -116,21 +119,28 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
     const auto apply = [&](Array& out, const Array& in, double alpha) {
         drift.apply(rt, out, in, false, scratch, alpha);
     };
-    auto next = rt.empty(state.rows, state.cols);
     const double row_work = drift.row_work();
-    const double products = scale.steps ? double(scale.steps) * scale.degree : std::numeric_limits<double>::infinity();
-    const auto krylov = krylov_plan(state.rows, row_work, rtol, products);
-    if (threshold < 0 || !scale.steps || krylov.cycles > 1) {
-        const auto propagate = [&](Array& out, double duration, bool) {
-            out = exponential_action(rt, state, drift.norm_bound(), duration, apply, rtol, clock.atol, row_work);
-        };
-        if (threshold < 0) {
-            propagate(next, remaining, false);
-            return {next, clock.duration, false};
-        }
+    const auto propagate = [&](Array& out, double duration, bool) {
+        out = exponential_action(rt, state, drift.norm_bound(), duration, apply, rtol, clock.atol, row_work);
+    };
+    Array next;
+    if (threshold < 0) {
+        propagate(next, remaining, false);
+        return {next, clock.duration, false};
+    }
+    if (!scale.steps)
         return wait_on_propagator(rt, next, elapsed, clock, initial_weight, threshold, propagate, weight);
+    const auto plan = krylov_plan(state.rows, row_work, rtol, double(scale.steps) * scale.degree);
+    if (plan.cycles > 1) {
+        auto [trial, completed] = krylov_action(rt, state, drift.norm_bound(), remaining, apply, rtol, clock.atol, plan);
+        if (completed == state.cols)
+            return wait_on_propagator(rt, trial, elapsed, clock, initial_weight, threshold, propagate,
+                                      weight, weight(trial));
+        // Repeated probes must not silently redo a cost-rejected polynomial
+        // from the interval start. Localize on the accepted Taylor step below.
     }
 
+    next = rt.empty(state.rows, state.cols);
     auto current = rt.copy(state);
     double left = elapsed, left_weight = initial_weight;
     TaylorStep polynomial(rt, state);
@@ -138,25 +148,23 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
         const double right = (j == scale.steps) ? clock.duration : elapsed + remaining * (double(j) / scale.steps);
         const double step = right - left;
         polynomial.apply(next, current, step, scale.degree, apply);
-        if (threshold >= 0) {
-            const double survival = weight(next);
-            if (survival <= threshold) {
-                // Locate the jump from this left endpoint, not by repeatedly
-                // propagating the whole no-jump interval from its initial state.
-                Clock segment = clock;
-                segment.duration = step;
-                auto result = wait_on_propagator(rt, next, 0, segment, left_weight, threshold,
-                    [&](Array& out, double h, bool) { polynomial.apply(out, current, h, scale.degree, apply); },
-                    weight);
-                result.time += left;
-                return result;
-            }
-            left_weight = survival;
+        const double survival = weight(next);
+        if (survival <= threshold) {
+            // Locate the jump from this left endpoint, not by repeatedly
+            // propagating the whole no-jump interval from its initial state.
+            Clock segment = clock;
+            segment.duration = step;
+            auto result = wait_on_propagator(rt, next, 0, segment, left_weight, threshold,
+                [&](Array& out, double h, bool) { polynomial.apply(out, current, h, scale.degree, apply); },
+                weight, survival);
+            result.time += left;
+            return result;
         }
+        left_weight = survival;
         std::swap(current, next);
         left = right;
     }
-    if (threshold >= 0 && left_weight > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
+    if (left_weight > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
         throw std::runtime_error("non-physical no-jump survival probability");
     return {current, clock.duration, false};
 }

@@ -610,16 +610,21 @@ def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
     assert_allclose(result / scale, expected / scale, rtol=0, atol=2e-4 if exe.fp32 else 3e-10)
 
 
-@pytest.mark.parametrize("dim, matrix_free", [(144, False), (257, True)])
-def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch, dim, matrix_free):
+@pytest.mark.parametrize("dim, matrix_free, rates", [
+    (144, False, (5., 5.)), (257, True, (5., 5.)), (257, True, (2., 15.)),
+])
+def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch, dim, matrix_free, rates):
     from hilbera.numerics.lowering import DeviceLowerer, shape
 
     _, precision = environment
     space = hb.HilbertSpace(*(hb.Ket() for _ in range(dim)))
     g, e, sink_g, sink_e, *_ = space.basis
-    omega, gamma, jump_time = 720.0, 5.0, 0.073
+    omega, jump_time = (720. if rates[0] == rates[1] else 1800.), .073
     H = (omega / 2) * (g @ hb.dag(e) + e @ hb.dag(g))
-    L = math.sqrt(gamma) * (sink_g @ hb.dag(g) + sink_e @ hb.dag(e))
+    L = math.sqrt(rates[0]) * (sink_g @ hb.dag(g)) + math.sqrt(rates[1]) * (sink_e @ hb.dag(e))
+    drift = -np.diag(rates) / 2 - .5j * omega * np.array([[0, 1], [1, 0]])
+    before = expm(jump_time * drift)[:, 0]
+    threshold = np.vdot(before, before).real
     lower = DeviceLowerer.__call__
 
     def no_full_matrix(self, expr):
@@ -631,13 +636,15 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
         monkeypatch.setattr(DeviceLowerer, "__call__", no_full_matrix)
 
     class Draws:
-        draws = iter((math.exp(-gamma * jump_time), 0.5, 0.1))
+        draws = iter((threshold, 0.5, 0.1))
 
         def random(self):
             return next(self.draws)
 
     end = hb.evolve_once(g, hb.coherent(H) + hb.dissipator(L), 0.13, rng=Draws())
-    expected = math.cos(omega * jump_time / 2) * sink_g - 1j * math.sin(omega * jump_time / 2) * sink_e
+    after = np.sqrt(rates) * before
+    after /= np.linalg.norm(after)
+    expected = after[0] * sink_g + after[1] * sink_e
     assert_allclose(hb.matrix(end), hb.matrix(expected), rtol=0, atol=6e-5 if precision == "fp32" else 1e-9)
 
 
