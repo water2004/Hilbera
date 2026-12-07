@@ -1,17 +1,20 @@
 """Select and reuse native density propagators for full and blocked layouts."""
 
+from array import array
 from cmath import exp
 from functools import cache
 from math import inf, isfinite, sin, tau
 from sys import float_info
 from weakref import ref
 
+from ..algebra.expression import Expression
+from ..dynamics.model import Dynamics
 from ..numerics.fourier import period
 from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
 from ..numerics.retention import ByteLRU
 from ..numerics.sparse_coordinates import csr_entries, number_bytes
-from .native_generator import solver_options
+from .native_generator import NativeGenerator, solver_options
 
 
 @cache
@@ -103,21 +106,23 @@ class _DiagonalDensityFlow:
 
     @classmethod
     def from_drift(cls, exe, d, drift):
-        size, r = d*d, exe.runtime
+        size = d*d
         frequencies = drift.keys() | {-w for w in drift}
         if len(frequencies) * size * (8 if exe.fp32 else 16) > 128 * 2**20:
             return None
-        ones = r.full(d, 1, 1)
         rates = []
+        ones = None if exe.fp32 else exe.runtime.full(d, 1, 1)
         for w in sorted(frequencies):
-            terms = []
-            if w in drift:
-                values = _upload(exe, d, (drift[w].get((i, i), 0) for i in range(d)))
-                terms.append(r.kron(ones, values))
-            if -w in drift:
-                values = _upload(exe, d, (drift[-w].get((i, i), 0).conjugate() for i in range(d)))
-                terms.append(r.kron(values, ones))
-            rates.append((float(w), terms[0] if len(terms) == 1 else r.linear(terms, [1, 1])))
+            left, right = drift.get(w, {}), drift.get(-w, {})
+            a = [left.get((i, i), 0j) for i in range(d)]
+            b = [right.get((j, j), 0j).conjugate() for j in range(d)]
+            # Cancel common frequencies before conversion to the state precision.
+            if exe.fp32:
+                values = _upload(exe, size, (x+y for y in b for x in a))
+            else:
+                r = exe.runtime
+                values = r.linear([r.kron(ones, _upload(exe, d, a)), r.kron(_upload(exe, d, b), ones)], [1, 1])
+            rates.append((float(w), values))
         return cls(exe, size, rates)
 
     def apply(self, coords, options):
@@ -139,6 +144,39 @@ class _DiagonalDensityFlow:
         weights = self.apply(r.full(n, 1, 1), options)
         diagonal = r.indices(range(0, n*n, n+1))
         return r.place([weights], [diagonal], n, n)
+
+
+def _amplitude_kernel(kernel, groups):
+    """Choose a Hilbert-space origin that preserves observable level spacings."""
+    space, exe = kernel.model.space, kernel.exe
+    d, h = space.dim, groups[1].get(0, {})
+    energies = sorted({h.get((i, i), 0j).real for i in range(d)})
+    lo, hi = energies[0], energies[-1]
+    center = lo / 2 + hi / 2
+
+    def distinct_energies(origin):
+        # Only collisions between distinct levels indicate lost splittings.
+        # Ordinary FP32 rounding of a representable gap is expected.
+        stored = array("f" if exe.fp32 else "d", (v-origin for v in energies))
+        return all(map(isfinite, stored)) and all(a != b for a, b in zip(stored, stored[1:]))
+
+    # On a density, adding a real scalar times identity to H cancels
+    # exactly. Avoid even the roundoff in restoring that phase if it dominates.
+    if abs(center) <= 2 * max(hi-center, center-lo) and (not exe.fp32 or distinct_energies(0)):
+        return kernel
+    if not distinct_energies(center):
+        return None
+    shifted = h.copy()
+    for i in range(d):
+        value = shifted.get((i, i), 0j) - center
+        if value:
+            shifted[i, i] = value
+        else:
+            shifted.pop((i, i), None)
+    offsets, columns, values = csr_entries(d, shifted)
+    expression = Expression("csr", (tuple(values), tuple(columns), tuple(offsets), (d, d)), space, space)
+    model = Dynamics(space, (expression,), kernel.model.collapse_terms)
+    return NativeGenerator(model, exe)
 
 
 class _ClosedUnitaryBlocks:
@@ -294,8 +332,6 @@ def prepare_structured(kernel, layout, silent, groups):
         # Otherwise its constant action can work on Hilbert matrices directly.
         if all(i == j for entries in drift.values() for i, j in entries):
             return _DiagonalDensityFlow.from_drift(exe, layout.space.dim, drift)
-        if not any(drift):
-            return None
     modes = density_generator_modes(groups, layout, silent)
     if modes is None:
         return None
@@ -353,13 +389,23 @@ class DensityFlow:
         self.unrecycled = len(silent) == len(kernel.model.collapse_terms)
         self.static_endpoint = not structure.timed or (
             self.unrecycled and groups is not None and not any(groups[0]))
-        self.linear = prepare_structured(kernel, layout, silent, groups) if groups is not None else None
+        amplitude = (self.unrecycled and not layout.blocks and groups is not None and not any(groups[0])
+                     and not any(groups[1]) and any(i != j for entries in groups[0].values() for i, j in entries))
+        hilbert = _amplitude_kernel(kernel, groups) if amplitude else None
+        if hilbert is not None:
+            self.kernel = hilbert
+            self.linear = None
+        else:
+            self.linear = prepare_structured(kernel, layout, silent, groups) if groups is not None else None
+            # If multiple energy bands collide under FP32 conversion, prefer
+            # the host-computed density differences while they fit. Otherwise
+            # preserve the matrix-free Hilbert fallback at the chosen precision.
         # Only a completed coefficient pass has checked the entire layout,
         # not just the unitary sectors occupied by this input.
         self.closed = (closed_unitary_blocks(kernel, layout, groups)
                        if self.linear is not None and not isinstance(self.linear, _DiagonalDensityFlow) else None)
         if self.linear is None:
-            _ = kernel.core
+            _ = self.kernel.core
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):
         kernel = self.kernel

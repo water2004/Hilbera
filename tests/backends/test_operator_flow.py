@@ -525,3 +525,65 @@ def test_unrepresentable_fp32_feed_shift_preserves_finite_harmonic_action():
     y = export_array(exe, flow.apply(x, options))
     assert_allclose(y[0, 0], np.expm1(1j * omega * dt) / (1j * omega), atol=2e-44, rtol=3e-5)
     assert y[1, 0] == 1
+
+
+@pytest.mark.parametrize("coupling", [0., 0.1])
+@pytest.mark.parametrize("precision,carrier,tolerance", [("fp32", 1e8, 2e-6), ("fp64", 1e12, 2e-12)])
+def test_common_energy_preserves_density_splittings(coupling, precision, carrier, tolerance):
+    from scipy.linalg import expm
+
+    d, dt = 12, 0.6
+    space = space_of(d)
+    h = np.diag(np.arange(d) / 8)
+    h[0, 1] = h[1, 0] = coupling
+    model = coherent(op(space, h + carrier*np.eye(d)))
+    exe = execution("native", precision=precision)
+    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    rho = np.ones((d, d)) / d
+    initial = upload_array(exe, rho.reshape(d*d, 1))
+    u = expm(-1j*dt*h)
+    expected = (u @ rho @ u.conj().T).ravel(order="F")
+    options = dict(rtol=None, atol=None, max_step=None)
+    assert_allclose(export_array(exe, flow.apply(initial, 0, dt, **options))[:, 0], expected, rtol=0, atol=tolerance)
+    assert_allclose(export_array(exe, flow.matrix(0, dt, **options)), np.kron(u.conj(), u), rtol=0, atol=tolerance)
+
+
+def test_fp32_separated_bands_keep_within_band_coherences():
+    from scipy.linalg import expm
+
+    d, dt = 12, 0.6
+    space = space_of(d)
+    h = np.diag(np.linspace(0, 1, d))
+    h[0, 1] = h[1, 0] = 0.1
+    bands = [1e8] * (d//2) + [-1e8] * (d//2)
+    model = coherent(op(space, h + np.diag(bands)))
+    exe = execution("native", precision="fp32")
+    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    rho = np.zeros((d, d))
+    rho[:d//2, :d//2] = 2/d
+    initial = upload_array(exe, rho.reshape(d*d, 1))
+    u = expm(-1j*dt*h)
+    expected = (u @ rho @ u.conj().T).ravel(order="F")
+    actual = flow.apply(initial, 0, dt, rtol=None, atol=None, max_step=None)
+    assert_allclose(export_array(exe, actual)[:, 0], expected, atol=2e-6)
+
+
+def test_fp32_dense_hermitian_with_nearby_levels_uses_hilbert_action():
+    from scipy.linalg import expm
+
+    d, dt = 75, .23
+    rng = np.random.default_rng(145)
+    space = space_of(d)
+    a = rng.normal(size=(d, d))
+    h = (a + a.T) / (2*np.sqrt(d))
+    model = coherent(op(space, h))
+    exe = execution("native", precision="fp32")
+    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    assert flow.linear is None
+    rho = np.zeros((d, d))
+    rho[0, 0] = 1
+    coords = upload_array(exe, rho.reshape(d*d, 1))
+    u = expm(-1j*dt*h)
+    expected = (u @ rho @ u.conj().T).ravel(order="F")
+    actual = flow.apply(coords, 0, dt, rtol=None, atol=None, max_step=None)
+    assert_allclose(export_array(exe, actual)[:, 0], expected, rtol=0, atol=2e-6)
