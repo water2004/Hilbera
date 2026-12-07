@@ -220,8 +220,9 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
         if (use_actions) {
             // One polynomial for the entire space; its bound applies to all
             // linear combinations of the returned columns.
-            const auto advanced = polynomial_action(rt, in, clock.duration, action, plan, impl.norm_bound,
-                                                    clock.rtol, clock.atol);
+            const auto advanced = polynomial_action(rt, in, clock.duration, action, plan);
+            if (!advanced.storage)
+                return std::nullopt; // A columnwise retry cannot certify a reusable operator.
             runtime_ops::copy_to(rt, out, advanced);
         } else {
             action(out, in, 1);

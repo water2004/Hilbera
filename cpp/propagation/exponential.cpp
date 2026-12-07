@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <tuple>
 #include <cmath>
 
 namespace hb {
@@ -149,13 +150,16 @@ KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, do
 }
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
-                         const ScaledAction& apply, double rtol, double atol, double entries_per_row, FieldExtents field) {
+                         const ScaledAction& apply, double rtol, double atol, double entries_per_row,
+                         FieldExtents field) {
     if (bound == 0 || duration == 0)
         return rt.copy(state);
     const auto polynomial = action_polynomial(bound, field, duration, rtol, runtime_ops::storage_epsilon(rt));
     const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
                                              : std::numeric_limits<double>::infinity();
     const auto [basis, cycles] = krylov_plan(state.rows, entries_per_row, rtol, products);
+    Array output;
+    std::size_t completed = 0;
     if (!polynomial.steps || cycles > 1) {
         // Normalize the time variable when a tiny FP32 rate could produce
         // an unrepresentable reciprocal during Arnoldi normalization.
@@ -168,25 +172,33 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
             if (part != factor)
                 scaled_copy(rt, out, out, factor / part);
         };
-        auto result = detail::sparse_exponential_action(rt, state, rescale ? 1. : duration,
-                                                       rtol, atol, action, basis, cycles);
-        if (result.storage)
-            return result;
+        std::tie(output, completed) = detail::sparse_exponential_action(
+            rt, state, rescale ? 1. : duration, rtol, atol, action, basis, cycles);
+        if (completed == state.cols)
+            return output;
     }
-    return polynomial_action(rt, state, duration, apply, polynomial, bound, rtol, atol);
+    const auto offset = completed * state.rows;
+    const auto pending = state.view(state.rows, state.cols - completed, offset);
+    auto tail = polynomial_action(rt, pending, duration, apply, polynomial);
+    if (!tail.storage) {
+        // A finite endpoint can have unrepresentable polynomial intermediates.
+        // The one-norm plan can use scaled Arnoldi on these state columns.
+        tail = exponential_action(rt, pending, bound, duration, apply, rtol, atol, entries_per_row);
+    }
+    if (!completed)
+        return tail;
+    auto destination = output.view(tail.rows, tail.cols, offset);
+    copy_to(rt, destination, tail);
+    return output;
 }
 
 Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
-                        ActionPolynomial polynomial, double bound, double rtol, double atol) {
+                        ActionPolynomial polynomial) {
     if (!polynomial.steps || polynomial.degree <= 0)
         throw std::invalid_argument("an exponential polynomial requires a finite step plan");
     if (polynomial.chebyshev_width) {
         auto result = chebyshev_action(rt, state, duration, apply, polynomial);
-        if (result.storage && std::isfinite(rt.max_abs(result)))
-            return result;
-        // Finite endpoints can have unrepresentable intermediate terms.
-        // Retry the original input with the one-norm plan and scaled Arnoldi.
-        return exponential_action(rt, state, bound, duration, apply, rtol, atol);
+        return result.storage && std::isfinite(rt.max_abs(result)) ? result : Array{};
     }
     const double step = duration / polynomial.steps;
     auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);

@@ -11,9 +11,9 @@ namespace hb::detail {
 
 // Restarted Arnoldi with the two-term local error estimate of EXPOKIT
 // (Sidje, ACM TOMS 24(1), 1998). A rejected step reuses its Krylov basis.
-Array sparse_exponential_action(Runtime& rt, const Array& state, double duration,
-                                double rtol, double atol, const SparseExponentialAction& apply,
-                                std::size_t basis_size, double cycle_budget) {
+std::pair<Array, std::size_t> sparse_exponential_action(
+    Runtime& rt, const Array& state, double duration, double rtol, double atol,
+    const SparseExponentialAction& apply, std::size_t basis_size, double cycle_budget) {
     constexpr std::size_t max_trials = 1000000;
     const auto m = std::min(state.rows, basis_size);
     const auto pitch = m + 2;
@@ -167,10 +167,11 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                     // The accepted projected step measures the bandwidth seen by
                     // this input. If repeated orthogonalization would cost more
                     // than the independently bounded block polynomial, switch
-                    // before advancing any column. An invariant basis always wins.
-                    if (!invariant && col == 0 && remaining == duration && step < remaining &&
+                    // before advancing this column. Earlier columns may have
+                    // had an invariant subspace and are already complete.
+                    if (!invariant && remaining == duration && step < remaining &&
                         remaining / (step * growth) > cycle_budget)
-                        return {};
+                        return {col ? output : Array{}, col};
                     rt.linear(current, {work}, {scale});
                     remaining -= step;
                     step *= growth;
@@ -180,7 +181,7 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
             }
         }
     }
-    return output;
+    return {output, state.cols};
 }
 
 } // namespace hb::detail

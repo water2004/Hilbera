@@ -558,6 +558,10 @@ def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
     rng = np.random.default_rng(83)
     inputs = (rng.normal(size=(size, 3)) + 1j * rng.normal(size=(size, 3))).astype(dtype)
     inputs *= [1., 1e-10, 0.]
+    # The first column is an exact eigenvector. Its cheap Arnoldi endpoint
+    # must survive a switch to a block polynomial for the broad second one.
+    inputs[:, 0] = 0
+    inputs[-1, 0] = 1
     expected = inputs.astype(complex)
     expected[1::2] += (duration * coupling)[:, None] * inputs[::2]
     expected *= np.repeat(np.exp(duration * diagonal), 2)[:, None]

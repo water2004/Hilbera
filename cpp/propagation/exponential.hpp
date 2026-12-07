@@ -59,7 +59,7 @@ struct KrylovPlan {
 };
 
 Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
-                        ActionPolynomial polynomial, double bound, double rtol, double atol);
+                        ActionPolynomial polynomial);
 
 KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double polynomial_products);
 
