@@ -44,14 +44,14 @@ SpectralAmplitude::SpectralAmplitude(Runtime& r, const Array& generator) {
         return;
 
     auto& V = basis.vectors;
-    const auto identity = runtime_ops::identity(r, n);
+    auto identity = runtime_ops::identity(r, n);
     auto inverse = inverse_eigenbasis(r, V, identity);
     if (!inverse.storage)
         return;
     inverse_norm_ = euclidean_norm_bound(r, inverse);
     condition_ = euclidean_norm_bound(r, V) * inverse_norm_;
 
-    auto error = r.copy(identity);
+    auto error = std::move(identity);
     r.gemm(error, V, inverse, false, false, 1, -1);
     inverse_defect_ = euclidean_norm_bound(r, error);
     r.gemm(error, generator, V, false, false, 1, 0);
@@ -111,20 +111,20 @@ SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseAr
     auto dense = r.empty(n, n);
     r.spmm(dense, generator, identity, 1, 0);
     auto basis = r.eigenbasis(dense);
+    dense = {};
     if (!basis.values.storage || !basis.vectors.storage)
         return;
     auto& V = basis.vectors;
     auto inverse = inverse_eigenbasis(r, V, identity);
     if (!inverse.storage)
         return;
-    dense = {};
 
     inverse_norm_ = r.one_norm(inverse);
     basis_norm_ = r.one_norm(V);
     basis_trace_bound_ = basis_norm_;
     if (!std::isfinite(basis_norm_ * inverse_norm_))
         return;
-    auto error = r.copy(identity);
+    auto error = std::move(identity);
     r.gemm(error, V, inverse, false, false, 1, -1);
     inverse_defect_ = r.one_norm(error);
 
