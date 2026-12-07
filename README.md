@@ -160,7 +160,7 @@ from hilbera import Instrument, density, instrument_map, measure, trace
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
 joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
-read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
+read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
 
@@ -169,7 +169,7 @@ rho_click = click @ density(joint)
 p_click = trace(rho_click).real
 ~~~
 
-`measure` samples an outcome and normalizes the remaining electron state. In the last three lines, the input density supplies the joint space. The click map removes the field and returns $\rho_{\rm click}=\mathcal I_1(\rho)$ on the electron space, with trace $p_1=1/2$. An outcome with several Kraus terms sums their contributions without sampling a Kraus index.
+`measure` samples an outcome and normalizes the remaining electron state. In the last three lines, the input density supplies the joint space. The click map removes the field and returns $\rho_{\rm click}=\mathcal I_1(\rho)$ on the electron space, with trace $p_1=1/2$. Pass a single Kraus operator directly, or give a tuple for an outcome with several Kraus terms. The latter sums their contributions without sampling a Kraus index.
 
 A follow-up decay acts on the electron space returned by `click`, with the click probability still in the trace:
 

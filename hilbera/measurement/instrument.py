@@ -16,14 +16,20 @@ from ..algebra.spaces import Space, factors
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class Instrument:
-    """An immutable Kraus grouping. Completeness is checked on numerical application."""
+    """Each outcome accepts one Kraus operator or an iterable of operators.
+
+    Completeness is checked on numerical application.
+    """
 
     source: Space | None
     target: Space | None
     outcomes: Mapping[Hashable, tuple[Operator | Bra, ...]]
 
-    def __init__(self, outcomes: Mapping[Hashable, Iterable[Operator | Bra]]):
-        ops = {key: tuple(value) for key, value in outcomes.items()}
+    def __init__(self, outcomes: Mapping[Hashable, Operator | Bra | Iterable[Operator | Bra]]):
+        ops = {
+            key: (value,) if isinstance(value, (Operator, Bra)) else tuple(value)
+            for key, value in outcomes.items()
+        }
         if not ops or any(not group for group in ops.values()):
             raise ValueError("each instrument outcome must have at least one Kraus operator")
         kraus = tuple(k for group in ops.values() for k in group)
@@ -41,7 +47,7 @@ class Instrument:
     def refine(self) -> Instrument:
         """Resolve each Kraus term as its own outcome, labeled (label, zero-based index)."""
         return Instrument({
-            (label, index): (k,)
+            (label, index): k
             for label, group in self.outcomes.items()
             for index, k in enumerate(group)
         })

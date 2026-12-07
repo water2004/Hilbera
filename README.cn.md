@@ -128,7 +128,7 @@ from hilbera import Instrument, density, instrument_map, measure, trace
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
 joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
-read_light = Instrument({0: (dag(vacuum),), 1: (dag(photon),)})
+read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
 
@@ -137,7 +137,7 @@ rho_click = click @ density(joint)
 p_click = trace(rho_click).real
 ```
 
-`measure` 按概率抽样，返回结果和归一化的条件态。最后三行从输入密度算符取得联合空间，测掉光场后返回电子空间中的 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。同一结果有多个 Kraus 项时，各项的贡献相加。
+`measure` 按概率抽样，返回结果和归一化的条件态。最后三行从输入密度算符取得联合空间，测掉光场后返回电子空间中的 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。单个 Kraus 算符可以直接写；同一测量结果有多个 Kraus 算符时，用元组列出，各项的贡献相加。
 
 点击后只剩电子空间。可以接上一段电子自发衰减，演化过程中仍保留点击的概率权重：
 

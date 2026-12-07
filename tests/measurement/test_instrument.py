@@ -10,12 +10,14 @@ from hilbera import (
 )
 
 
-def test_grouped_rectangular_kraus_operators_mix_instead_of_adding_amplitudes():
+@pytest.mark.parametrize("wrap_single", [False, True], ids=["operator", "singleton-tuple"])
+def test_grouped_rectangular_kraus_operators_mix_instead_of_adding_amplitudes(wrap_single):
     a, b, c, low, high = (Ket() for _ in range(5))
     source, target = HilbertSpace(a, b, c), HilbertSpace(low, high)
+    K_single = high @ dag(c)
     instrument = Instrument({
         "grouped": (low @ dag(a), high @ dag(b)),
-        "single": (high @ dag(c),),
+        "single": (K_single,) if wrap_single else K_single,
     })
     psi = sqrt(0.3) * a + 1j * sqrt(0.2) * b + sqrt(0.5) * c
 

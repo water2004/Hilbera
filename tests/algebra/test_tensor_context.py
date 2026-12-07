@@ -51,7 +51,7 @@ def test_noncontiguous_placement_and_ambiguous_or_absent_factors():
 def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
     a0, a1, f0, f1, c0 = (Ket() for _ in range(5))
     A, F, C = HilbertSpace(a0, a1), HilbertSpace(f0, f1), HilbertSpace(c0)
-    read = Instrument({0: (dag(f0),), 1: (dag(f1),)})
+    read = Instrument({0: dag(f0), 1: dag(f1)})
     psi = (((a0 & f0) & c0) + ((a1 & f1) & c0)) / sqrt(2)
     for state in (psi, density(psi)):
         out = measurement_outcomes(state, read)
