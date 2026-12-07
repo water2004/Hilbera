@@ -150,6 +150,33 @@ def test_constant_trajectory_with_medium_dense_operators(environment):
     assert_allclose(hb.matrix(state), expected, rtol=0, atol=2e-5 if precision == "fp32" else 2e-10)
 
 
+def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch):
+    from hilbera.backends import native
+
+    _, precision = environment
+    g0, g1, e = hb.Ket(), hb.Ket(), hb.Ket()
+    hb.HilbertSpace(g0, g1, e)
+    omega, start, delay = 20_000., 4036.152, .13
+    L = ((g0 @ hb.dag(e)) + hb.harmonic(omega) * (g1 @ hb.dag(e))) / math.sqrt(2)
+    bounds = []
+    options = native._options
+
+    def record_bound(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
+        bounds.append((max_step, max_frequency))
+        return options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=timed)
+
+    monkeypatch.setattr(native, "_options", record_bound)
+
+    class Draws:
+        random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)
+
+    state = hb.evolve_once(e, hb.dissipator(L), .4, start=start, max_step=.05, rng=Draws())
+    expected = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
+    assert bounds == [(.05, 0)]
+    assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0,
+                    atol=2e-3 if precision == "fp32" else 5e-8)
+
+
 def test_product_waiting_preserves_the_collective_jump_and_spectator(environment):
     _, precision = environment
     A, B = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (12, 11))

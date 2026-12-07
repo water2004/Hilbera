@@ -163,6 +163,14 @@ first gate on A took 5.08 s and 0.50 s, and the first gate on B took 2.04 s
 and 1.22 s. Total runtime was 20.23 s versus 11.70 s. All 22 measurements
 agreed; the maximum phase-aligned ket distance was $4.44\times10^{-7}$.
 
+For a 1.958 us two-tone B pulse at absolute time 4036.152 us, the prepared
+waiting drift has a band at 80.58 rad/us. The collapse amplitudes themselves
+had a band at 17,933.69 rad/us, which had incorrectly limited the integration
+step even though it cancels out of the waiting drift. The measured CPU
+endpoint fell from about 26 s to 1.4 s at `rtol=1e-9`, with no change to
+absolute jump phases. Starts at the same beat phase agreed in ket 2-norm
+to $5.4\times10^{-11}$ after removing a global phase.
+
 ### Stiff block regression
 
 The 72-level model has 1,800 active operator coordinates and 33,078 nonzero

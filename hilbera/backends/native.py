@@ -406,9 +406,12 @@ class _Prepared:
         # One trajectory uses the declared channel list, never independent
         # stochastic trajectories of entangled factors.
         kernel, exe = (self.full if mixed else self._kernel), self.exe
-        options = _options(exe, start, duration, rtol, atol, max_step, kernel.max_frequency, timed=kernel.timed)
-        draw = None if rng is None else lambda: uniform(rng)
         waiting = kernel.waiting(duration, mixed=mixed)
+        # Prepared waiting uses the frequencies of H and sum(L^dagger L).
+        # A phase present only in L is evaluated at the event, not integrated.
+        max_frequency = 0 if waiting is not None else kernel.max_frequency
+        options = _options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=kernel.timed)
+        draw = None if rng is None else lambda: uniform(rng)
         if mixed or not self.axes:
             return kernel.core.once(state, options, mixed, draw, waiting)
         first, last, d, rest = ket_permutation(exe, self.model.space, self.axes)
