@@ -26,12 +26,14 @@ private:
 class SpectralDensity {
 public:
     SpectralDensity(std::shared_ptr<Runtime> engine, const SparseArray& generator, std::size_t hilbert_dimension = 0);
-    std::optional<Array> apply(const Array& state, double duration, double rtol, bool whole_space_only = false);
+    std::optional<Array> apply(const Array& state, double duration, double rtol);
+    std::optional<Array> matrix(double duration, double rtol);
     std::size_t storage_bytes() const {
         return (values_.size() + vectors_.size() + inverse_.size() + residuals_.size()) * sizeof(Complex);
     }
 
 private:
+    double operator_error(double duration) const;
     std::shared_ptr<Runtime> runtime_;
     Array values_, vectors_, inverse_, residuals_;
     double basis_norm_ = 0, basis_trace_bound_ = 0, inverse_norm_ = 0;

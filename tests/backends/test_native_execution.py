@@ -590,8 +590,9 @@ def test_dense_exponential_on_a_complex_jordan_block(environment):
         assert_allclose(actual, np.exp(t * shift) * expected, rtol=tolerance, atol=tolerance)
 
 
-def test_checked_period_power_for_multiple_rhs(environment):
-    from hilbera._core import LinearFlow, Options
+@pytest.mark.parametrize("storage", ["dense", "csr"])
+def test_checked_period_power_for_multiple_rhs(environment, storage):
+    from hilbera._core import LinearFlow, Options, SparseFlow
     from hilbera.numerics.coordinates import export_array, upload_array
     from hilbera.numerics.execution import execution
 
@@ -600,8 +601,13 @@ def test_checked_period_power_for_multiple_rhs(environment):
     period = 2 * math.pi / omega
     duration = 8 * period + .37
     swaps = np.kron(np.eye(dim // 2), [[0, 1], [1, 0]])
-    mode = upload_array(exe, -.5j * swaps)
-    flow = LinearFlow(exe.runtime, [(omega, mode), (-omega, mode)], period)
+    if storage == "dense":
+        mode = upload_array(exe, -.5j * swaps)
+        flow = LinearFlow(exe.runtime, [(omega, mode), (-omega, mode)], period)
+    else:
+        csr = csr_array(-.5j * swaps)
+        mode = exe.runtime.sparse(dim, dim, csr.indptr.tolist(), csr.indices.tolist(), csr.data.tolist())
+        flow = SparseFlow(exe.runtime, [(omega, mode), (-omega, mode)], period=period)
     options = Options(start, duration, *exe.tolerances, math.inf)
     angle = (math.sin(omega * (start + duration)) - math.sin(omega * start)) / omega
     expected = math.cos(angle) * np.eye(dim) - 1j * math.sin(angle) * swaps
@@ -632,6 +638,38 @@ def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
             psi = psi[::-1]
         t += h
     assert_allclose(hb.matrix(result).ravel(), psi, atol=3e-11, rtol=0)
+
+
+def test_sparse_endpoint_and_independent_weighted_columns(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    n = 130
+    # A Jordan chain with an exact lower-triangular exponential. Two
+    # independent columns have very different weights and starting rows.
+    rate = -0.75 + 1.25j
+    A = diags([np.full(n, rate), np.ones(n - 1)], [0, -1], format="csr")
+    csr = exe.runtime.sparse(n, n, A.indptr.tolist(), A.indices.tolist(), A.data.tolist())
+    flow = SparseFlow(exe.runtime, [(0., csr)], abs(rate) + 1)
+    inputs = np.eye(n)[:, [0, n // 2]] * [1e-6, 1.]
+    rtol, atol = exe.tolerances
+    for duration in (0.01, 5.):
+        # Resolve the shape of the rare branch as well as its weight.
+        options = Options(0., duration, rtol, atol * 1e-6, math.inf)
+        expected = np.zeros((n, n), dtype=complex)
+        value = np.exp(rate * duration)
+        for k in range(n):
+            j = np.arange(n - k)
+            expected[j + k, j] = value
+            value *= duration / (k + 1)
+        matrix = export_array(exe, flow.matrix(options))
+        output = export_array(exe, flow.apply(upload_array(exe, inputs), options))
+        tol = 3e-5 if precision == "fp32" else 2e-9
+        assert_allclose(matrix, expected, rtol=0, atol=tol)
+        assert_allclose(output / [1e-6, 1.], (expected @ inputs) / [1e-6, 1.], rtol=0, atol=tol)
 
 
 def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environment, monkeypatch):

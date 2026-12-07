@@ -201,13 +201,11 @@ std::optional<Array> Generator::density_matrix(const Options& options, const std
     const auto d = kernel.dimension();
     if (!clock.duration)
         return runtime_ops::identity(rt, d * d);
-    const auto& g = action.prepare_matrix(clock.left);
     Array result;
     if (action.recycles()) {
+        const auto& g = action.prepare_matrix(clock.left);
         const auto order = d * d;
-        constexpr std::size_t explicit_workspace = 256 * 1024 * 1024;
-        const auto scalar_bytes = rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
-        if (order > explicit_workspace / (8 * scalar_bytes) / order)
+        if (!fits_dense_exponential(rt, order, 1, explicit_exponential_workspace))
             return std::nullopt;
         const double span = action.dense_bound(g) * clock.duration;
         const auto action_scale = contractive_scale(span, clock.rtol, rt.fp32);
@@ -221,7 +219,7 @@ std::optional<Array> Generator::density_matrix(const Options& options, const std
             return std::nullopt;
         result = exponential(rt, action.liouvillian(g), clock.duration);
     } else {
-        const auto amplitude = exponential(rt, g, clock.duration);
+        const auto amplitude = evolution_->propagator(action, clock.duration, true);
         result = runtime_ops::kron(rt, runtime_ops::transform(rt, amplitude, false, true), amplitude);
     }
     check_finite(rt, result);

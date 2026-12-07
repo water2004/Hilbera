@@ -10,7 +10,9 @@ namespace hb {
 // The caller holds the runtime mutex.
 Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
 // Guard speculative dense preparation. Explicit matrix requests own their output.
-bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0);
+constexpr std::size_t explicit_exponential_workspace = 256 * 1024 * 1024;
+bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0,
+                            std::size_t workspace = 8 * 1024 * 1024);
 
 // Observe recurring requested intervals without storing propagators or
 // recording random root-finder probes. Called under the generator's lock.
@@ -48,6 +50,9 @@ struct KrylovPlan {
     std::size_t basis;
     double cycles;
 };
+
+Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
+                        TaylorScale polynomial);
 
 KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double polynomial_products);
 

@@ -19,6 +19,7 @@ public:
     Array deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
                         const std::vector<bool>& recycle);
     bool wants_propagator(const Action& action, std::size_t columns, const Clock& clock);
+    Array propagator(Action& action, double duration, bool remember);
     void apply_exponential(Array& out, const Array& in, Action& action, double duration, bool remember);
 
 private:
@@ -34,7 +35,6 @@ private:
     std::vector<Endpoint> endpoints;
     std::size_t retained_bytes = 0;
 
-    Array propagator(Action& action, double duration, bool remember);
     Array constant_action(const Array& state, Action& action, const Clock& clock);
 };
 

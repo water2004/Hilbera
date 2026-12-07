@@ -56,13 +56,17 @@ Array LinearFlow::apply(const Array& state, const Options& options) const {
 struct SparseFlow::Impl {
     std::shared_ptr<Runtime> runtime;
     std::size_t dim = 0;
-    double fastest = 0, norm_bound, entries = 0;
+    double fastest = 0, norm_bound, entries = 0, period;
+    std::vector<double> frequencies;
+    std::optional<CyclePair> cycle_pair;
     std::vector<std::pair<double, SparseArray>> modes;
 
-    Impl(std::shared_ptr<Runtime> rt, std::vector<std::pair<double, SparseArray>> input, double bound)
-        : runtime(std::move(rt)), norm_bound(bound) {
+    Impl(std::shared_ptr<Runtime> rt, std::vector<std::pair<double, SparseArray>> input, double bound, double p)
+        : runtime(std::move(rt)), norm_bound(bound), period(p) {
         if (!runtime)
             throw std::invalid_argument("sparse flow requires a runtime");
+        if (!(period > 0))
+            throw std::invalid_argument("sparse flow requires a positive period or infinity");
         if (!(bound >= 0))
             throw std::invalid_argument("a sparse exponential needs a nonnegative norm bound");
         modes.reserve(input.size());
@@ -74,30 +78,99 @@ struct SparseFlow::Impl {
             dim = matrix.rows;
             if (!matrix.entries)
                 continue;
+            frequencies.push_back(frequency);
             entries += matrix.entries;
             modes.emplace_back(frequency, std::move(matrix));
             fastest = std::max(fastest, std::abs(frequency));
         }
     }
 
-    void action(Array& out, const Array& in, double time, double scale) const {
-        bool first = true;
-        for (const auto& [frequency, matrix] : modes) {
-            const Complex weight = frequency == 0 ? Complex(scale) : scale * phase(frequency, time);
-            runtime->spmm(out, matrix, in, weight, first ? 0 : 1);
-            first = false;
+    void action(Array& out, const Array& in, double time, double scale,
+                const std::vector<Complex>& anchors = {}) const {
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            const auto& [frequency, matrix] = modes[i];
+            Complex weight = frequency == 0 ? Complex(scale) : scale * phase(frequency, time);
+            if (!anchors.empty())
+                weight *= anchors[i];
+            runtime->spmm(out, matrix, in, weight, i ? 1 : 0);
         }
     }
 };
 
 SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
-                       double one_norm_bound)
-    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound)) {}
+                       double one_norm_bound, double period)
+    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound, period)) {}
 
 SparseFlow::~SparseFlow() = default;
 
-Array SparseFlow::apply(const Array& state, const Options& options) const {
+double SparseFlow::action_work(const Options& options) const {
     const auto& impl = *impl_;
+    const Clock clock(options, *impl.runtime);
+    if (!clock.duration || !impl.entries)
+        return 0;
+    const auto plan = action_scale(impl.norm_bound * clock.duration, clock.rtol,
+                                   runtime_ops::storage_epsilon(*impl.runtime));
+    // A cost estimate for one RHS. The actual action may finish much sooner
+    // on an invariant Krylov subspace. The caller also sees previous calls.
+    return plan.steps ? double(plan.steps) * plan.degree * (impl.entries + 2 * impl.dim)
+                      : std::numeric_limits<double>::infinity();
+}
+
+std::optional<Array> SparseFlow::matrix(const Options& options) const {
+    const auto& impl = *impl_;
+    auto& rt = *impl.runtime;
+    const Clock clock(options, rt);
+    if (impl.fastest)
+        return std::nullopt;
+    std::lock_guard lock(rt.mutex);
+    const auto n = impl.dim;
+    if (!n || !clock.duration || impl.modes.empty())
+        return identity(rt, n);
+    const auto plan = action_scale(impl.norm_bound * clock.duration, clock.rtol,
+                                   runtime_ops::storage_epsilon(rt));
+    // Sparse products for all basis columns versus a single dense GEMM.
+    // This conservatively favors blocked dense BLAS, whose scaling/squaring
+    // actually needs several GEMMs. Both routes have the same requested output.
+    const bool dense_fits = fits_dense_exponential(rt, n, 1, explicit_exponential_workspace);
+    if (!dense_fits && !plan.steps)
+        return std::nullopt;
+    const double action_work = double(plan.steps) * plan.degree * (impl.entries + 2 * n);
+    const bool use_actions = !dense_fits || (plan.steps && action_work <= double(n) * n);
+    // Assemble either the endpoint or the dense generator in place. Never
+    // keep a second whole identity or a list of all finished batches.
+    constexpr std::size_t batch_workspace = 8 * 1024 * 1024;
+    const std::size_t element_bytes = rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
+    const auto width = std::min(n, std::max<std::size_t>(1, batch_workspace / element_bytes / 6 / n));
+    auto result = rt.empty(n, n), basis = rt.empty(n, width);
+    auto ones = rt.empty(width, 1);
+    rt.fill(ones, 1);
+    const auto action = [&](Array& out, const Array& in, double scale) { impl.action(out, in, 0, scale); };
+    for (std::size_t first = 0; first < n; first += width) {
+        const auto count = std::min(width, n - first);
+        auto in = basis.view(n, count);
+        rt.fill(in, 0);
+        std::vector<Index> indices(count);
+        for (std::size_t j = 0; j < count; ++j)
+            indices[j] = static_cast<Index>(first + j * (n + 1));
+        rt.scatter(in, ones.view(count, 1), rt.indices(indices));
+        auto out = result.view(n, count, first * n);
+        if (use_actions) {
+            // One polynomial for the entire space; its bound applies to all
+            // linear combinations of the returned columns.
+            const auto advanced = polynomial_action(rt, in, clock.duration, action, plan);
+            runtime_ops::copy_to(rt, out, advanced);
+        } else {
+            action(out, in, 1);
+        }
+    }
+    if (!use_actions)
+        return exponential(rt, result, clock.duration);
+    check_finite(rt, result);
+    return result;
+}
+
+Array SparseFlow::apply(const Array& state, const Options& options) const {
+    auto& impl = *impl_;
     auto& rt = *impl.runtime;
     Clock clock(options, rt);
     if (!state.rows || (impl.dim && state.rows != impl.dim))
@@ -116,11 +189,19 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
                                     clock.rtol, clock.atol, impl.entries / impl.dim);
     } else {
         clock.max_step = std::min(clock.max_step, harmonic_step_phase / impl.fastest);
-        const auto action = [&](Array& out, const Array& in, double time) {
-            impl.action(out, in, time, 1);
+        const auto adaptive = [&](const Array& in, Clock interval, const std::vector<Complex>& anchors) {
+            if (interval.duration == 0)
+                return rt.copy(in);
+            const auto action = [&](Array& out, const Array& columns, double time) {
+                impl.action(out, columns, time, 1, anchors);
+            };
+            Integrator integrator(rt, in);
+            return integrator.run(in, 0, interval, action, [](const Array&) { return 0.0; }).state;
         };
-        Integrator integrator(rt, state);
-        result = integrator.run(state, 0, clock, action, [](const Array&) { return 0.0; }).state;
+        result = checked_period_power(rt, state, clock, impl.period, impl.frequencies,
+                                      impl.entries + impl.dim, impl.cycle_pair, adaptive);
+        if (!result.storage)
+            result = adaptive(state, clock, {});
     }
     check_finite(rt, result);
     return result;

@@ -165,20 +165,37 @@ SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseAr
     inverse_ = std::move(inverse);
 }
 
-std::optional<Array> SpectralDensity::apply(const Array& state, double duration, double rtol, bool whole_space_only) {
+double SpectralDensity::operator_error(double duration) const {
+    const double eps = runtime_ops::storage_epsilon(*runtime_);
+    const double phase_eps = 4 * std::numeric_limits<double>::epsilon() * duration;
+    const double growth = std::exp(growth_ * duration);
+    const double defect = growth * (rate_defect_ * duration + basis_norm_ * (8 * eps + phase_eps * fastest_));
+    return inverse_defect_ + inverse_norm_ * defect;
+}
+
+std::optional<Array> SpectralDensity::matrix(double duration, double rtol) {
+    if (!values_.storage || !(operator_error(duration) <= rtol))
+        return std::nullopt;
+    auto& r = *runtime_;
+    std::lock_guard lock(r.mutex);
+    const auto n = vectors_.rows;
+    auto scaled = r.empty(n, n), result = r.empty(n, n);
+    r.diagonal_exp(scaled, values_, inverse_, duration);
+    r.gemm(result, vectors_, scaled, false, false, 1, 0);
+    return result;
+}
+
+std::optional<Array> SpectralDensity::apply(const Array& state, double duration, double rtol) {
     if (!values_.storage)
         return std::nullopt;
     auto& r = *runtime_;
     // Variation of constants with a trace-norm contractive generator.
     const double eps = runtime_ops::storage_epsilon(r);
     const double phase_eps = 4 * std::numeric_limits<double>::epsilon() * duration;
-    const double growth = std::exp(growth_ * duration);
-    const double error_bound = growth * (rate_defect_ * duration + basis_norm_ * (8 * eps + phase_eps * fastest_));
+    const double error_bound = operator_error(duration);
     if (!std::isfinite(error_bound))
         return std::nullopt;
-    const bool whole_space = inverse_defect_ + inverse_norm_ * error_bound <= rtol;
-    if (!whole_space && whole_space_only)
-        return std::nullopt;
+    const bool whole_space = error_bound <= rtol;
     std::lock_guard lock(r.mutex);
     if (!whole_space && state.cols > 1) {
         // Relative acceptance is per right-hand side. A large column must

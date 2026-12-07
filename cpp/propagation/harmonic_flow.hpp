@@ -2,6 +2,7 @@
 
 #include "spectral.hpp"
 #include "exponential.hpp"
+#include "periodic.hpp"
 
 #include <tuple>
 #include <utility>
@@ -52,10 +53,6 @@ private:
         std::vector<Array> transfer;
         double spectral_error = 0;
     };
-    struct CyclePair {
-        double start, count, rtol, atol, max_step;
-        Array coarse, fine;
-    };
     static constexpr std::size_t endpoint_limit = 12;
 
     Runtime& runtime;
@@ -77,7 +74,6 @@ private:
     void set_feed_indices(const std::vector<Index>& inputs, const std::vector<Index>& outputs);
     Endpoint endpoint(double duration, bool retain, double spectral_budget);
     Array exact(const Array& state, double start, double duration, bool retain = true);
-    Array periodic(const Array& state, const Clock& clock);
 };
 
 } // namespace hb

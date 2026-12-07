@@ -246,14 +246,18 @@ NB_MODULE(_core, module) {
         .def("apply", &LinearFlow::apply, nogil())
         .def("matrix", &LinearFlow::matrix, nogil());
     nb::class_<SparseFlow>(module, "SparseFlow")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, SparseArray>>, double>(),
-             "runtime"_a, "modes"_a, "one_norm_bound"_a = std::numeric_limits<double>::infinity(), nogil())
-        .def("apply", &SparseFlow::apply, nogil());
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, SparseArray>>, double, double>(),
+             "runtime"_a, "modes"_a, "one_norm_bound"_a = std::numeric_limits<double>::infinity(),
+             "period"_a = std::numeric_limits<double>::infinity(), nogil())
+        .def("apply", &SparseFlow::apply, nogil())
+        .def("matrix", &SparseFlow::matrix, nogil())
+        .def("action_work", &SparseFlow::action_work);
     nb::class_<SpectralDensity>(module, "SpectralDensity")
         .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&, std::size_t>(),
              "runtime"_a, "generator"_a, "hilbert_dimension"_a = 0, nogil())
         .def_prop_ro("storage_bytes", &SpectralDensity::storage_bytes)
-        .def("apply", &SpectralDensity::apply, "state"_a, "duration"_a, "rtol"_a, "whole_space_only"_a = false, nogil());
+        .def("apply", &SpectralDensity::apply, nogil())
+        .def("matrix", &SpectralDensity::matrix, nogil());
     module.def("cpu_runtime", &cpu_runtime, nogil());
     module.def("device_runtime", [](nb::capsule capsule) {
         return *static_cast<std::shared_ptr<Runtime>*>(capsule.data(runtime_abi));

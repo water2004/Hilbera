@@ -335,7 +335,10 @@ Array HarmonicFlow::advance(const Array& state, const Clock& clock) {
         return exponential_action(runtime, state, runtime.one_norm(base), clock.duration,
                                   apply, clock.rtol, clock.atol);
     }
-    auto result = periodic(state, clock);
+    auto result = checked_period_power(runtime, state, clock, period, frequencies, double(dim) * dim,
+        cycle_pair, [&](const Array& in, Clock interval, const std::vector<Complex>& anchors) {
+            return adaptive(in, interval, anchors);
+        });
     return result.storage ? result : adaptive(state, clock);
 }
 

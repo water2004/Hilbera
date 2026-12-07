@@ -201,12 +201,14 @@ def test_harmonic_resonance_and_silent_recycling(spectators):
     flow = HostFlow(model, layout, ())
     expected = np.zeros(layout.dim, dtype=complex)
     expected[:5] = [returned, coherence.conjugate(), coherence, returned, remaining]
+    # First apply to a single state. The populated and empty sectors are
+    # identical in both representations and the feed has been proved on all.
+    assert_allclose(flow.apply(initial, start, duration, **OPTIONS), expected, atol=3e-12)
     if spectators:
+        assert flow.flow.linear.feed is not None
         endpoint = flow.flow.linear.matrix(native_options(start, duration))
         assert endpoint is not None
         assert_allclose(export_array(flow.exe, endpoint) @ initial, expected, atol=3e-12)
-    assert_allclose(flow.apply(initial, start, duration, **OPTIONS),
-                    expected, atol=3e-12)
     silent = HostFlow(model, layout, (0,))
     assert_allclose(silent.apply(initial, start, duration, **OPTIONS), remaining * initial)
 
@@ -214,7 +216,8 @@ def test_harmonic_resonance_and_silent_recycling(spectators):
 def test_prepared_constant_endpoint_is_reused_for_state_application(monkeypatch):
     space = space_of(11)
     h = unit(11, 1, 0) + unit(11, 0, 1)
-    flow = HostFlow(coherent(op(space, h)), OperatorSpace(space), ())
+    model = coherent(op(space, h)) + dissipator(op(space, unit(11, 0, 1)))
+    flow = HostFlow(model, OperatorSpace(space), ())
     endpoint = flow.matrix(0, .375, **OPTIONS)
 
     def no_new_propagation(*args):
@@ -401,3 +404,124 @@ def test_dense_recycling_uses_hilbert_action_and_explicit_matrix(monkeypatch):
 
     monkeypatch.setattr(flow.flow, "apply", no_column_integration)
     assert_allclose(flow.matrix(0, dt, **OPTIONS), reference, atol=1e-12)
+
+
+def test_many_population_blocks_use_the_retained_coordinate_space():
+    from scipy.sparse import csr_array
+
+    # All 257 populations form an invariant space. Its sparse preparation
+    # and propagation depend on the retained columns, not the ambient d².
+    blocks = [space_of(1) for _ in range(257)]
+    layer = blocks
+    while len(layer) > 1:
+        layer = [layer[i] | layer[i+1] if i+1 < len(layer) else layer[i] for i in range(0, len(layer), 2)]
+    space = layer[0]
+    jump = csr_array(([1j], ([0], [space.dim-1])), shape=(space.dim, space.dim))
+    flow = HostFlow(dissipator(op(space, jump)), OperatorSpace(space, blocks=blocks), ())
+    assert flow.flow.linear is not None
+    initial = np.zeros(space.dim)
+    initial[-1] = 1
+    actual = flow.apply(initial, -3.1, .53, **OPTIONS)
+    expected = np.zeros(space.dim)
+    expected[-1] = np.exp(-.53)
+    expected[0] = 1 - expected[-1]
+    assert_allclose(actual, expected, atol=2e-12)
+
+
+def test_harmonic_pair_budget_keeps_original_time_dependent_channels(monkeypatch):
+    from hilbera.numerics import lindblad_structure
+
+    space = space_of(2)
+    rates = (0.5, 1.75, 3.25, 7.0)
+    components = [(0.25 + 0.09j*i) * unit(2, i % 2, i // 2) for i in range(4)]
+    jump = sum((harmonic(w) * op(space, c) for w, c in zip(rates[1:], components[1:])),
+               harmonic(rates[0]) * op(space, components[0]))
+    monkeypatch.setattr(lindblad_structure, "_DRIFT_EXPRESSION_BYTES", 8 * 1024)
+    flow = HostFlow(dissipator(jump), OperatorSpace(space), ())
+    assert flow.flow.kernel.structure.drift_operators is None
+    rho = np.array([0.6, -0.2j, 0.2j, 0.4])
+
+    def collapse(time):
+        return sum(np.exp(1j*w*time) * c for w, c in zip(rates, components))
+
+    ref = direct_ivp(rho, 0.3, 0.8, lambda _: np.zeros((2, 2)), [(collapse, True)], np.arange(4))
+    assert_allclose(flow.apply(rho, 0.3, 0.8, **OPTIONS), ref, atol=2e-10)
+
+
+def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembly(monkeypatch):
+    from scipy.linalg import expm
+    from hilbera.backends import structured_density
+
+    space = space_of(12)
+    rng = np.random.default_rng(7781)
+    a = rng.normal(size=(12, 12)) + 1j*rng.normal(size=(12, 12))
+    h = (a + a.conj().T) / 5
+    c = 0.1 * (rng.normal(size=(12, 12)) + 1j*rng.normal(size=(12, 12)))
+    model = coherent(op(space, h)) + dissipator(op(space, c))
+    g = -1j*h - 0.5*c.conj().T @ c
+    amplitude = expm(.51 * g)
+    rho = np.diag(np.arange(1, 13) / 87)
+    expected = amplitude @ rho @ amplitude.conj().T
+
+    def no_liouvillian(*args):
+        pytest.fail("expanded a full unrecycled density generator")
+
+    monkeypatch.setattr(structured_density, "density_generator_modes", no_liouvillian)
+    flow = HostFlow(model, OperatorSpace(space), (0,))
+    assert_allclose(flow.apply(rho.ravel(order="F"), 0, .51, **OPTIONS), expected.ravel(order="F"), atol=1e-12)
+    assert_allclose(flow.matrix(0, .51, **OPTIONS), np.kron(amplitude.conj(), amplitude), atol=2e-12)
+
+
+def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
+    from scipy.sparse import csr_array
+    from hilbera.backends.native import prepare
+    from hilbera.backends.structured_density import _spectra
+
+    exe = execution("native", precision="fp64")
+    space = space_of(7)
+    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
+    collapse = np.diag(np.linspace(0, 1, 7))
+    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(collapse)))
+
+    # Reconstruct the native generator, layout and prepared flow around the
+    # same mathematical model as happens when preparation LRUs evict them.
+    def fresh():
+        return prepare(model, execution=exe).operator_flow(OperatorSpace(space), ())
+
+    coords = upload_array(exe, np.ones((space.dim**2, 1)) / space.dim)
+    original = fresh()
+    options = dict(rtol=1e-9, atol=1e-11, max_step=np.inf)
+    for duration in (0.4, 0.41):
+        original.apply(coords, 0., duration, **options)
+    spectrum = _spectra(exe).get(original.linear.key)
+    assert spectrum is not None and spectrum.storage_bytes > 0
+    matrix = original.matrix(0., 0.42, **options)
+
+    def no_decomposition(*args):
+        pytest.fail("recreated flow recomputed its eigensystem")
+
+    monkeypatch.setattr(core, "SpectralDensity", no_decomposition)
+    recreated = fresh()
+    assert _spectra(exe).get(recreated.linear.key) is spectrum
+    for duration in (0.39, 0.43):
+        a = recreated.apply(coords, 0., duration, **options)
+        b = original.apply(coords, 0., duration, **options)
+        assert_allclose(export_array(exe, a), export_array(exe, b))
+    assert recreated.matrix(0., 0.42, **options) is matrix
+
+
+def test_unrepresentable_fp32_feed_shift_preserves_finite_harmonic_action():
+    from hilbera.backends.structured_density import _feed_forward
+    from hilbera.numerics.sparse_coordinates import csr_entries
+
+    exe = execution("native", precision="fp32")
+    omega, dt = 1e39, 1e-39
+    modes = {omega: {(0, 1): 1}}
+    assert _feed_forward(exe, 2, modes) is None
+    m = exe.runtime.sparse(2, 2, *csr_entries(2, modes[omega]))
+    flow = core.SparseFlow(exe.runtime, [(omega, m)])
+    x = upload_array(exe, [[0], [1]])
+    options = core.Options(0, dt, *exe.tolerances, np.inf)
+    y = export_array(exe, flow.apply(x, options))
+    assert_allclose(y[0, 0], np.expm1(1j * omega * dt) / (1j * omega), atol=2e-44, rtol=3e-5)
+    assert y[1, 0] == 1

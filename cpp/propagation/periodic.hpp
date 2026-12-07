@@ -3,6 +3,8 @@
 #include "runtime/runtime.hpp"
 
 #include <cmath>
+#include <functional>
+#include <optional>
 
 namespace hb {
 
@@ -19,6 +21,17 @@ inline Complex phase(double frequency, double time) {
         throw std::runtime_error("nonfinite Fourier phase");
     return {std::cos(angle), std::sin(angle)};
 }
+
+struct CyclePair {
+    double start, count, rtol, atol, max_step;
+    Array coarse, fine;
+};
+
+using AnchoredPropagation = std::function<Array(const Array&, Clock, const std::vector<Complex>&)>;
+// A common monodromy calculation for dense and CSR right-hand sides.
+Array checked_period_power(Runtime& rt, const Array& state, const Clock& clock, double period,
+                           const std::vector<double>& frequencies, double rhs_work,
+                           std::optional<CyclePair>& cache, const AnchoredPropagation& adaptive);
 
 bool period_power_worthwhile(double count, std::size_t dimension, std::size_t columns);
 bool periodic_phase_matches(double frequency, double period, double count, double rtol);

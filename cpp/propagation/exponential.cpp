@@ -125,6 +125,11 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
         if (result.storage)
             return result;
     }
+    return polynomial_action(rt, state, duration, apply, polynomial);
+}
+
+Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
+                        TaylorScale polynomial) {
     const double step = duration / polynomial.steps;
     auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);
     TaylorStep evaluator(rt, state);
@@ -169,8 +174,8 @@ auto dense_polynomials(double epsilon) {
 
 } // namespace
 
-bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices) {
-    constexpr std::size_t workspace = 8 * 1024 * 1024;
+bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices,
+                            std::size_t workspace) {
     const auto entries = workspace / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
     // Up to four powers (including I), polynomial result and GEMM destination;
     // allow one extra square for Runtime staging.

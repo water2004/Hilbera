@@ -12,6 +12,11 @@ from .fourier import coefficient_matrices, mode_terms, operator_terms
 from .sparse_coordinates import HOST_COORDINATE_BYTES, HOST_COORDINATE_CAPACITY, accumulate, sparse_reader
 
 
+# Bound persistent symbolic L†L expansion separately from disposable density
+# coordinate dictionaries. One ordered product uses several expression nodes.
+_DRIFT_EXPRESSION_BYTES = 8 * 2**20
+
+
 class LindbladStructure:
     def __init__(self, model, lower):
         self.space, self.lower = model.space, lower
@@ -49,14 +54,26 @@ class LindbladStructure:
         return tuple({w: reduce(add, (z * from_node(term) for z, term in terms)) for w, terms in modes.items()}
                      for modes in self.modes)
 
-    @cached_property
     def sparse_modes(self):
-        if self.mode_operators is None:
+        """Recover Hilbert coefficients for one layout preparation only."""
+        drift = self.drift_operators
+        if drift is None:
             return None
         read = sparse_reader(self.lower.scalar)
-        groups = tuple({w: read(op.expression) for w, op in group.items()}
-                       for group in (self.drift_operators, *self.mode_operators))
-        return None if any(entries is None for group in groups for entries in group.values()) else groups
+        groups, stored = [], 0
+        for group in (drift, *self.mode_operators):
+            values = {}
+            for w, op in group.items():
+                entries = read(op.expression)
+                if entries is None:
+                    return None
+                stored += 1 + len(entries)
+                if stored > HOST_COORDINATE_CAPACITY:
+                    return None
+                if entries:
+                    values[w] = entries
+            groups.append(values)
+        return groups
 
     @staticmethod
     def _coordinate_modes(modes, read):
@@ -77,6 +94,12 @@ class LindbladStructure:
         if self.mode_operators is None:
             return None
         h, *channels = self.mode_operators
+        # Each L†L mode pair builds several symbolic nodes, even if another
+        # pair has the same difference frequency. Keep that host preparation
+        # optional; the original ordered L(t) remains available as an action.
+        pair_count = sum(len(channel)**2 for channel in channels)
+        if (len(h) + pair_count) * 1024 > _DRIFT_EXPRESSION_BYTES:
+            return None
         drift = {w: -1j * op for w, op in h.items()}
         for channel in channels:
             for w, left in channel.items():
@@ -187,18 +210,15 @@ class LindbladStructure:
 
 
 # Peak host workspace for explicit coefficient dictionaries, their CSR upload
-# lists and sort scratch. On 64-bit CPython a pair, two integer keys, a
+# lists and per-column scratch. On 64-bit CPython a pair, two integer keys, a
 # complex number and a dict slot alone take about 180 bytes. Charge 256 to
 # include conversion scratch. No unmerged multiplication is charged as storage.
 _DENSITY_PREPARATION_BYTES = 128 * 2**20
 
 
-def density_generator_modes(structure, layout, silent):
+def density_generator_modes(groups, layout, silent):
     """Assemble retained density columns, checking exact off-layout leakage."""
     dim = layout.space.dim
-    groups = structure.sparse_modes
-    if groups is None:
-        return None
     drift, _, *channels = groups
     active_channels = [group for i, group in enumerate(channels) if i not in silent]
     if not layout.blocks:
@@ -211,14 +231,18 @@ def density_generator_modes(structure, layout, silent):
         if any(len(a)**2 > factored_work for group in active_channels for a in group.values()):
             return None
 
-    # Row pointers have to exist even for a zero row. A blocked layout also
-    # needs the full-to-packed index. Reject this preparation before allocating.
-    index_bytes = layout.dim * (96 if layout.blocks else 8)
-    capacity = (_DENSITY_PREPARATION_BYTES - index_bytes) // HOST_COORDINATE_BYTES
-    if capacity < 0:
+    # Hilbert coefficient dictionaries are already live. Indexed source
+    # columns are needed on both sides. Each mode pair has a distinct work
+    # record, including pairs whose differences ultimately coincide.
+    source_entries = sum(len(a) for group in groups for a in group.values())
+    indexed_entries = sum(map(len, drift.values())) + sum(len(a) for group in active_channels for a in group.values())
+    pair_count = 2 * len(drift) + sum(len(group)**2 for group in active_channels)
+    workspace = _DENSITY_PREPARATION_BYTES - (source_entries + 2 * indexed_entries) * HOST_COORDINATE_BYTES
+    workspace -= 384 * pair_count
+    if layout.blocks:
+        workspace -= layout.dim * 96
+    if workspace < 0:
         return None
-    positions = layout._positions
-    compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
 
     def columns(entries, conjugate=False):
         result = defaultdict(list)
@@ -239,6 +263,14 @@ def density_generator_modes(structure, layout, silent):
             for v, b in right.items():
                 terms[w-v][2].append((a, b))
 
+    # Even empty CSR rows need offsets for every frequency. Check before
+    # enumerating layout.dim input columns for each candidate difference.
+    workspace -= len(terms) * (layout.dim + 1) * 8
+    if workspace < 0:
+        return None
+    capacity = workspace // HOST_COORDINATE_BYTES
+    positions = layout._positions
+    compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
     result, stored = {}, 0
     for w, (left, right, recycling) in terms.items():
         entries = {}
@@ -256,6 +288,8 @@ def density_generator_modes(structure, layout, silent):
                 for row, c in a.get(i, ()):
                     for other, d in targets:
                         column[row + other*dim] += c * d
+                    if stored + len(entries) + len(column) > capacity:
+                        return None
             for row, z in column.items():
                 if z:
                     if compressed is not None:

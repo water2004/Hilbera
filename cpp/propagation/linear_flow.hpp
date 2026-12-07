@@ -40,14 +40,17 @@ class SparseFlow {
 public:
     // Each mode is an angular frequency and an immutable CSR matrix.
     SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
-               double one_norm_bound = std::numeric_limits<double>::infinity());
+               double one_norm_bound = std::numeric_limits<double>::infinity(),
+               double period = std::numeric_limits<double>::infinity());
     ~SparseFlow();
+    double action_work(const Options& options) const;
 
     SparseFlow(const SparseFlow&) = delete;
     SparseFlow& operator=(const SparseFlow&) = delete;
 
     // One or more state columns. This acquires runtime.mutex.
     Array apply(const Array& state, const Options& options) const;
+    std::optional<Array> matrix(const Options& options) const;
 
 private:
     struct Impl;
