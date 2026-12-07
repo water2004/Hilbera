@@ -322,7 +322,8 @@ Array HarmonicFlow::advance(const Array& state, const Clock& clock) {
                 return exact(state, clock.start, clock.duration);
         // Many right-hand sides amortize a square exponential; the ordinary
         // action can work directly on its columns.
-        if (state.cols >= dim && fits_dense_exponential(runtime, dim))
+        if (fits_dense_exponential(runtime, dim) &&
+            (state.cols >= dim || constant_durations.repeated(clock.duration)))
             return exact(state, clock.start, clock.duration);
         const auto apply = [&](Array& target, const Array& in, double scale) {
             runtime.gemm(target, base, in, false, false, scale, 0);

@@ -25,7 +25,7 @@ std::vector<bool> recycle_mask(std::size_t count, const std::vector<Index>& sile
 
 } // namespace
 
-bool LindbladEvolution::wants_propagator(const Action& action, std::size_t columns, const Clock& clock) const {
+bool LindbladEvolution::wants_propagator(const Action& action, std::size_t columns, const Clock& clock) {
     const auto d = kernel.dimension();
     if (!d)
         return false;
@@ -50,8 +50,11 @@ bool LindbladEvolution::wants_propagator(const Action& action, std::size_t colum
     const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
                                              : std::numeric_limits<double>::infinity();
     const double squarings = std::max(0.0, std::log2(span));
-    return products * (drift->row_work() + 2) * columns > (6 + squarings) * double(d) * d;
-
+    const double direct = products * (drift->row_work() + 2);
+    if (direct <= d)
+        return false;  // Sparse actions still beat even an already computed dense GEMV.
+    auto& recent = action.mode == GeneratorMode::coherent ? coherent_durations : waiting_durations;
+    return direct * columns > (6 + squarings) * double(d) * d || recent.repeated(clock.duration);
 }
 
 Array LindbladEvolution::propagator(Action& action, double duration, bool remember) {

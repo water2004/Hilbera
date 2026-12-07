@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lindblad.hpp"
+#include "propagation/exponential.hpp"
 
 namespace hb {
 
@@ -17,7 +18,7 @@ public:
     LindbladKernel kernel;
     Array deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
                         const std::vector<bool>& recycle);
-    bool wants_propagator(const Action& action, std::size_t columns, const Clock& clock) const;
+    bool wants_propagator(const Action& action, std::size_t columns, const Clock& clock);
     void apply_exponential(Array& out, const Array& in, Action& action, double duration, bool remember);
 
 private:
@@ -29,6 +30,7 @@ private:
         std::size_t bytes;
     };
     static constexpr std::size_t endpoint_limit = 12;
+    RecentDurations coherent_durations, waiting_durations;
     std::vector<Endpoint> endpoints;
     std::size_t retained_bytes = 0;
 

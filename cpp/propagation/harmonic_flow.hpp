@@ -1,6 +1,7 @@
 #pragma once
 
 #include "spectral.hpp"
+#include "exponential.hpp"
 
 #include <tuple>
 #include <utility>
@@ -68,6 +69,7 @@ private:
     Indices source, target, transfer_index;
     std::vector<Array> feed_blocks;
     std::vector<Endpoint> cache;
+    RecentDurations constant_durations;
     bool allow_spectrum = false, evaluated_duration = false;
     std::optional<SpectralAmplitude> amplitude_spectrum;
 

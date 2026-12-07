@@ -12,6 +12,14 @@ using runtime_ops::check_finite;
 using runtime_ops::copy_to;
 using runtime_ops::identity;
 
+bool RecentDurations::repeated(double duration) {
+    if (std::find(durations_.begin(), durations_.end(), duration) != durations_.end())
+        return true;
+    durations_[next_] = duration;
+    next_ = (next_ + 1) % durations_.size();
+    return false;
+}
+
 TaylorScale contractive_scale(double span, double rtol, bool fp32) {
     if (!std::isfinite(span) || span <= 0)
         return {};

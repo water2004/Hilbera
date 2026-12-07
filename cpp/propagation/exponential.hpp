@@ -2,6 +2,7 @@
 
 #include "runtime/runtime.hpp"
 
+#include <array>
 #include <functional>
 
 namespace hb {
@@ -10,6 +11,16 @@ namespace hb {
 Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
 // Guard speculative dense preparation. Explicit matrix requests own their output.
 bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0);
+
+// Observe recurring requested intervals without storing propagators or
+// recording random root-finder probes. Called under the generator's lock.
+class RecentDurations {
+public:
+    bool repeated(double duration);
+private:
+    std::array<double, 12> durations_{};
+    std::size_t next_ = 0;
+};
 
 struct TaylorScale {
     std::size_t steps = 0;
