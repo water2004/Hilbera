@@ -7,18 +7,19 @@ from operator import add
 from ..algebra.expression import expression_timed, scalar_is_real
 from ..algebra.linear import dag, from_node
 from ..algebra.placement import local_terms
+from ..algebra.spaces import TensorSpace
 from .fourier import coefficient_matrices, mode_terms, operator_terms
-from .sparse_coordinates import SPARSE_LIMIT, accumulate, sparse_reader
+from .sparse_coordinates import HOST_COORDINATE_BYTES, HOST_COORDINATE_CAPACITY, accumulate, sparse_reader
 
 
 class LindbladStructure:
-    def __init__(self, model, lower, *, operator_dense_limit):
+    def __init__(self, model, lower):
         self.space, self.lower = model.space, lower
-        self.operator_dense_limit = operator_dense_limit
+        split = isinstance(self.space, TensorSpace)
         # Coherent contributions sum to one H. Each collapse group stays one L.
         h = tuple(term for expr in model.coherent_terms
-                  for term in operator_terms(expr, split_above=operator_dense_limit))
-        self.groups = (h, *(operator_terms(expr, split_above=operator_dense_limit)
+                  for term in operator_terms(expr, separate_summands=split))
+        self.groups = (h, *(operator_terms(expr, separate_summands=split)
                             for expr in model.collapse_terms))
         self.timed = any(expression_timed(coeff) for group in self.groups for coeff, _ in group)
 
@@ -67,7 +68,7 @@ class LindbladStructure:
                 if values is None:
                     return None
                 accumulate(entries, values, weight)
-                if len(entries) > SPARSE_LIMIT:
+                if len(entries) > HOST_COORDINATE_CAPACITY:
                     return None
         return result
 
@@ -101,15 +102,27 @@ class LindbladStructure:
 
     @cached_property
     def hamiltonian_matrices(self):
-        return (None if self.space.dim > self.operator_dense_limit or self.modes[0] is None
-                else coefficient_matrices(self.modes[0], self.lower))
+        modes = self.modes[0]
+        if modes is None or not self._dense_validation(modes):
+            return None
+        return coefficient_matrices(modes, self.lower)
+
+    def _dense_validation(self, modes):
+        scalar_bytes = 8 if self.lower.exe.fp32 else 16
+        size = self.space.dim**2 * scalar_bytes
+        # Only combine native dense matrices or very small non-tensor sums.
+        # Sparse/lifted Hilbert checks can instead run on their true support.
+        if not isinstance(self.space, TensorSpace) and size <= 4096:
+            return True
+        return ((len(modes) + 3) * size <= 8 * 2**20 and
+                all(term.operation in ("array", "buffer") for terms in modes.values() for _, term in terms))
 
     def _matches_dual(self, a, b):
         r = self.lower.runtime
         defect = a if b is None else r.linear([a, r.transform(b, True, True)], [1, -1])
         return r.max_abs(defect) <= max(1e-12, 16 * self.lower.exe.epsilon) * (1 + r.max_abs(a))
 
-    def _sparse_hermitian(self, modes, partner):
+    def _sparse_hermitian(self, modes, partner, *, independent=True):
         read = sparse_reader(self.lower.scalar)
         by_support = {}
         for frequency, terms in modes.items():
@@ -141,7 +154,11 @@ class LindbladStructure:
         if combined is None:
             return False
         if not matches(combined):
-            raise ValueError("the total Hamiltonian must be Hermitian")
+            if independent:
+                raise ValueError("the total Hamiltonian must be Hermitian")
+            # Different real time functions may cancel. Check the total H(t)
+            # in the native evaluator if coefficient-wise proof failed.
+            return False
         return True
 
     @cached_property
@@ -164,8 +181,8 @@ class LindbladStructure:
                 groups.setdefault(coefficient, []).append((1, term))
             else:
                 return False
-        if self.space.dim > self.operator_dense_limit:
-            return self._sparse_hermitian(groups, lambda key: key)
+        if not self._dense_validation(groups):
+            return self._sparse_hermitian(groups, lambda key: key, independent=False)
         return all(self._matches_dual(a, a) for a in coefficient_matrices(groups, lower).values())
 
 
@@ -174,7 +191,6 @@ class LindbladStructure:
 # complex number and a dict slot alone take about 180 bytes. Charge 256 to
 # include conversion scratch. No unmerged multiplication is charged as storage.
 _DENSITY_PREPARATION_BYTES = 128 * 2**20
-_COORDINATE_BYTES = 256
 
 
 def density_generator_modes(structure, layout, silent):
@@ -198,7 +214,7 @@ def density_generator_modes(structure, layout, silent):
     # Row pointers have to exist even for a zero row. A blocked layout also
     # needs the full-to-packed index. Reject this preparation before allocating.
     index_bytes = layout.dim * (96 if layout.blocks else 8)
-    capacity = (_DENSITY_PREPARATION_BYTES - index_bytes) // _COORDINATE_BYTES
+    capacity = (_DENSITY_PREPARATION_BYTES - index_bytes) // HOST_COORDINATE_BYTES
     if capacity < 0:
         return None
     positions = layout._positions

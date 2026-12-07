@@ -8,7 +8,7 @@ from math import isfinite, prod
 from ..algebra.expression import UnsupportedScalarExpression, expression_timed, scalar_program
 from ..algebra.placement import local_terms
 from ..algebra.spaces import factors
-from .sparse_coordinates import SPARSE_LIMIT, _TooManyEntries, accumulate, adjoint, multiply, sparse_reader
+from .sparse_coordinates import HOST_COORDINATE_CAPACITY, _TooManyEntries, accumulate, adjoint, multiply, sparse_reader
 
 
 class _Unproven(Exception):
@@ -60,7 +60,8 @@ def _diagonal_selector(axes, entries, dims):
 def _uniform_count(masks, dims):
     """Count selector coverage on the union of their spectator axes."""
     axes = tuple(sorted({axis for support, _ in masks for axis in support}))
-    if prod(dims[axis] for axis in axes) * len(masks) > SPARSE_LIMIT:
+    # Each selector trial is a host membership test; no matrix is allocated.
+    if prod(dims[axis] for axis in axes) * len(masks) > 2**20:
         raise _Unproven
     tests = [(tuple(axes.index(axis) for axis in support), mask) for support, mask in masks]
     counts = (sum(tuple(row[i] for i in positions) in mask for positions, mask in tests)
@@ -144,7 +145,7 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
             if any(not _disjoint_outputs(a, b, outputs, dims) for a, b in combinations(operators, 2)):
                 return None
             for axes, entries in operators.items():
-                loss = multiply(adjoint(entries), entries, SPARSE_LIMIT)
+                loss = multiply(adjoint(entries), entries, HOST_COORDINATE_CAPACITY)
                 if not loss:
                     continue
                 if len(axes) == 1:

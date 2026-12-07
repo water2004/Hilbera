@@ -12,7 +12,7 @@ from ..numerics.basis_order import ket_permutation
 from ..numerics.fourier import operator_terms, period
 from ..numerics.lindblad_structure import LindbladStructure
 from ..numerics.lowering import lowerer, storage_owners
-from ..numerics.operator_action import DENSE_DIM, native_actions, sparse_action
+from ..numerics.operator_action import native_actions, sparse_action
 from ..numerics.tensor_drift import factorized_drift
 
 
@@ -37,7 +37,7 @@ def solver_options(exe, start, duration, rtol, atol, max_step, max_frequency=0, 
 class NativeGenerator:
     def __init__(self, model, exe):
         self.model, self.exe = model, exe
-        self.structure = LindbladStructure(model, lowerer(exe), operator_dense_limit=DENSE_DIM)
+        self.structure = LindbladStructure(model, lowerer(exe))
 
     @cached_property
     def core(self):

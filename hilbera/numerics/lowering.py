@@ -217,7 +217,7 @@ class DeviceLowerer:
             case "tensor", (first, second):
                 return r.kron(self(first), self(second))
             case "lift", _:
-                action = native_actions(self, dense_below=0)(expr)
+                action = native_actions(self)(expr)
                 return action.apply(r, self.identity(expr.source.dim))
             case "sum" | "stack_kets" | "stack_bras", (first, second):
                 return self.direct_sum(self(first), self(second), op)

@@ -16,7 +16,7 @@ def _zero(term):
     return Expression("zero", (), term.source, term.target)
 
 
-def operator_terms(expression, *, split_above=None):
+def operator_terms(expression, *, separate_summands=False):
     """Return (scalar expression, constant linear expression) pairs.
 
     Multiplication distributes without changing operator order. A direct sum
@@ -26,8 +26,7 @@ def operator_terms(expression, *, split_above=None):
 
     @cache
     def visit(expr):
-        split = (split_above is not None and expr.source is not None and expr.source.dim > split_above
-                 and expr.operation in ("add", "scale", "dag", "lift"))
+        split = separate_summands and expr.operation in ("add", "scale", "dag", "lift")
         if not split and not expression_timed(expr, memo=timed):
             return ((_ONE, expr),)
         match expr.operation, expr.args:

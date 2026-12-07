@@ -11,7 +11,7 @@ from ..algebra.states import DensityOperator
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import lowerer, numeric_value, single_history, storage_owners
-from ..numerics.operator_action import DENSE_DIM, native_actions
+from ..numerics.operator_action import native_actions
 from ..numerics.operator_space import grouped_density, grouped_projector_index, ungrouped_density
 from ..numerics.states import State, state_data
 from .channels import trace_preserving
@@ -33,8 +33,12 @@ def _compile(instrument, exe, spectators=1):
     dim = instrument.source.dim
     single = _instrument_storage(instrument)[1]
     tolerance = exe.state_tolerance(dim, single_history=single)
-    valid = (trace_preserving((k for g in instrument.outcomes.values() for k in g), lower, dim,
-                              tolerance if exe.fp32 or single else 1e-10) if dim > DENSE_DIM else None)
+    operators = tuple(k for group in instrument.outcomes.values() for k in group)
+    # Native completeness verification already multiplies dense input slices.
+    # Seek a sparse Gram proof for structured operands before applying K†K.
+    valid = None
+    if all(k.expression.operation not in ("array", "buffer") for k in operators):
+        valid = trace_preserving(operators, lower, dim, tolerance if exe.fp32 or single else 1e-10)
     if valid is False:
         raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
     prepare = native_actions(lower)

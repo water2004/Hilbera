@@ -2,13 +2,18 @@
 
 from array import array
 from collections import defaultdict
-from math import prod
+from struct import iter_unpack
 
 from ..algebra.spaces import factors
 from .basis_order import permuted_indices, shape
 
 
-SPARSE_LIMIT = 350_000
+# Host-only estimates for symbolic coordinate recovery. Forward tuples,
+# integer coordinates, complex values and the dictionary consume substantially
+# more than uploaded CSR. Bound temporary work in units of products separately.
+HOST_COORDINATE_BYTES = 256
+HOST_COORDINATE_CAPACITY = (128 * 2**20) // HOST_COORDINATE_BYTES
+_MAX_PRODUCT_WORK = 2**21
 
 
 def number_bytes(values):
@@ -50,7 +55,7 @@ def multiply(left, right, limit):
     for (i, k), a in left.items():
         products = rows.get(k, ())
         work += len(products)
-        _fits(work, 4 * limit)
+        _fits(work, _MAX_PRODUCT_WORK)
         for j, b in products:
             key = i, j
             value = result.get(key, 0) + a * b
@@ -64,18 +69,24 @@ def multiply(left, right, limit):
 
 def csr_entries(rows, entries):
     """CSR arrays for already analyzed coordinates, with no full matrix."""
-    counts, columns, values = [0] * rows, [], []
-    for (i, j), value in sorted(entries.items()):
-        counts[i] += 1
-        columns.append(j)
-        values.append(value)
-    offsets = [0]
-    for count in counts:
-        offsets.append(offsets[-1] + count)
+    offsets = [0] * (rows + 1)
+    for i, _ in entries:
+        offsets[i + 1] += 1
+    for i in range(rows):
+        offsets[i + 1] += offsets[i]
+    cursor = offsets[:-1]
+    columns = [0] * len(entries)
+    values = [0j] * len(entries)
+    # Both Runtime implementations accept unsorted rows. Input dictionaries
+    # already have unique coordinates; column-wise assembly yields sorted rows.
+    for (i, j), value in entries.items():
+        k = cursor[i]
+        columns[k], values[k] = j, value
+        cursor[i] += 1
     return offsets, columns, values
 
 
-def sparse_reader(scalar, limit=SPARSE_LIMIT):
+def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
     """Return a per-preparation reader; None means use an operator action.
 
     Only incoming host coordinates may be scanned. In particular, a value
@@ -119,11 +130,15 @@ def sparse_reader(scalar, limit=SPARSE_LIMIT):
                 return {(i, indices[k]): values[k] for i in range(rows)
                         for k in range(offsets[i], offsets[i + 1])}
             case "array", (values,):
-                _fits(rows * cols, limit)
-                data = array("d")
-                data.frombytes(values)
-                return {(k % rows, k // rows): complex(re, im)
-                        for k, (re, im) in enumerate(zip(data[::2], data[1::2], strict=True)) if re or im}
+                # The immutable source already exists. Limit scan traffic
+                # separately and charge dictionary storage for nonzeros only.
+                _fits(len(values), 128 * 2**20)
+                result = {}
+                for k, (re, im) in enumerate(iter_unpack("=dd", values)):
+                    if re or im:
+                        result[k % rows, k // rows] = complex(re, im)
+                        _fits(len(result), limit)
+                return result
             case "dag", (a,):
                 return adjoint(entries(a))
             case "scale", (c, a):

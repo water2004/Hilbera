@@ -1,6 +1,6 @@
 """Lower placed linear maps to their reusable native actions."""
 
-from functools import cache, lru_cache
+from functools import cache
 from math import inf, sqrt
 
 from ..algebra.expression import is_endomorphism
@@ -8,11 +8,6 @@ from ..algebra.placement import local_terms
 from ..algebra.spaces import factors
 from .basis_order import ket_permutation, permuted_indices, shape
 from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader
-
-
-# Representation heuristics for individual Hilbert-space actions, not solver limits.
-DENSE_DIM = 96
-_DENSE_COORDINATE_DIM = 384
 
 
 def sparse_action(exe, rows, cols, entries, *, bound_norm=False):
@@ -35,7 +30,6 @@ def sparse_action(exe, rows, cols, entries, *, bound_norm=False):
     return OperatorAction(forward, reverse, norm_bound=bound)
 
 
-@lru_cache(maxsize=16)
 def _csr_pair(exe, expr):
     values, indices, offsets, (rows, cols) = expr.args
     transposed = [[] for _ in range(cols)]
@@ -53,7 +47,7 @@ def _csr_pair(exe, expr):
             r.sparse(cols, rows, adj_offsets, adj_indices, adj_values))
 
 
-def native_actions(lower, *, dense_below=DENSE_DIM):
+def native_actions(lower):
     from .._core import OperatorAction
 
     exe = lower.exe
@@ -76,11 +70,15 @@ def native_actions(lower, *, dense_below=DENSE_DIM):
         if expr.operation == "zero":
             return OperatorAction.zero(rows, cols)
         if expr.operation == "csr":
-            data = read(expr)
-            if rows == cols and data is not None and all(i == j for i, j in data):
-                return sparse_action(exe, rows, cols, data)
-            return OperatorAction(*_csr_pair(exe, expr))
-        if max(rows, cols) <= dense_below or expr.operation in ("array", "buffer"):
+            forward, reverse = _csr_pair(exe, expr)
+            values, indices, offsets, _ = expr.args
+            if rows == cols and all(indices[k] == i for i in range(rows)
+                                    for k in range(offsets[i], offsets[i + 1])):
+                diagonal = (values[offsets[i]] if offsets[i] != offsets[i+1] else 0 for i in range(rows))
+                rates = exe.runtime.upload(rows, 1, number_bytes(diagonal))
+                return OperatorAction(forward, reverse, rates)
+            return OperatorAction(forward, reverse)
+        if expr.operation in ("array", "buffer"):
             return OperatorAction(lower(expr))
         if expr.operation == "lift":
             inner, axes = expr.args
@@ -104,8 +102,18 @@ def native_actions(lower, *, dense_below=DENSE_DIM):
 
         coordinates = read(expr)
         if coordinates is not None:
-            if dense_below and max(rows, cols) <= _DENSE_COORDINATE_DIM and 4 * len(coordinates) > rows * cols:
-                return OperatorAction(lower(expr))
+            if not coordinates:
+                return OperatorAction.zero(rows, cols)
+            item_bytes = 8 if exe.fp32 else 16
+            dense_bytes = rows * cols * item_bytes
+            # One dense array supports both directions. CSR actions retain
+            # separate forward/adjoint values, indices and row pointers.
+            csr_bytes = 2 * len(coordinates) * (item_bytes + 8) + (rows + cols + 2) * 8
+            if dense_bytes <= max(4096, csr_bytes) and not (
+                    rows == cols and all(i == j for i, j in coordinates)):
+                positions = exe.runtime.indices([i + rows*j for i, j in coordinates])
+                values = exe.runtime.upload(len(coordinates), 1, number_bytes(coordinates.values()))
+                return OperatorAction(exe.runtime.place([values], [positions], rows, cols))
             return sparse_action(exe, rows, cols, coordinates)
 
         match expr.operation, expr.args:
