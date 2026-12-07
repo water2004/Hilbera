@@ -1,5 +1,216 @@
 # Native performance
 
+## Linux CPU solver strategy
+
+The baseline is main at `e1836c4`. Both checkouts used local Release builds on
+a Linux x86-64 Xeon Platinum 8573C, GCC 14.2, CPython 3.12 and LP64 OpenBLAS
+0.3.29. Reference checks used NumPy 2.5.5, SciPy 1.18.1 and the optional
+QuTiP 5.3.1 adapter. Each pair used the same model, input columns, absolute intervals,
+precision, tolerances and one BLAS thread. The following tables give **main →
+branch** times in milliseconds unless a column specifies different units.
+FP64 state actions use `rtol=1e-9` and `atol=1e-11` unless stated otherwise.
+Setup excludes symbolic model construction and imports. RSS is peak process
+resident memory, including loaded libraries, allocator reserves and live
+results. Cache payload figures below count retained numerical objects.
+
+### Dense amplitudes around the previous selection boundaries
+
+For each order, sample a complex Gaussian matrix $Z$ with NumPy seed 31 and
+set $H=(Z+Z^\dagger)/\sqrt d$. Propagate the first basis ket to 0.43 and
+compare the first and last answers with `scipy.linalg.expm`. Each pair ran
+in fresh processes pinned to the same CPU. Preparation binds and lowers the
+dynamics. The interval repeats ten times after the first call. The second
+call can prepare a full propagator. The steady column is the median of the
+following nine calls.
+
+| Order | Prepare (ms) | First (ms) | Second (ms) | Steady (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.43 → 1.66 | 0.103 → 0.105 | 0.00648 → 0.00635 | 1.33 → 1.4 |
+| 63 | 7.76 → 5.99 | 1.54 → 0.453 | 0.014 → 1.08 | 2.97 → 2.9 |
+| 65 | 8.11 → 6.3 | 1.5 → 0.467 | 0.0111 → 0.912 | 2.9 → 3.11 |
+| 72 | 7.9 → 6.35 | 1.77 → 0.569 | 0.0405 → 1.07 | 3.1 → 3.48 |
+| 95 | 12.3 → 10.5 | 3.48 → 1.02 | 0.0175 → 2.07 | 5.69 → 4.1 |
+| 97 | 30.4 → 11.2 | 4.97 → 0.914 | 0.0241 → 2.38 | 4.16 → 4.45 |
+
+The largest entry difference from the independent reference across both
+revisions was $5.2\times10^{-15}$. Pairwise peak RSS was 55.7–59.8 MiB.
+For a separate request for the **whole** dense exponential, at order 72 the
+warm median was 0.993 → 0.733 ms, and at order 144 it was 7.29 → 4.71 ms.
+Those generators were $-I/2+i(X+X^\dagger)/2$ with complex Gaussian $X$
+scaled by $1/\sqrt d$, seed 123, duration 1.25. Their maximum absolute
+entry error was below $2.7\times10^{-15}$ on both revisions.
+
+### Constant sparse actions and a checked eigenbasis
+
+Both triangular families below have 1,800 coordinates with repeated pairs of
+imaginary diagonal entries spanning $[-4500,4500]$. Each pair is coupled, so
+the generator is defective. The thinner chain has diagonal loss 60 and
+one subdiagonal of 60. The wider chain has geometrically spaced paired losses
+from 0.03 to 120 and sixteen subdiagonals sharing 99% of each column's
+outgoing rate. The input is one or eight normalized complex Gaussian columns,
+seed 4321. Initial setup includes the CSR upload. Steady times are medians
+of five batches with CPU affinity fixed. The SciPy reference is
+`scipy.sparse.linalg.expm_multiply` on the same coordinates.
+
+| Nonzeros, RHS, interval | Setup | First action | Steady action | Peak RSS (MiB) | Max abs error, branch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,599, one, 0.001 | 0.676 → 0.595 | 2.36 → 0.399 | 2.20 → 0.392 | 62.3 → 62.2 | 2.47e-16 |
+| 3,599, one, 0.4 | 0.383 → 0.344 | 350 → 105 | 356 → 110 | 62.4 → 62.4 | 5.25e-15 |
+| 3,599, eight, 0.02 | 1.20 → 0.550 | 144 → 90.1 | 141 → 46.0 | 63.2 → 63.1 | 1.33e-14 |
+| 30,464, one, 0.4 | 3.06 → 5.26 | 550 → 661 | 592 → 590 | 61.2 → 61.0 | 5.31e-13 |
+| 30,464, eight, 0.02 | 5.13 → 5.79 | 277 → 254 | 230 → 250 | 63.0 → 62.8 | 3.49e-14 |
+
+On the same CPU, a separate 1,800-row, 19-band complex CSR product took
+87.7 → 46.2 µs on one column and 717 → 380 µs on eight. Adding two
+complex state arrays took 12.2 → 2.20 µs and 88.7 → 13.1 µs respectively.
+These are medians of seven 80-call batches, with identical entry values
+against NumPy/SciPy. The full solver times also include orthogonalization,
+step selection, projections and memory allocation.
+
+The 30,464-entry family remains expensive, with an 8.9% higher steady time
+for eight RHSs in this run. Repeated pairs on this family ranged from modest
+improvements to regressions. The action retains the CSR and releases its
+polynomial or Arnoldi workspace at return.
+
+For a full sparse endpoint, use $A=(-1+2i)I+0.7J$, with $J$ the lower
+Jordan shift of order 576. At duration 0.05, compare all 331,776 entries
+with the exact triangular exponential. Setup took 0.113 → 0.123 ms, the
+first uncached matrix took 378 → 37.0 ms, and the median of five further
+uncached matrices was 337 → 27.2 ms. Peak RSS was 92.7 → 69.8 MiB.
+The branch's maximum entry error was $1.12\times10^{-16}$.
+
+A separate 18-level Lindblad system admits a checked spectral basis. Here
+$x$ ranges uniformly from 0 to 1, $H_{jj}=12000x_j^{1.7}$, nearest-neighbor
+couplings are 3.25, and $L_{jj}=\sqrt{(1.2x_j)^{1.5}}$. The initial ket
+has equal magnitudes and phases $0.31j$. Evolve its 324 density coordinates
+for 45 calls cycling through durations 0.400, 0.401 and 0.402. Setup was
+4.90 → 2.03 ms. The first call took 229 → 104 ms and the second took
+0.420 → 219 ms as the new strategy prepared the eigensystem. Steady calls
+took 0.113 → 0.112 ms. The first and last outputs agreed with a separately
+assembled SciPy Lindbladian to $4.25\times10^{-12}$ or better. The retained
+basis held 3,369,600 bytes and process RSS reached 72.4 → 73.3 MiB.
+
+### Density preparation, one state and full output
+
+Generator binding and layout preparation are timed separately. Each fresh
+process evaluates one state, five repeats and then the full matrix. The two
+recycling cases use a seeded random pure density (seed 852) and duration 0.32.
+The independent state reference integrates the Hilbert-space density equation
+with SciPy DOP853 at `rtol=1e-13`, `atol=1e-15`.
+
+| Layout and channel | Bind | Prepare layout | First state | Steady state | First full matrix (s) | Peak after state / matrix (MiB), main → branch |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 30 levels, dense recycling | 22.4 → 8.98 | 843 → 19.7 | 5.96 → 0.675 | 4.97 → 0.532 | 5.30 → 0.374 | 144 / 144 → 76 / 108 |
+| Two 24-level sectors, 1,152 retained coordinates | 2.52 → 2.96 | 51.0 → 20.3 | 2.33 → 0.300 | 1.47 → 0.263 | 3.45 → 0.407 | 79 / 223 → 77 / 109 |
+| 30 levels, mixed state, all recycling suppressed | 8.61 → 8.52 | 166 → 4.60 | 5.01 → 0.410 | 3.96 → 0.0241 | 1.86 → 0.0193 | 69 / 154 → 56 / 75 |
+
+In the first case, $H_{jj}=0.017j$ and the real and imaginary parts of the
+full collapse matrix have standard deviation 0.025. In the second,
+$H_{jj}=0.01j$ and adjacent levels couple at 0.31 within each sector.
+$L_{jj}=0.2+0.002j$ and its upper diagonal within each sector is
+$0.23+0.18i$ (here $j$ indexes the levels). The block-layout starting ket occupies the first sector. The largest absolute errors
+in the resulting state or in the full matrix applied to that state were
+$4.8\times10^{-16}$ across both revisions. The last case uses seed 9996,
+a dense Hamiltonian and collapse matrix, and a positive rank-four input
+with trace 0.83 at duration 0.42. The references are the unnormalized
+$U\rho U^\dagger$ and the complete $\overline U\otimes U$ from SciPy.
+Maximum branch errors were $4.2\times10^{-17}$ and $7.8\times10^{-16}$.
+
+For a 128-level diagonal Hamiltonian with energies evenly spaced from −3
+to 2, propagate all 16,384 density coordinates of a uniform superposition
+through 0.42. Binding took 6.00 → 3.86 ms and layout preparation took
+67.6 → 3.01 ms. The first action took 0.301 → 0.274 ms, with a median
+of 0.333 → 0.243 ms for five repeats. Peak RSS was 33.4 → 31.3 MiB.
+The analytic maximum entry error was $3.50\times10^{-18}$ on each revision.
+
+### Harmonics, mutable coefficients and joint trajectories
+
+| Workload | Prepare | First | Steady | Branch reference error |
+| --- | ---: | ---: | ---: | ---: |
+| Two-level cosine, finite harmonic | 1.51 → 1.48 | 0.285 → 0.247 | 0.172 → 0.173 | 4.49e-10 |
+| Same cosine, opaque Python callback | 1.66 → 1.46 | 0.655 → 0.680 | 0.446 → 0.424 | 4.49e-10 |
+| Noncommuting chirp and time-dependent decay, opaque callbacks | 1.74 → 2.78 | 0.708 → 0.667 | 0.562 → 0.549 | 1.66e-10 |
+| Resonant one-way feed, 105 coordinates, state only | 2.44 → 2.62 | 2174 → 4.05 | 2080 → 0.0083 | 1.60e-13 |
+| Eight periods plus tail, dense, 36 RHSs | 0.111 → 0.063 | 124 → 56.6 | 76.0 → 10.0 | 1.60e-11 |
+| Same periods and RHSs, CSR | 0.0087 → 0.0109 | 72.3 → 49.6 | 70.2 → 8.28 | 1.60e-11 |
+| 56 levels, four fixed jumps | 10.1 → 2.90 | 0.591 → 3.21 | 0.295 → 0.220 | 2.16e-14 |
+| Entangled 36 × 72 × 3 × 3 ket, collective jump | 12.0 → 9.32 | 17.0 → 12.6 | 5.51 → 4.82 | 2.78e-16 |
+
+The first two rows use $H(t)=\cos(4.5t)\sigma_x$, initial state $|0\rangle$,
+and the interval [0.03, 3.93]. The reference integrates the commuting phase
+analytically. The chirp uses
+$H(t)=0.7\sigma_z+[0.4+\cos(1.75t^2)]\sigma_x$ and
+$L(t)=[0.25+0.04\sin(t+0.2t^2)]|0\rangle\langle1|$. Its initial
+density has populations 0.7 and 0.3 and upper off-diagonal entry $0.18i$.
+DOP853 at relative and absolute tolerances $10^{-13}$ and $10^{-15}$ gives
+the reference over [0.37, 2.77]. The chirp numbers are medians across
+three fresh processes with nine warm calls per process. Peak RSS was
+72.7 → 72.8 MiB. The resonant feed uses the 2+1+10 sectors in
+`test_harmonic_resonance_and_silent_recycling`, angular frequency 10,000,
+start 0.21, duration 0.72, `rtol=1e-10` and `atol=1e-12`. The caller
+requests one state on each call. Peak RSS was 79.0 → 81.5 MiB. For period
+powering, use 18 independent two-level swaps driven by $\cos(3t)$, all 36
+basis columns, starting at 0.17 for eight periods plus 0.37. Both storage
+forms use the analytic endpoint. The retained pair of complex FP64 period
+matrices occupies 40.5 KiB. Period timings are medians across three
+fresh-process pairs, each measuring nine repeats.
+
+Both trajectory cases fix the uniforms for survival, channel selection and
+the final no-event interval. Preparation includes the waiting representation.
+For four jumps, use a tridiagonal $H$ with diagonal spanning $[-35,35]$ and
+off-diagonal 10, and a diagonal jump with alternating signs. The four delays
+are 0.08, 0.13, 0.09 and 0.17 within a window of 0.62. Check the piecewise
+dense exponential against the full final ket. The second workload uses an
+entangled excitation on the two larger factors and a collective jump that
+writes its source into a three-level factor. Its two transition frequencies
+are 7.2 and −3.5, decay rate 2, jump time 0.13 and endpoint 0.4. The
+analytic comparison includes both complex amplitudes and their relative
+phase. Trajectory errors in the table are ket 2-norm errors. Warm timings
+are medians of 15 batches of four trajectories. Joint-case peak RSS was
+66.4 → 66.1 MiB.
+
+### Explicit maps, solves and cache charge
+
+Use a 33-level space, $L=I$, duration 0.7 and suppress its recycling term.
+For $M=I-R$ the exact matrix is $(1-e^{-0.7})I$ on 1,089 coordinates.
+The solve uses a basis-state density. Both revisions return the same
+matrix and solution as the analytic formula in this case. Measurements
+include host export for `matrix()`. The steady statistic is the median of
+three repetitions following the second call.
+
+| Public request | Prepare | First | Second | Steady | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Export $M$ | 4.96 → 1.62 | 125 → 50.0 | 51.6 → 20.2 | 19.0 → 12.8 | 145 → 155 |
+| Solve $MX=\rho$ | 4.78 → 1.56 | 54.3 → 48.4 | 0.819 → 0.694 | 0.707 → 0.715 | 84 → 102 |
+
+A single matrix here is 18.1 MiB. Main's 16 MiB per-entry map limit excludes
+it. The branch's per-execution pool charged 54.3 MiB for the expression and
+its two operands, and the factor pool charged 18.1 MiB after solving. The
+higher RSS and similar warm solve times illustrate the cost of keeping the
+explicit results available. Cache admission is independent of preparing a
+valid action on a single state.
+
+In a separate lifetime check, 1,152 two-level models each used a fresh mutable
+Python coefficient. After each batch of 192 models we released the caller's
+references and collected garbage. Both revisions reached a plateau of 512
+live callables. Peak RSS stayed at 18.2 → 18.3 MiB over the last three
+batches. Releasing the prepared-generator pool at interpreter exit also
+cleared the native-instance shutdown diagnostic in this experiment. A
+callback that keeps a separately held native preparation alive through its
+Python globals can still produce a shutdown diagnostic.
+A weak-reference regression separately checks immediate release of an
+oversized map operand when a sibling subtree already has a cached result.
+
+The correctness suite runs locally with
+`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m pytest -q` after building
+the CPU extension in Release mode. Main passed 217 tests with 63 skips.
+The branch passed 250 with 79 skips, including 78 CUDA cases and one
+unsupported FP32 general eigensolver case. It also tests FP32, changed callback
+values across calls, defective spectra, small nonzero modes, absolute jump
+times, and matrix action on columns of very different weights. The Linux
+measurements above use framework models. The Windows and CUDA results in the
+following sections are historical measurements on different hardware.
+
 ### Backend organization check
 
 Compared with `c8b766d` using Windows Release builds, CPython 3.12, one
