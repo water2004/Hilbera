@@ -562,6 +562,25 @@ def test_unavailable_eigenbasis_is_remembered_across_requests(monkeypatch):
     assert len(attempts) == 1
 
 
+def test_spectrum_preparation_contention_keeps_the_direct_action_available():
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy.sparse import csr_array
+    from hilbera.backends import structured_density
+
+    space = space_of(7)
+    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
+    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
+    flow = HostFlow(model, OperatorSpace(space), ())
+    stationary = np.eye(7).ravel(order="F")
+    with ThreadPoolExecutor(1) as pool:
+        with structured_density._spectrum_setup_lock(flow.exe):
+            future = pool.submit(flow.apply, stationary, 0, .4, **OPTIONS)
+            assert_allclose(future.result(timeout=5), stationary, atol=1e-12)
+    assert structured_density._spectra(flow.exe).get(flow.flow.linear.key) is None
+    assert_allclose(flow.apply(stationary, 0, .4, **OPTIONS), stationary, atol=1e-12)
+    assert structured_density._spectra(flow.exe).get(flow.flow.linear.key) is not None
+
+
 def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
     from scipy.sparse import csr_array
     from hilbera.backends.native import prepare

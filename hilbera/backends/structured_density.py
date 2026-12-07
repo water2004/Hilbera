@@ -27,8 +27,6 @@ def _spectra(exe):
 
 @cache
 def _spectrum_setup_lock(exe):
-    # The eigensolver releases Python's GIL and holds this Runtime during
-    # preparation. Other callers on the same Runtime reuse its publication.
     return Lock()
 
 
@@ -327,13 +325,21 @@ class _SparseDensityFlow:
             return None
         from .._core import SpectralDensity
 
-        with _spectrum_setup_lock(self.exe):
+        # A CPU coefficient callback may already hold this Runtime's native
+        # recursive mutex. Never wait for a Python lock held by an eigensolver
+        # waiting for that same Runtime. The direct action can reenter it.
+        setup_lock = _spectrum_setup_lock(self.exe)
+        if not setup_lock.acquire(blocking=False):
+            return None
+        try:
             self.spectral_credit = 0.
             basis = bases.get(self.key)
             if basis is None:
                 basis = SpectralDensity(self.exe.runtime, self.spectral_mode, self.layout.space.dim)
                 _retain_for_model(bases, self.key, basis, basis.storage_bytes)
             return basis
+        finally:
+            setup_lock.release()
 
     def matrix(self, options):
         if self.fastest:
