@@ -26,6 +26,7 @@ jobs:
     env:
       PLATFORM_TAG: ${{ matrix.runner == 'windows-2022' && 'win_amd64' || 'manylinux_2_28_x86_64' }}
       CIBW_BUILD: ${{ matrix.runner == 'windows-2022' && 'cp311-win_amd64' || 'cp311-manylinux_x86_64' }}
+      CIBW_BUILD_FRONTEND_WINDOWS: build
       CIBW_ARCHS_WINDOWS: AMD64
       CIBW_ARCHS_LINUX: x86_64
       CMAKE_BUILD_PARALLEL_LEVEL: 3

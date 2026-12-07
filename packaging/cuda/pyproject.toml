@@ -28,3 +28,7 @@ wheel.packages = ["hilbera_cuda"]
 
 [tool.scikit-build.cmake.define]
 HILBERA_CUDA_WHEEL = true
+
+[tool.cibuildwheel.windows]
+# NVIDIA DLLs come from the declared runtime wheels; the CPU wheel owns MSVCP.
+repair-wheel-command = ""
