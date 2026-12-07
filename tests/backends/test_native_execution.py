@@ -241,12 +241,13 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
                     atol=2e-3 if precision == "fp32" else 5e-8)
 
 
-def test_product_waiting_preserves_the_collective_jump_and_spectator(environment):
+@pytest.mark.parametrize("mixed", [False, True], ids=["ket", "mixed"])
+def test_product_waiting_preserves_the_collective_jump_and_spectator(environment, mixed):
     from hilbera.dynamics.preparation import prepare_dynamics
     from hilbera.numerics.execution import execution
 
     _, precision = environment
-    A, B = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (12, 11))
+    A, B = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in ((3, 2) if mixed else (12, 11)))
     gA, eA, *_ = A.basis
     gB, eB, *_ = B.basis
     vac, a, b, s0, s1 = (hb.Ket() for _ in range(5))
@@ -260,19 +261,24 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     occupied = (a @ hb.dag(a)) + (b @ hb.dag(b))
     write = (LA & (a @ hb.dag(vac))) + (LB & (b @ hb.dag(vac)))
     model = hb.coherent(H) + hb.dissipator(write) + hb.dissipator(LA & occupied) + hb.dissipator(LB & occupied)
-    initial = (((eA & gB) & vac) & s0) + (((gA & eB) & vac) & s1)
+    def state_from_paths(left, right):
+        superposition = (left + right) / math.sqrt(2)
+        return hb.density(.6 * hb.density(superposition) + .4 * hb.density(left)) if mixed else superposition
+
+    initial = state_from_paths((((eA & gB) & vac) & s0), (((gA & eB) & vac) & s1))
     if precision == "fp64":
-        # The full active space is too large for the small direct-sum propagator.
-        assert prepare_dynamics(model, initial.space, execution()).generator._kernel.drift_factors
+        prepared = prepare_dynamics(model, initial.space, execution()).generator
+        kernel = prepared.full if mixed else prepared._kernel
+        assert kernel.drift_factors and kernel.waiting(.4, mixed=mixed) is kernel.product_waiting
 
     class Draws:
         random = staticmethod(iter((math.exp(-gamma * jump_time), .68, .31)).__next__)
 
-    state = hb.evolve_once(initial / math.sqrt(2), model, .4, rng=Draws())
-    expected = (
-        np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0)
-        + np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1)
-    ) / math.sqrt(2)
+    state = hb.evolve_once(initial, model, .4, rng=Draws())
+    expected = state_from_paths(
+        np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0),
+        np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1),
+    )
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=2e-5 if precision == "fp32" else 1e-10)
 
 

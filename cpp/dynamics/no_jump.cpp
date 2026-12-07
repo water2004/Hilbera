@@ -141,6 +141,14 @@ struct NoJumpFlow::Impl {
             factors.push_back({std::make_unique<Impl>(runtime, n, std::move(values)), gather, restore});
         }
         useful = std::all_of(factors.begin(), factors.end(), [](const Factor& f) { return f.flow->useful; });
+        double loss = 0;
+        for (const auto& factor : factors) {
+            if (factor.flow->scalar_loss < 0)
+                return;
+            loss += factor.flow->scalar_loss;
+        }
+        if (std::isfinite(loss))
+            scalar_loss = loss;
     }
 
     Impl(std::shared_ptr<Runtime> rt, std::size_t n, std::vector<Complex> constant)
@@ -478,31 +486,6 @@ struct NoJumpFlow::Impl {
         // Leave room for norm evaluation and, for density input, both sides
         // of the amplitude action. Tensor factors share the same budget.
         const double spectral_budget = clock.rtol / (mixed ? 32 : 16);
-        if (!factors.empty()) {
-            auto out = rt.empty(state.rows, state.cols);
-            std::array<Array, 2> work;
-            for (std::size_t i = 0; i < std::min(factors.size() - 1, work.size()); ++i)
-                work[i] = rt.empty(state.rows, state.cols);
-            std::vector<Workspace> local;
-            local.reserve(factors.size());
-            for (auto& factor : factors)
-                local.emplace_back(*factor.flow, false, spectral_budget / factors.size());
-            OperatorAction::Scratch scratch;
-            const auto product = [&](Array& target, double duration, bool retain) {
-                const Array* input = &state;
-                for (std::size_t i = 0; i < factors.size(); ++i) {
-                    auto& factor = factors[i];
-                    auto& output = i + 1 == factors.size() ? target : work[i % work.size()];
-                    const auto& exponential = local[i].propagator({}, 0, duration, retain);
-                    const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
-                                              factor.gather, factor.restore);
-                    lift.apply(rt, output, *input, false, scratch);
-                    input = &output;
-                }
-            };
-            // One norm and one threshold on the whole ket; jumps are not factorized.
-            return wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
-        }
         if (std::isfinite(period) && fastest > 0 && std::abs(clock.start) > period) {
             // Only the periodic drift clock is rebased. Generator still evaluates
             // every collapse operator at the original absolute event time.
@@ -534,6 +517,45 @@ struct NoJumpFlow::Impl {
                 }
             }
             threshold = -1;
+        }
+        if (!factors.empty()) {
+            auto out = rt.empty(state.rows, state.cols);
+            std::array<Array, 2> work;
+            const auto buffers = mixed ? 1 : std::min(factors.size() - 1, work.size());
+            for (std::size_t i = 0; i < buffers; ++i)
+                work[i] = rt.empty(state.rows, state.cols);
+            std::vector<Workspace> local;
+            local.reserve(factors.size());
+            for (auto& factor : factors)
+                local.emplace_back(*factor.flow, false, spectral_budget / factors.size());
+            OperatorAction::Scratch scratch;
+            const auto product = [&](Array& target, double duration, bool retain) {
+                auto input = mixed ? state.view(dim, dim) : state;
+                for (std::size_t i = 0; i < factors.size(); ++i) {
+                    auto& factor = factors[i];
+                    const auto& exponential = local[i].propagator({}, 0, duration, retain && !known_jump);
+                    const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
+                                              factor.gather, factor.restore);
+                    if (mixed) {
+                        // Each local U acts on both indices of the joint operator,
+                        // retaining cross-factor coherences for the joint survival trace.
+                        auto left = work[0].view(dim, dim), rho = target.view(dim, dim);
+                        lift.apply(rt, left, input, false, scratch);
+                        rt.transform(rho, left, true, true);
+                        lift.apply(rt, left, rho, false, scratch);
+                        rt.transform(rho, left, true, true);
+                        input = rho;
+                    } else {
+                        auto& output = i + 1 == factors.size() ? target : work[i % work.size()];
+                        lift.apply(rt, output, input, false, scratch);
+                        input = output;
+                    }
+                }
+            };
+            // One survival weight and one threshold for the whole state.
+            auto result = wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
+            result.event = result.event || known_jump;
+            return result;
         }
         Workspace workspace(*this, mixed, spectral_budget);
         auto out = rt.empty(state.rows, state.cols);
@@ -613,7 +635,7 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
     return impl_->runtime.get() == &runtime && (!impl_->dim || impl_->dim == dimension);
 }
 
-bool NoJumpFlow::useful(bool mixed) const noexcept { return impl_->useful && (!mixed || impl_->factors.empty()); }
+bool NoJumpFlow::useful() const noexcept { return impl_->useful; }
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,

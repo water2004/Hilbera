@@ -133,7 +133,7 @@ class NativeGenerator:
         # to both indices of a mixed state, including survival probes.
         if self.static_drift is not None and self.static_drift.diagonal:
             return None
-        if not mixed and self.drift_factors:
+        if self.drift_factors:
             return self.product_waiting
         if "waiting_flow" in self.__dict__:
             return self.waiting_flow

@@ -52,7 +52,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const auto* prepared = waiting_flow;
     if (prepared && !prepared->matches(rt, d))
         throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
-    const bool structured = prepared && prepared->useful(mixed) && kernel.supports_prepared_wait();
+    const bool structured = prepared && prepared->useful() && kernel.supports_prepared_wait();
     if (structured)
         kernel.check_waiting_hamiltonian(clock.left);
     if (!structured && prepared && prepared->fastest())
@@ -76,7 +76,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
         return shaped(coords);
     }
 
-    auto waiting = (exact || constant) ? rt.empty(flat.rows, flat.cols) : Array{};
+    auto waiting = exact ? rt.empty(flat.rows, flat.cols) : Array{};
     std::unique_ptr<Integrator> integrator;
     if (!constant && !structured)
         integrator = std::make_unique<Integrator>(rt, flat);
