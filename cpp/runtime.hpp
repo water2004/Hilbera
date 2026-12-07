@@ -77,6 +77,11 @@ public:
     virtual Array empty(std::size_t rows, std::size_t cols) = 0;
     virtual Array upload(std::size_t rows, std::size_t cols, const Complex* host) = 0;
     virtual std::vector<Complex> download(const Array& a) = 0;
+    // Both runtime transactions are locked by the caller.
+    virtual Array copy_from(Runtime& source, const Array& a) {
+        const auto host = source.download(a);
+        return upload(a.rows, a.cols, host.data());
+    }
     virtual Indices indices(const std::vector<Index>& host) = 0;
     virtual void fill(Array& out, Complex value) = 0;
     // out = sum_j weights[j] * arrays[j], allowing an alias at the same offset.

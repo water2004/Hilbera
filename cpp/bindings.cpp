@@ -124,6 +124,11 @@ NB_MODULE(_core, module) {
             }
             return nb::bytes(values.data(), values.size() * sizeof(Complex));
         })
+        .def("copy_from", [](Runtime& r, Runtime& source, const Array& a) {
+            if (&r == &source) return a;
+            std::scoped_lock lock(r.mutex, source.mutex);
+            return r.copy_from(source, a);
+        }, nogil())
         .def("indices", [](Runtime& r, const std::vector<Index>& ix) {
             std::lock_guard lock(r.mutex); return r.indices(ix);
         }, nogil())

@@ -33,6 +33,12 @@ __host__ __device__ Z zcast(double re, double im) {
 
 template<class Z> __host__ Z zcast(Complex a) { return zcast<Z>(a.real(), a.imag()); }
 
+template<class To, class From>
+__global__ void cast_state_kernel(To* out, const From* in, std::size_t n) {
+    for (auto i = thread_index(); i < n; i += grid_stride())
+        out[i] = zcast<To>(in[i].x, in[i].y);
+}
+
 template<class Z> __device__ Z plus(Z a, Z b) { return {a.x + b.x, a.y + b.y}; }
 
 template<class Z> __device__ Z times(Z a, Z b) {

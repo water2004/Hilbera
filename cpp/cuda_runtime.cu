@@ -302,6 +302,43 @@ public:
         return a;
     }
 
+    Array copy_from(Runtime& source, const Array& a) override {
+        auto* gpu = dynamic_cast<CudaRuntime*>(&source);
+        if (!gpu || gpu->device != device) return Runtime::copy_from(source, a);
+        Call call(*this);
+        auto out = make_state(a.rows, a.cols);
+        if (!a.size()) return out;
+
+        struct Event {
+            cudaEvent_t handle;
+            Event() { check(cudaEventCreateWithFlags(&handle, cudaEventDisableTiming), "create CUDA transfer event"); }
+            ~Event() { cudaEventDestroy(handle); }
+        } ready, copied;
+        // Order the read after the source writes, and the source's eventual free after the read.
+        check(cudaEventRecord(ready.handle, gpu->stream()), "record CUDA transfer source");
+        check(cudaStreamWaitEvent(stream(), ready.handle, 0), "wait for CUDA transfer source");
+        try {
+            if (fp32 == gpu->fp32) {
+                check(cudaMemcpyAsync(state_ptr(out), gpu->state_ptr(a), a.size() * state_bytes(),
+                                      cudaMemcpyDeviceToDevice, stream()), "copy CUDA state");
+            } else if (fp32) {
+                cast_state_kernel<<<blocks(a.size()), block_size, 0, stream()>>>(
+                    ptr<cuFloatComplex>(out), gpu->ptr<cuDoubleComplex>(a), a.size());
+                check(cudaGetLastError(), "cast CUDA state to FP32");
+            } else {
+                cast_state_kernel<<<blocks(a.size()), block_size, 0, stream()>>>(
+                    ptr<cuDoubleComplex>(out), gpu->ptr<cuFloatComplex>(a), a.size());
+                check(cudaGetLastError(), "cast CUDA state to FP64");
+            }
+            check(cudaEventRecord(copied.handle, stream()), "record CUDA transfer completion");
+            check(cudaStreamWaitEvent(gpu->stream(), copied.handle, 0), "order CUDA source release");
+        } catch (...) {
+            cudaStreamSynchronize(stream());
+            throw;
+        }
+        return out;
+    }
+
     std::vector<Complex> download(const Array& a) override {
         Call call(*this);
         const auto single = allocation(a.storage).kind == Kind::complex32;
