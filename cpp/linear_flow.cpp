@@ -144,11 +144,6 @@ struct LinearFlow::Impl {
                 outputs.push_back(i);
         }
         const std::size_t split = outputs.size(), n = split + inputs.size();
-        std::vector<Index> transfer;
-        for (std::size_t j = split; j < n; ++j)
-            for (std::size_t i = 0; i < split; ++i)
-                transfer.push_back(static_cast<Index>(i + j * n));
-
         std::vector<Complex> block(n * n);
         for (std::size_t j = 0; j < split; ++j)
             for (std::size_t i = 0; i < split; ++i)
@@ -180,11 +175,22 @@ struct LinearFlow::Impl {
             prepared.push_back(rt.upload(n, n, centered.data()));
             centers.push_back(center);
         }
+        set_feed_indices(inputs, outputs);
+        feed_blocks = std::move(prepared);
+        carriers = std::move(centers);
+    }
+
+    void set_feed_indices(const std::vector<Index>& inputs, const std::vector<Index>& outputs) {
+        auto& rt = *runtime;
+        const auto n = inputs.size() + outputs.size();
+        std::vector<Index> transfer;
+        transfer.reserve(inputs.size() * outputs.size());
+        for (std::size_t j = outputs.size(); j < n; ++j)
+            for (std::size_t i = 0; i < outputs.size(); ++i)
+                transfer.push_back(static_cast<Index>(i + j * n));
         source = rt.indices(inputs);
         target = rt.indices(outputs);
         transfer_index = rt.indices(transfer);
-        feed_blocks = std::move(prepared);
-        carriers = std::move(centers);
     }
 
     Endpoint endpoint(double duration) {
@@ -351,7 +357,51 @@ LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
     impl_ = std::make_unique<Impl>(runtime, modes, period);
 }
 
+LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, Array base,
+                       std::vector<std::tuple<double, double, Array>> feed,
+                       std::vector<Index> source, std::vector<Index> target) {
+    if (!runtime || !base.storage || !base.rows || base.rows != base.cols ||
+        source.empty() || target.empty() || feed.empty())
+        throw std::invalid_argument("feed-forward flow requires a square base and nonempty feed blocks");
+    std::vector<bool> used(base.rows);
+    for (const auto* set : {&source, &target}) {
+        for (auto i : *set) {
+            if (i < 0 || static_cast<std::size_t>(i) >= base.rows || used[i])
+                throw std::invalid_argument("feed coordinates must be disjoint and within the base");
+            used[i] = true;
+        }
+    }
+    std::lock_guard lock(runtime->mutex);
+    const std::vector<std::pair<double, Array>> empty;
+    impl_ = std::make_unique<Impl>(runtime, empty, std::numeric_limits<double>::infinity());
+    auto& impl = *impl_;
+    impl.dim = base.rows;
+    impl.base = std::move(base);
+    impl.cache_capacity = 1;
+    const auto n = source.size() + target.size();
+    for (auto& [frequency, center, block] : feed) {
+        if (!std::isfinite(frequency) || !std::isfinite(center) || !block.storage ||
+            block.rows != n || block.cols != n)
+            throw std::invalid_argument("invalid augmented feed block");
+        impl.frequencies.push_back(frequency);
+        impl.carriers.push_back(center);
+        impl.feed_blocks.push_back(std::move(block));
+    }
+    impl.set_feed_indices(source, target);
+}
+
 LinearFlow::~LinearFlow() = default;
+
+std::optional<Array> LinearFlow::matrix(const Options& options) const {
+    auto& impl = *impl_;
+    if (impl.feed_blocks.empty())
+        return std::nullopt;
+    auto& rt = *impl.runtime;
+    const Clock clock(options, rt);
+    std::lock_guard lock(rt.mutex);
+    auto basis = identity(rt, impl.dim);
+    return clock.duration ? impl.exact(basis, clock.start, clock.duration) : basis;
+}
 
 Array LinearFlow::apply(const Array& state, const Options& options) const {
     auto& impl = *impl_;

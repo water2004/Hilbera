@@ -1,15 +1,16 @@
 """Prepare bounded sparse generators from provable Fourier structure."""
 
+from collections import OrderedDict, defaultdict
 from cmath import exp
 from functools import lru_cache
 from math import sin
 
 from ..numerics.fourier import period
 from ..numerics.lowering import lowerer
-from ..numerics.sparse_coordinates import csr_entries, number_bytes
+from ..numerics.sparse_coordinates import SPARSE_LIMIT, csr_entries, number_bytes
 
 
-_ENTRY_BUDGET = 350_000
+_materialized_feed = OrderedDict()
 
 
 def _coefficients(kernel, layout, silent):
@@ -18,62 +19,99 @@ def _coefficients(kernel, layout, silent):
     if groups is None:
         return None
     drift, _, *channels = groups
-    axes = set(layout._positions) if layout.blocks else None
-    modes = {}
-    used = 0
+    positions = layout._positions if layout.blocks else range(dim**2)
+    compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
 
-    def reserve(count):
-        nonlocal used
-        used += count
-        return used <= _ENTRY_BUDGET
+    def columns(modes):
+        result = [[] for _ in range(dim)]
+        for w, entries in modes.items():
+            for (row, col), z in entries.items():
+                result[col].append((w, row, z))
+        return result
 
-    def add(out, row, col, value):
-        if axes is None or col in axes:
-            out[row, col] = out.get((row, col), 0j) + value
-
-    # G rho + rho G^dagger and the original channel-wise recycling terms.
-    for w, entries in drift.items():
-        if not reserve(2 * dim * len(entries)):
+    drift = columns(drift)
+    recycling = [columns(group) for i, group in enumerate(channels) if i not in silent]
+    result, stored = {}, 0
+    # Accumulate all contributions to one retained input |i><j| before
+    # checking leakage or charging storage. Never expand discarded inputs.
+    for col, position in enumerate(positions):
+        i, j = position % dim, position // dim
+        column = defaultdict(complex)
+        for w, row, z in drift[i]:
+            column[w, row + j*dim] += z
+        for w, row, z in drift[j]:
+            column[-w, i + row*dim] += z.conjugate()
+        for group in recycling:
+            for w, row, c in group[i]:
+                for v, other, d in group[j]:
+                    column[w-v, row + other*dim] += c * d.conjugate()
+        for (w, row), value in column.items():
+            if value:
+                if compressed is not None:
+                    if row not in compressed:
+                        raise ValueError("density coordinate layout is not invariant: generator leakage")
+                    row = compressed[row]
+                result.setdefault(w, {})[row, col] = value
+                stored += 1
+        if stored > SPARSE_LIMIT:
             return None
-        left, right = modes.setdefault(w, {}), modes.setdefault(-w, {})
-        for (row, col), value in entries.items():
-            for i in range(0, dim**2, dim):
-                add(left, row + i, col + i, value)
-            for i in range(dim):
-                add(right, i + row * dim, i + col * dim, value.conjugate())
-    for i, group in enumerate(channels):
-        if i in silent:
-            continue
-        terms = tuple(group.items())
-        for w, left in terms:
-            for v, right in terms:
-                if not reserve(len(left) * len(right)):
-                    return None
-                out = modes.setdefault(w - v, {})
-                for (row, col), c in left.items():
-                    for (p, q), d in right.items():
-                        add(out, row + p * dim, col + q * dim, c * d.conjugate())
-
-    result = {}
-    compressed = {x: i for i, x in enumerate(layout._positions)} if axes is not None else None
-    for w, values in modes.items():
-        present = {}
-        for (row, col), value in values.items():
-            if not value:
-                continue
-            if compressed is None:
-                present[row, col] = value
-            elif row in axes:
-                present[compressed[row], compressed[col]] = value
-            else:
-                raise ValueError("density coordinate layout is not invariant: generator leakage")
-        if present:
-            result[w] = present
     return result
 
 
 def _upload(exe, size, values):
     return exe.runtime.upload(size, 1, number_bytes(values))
+
+
+def _dense(exe, size, entries):
+    r = exe.runtime
+    if not entries:
+        return r.full(size, size, 0)
+    positions = r.indices([row + col * size for row, col in entries])
+    return r.place([_upload(exe, len(entries), entries.values())], [positions], size * size, 1).view(size, size)
+
+
+def _closure(edges, seed):
+    reached = set(seed)
+    frontier = list(reached)
+    while frontier:
+        unseen = edges[frontier.pop()] - reached
+        reached.update(unseen)
+        frontier.extend(unseen)
+    return reached
+
+
+def _feed_forward(exe, size, modes):
+    from .._core import LinearFlow
+
+    base = modes.get(0, {})
+    forward, reverse = defaultdict(set), defaultdict(set)
+    for row, col in base:
+        forward[col].add(row)
+        reverse[row].add(col)
+    harmonic = [(w, entries) for w, entries in modes.items() if w]
+    outputs = _closure(forward, (row for _, entries in harmonic for row, _ in entries))
+    inputs = _closure(reverse, (col for _, entries in harmonic for _, col in entries))
+    if not outputs or not inputs or outputs & inputs:
+        return None
+    targets, sources = sorted(outputs), sorted(inputs)
+    inner = len(targets) + len(sources)
+    # The caller has requested a dense endpoint. Keep the extra augmented
+    # matrices bounded by two endpoints, using their actual support sizes.
+    if len(harmonic) * inner**2 > 2 * size**2:
+        return None
+    index = {coordinate: i for i, coordinate in enumerate(targets + sources)}
+    diagonal_blocks = {(index[row], index[col]): z for (row, col), z in base.items()
+                       if (row in outputs and col in outputs) or (row in inputs and col in inputs)}
+    feed = []
+    for w, entries in harmonic:
+        block = diagonal_blocks | {(index[row], index[col]): z for (row, col), z in entries.items()}
+        # The upper off-diagonal block of exp(dt * block) integrates
+        # exp((dt-s) A_out) B exp(s (A_in + i*w)), with absolute phase at start.
+        diagonals = [block.get((i, i), 0j) + (1j * float(w) if i >= len(targets) else 0) for i in range(inner)]
+        center = min(z.imag for z in diagonals) / 2 + max(z.imag for z in diagonals) / 2
+        block.update({(i, i): z - 1j * center for i, z in enumerate(diagonals)})
+        feed.append((float(w), center, _dense(exe, inner, block)))
+    return LinearFlow(exe.runtime, _dense(exe, size, base), feed, sources, targets)
 
 
 class DiagonalFlow:
@@ -162,15 +200,18 @@ def closed_unitary_blocks(kernel, layout):
 
 
 class _SparsePlan:
-    def __init__(self, exe, layout, operators, static_norm):
+    def __init__(self, exe, layout, operators, static_norm, modes):
         from .._core import SparseFlow
 
         self.exe, self.layout = exe, layout
         self.flow = SparseFlow(exe.runtime, operators)
         self.static = operators[0][1] if static_norm is not None else None
         self.static_norm = static_norm
+        self.modes = modes if any(modes) else None
 
     def apply(self, coords, options):
+        if (feed := _materialized_feed.get(self)) is not None:
+            return feed.apply(coords, options)
         if (result := self.spectral_action(coords, options)) is not None:
             return result
         return self.flow.apply(coords, options)
@@ -184,6 +225,15 @@ class _SparsePlan:
         return _spectrum(self).apply(coords, duration, options.rtol)
 
     def matrix(self, options):
+        if self.modes is not None:
+            if self not in _materialized_feed:
+                prepared = _feed_forward(self.exe, self.layout.dim, self.modes)
+                if len(_materialized_feed) >= 2:
+                    _materialized_feed.popitem(last=False)
+                _materialized_feed[self] = prepared
+            _materialized_feed.move_to_end(self)
+            feed = _materialized_feed.get(self)
+            return None if feed is None else feed.matrix(options)
         if self.static is None:
             return None
         r = self.exe.runtime
@@ -230,4 +280,4 @@ def prepare_structured(kernel, layout, silent):
             column_norms[col] += abs(value)
         static_norm = max(column_norms)
     operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
-    return _SparsePlan(exe, layout, operators, static_norm)
+    return _SparsePlan(exe, layout, operators, static_norm, modes)

@@ -140,6 +140,8 @@ absolute phase and solver options where necessary. Opaque callbacks can
 change their result at the same time, so cache only their preparation,
 never the endpoint or a factorization derived from it. A constant generator
 and an exactly separated feed-forward block can cache by duration alone.
+An explicit coordinate evaluation reuses shared submaps for the lifetime of
+that calculation, including matrices too large for the persistent cache.
 
 ### Native execution
 
@@ -153,6 +155,8 @@ subexpressions and does not retain each prefix of a large operator sum.
 collapse groups. It implements Lindblad and conditional dynamics, including
 survival and channel sampling. In a group, $L(t)$ acts before $L(t)^\dagger$;
 terms inside one channel are never passed as independent dissipators.
+Constant dense Hilbert-space trajectories can reuse an exponential based on
+its working storage, independently of the operator-lowering threshold.
 `density_ops.cpp`, `runtime_ops.cpp` and `measurement.cpp` hold shared density
 products, numeric validation and Kraus mathematics. `bindings.cpp` only
 binds the native interface, including the named scalar instructions.
@@ -168,7 +172,13 @@ error budget for the event time. General constant sparse density propagation
 uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
 without assuming diagonalizability. Known finite modes can also enable
 diagonal action, bounded dense propagators, feed-forward blocks and periodic
-reuse. Arbitrary time dependence still uses matrix-free commutator and Kraus
+reuse. Sparse density modes are accumulated per retained input coordinate,
+including cancellations before the storage limit and invariance check.
+When a dense endpoint is requested, disjoint harmonic source and sink
+closures under the constant mode can use the same augmented-block
+exponential as small dense flows. The extra matrices are bounded relative
+to the requested endpoint, and phases use the absolute start time.
+Arbitrary time dependence still uses matrix-free commutator and Kraus
 products. For a blocked layout, nonzero off-block coupling is not treated as
 zero to make the optimization applicable. A closed Hamiltonian sector can be
 propagated alone only if all other sectors have exactly zero input weight.

@@ -101,6 +101,18 @@ def test_trajectory_and_measurement_share_a_continuing_stream(environment):
     assert {b for _, b in first} == {0, 1}
 
 
+def test_constant_trajectory_with_medium_dense_operators(environment):
+    _, precision = environment
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(72)))
+    g, e, *_, unused = space.basis
+    H = 180 * (g @ hb.dag(e) + e @ hb.dag(g))
+    model = hb.coherent(H) + hb.dissipator(e @ hb.dag(unused))
+    duration = .31
+    state = hb.evolve_once(g, model, duration)
+    expected = hb.matrix(math.cos(180 * duration) * g - 1j * math.sin(180 * duration) * e)
+    assert_allclose(hb.matrix(state), expected, rtol=0, atol=2e-5 if precision == "fp32" else 2e-10)
+
+
 def test_continuation_does_not_download_state(environment, monkeypatch):
     from hilbera._core import Runtime
 

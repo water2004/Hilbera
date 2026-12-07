@@ -183,24 +183,33 @@ def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow):
         assert_allclose(flow.apply(np.eye(len(initial)), start, 0.76, **OPTIONS), matrix, atol=4e-11)
 
 
-def test_harmonic_resonance_and_silent_recycling():
-    layout = blocks_of(2, 1)
+@pytest.mark.parametrize("spectators", [0, 10])
+def test_harmonic_resonance_and_silent_recycling(spectators):
+    layout = blocks_of(2, 1, spectators) if spectators else blocks_of(2, 1)
     space = layout.space
+    dim = space.dim
     omega = 10000.0
-    h = omega * unit(3, 0, 0)
-    a, b = unit(3, 0, 2), unit(3, 1, 2)
+    h = omega * unit(dim, 0, 0)
+    a, b = unit(dim, 0, 2), unit(dim, 1, 2)
     jump = dissipator(op(space, a) + harmonic(omega) * op(space, b))
     model = coherent(op(space, h)) + jump
     start, duration = 0.21, 0.72
     remaining = np.exp(-2 * duration)
     returned = (1 - remaining) / 2
     coherence = np.exp(-1j * omega * (start + duration)) * returned
-    initial = np.array([0, 0, 0, 0, 1])
+    initial = np.zeros(layout.dim)
+    initial[4] = 1
     flow = HostFlow(model, layout, ())
+    expected = np.zeros(layout.dim, dtype=complex)
+    expected[:5] = [returned, coherence.conjugate(), coherence, returned, remaining]
+    if spectators:
+        endpoint = flow.flow.linear.matrix(native_options(start, duration))
+        assert endpoint is not None
+        assert_allclose(export_array(flow.exe, endpoint) @ initial, expected, atol=3e-12)
     assert_allclose(flow.apply(initial, start, duration, **OPTIONS),
-                    [returned, coherence.conjugate(), coherence, returned, remaining], atol=3e-12)
+                    expected, atol=3e-12)
     silent = HostFlow(model, layout, (0,))
-    assert_allclose(silent.apply(initial, start, duration, **OPTIONS), [0, 0, 0, 0, remaining])
+    assert_allclose(silent.apply(initial, start, duration, **OPTIONS), remaining * initial)
 
 
 def test_invalid_fourier_hamiltonian_and_layout_are_rejected():

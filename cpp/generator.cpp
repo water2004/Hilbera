@@ -691,7 +691,18 @@ struct Generator::Impl {
     }
 
     bool small_exponential(const Action& action) const {
-        return action.recycles() ? dim <= exponential_limit / dim : dim <= exponential_limit;
+        if (action.recycles())
+            return dim <= exponential_limit / dim;
+        if (dim <= exponential_limit)
+            return true;
+        if (!std::all_of(groups.begin(), groups.end(), [](const Group& group) { return group.dense(); }))
+            return false;
+        // A Hilbert-space propagator is d-by-d. Allow it when the resident
+        // drift, channel matrices, exponential workspace and cache are small.
+        constexpr std::size_t workspace_bytes = 8 * 1024 * 1024;
+        const auto bytes_per_number = rt().fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
+        const auto entries = workspace_bytes / bytes_per_number / (2 * groups.size() + cache_limit + 8);
+        return dim <= entries / dim;
     }
 
     Array propagator(const Action& action, double duration, bool remember) {
@@ -731,16 +742,18 @@ struct Generator::Impl {
                 rt().diagonal_exp(out, *rates, state, duration);
                 return out;
             }
-            if (const auto* drift = action.proven_drift(); drift && std::isfinite(drift->norm_bound())) {
-                require_h(clock.left);
-                return sparse_amplitude(rt(), *drift, state, 0, clock, 0, -1,
-                                        [](const Array&) { return 0.; }).state;
-            }
         }
         if (small_exponential(action)) {
             auto out = rt().empty(state.rows, state.cols);
             small_flow(out, state, action, duration, true);
             return out;
+        }
+        if (!action.density) {
+            if (const auto* drift = action.proven_drift(); drift && std::isfinite(drift->norm_bound())) {
+                require_h(clock.left);
+                return sparse_amplitude(rt(), *drift, state, 0, clock, 0, -1,
+                                        [](const Array&) { return 0.; }).state;
+            }
         }
         if (!use_matrix())
             return {};

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
@@ -490,21 +491,54 @@ def _cached_coordinates(bound, exe):
 
 
 def _materialize_coordinates(bound, exe):
-    kind, terms = bound.kind, bound.terms
-    if kind == "identity":
-        return lowerer(exe).identity(bound.source.dim)
-    if kind == "evolution":
-        interval = terms[0]
-        flow = _numerical(bound, exe)
-        return lowerer(exe).identity(bound.source.dim) if flow is None else flow.matrix(
-            interval.start, interval.duration, **interval.options)
-    if kind in ("compose", "add", "subtract"):
-        left, right = (_coordinates(term, exe) for term in terms)
-        if kind == "compose":
-            return exe.runtime.matmul(left, right)
-        return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
-    basis = basis_batches(exe, bound.source.dim, max(bound.source.space.dim**2, bound.target.space.dim**2))
-    return exe.runtime.join_columns(bound.target.dim, [bound.apply(batch, exe) for batch in basis])
+    # Reuse shared operands within this calculation even when they are too
+    # large for a persistent cache. Release each after its last consumer.
+    references = Counter()
+    if not bound.has_callback and bound.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
+        pending = [bound]
+        while pending:
+            for child in pending.pop().children():
+                references[child] += 1
+                if references[child] == 1:
+                    pending.append(child)
+    reused = {part: count for part, count in references.items() if count > 1}
+    values = {}
+
+    def operand(part):
+        count = reused.get(part, 0)
+        value = values.get(part)
+        if value is None:
+            if references and part.kind != "coordinates" and part.coordinate_bytes(exe) > _MAX_CACHED_MATRIX_BYTES:
+                value = materialize(part)
+            else:
+                value = _coordinates(part, exe)
+        if count > 1:
+            values[part] = value
+            reused[part] -= 1
+        elif count:
+            values.pop(part, None)
+            del reused[part]
+        return value
+
+    def materialize(part):
+        kind, terms = part.kind, part.terms
+        if kind == "identity":
+            return lowerer(exe).identity(part.source.dim)
+        if kind == "evolution":
+            interval = terms[0]
+            flow = _numerical(part, exe)
+            return lowerer(exe).identity(part.source.dim) if flow is None else flow.matrix(
+                interval.start, interval.duration, **interval.options)
+        if kind in ("compose", "add", "subtract"):
+            left, right = (operand(term) for term in terms)
+            if kind == "compose":
+                return exe.runtime.matmul(left, right)
+            return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
+        workspace = max(part.source.space.dim**2, part.target.space.dim**2)
+        basis = basis_batches(exe, part.source.dim, workspace)
+        return exe.runtime.join_columns(part.target.dim, [part.apply(batch, exe) for batch in basis])
+
+    return materialize(bound)
 
 
 def _factor(bound, exe):

@@ -229,7 +229,10 @@ NB_MODULE(_core, module) {
              "waiting_flow"_a.none() = nb::none(), nogil());
     nb::class_<LinearFlow>(module, "LinearFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
-        .def("apply", &LinearFlow::apply, nogil());
+        .def(nb::init<std::shared_ptr<Runtime>, Array, std::vector<std::tuple<double, double, Array>>,
+                      std::vector<Index>, std::vector<Index>>(), nogil())
+        .def("apply", &LinearFlow::apply, nogil())
+        .def("matrix", &LinearFlow::matrix, nogil());
     nb::class_<SparseFlow>(module, "SparseFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, SparseArray>>>(), nogil())
         .def("apply", &SparseFlow::apply, nogil());

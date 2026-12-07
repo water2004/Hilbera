@@ -143,7 +143,7 @@ class _Kernel:
     @cached_property
     def static_drift(self):
         dim = self.model.space.dim
-        if dim <= DENSE_DIM or any(self.modes[0] or ()):
+        if any(self.modes[0] or ()):
             return None
         if self.drift_operators is None:
             return None

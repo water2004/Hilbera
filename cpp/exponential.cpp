@@ -72,15 +72,15 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     const auto n = generator.rows;
     if (!n)
         return rt.empty(0, 0);
-    const double bound = rt.max_abs(generator);
+    const double bound = rt.one_norm(generator);
     if (!std::isfinite(bound))
         throw std::runtime_error("nonfinite constant generator");
     auto id = identity(rt, n);
     if (scale == 0 || bound == 0)
         return id;
 
-    // Evaluate the series by Horner's rule at a matrix infinity norm <= 1.
-    const double log_norm = std::log2(bound) + std::log2(double(n)) + std::log2(std::abs(scale));
+    // Use the actual matrix one-norm to avoid overscaling sparse generators.
+    const double log_norm = std::log2(bound) + std::log2(std::abs(scale));
     const int squares = std::max(0, static_cast<int>(std::ceil(log_norm)));
     auto scaled = rt.empty(n, n);
     rt.linear(scaled, {generator}, {std::ldexp(scale, -squares)});

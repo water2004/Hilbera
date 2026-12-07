@@ -2,6 +2,8 @@
 
 #include "runtime.hpp"
 #include <limits>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 namespace hb {
@@ -14,6 +16,11 @@ public:
     // only when the mode decomposition proves it; infinity disables reuse.
     LinearFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes,
                double period = std::numeric_limits<double>::infinity());
+    // Sparse support analysis may supply the disjoint feed sets and the
+    // shifted augmented blocks directly, without expanding every mode.
+    LinearFlow(std::shared_ptr<Runtime> runtime, Array base,
+               std::vector<std::tuple<double, double, Array>> feed,
+               std::vector<Index> source, std::vector<Index> target);
     ~LinearFlow();
 
     LinearFlow(const LinearFlow&) = delete;
@@ -21,6 +28,7 @@ public:
 
     // One or more state columns. This acquires runtime.mutex.
     Array apply(const Array& state, const Options& options) const;
+    std::optional<Array> matrix(const Options& options) const;
 
 private:
     friend class NoJumpFlow;

@@ -111,6 +111,29 @@ def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
     assert trace((composed - composed) @ x) == 0
 
 
+def test_materialization_reuses_shared_operands_without_persistent_cache(monkeypatch):
+    from hilbera import coherent, evolution_map
+    from hilbera import maps
+    from hilbera.backends.native import _DensityFlow
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    step = evolution_map(coherent(e @ dag(e)), .3, space=space)
+    original = _DensityFlow.matrix
+    calls = []
+
+    def count(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(maps, "_MAX_CACHED_MATRIX_BYTES", 0)
+    monkeypatch.setattr(_DensityFlow, "matrix", count)
+    phase = np.exp(-.3j)
+    expected = np.diag([2, phase**2 + phase, phase.conjugate()**2 + phase.conjugate(), 2])
+    assert_allclose((step @ step + step).matrix(), expected)
+    assert len(calls) == 1
+
+
 def test_map_compatibility_is_not_inferred_from_coordinate_dimension():
     a, b, c = (HilbertSpace(Ket()) for _ in range(3))
     space = a | b
