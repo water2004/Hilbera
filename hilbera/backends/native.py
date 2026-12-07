@@ -4,10 +4,11 @@ from functools import cached_property, reduce
 from math import inf, tau
 from operator import add
 
-from .._core import Generator, Instruction, NoJumpFlow, OperatorTerm, Options, ScalarOp
+from .._core import Generator, Instruction, NoJumpFlow, OperatorAction, OperatorTerm, Options, ScalarOp
 from ..algebra.expression import expression_timed, scalar_is_real, scalar_programs
 from ..algebra.linear import dag, from_node
 from ..algebra.placement import independent_terms, local_terms
+from ..algebra.spaces import factors
 from ..dynamics.backend import interior_bounds
 from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
@@ -16,7 +17,8 @@ from ..numerics.fourier import mode_terms, operator_terms, period
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import DENSE_DIM, native_actions, sparse_action
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
-from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, sparse_reader
+from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, number_bytes, sparse_reader
+from ..numerics.tensor_drift import factorized_drift
 from .structured_density import closed_unitary_blocks, prepare_structured
 
 
@@ -145,7 +147,23 @@ class _Kernel:
         return drift
 
     @cached_property
+    def drift_factors(self):
+        if self.timed or self.exe.fp32:
+            return ()
+        axes = factors(self.model.space)
+        if len(axes) < 2:
+            return ()
+        local = factorized_drift(self.model.space, self.groups, lowerer(self.exe).scalar)
+        if not local or not all(NoJumpFlow.fits(axes[i].dim, 1) for i, _ in local):
+            return ()
+        return tuple((entries, *ket_permutation(self.exe, self.model.space, (i,))) for i, entries in local)
+
+    @cached_property
     def static_drift(self):
+        if self.drift_factors:
+            actions = [OperatorAction(sparse_action(self.exe, n, n, entries, bound_norm=True), rest, gather, restore)
+                       for entries, gather, restore, n, rest in self.drift_factors]
+            return reduce(OperatorAction.add, actions)
         dim = self.model.space.dim
         if any(self.modes[0] or ()):
             return None
@@ -172,12 +190,22 @@ class _Kernel:
         return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
 
     @cached_property
+    def product_waiting(self):
+        runtime = self.exe.runtime
+        local = [(runtime.upload(n, n, number_bytes(entries.get((i, j), 0j)
+                                                   for j in range(n) for i in range(n))), gather, restore)
+                 for entries, gather, restore, n, _ in self.drift_factors]
+        return NoJumpFlow(runtime, self.model.space.dim, local)
+
+    @cached_property
     def amplitude_scale(self):
         if self._matrix_h:
             return max(self.exe.runtime.max_abs(h) for h in self._matrix_h.values())
         return 0
 
-    def waiting(self, duration):
+    def waiting(self, duration, *, mixed=False):
+        if not mixed and self.drift_factors:
+            return self.product_waiting
         if not NoJumpFlow.fits(self.model.space.dim, 1):
             return None
         if self.exe.backend == "cuda" and any(
@@ -382,7 +410,7 @@ class _Prepared:
         kernel, exe = (self.full if mixed else self._kernel), self.exe
         options = _options(exe, start, duration, rtol, atol, max_step, kernel.max_frequency, timed=kernel.timed)
         draw = None if rng is None else lambda: uniform(rng)
-        waiting = kernel.waiting(duration)
+        waiting = kernel.waiting(duration, mixed=mixed)
         if mixed or not self.axes:
             return kernel.core.once(state, options, mixed, draw, waiting)
         first, last, d, rest = ket_permutation(exe, self.model.space, self.axes)

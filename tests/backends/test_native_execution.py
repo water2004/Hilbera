@@ -150,6 +150,39 @@ def test_constant_trajectory_with_medium_dense_operators(environment):
     assert_allclose(hb.matrix(state), expected, rtol=0, atol=2e-5 if precision == "fp32" else 2e-10)
 
 
+def test_product_waiting_preserves_the_collective_jump_and_spectator(environment):
+    _, precision = environment
+    A, B = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (12, 11))
+    gA, eA, *_ = A.basis
+    gB, eB, *_ = B.basis
+    vac, a, b, s0, s1 = (hb.Ket() for _ in range(5))
+    hb.HilbertSpace(vac, a, b)
+    hb.HilbertSpace(s0, s1)
+
+    omega_A, omega_B, gamma, jump_time = 7.2, -3.5, 2.0, .13
+    H = omega_A * (eA @ hb.dag(eA)) + omega_B * (eB @ hb.dag(eB))
+    LA = math.sqrt(gamma) * (gA @ hb.dag(eA))
+    LB = math.sqrt(gamma) * (gB @ hb.dag(eB))
+    occupied = (a @ hb.dag(a)) + (b @ hb.dag(b))
+    write = (LA & (a @ hb.dag(vac))) + (LB & (b @ hb.dag(vac)))
+    model = hb.coherent(H) + hb.dissipator(write) + hb.dissipator(LA & occupied) + hb.dissipator(LB & occupied)
+    initial = (((eA & gB) & vac) & s0) + (((gA & eB) & vac) & s1)
+    prepared = hb.compile(model, space=initial.space)
+    if precision == "fp64":
+        # The full active space is too large for the small direct-sum propagator.
+        assert prepared._prepared._kernel.drift_factors
+
+    class Draws:
+        random = staticmethod(iter((math.exp(-gamma * jump_time), .68, .31)).__next__)
+
+    state = hb.evolve_once(initial / math.sqrt(2), prepared, .4, rng=Draws())
+    expected = (
+        np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0)
+        + np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1)
+    ) / math.sqrt(2)
+    assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=2e-5 if precision == "fp32" else 1e-10)
+
+
 def test_continuation_does_not_download_state(environment, monkeypatch):
     from hilbera._core import Runtime
 

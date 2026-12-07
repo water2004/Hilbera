@@ -218,6 +218,8 @@ NB_MODULE(_core, module) {
         .def("validate_mixed", &Measurement::validate_mixed, nogil());
     nb::class_<NoJumpFlow>(module, "NoJumpFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
+                      std::vector<std::tuple<Array, Indices, Indices>>>(), nogil())
         .def_static("fits", &NoJumpFlow::fits);
     nb::class_<Generator>(module, "Generator")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,

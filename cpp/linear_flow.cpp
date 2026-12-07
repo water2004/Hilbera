@@ -5,6 +5,7 @@
 #include "sparse_exponential.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -193,7 +194,7 @@ struct LinearFlow::Impl {
         transfer_index = rt.indices(transfer);
     }
 
-    Endpoint endpoint(double duration) {
+    Endpoint endpoint(double duration, bool retain = true) {
         for (std::size_t i = 0; i < cache.size(); ++i) {
             if (cache[i].duration == duration) {
                 auto result = cache[i];
@@ -222,7 +223,7 @@ struct LinearFlow::Impl {
                 result.transfer.push_back(std::move(transfer));
             }
         }
-        if (cache_capacity) {
+        if (retain && cache_capacity) {
             if (cache.size() == cache_capacity)
                 cache.erase(cache.begin());
             cache.push_back(result);
@@ -502,6 +503,11 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
 }
 
 struct NoJumpFlow::Impl {
+    struct Factor {
+        std::unique_ptr<LinearFlow::Impl> flow;
+        Indices gather, restore;
+    };
+
     struct Block {
         std::unique_ptr<LinearFlow::Impl> flow;
         Indices positions;
@@ -527,7 +533,24 @@ struct NoJumpFlow::Impl {
     std::vector<double> diagonal_frequencies;
     std::vector<Array> diagonal_rates;
     std::vector<Block> blocks;
+    std::vector<Factor> factors;
     std::vector<PeriodMap> period_cache;
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t dimension,
+         const std::vector<std::tuple<Array, Indices, Indices>>& local)
+        : runtime(std::move(rt)), dim(dimension), period(std::numeric_limits<double>::infinity()) {
+        if (!runtime || !dim || local.empty())
+            throw std::invalid_argument("a product no-jump flow needs a runtime and local generators");
+        std::lock_guard lock(runtime->mutex);
+        for (const auto& [generator, gather, restore] : local) {
+            if (!generator.rows || generator.rows != generator.cols || dim % generator.rows ||
+                gather.size != dim || restore.size != dim)
+                throw std::invalid_argument("local no-jump generator and tensor axes disagree");
+            const std::vector<std::pair<double, Array>> modes{{0, generator}};
+            factors.push_back({std::make_unique<LinearFlow::Impl>(runtime, modes, period), gather, restore});
+        }
+        useful = true;
+    }
 
     Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& modes, double p)
         : runtime(std::move(rt)), period(p) {
@@ -831,6 +854,31 @@ struct NoJumpFlow::Impl {
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold, Weight weight) {
         auto& rt = *runtime;
+        if (!factors.empty()) {
+            auto out = rt.empty(state.rows, state.cols);
+            std::array<Array, 2> work;
+            for (std::size_t i = 0; i < std::min(factors.size() - 1, work.size()); ++i)
+                work[i] = rt.empty(state.rows, state.cols);
+            OperatorAction::Scratch scratch;
+            const auto product = [&](Array& target, double duration, bool retain) {
+                const Array* input = &state;
+                for (std::size_t i = 0; i < factors.size(); ++i) {
+                    auto& factor = factors[i];
+                    auto& output = i + 1 == factors.size() ? target : work[i % work.size()];
+                    auto exponential = factor.flow->endpoint(duration, retain).base;
+                    if (exponential.storage) {
+                        const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
+                                                  factor.gather, factor.restore);
+                        lift.apply(rt, output, *input, false, scratch);
+                    } else {
+                        copy_to(rt, output, *input);
+                    }
+                    input = &output;
+                }
+            };
+            // One norm and one threshold on the whole ket; jumps are not factorized.
+            return exact_wait(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
+        }
         bool known_jump = false;
         if (scalar_loss >= 0 && threshold >= 0) {
             if (scalar_loss > 0 && threshold > 0) {
@@ -920,6 +968,10 @@ struct NoJumpFlow::Impl {
 NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period)
     : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
 
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
+                       std::vector<std::tuple<Array, Indices, Indices>> factors)
+    : impl_(std::make_unique<Impl>(std::move(runtime), dimension, factors)) {}
+
 NoJumpFlow::~NoJumpFlow() = default;
 
 bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
@@ -931,7 +983,7 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
     return impl_->runtime.get() == &runtime && (!impl_->dim || impl_->dim == dimension);
 }
 
-bool NoJumpFlow::useful() const noexcept { return impl_->useful; }
+bool NoJumpFlow::useful(bool mixed) const noexcept { return impl_->useful && (!mixed || impl_->factors.empty()); }
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,

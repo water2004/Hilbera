@@ -129,16 +129,28 @@ attempt heralded. A separate marked-emission check compared both
 conditional branches of the same 12 ns optical window; the maximum
 pre-readout population difference was $7.9\times10^{-12}$.
 
-The six joint counting intervals still cost 35.1 s. For one 6 ns
+At that point the six joint counting intervals still cost 35.1 s. For one 6 ns
 no-jump interval from the same experimental input, the 23,328-dimensional
 amplitude generator had 235,872 nonzero entries. CPU took 4.95 s and an
 independent SciPy sparse exponential action took 1.87 s, with normalized
 ket distance $2.4\times10^{-14}$. A reference using the two commuting local
 no-jump generators took 2.2 ms on this input and agreed with the full
 sparse action to $2.3\times10^{-14}$. It applied the local propagators to
-all amplitudes of the full joint ket. That reference is not the current
-production trajectory algorithm, and the comparison does not split the
-joint collapse channels.
+all amplitudes of the full joint ket, without splitting the joint collapse
+channels.
+
+The production FP64 trajectory now proves the same factorization from the
+constant drift. With one CPU BLAS thread and identical environment,
+calibration, timing and seed, the same two attempts took 55.0 s on `a7bef11`
+and 20.1 s with the product action. Their six 23,328-dimensional ZPL
+intervals took 34.9 s and 89 ms respectively, including first preparation.
+The warm 12 ns intervals took 3.5 ms and the separate 6 ns no-jump check
+took 5.5 ms. All 22 measurement labels agreed; the maximum phase-aligned
+ket distance over 288 recorded operations was $4.4\times10^{-12}$.
+The marked-emission branch check gave pre-SSRO population differences below
+$1.8\times10^{-14}$. The two ordinary attempts did not herald. This is an
+algorithm comparison in the same Hilbert space, not a comparison of
+different physical models or of independent herald statistics.
 Bounding temporary symbolic coordinate caching lowered the host working
 sets from 709 and 1,065 MiB without changing the endpoints.
 

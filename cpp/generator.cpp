@@ -973,7 +973,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const auto* prepared = waiting_flow;
     if (prepared && !prepared->matches(rt, d))
         throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
-    const bool structured = prepared && prepared->useful() && !impl.uses_callbacks() &&
+    const bool structured = prepared && prepared->useful(mixed) && !impl.uses_callbacks() &&
                             (impl.verified_hamiltonian || !impl.groups.front().timed);
     if (structured && !impl.verified_hamiltonian)
         impl.prepare(false, clock.left); // A constant H still needs its usual check.

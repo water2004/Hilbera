@@ -2,6 +2,7 @@
 #include "runtime_ops.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace hb {
@@ -206,6 +207,7 @@ OperatorAction::OperatorAction(OperatorAction local, std::size_t spectators, Ind
         throw std::invalid_argument("a lifted operator requires paired ambient permutations");
     auto data = std::make_shared<Data>(Data::Kind::lift, dim, dim);
     data->spectators = spectators;
+    data->norm_bound = local.norm_bound();
     data->first = std::move(local.data_);
     data->gather = std::move(gather);
     data->restore = std::move(restore);
@@ -233,6 +235,8 @@ OperatorAction OperatorAction::add(OperatorAction left, OperatorAction right) {
     if (left.rows() != right.rows() || left.cols() != right.cols())
         throw std::invalid_argument("summed operator actions need the same shape");
     auto data = std::make_shared<Data>(Data::Kind::add, left.rows(), left.cols());
+    data->norm_bound = std::nextafter(left.norm_bound() + right.norm_bound(),
+                                     std::numeric_limits<double>::infinity());
     data->first = std::move(left.data_);
     data->second = std::move(right.data_);
     return OperatorAction(std::move(data));

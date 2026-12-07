@@ -183,7 +183,15 @@ error budget for the event time. A bounded FP64 no-jump model with exactly
 disconnected drift blocks can also use block exponentials for constant
 generators. This happens before a stiff constant trajectory can take the
 restarted Arnoldi path. Channel selection still uses the original collapse
-operators and the norm of the joint state. General constant sparse density
+operators and the norm of the joint state. Constant FP64 drift also admits
+a tensor product of local exponentials when `tensor_drift.py` proves that
+its sum of Hamiltonian and loss terms acts on disjoint axes. The proof uses
+only local coordinates: cross terms inside one collapse group must either
+be included or have disjoint output support, and summed diagonal selectors
+must have exactly uniform coverage. No nonzero term is dropped by tolerance.
+All local exponentials act on the joint ket before the same survival test
+and channel selection; this is not independent sampling on reduced states.
+General constant sparse density
 propagation uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
 without assuming diagonalizability. Known finite modes can also enable
 diagonal action, bounded dense propagators, feed-forward blocks and periodic
