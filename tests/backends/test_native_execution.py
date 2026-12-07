@@ -43,6 +43,30 @@ def test_cpu_thread_setting_is_shared_across_execution_environments():
         hb.configure(cpu_threads=original)
 
 
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+def test_cpu_tall_matrix_vector_products_with_multiple_blas_workers(precision):
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution(backend="native", precision=precision)
+    initial_limit = hb.cpu_threads()
+    try:
+        hb.configure(cpu_threads=2)
+        rng = np.random.default_rng(7231)
+        a = rng.normal(size=(129, 13))
+        for matrix in (a, a + 1j * rng.normal(size=a.shape)):
+            stored = upload_array(exe, matrix)
+            for adjoint in (False, True):
+                op = matrix.conj().T if adjoint else matrix
+                x = rng.normal(size=(op.shape[1], 1)) + 1j * rng.normal(size=(op.shape[1], 1))
+                result = exe.runtime.matmul(stored, upload_array(exe, x), adjoint, False)
+                assert_allclose(export_array(exe, result), op @ x,
+                                rtol=2e-6 if precision == "fp32" else 1e-14,
+                                atol=1e-5 if precision == "fp32" else 1e-13)
+    finally:
+        hb.configure(cpu_threads=initial_limit)
+
+
 def test_csr_row_spans_and_general_indices(environment):
     from hilbera.numerics.coordinates import export_array, upload_array
     from hilbera.numerics.execution import execution
