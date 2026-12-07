@@ -367,11 +367,12 @@ def test_sparse_exponential_action_on_stiff_defective_generator(environment):
                     rtol=0, atol=2e-6 if precision == "fp32" else 5e-10)
 
 
-def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch):
+@pytest.mark.parametrize("dim, matrix_free", [(144, False), (257, True)])
+def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch, dim, matrix_free):
     from hilbera.numerics.lowering import DeviceLowerer, shape
 
     _, precision = environment
-    space = hb.HilbertSpace(*(hb.Ket() for _ in range(257)))
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(dim)))
     g, e, sink_g, sink_e, *_ = space.basis
     omega, gamma, jump_time = 720.0, 5.0, 0.073
     H = (omega / 2) * (g @ hb.dag(e) + e @ hb.dag(g))
@@ -383,7 +384,8 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
             pytest.fail("constant sparse propagation expanded a full operator")
         return lower(self, expr)
 
-    monkeypatch.setattr(DeviceLowerer, "__call__", no_full_matrix)
+    if matrix_free:
+        monkeypatch.setattr(DeviceLowerer, "__call__", no_full_matrix)
 
     class Draws:
         draws = iter((math.exp(-gamma * jump_time), 0.5, 0.1))

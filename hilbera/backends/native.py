@@ -159,10 +159,11 @@ class _Kernel:
 
     @cached_property
     def waiting_flow(self):
-        if self.drift_operators is None:
+        drift = self.drift_operators
+        if drift is None or not NoJumpFlow.fits(self.model.space.dim, len(drift)):
             return None
         lower = lowerer(self.exe)
-        modes = [(w, a) for w, op in self.drift_operators.items()
+        modes = [(w, a) for w, op in drift.items()
                  if self.exe.runtime.max_abs(a := lower(op.expression))]
         return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
 
@@ -173,14 +174,17 @@ class _Kernel:
         return 0
 
     def waiting(self, duration):
-        if self.model.space.dim > DENSE_DIM:
+        if not NoJumpFlow.fits(self.model.space.dim, 1):
             return None
-        phase_only = not self.max_frequency and any(modes and any(modes) for modes in self.modes)
-        if (not self.max_frequency and not phase_only) or (self.exe.backend == "cuda" and any(
+        if self.exe.backend == "cuda" and any(
             storage_owners(expr) for group in self.groups for _, expr in group
-        )):
+        ):
             return None
-        if not phase_only and duration * max(self.amplitude_scale, float(self.max_frequency)) < 24:
+        if self.max_frequency:
+            if duration * max(self.amplitude_scale, float(self.max_frequency)) < 24:
+                return None
+        elif self.exe.fp32 and not any(modes and any(modes) for modes in self.modes):
+            # FP32 block-exponential roundoff in the survival root can spoil fast phases.
             return None
         return self.waiting_flow
 

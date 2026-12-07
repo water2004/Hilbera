@@ -216,7 +216,8 @@ NB_MODULE(_core, module) {
         .def("outcomes", &Measurement::outcomes, nogil())
         .def("sample", &Measurement::sample, nogil());
     nb::class_<NoJumpFlow>(module, "NoJumpFlow")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil());
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
+        .def_static("fits", &NoJumpFlow::fits);
     nb::class_<Generator>(module, "Generator")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,
                       std::vector<std::vector<OperatorTerm>>, std::vector<ScalarCallback>, bool,

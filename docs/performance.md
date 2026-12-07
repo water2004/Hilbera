@@ -110,6 +110,16 @@ for the short no-jump realization. The largest phase-aligned amplitude
 difference from the old backend was $2.6\times10^{-13}$. Model preparation
 took 0.32, 1.34, and 1.47 s, respectively. Native peak working sets were
 164 MiB on CPU and 521 MiB on CUDA; sampled dedicated GPU memory was 133 MiB.
+
+In the external experiment's full first trajectory, a 29.992 µs counting
+interval has a 144-dimensional active no-jump generator with 1,112 nonzero
+entries. Its ten exact blocks have orders 6, 18 and 36. Before constant
+drifts could use the block exponential, the first such interval was still
+running after five minutes. With the installed Windows wheel, FP64 and one
+BLAS thread, the same experiment completed polarization (ten iterations)
+and the first attempt in 42.7 s, without changing its model or timing. The
+attempt did not herald. These are an observed stall and an end-to-end smoke
+test, not a controlled speedup ratio or a comparison of herald statistics.
 Bounding temporary symbolic coordinate caching lowered the host working
 sets from 709 and 1,065 MiB without changing the endpoints.
 

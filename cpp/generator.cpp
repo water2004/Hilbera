@@ -973,7 +973,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const auto* prepared = waiting_flow;
     if (prepared && !prepared->matches(rt, d))
         throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
-    const bool structured = prepared && prepared->useful() && impl.timed && !impl.uses_callbacks() &&
+    const bool structured = prepared && prepared->useful() && !impl.uses_callbacks() &&
                             (impl.verified_hamiltonian || !impl.groups.front().timed);
     if (structured && !impl.verified_hamiltonian)
         impl.prepare(false, clock.left); // A constant H still needs its usual check.
@@ -985,7 +985,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const bool constant = impl.dim && action.constant();
     const auto* rates = constant && !mixed ? impl.stationary_rates(true, clock.left) : nullptr;
     const bool exact = rates || (constant && impl.small_exponential(action));
-    const auto* sparse_drift = constant && !exact && !mixed ? action.proven_drift() : nullptr;
+    const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
     if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
         sparse_drift = nullptr;
     if (sparse_drift)

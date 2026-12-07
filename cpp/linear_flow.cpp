@@ -538,8 +538,7 @@ struct NoJumpFlow::Impl {
             dim = matrix.rows;
             fastest = std::max(fastest, std::abs(w));
         }
-        constexpr std::size_t entry_limit = 512 * 1024;
-        if (!dim || dim > 192 || modes.size() > entry_limit / (dim * dim))
+        if (!NoJumpFlow::fits(dim, modes.size()))
             return;
 
         auto& r = *runtime;
@@ -920,6 +919,11 @@ NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
     : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
 
 NoJumpFlow::~NoJumpFlow() = default;
+
+bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
+    constexpr std::size_t entry_limit = 512 * 1024;
+    return dimension && dimension <= 192 && modes <= entry_limit / (dimension * dimension);
+}
 
 bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const noexcept {
     return impl_->runtime.get() == &runtime && (!impl_->dim || impl_->dim == dimension);

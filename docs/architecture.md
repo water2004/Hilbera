@@ -170,8 +170,12 @@ blocked, and finite-harmonic propagation. Structurally constant sparse ket
 drift uses a scaled Taylor action when its norm and a contraction-based
 remainder bound give a tractable step count. A trajectory searches for a
 survival crossing within the enclosing polynomial step, with a tighter
-error budget for the event time. General constant sparse density propagation
-uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
+error budget for the event time. A bounded FP64 no-jump model with exactly
+disconnected drift blocks can also use block exponentials for constant
+generators. This happens before a stiff constant trajectory can take the
+restarted Arnoldi path. Channel selection still uses the original collapse
+operators and the norm of the joint state. General constant sparse density
+propagation uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
 without assuming diagonalizability. Known finite modes can also enable
 diagonal action, bounded dense propagators, feed-forward blocks and periodic
 reuse. Sparse density modes are accumulated per retained input coordinate,

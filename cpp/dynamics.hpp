@@ -20,6 +20,8 @@ public:
                double period = std::numeric_limits<double>::infinity());
     ~NoJumpFlow();
 
+    static bool fits(std::size_t dimension, std::size_t modes) noexcept;
+
     NoJumpFlow(const NoJumpFlow&) = delete;
     NoJumpFlow& operator=(const NoJumpFlow&) = delete;
 
