@@ -51,30 +51,34 @@ def _csr_pair(exe, expr):
             r.sparse(cols, rows, adj_offsets, adj_indices, adj_values))
 
 
-def native_actions(lower, *, batched=False):
+def native_actions(lower, *, columns=1):
     from .._core import OperatorAction
 
     exe = lower.exe
     read = sparse_reader(lower.scalar)
     item_bytes = 8 if exe.fp32 else 16
 
-    def lift(operand, ambient, axes):
-        inner = prepare(operand, True)
+    # Limit symbolic temporaries when considering fusion of compact factors.
+    compact_bytes = 4096
+    compact_read = sparse_reader(lower.scalar, limit=compact_bytes // item_bytes)
+
+    def lift(operand, ambient, axes, batch):
         count = len(factors(ambient))
         rest = ambient.dim // operand.source.dim
+        inner = prepare(operand, batch * rest)
         if axes == tuple(range(count - len(axes), count)):
             return OperatorAction(inner, rest)
         gather, restore, _, _ = ket_permutation(exe, ambient, axes)
         return OperatorAction(inner, rest, gather, restore)
 
-    def coordinate_action(rows, cols, coordinates):
+    def coordinate_action(rows, cols, coordinates, *, allow_dense=True):
         if not coordinates:
             return OperatorAction.zero(rows, cols)
         dense_bytes = rows * cols * item_bytes
         # One dense array supports both directions. CSR actions retain
         # separate forward/adjoint values, indices and row pointers.
         csr_bytes = 2 * len(coordinates) * (item_bytes + 8) + (rows + cols + 2) * 8
-        if dense_bytes <= max(4096, csr_bytes) and not (
+        if allow_dense and dense_bytes <= max(compact_bytes, csr_bytes) and not (
                 rows == cols and all(i == j for i, j in coordinates)):
             positions = exe.runtime.indices([i + rows*j for i, j in coordinates])
             values = exe.runtime.upload(len(coordinates), 1, number_bytes(coordinates.values()))
@@ -82,7 +86,7 @@ def native_actions(lower, *, batched=False):
         return sparse_action(exe, rows, cols, coordinates)
 
     @cache
-    def prepare(expr, batch=batched):
+    def prepare(expr, batch=columns):
         rows, cols = shape(expr)
         if expr.operation == "identity":
             return OperatorAction.identity(rows)
@@ -101,25 +105,37 @@ def native_actions(lower, *, batched=False):
             return OperatorAction(lower(expr))
         if expr.operation == "lift":
             inner, axes = expr.args
-            return lift(inner, expr.source, axes)
+            return lift(inner, expr.source, axes, batch)
         if is_endomorphism(expr):
             local = local_terms(expr.source, (expr,), ())
             if local is not None:
                 axes, _, (inner,), _ = local
-                return lift(inner, expr.source, axes)
+                return lift(inner, expr.source, axes, batch)
 
-        # A compact local matrix consumes one batch directly. Resolve placement
-        # first so spectator identities never become entries in this candidate.
-        # Reuse the small dense storage allowance from coordinate lowering.
-        if (batch and expr.operation in ("tensor", "sum", "stack_kets", "stack_bras")
-                and rows * cols * item_bytes <= 4096):
-            coordinates = read(expr)
+        # Estimate the local products and reads/writes of intermediate arrays
+        # per RHS, after separating spectators. One fused sparse multiply also
+        # reads CSR indices; compare that with a dense multiply and one-time
+        # coordinate preparation. No ambient identity is part of the table.
+        if (batch > 1 and rows * cols * item_bytes <= compact_bytes and
+                expr.operation in ("tensor", "sum", "stack_kets", "stack_bras")):
+            coordinates = compact_read(expr)
             if coordinates is not None:
-                return coordinate_action(rows, cols, coordinates)
+                (left_rows, left_cols), (right_rows, right_cols) = map(shape, expr.args)
+                if expr.operation == "tensor":
+                    intermediate = left_cols * right_rows
+                    structured_work = intermediate * (left_rows + right_cols) + 2 * (intermediate + rows)
+                else:
+                    structured_work = left_rows * left_cols + right_rows * right_cols + 2 * (rows + cols)
+                dense_work = rows * cols
+                nnz = len(coordinates)
+                sparse_work = nnz + (nnz + rows + 1) * 8 / item_bytes + rows + cols
+                fused_work = min(dense_work, sparse_work)
+                if batch * (structured_work - fused_work) >= fused_work:
+                    return coordinate_action(rows, cols, coordinates, allow_dense=dense_work <= sparse_work)
 
         match expr.operation, expr.args:
             case "tensor", (a, b):
-                return OperatorAction(prepare(a, batch), prepare(b, batch))
+                return OperatorAction(prepare(a, batch * shape(b)[0]), prepare(b, batch * shape(a)[1]))
             case "sum" | "stack_kets" | "stack_bras", (a, b):
                 return OperatorAction.blocks(prepare(a, batch), prepare(b, batch), expr.operation != "stack_bras",
                                              expr.operation != "stack_kets")

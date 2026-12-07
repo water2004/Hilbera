@@ -42,7 +42,7 @@ def _compile(instrument, exe, spectators=1):
         valid = trace_preserving(operators, lower, dim, tolerance if exe.fp32 or single else 1e-10)
     if valid is False:
         raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
-    prepare = native_actions(lower, batched=spectators > 1)
+    prepare = native_actions(lower, columns=spectators)
     groups = [[prepare(k.expression) for k in group] for group in instrument.outcomes.values()]
     return Measurement(exe.runtime, groups, tolerance, spectators, valid is True)
 

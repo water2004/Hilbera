@@ -50,7 +50,7 @@ def _cross_leaks(runtime, pairs):
 
 def prepare_kraus(lower, operators, *, source=None, target=None):
     """Prepare a Kraus group, proving a requested blocked output first."""
-    prepare = native_actions(lower, batched=True)
+    prepare = native_actions(lower, columns=operators[0].source.dim)
     actions = tuple(prepare(k.expression) for k in operators)
     if target is not None and target.blocks:
         _check_blocks(source, target, operators, actions, lower)
