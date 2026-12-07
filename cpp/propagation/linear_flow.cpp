@@ -4,6 +4,7 @@
 #include "integration.hpp"
 #include "periodic.hpp"
 
+#include <functional>
 #include <numeric>
 
 namespace hb {
@@ -128,6 +129,64 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
 
 namespace {
 
+// Solver coordinates are normally already unique. Sort noncanonical rows
+// and assemble duplicates before centering or converting to Runtime precision,
+// so the bounds and both backends operate on the very same coefficients.
+struct CsrRows {
+    std::vector<Index> offsets, columns;
+    std::vector<Complex> values;
+};
+
+std::optional<CsrRows> order_rows(std::size_t n, const std::vector<Index>& offsets,
+                                  const std::vector<Index>& columns, const std::vector<Complex>& values) {
+    if (offsets.size() != n + 1 || offsets.front() != 0 || columns.size() != values.size() ||
+        offsets.back() != static_cast<Index>(values.size()) || !std::is_sorted(offsets.begin(), offsets.end()))
+        throw std::invalid_argument("invalid constant CSR coordinates");
+    bool ordered = true;
+    for (std::size_t row = 0; row < n && ordered; ++row) {
+        const auto first = columns.begin() + offsets[row], end = columns.begin() + offsets[row + 1];
+        ordered = std::adjacent_find(first, end, std::greater_equal<Index>{}) == end;
+    }
+    if (ordered)
+        return std::nullopt;
+
+    CsrRows result;
+    result.offsets.reserve(n + 1);
+    result.columns.reserve(columns.size());
+    result.values.reserve(values.size());
+    std::vector<std::pair<Index, Complex>> entries;
+    for (std::size_t row = 0; row < n; ++row) {
+        const auto first = result.columns.size();
+        result.offsets.push_back(static_cast<Index>(first));
+        entries.clear();
+        for (auto k = offsets[row]; k < offsets[row + 1]; ++k)
+            entries.emplace_back(columns[k], values[k]);
+        std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [column, value] : entries) {
+            if (result.columns.size() > first && result.columns.back() == column) {
+                result.values.back() += value;
+            } else {
+                result.columns.push_back(column);
+                result.values.push_back(value);
+            }
+        }
+    }
+    result.offsets.push_back(static_cast<Index>(result.values.size()));
+    return result;
+}
+
+// |(a+b)/2|. Handle sum overflow and half-subnormal radii without
+// rounding a nonzero contribution to zero. Ordinary rounding in the
+// normal range is covered by the inflation after the complete row sums.
+double pair_radius(Complex a, Complex b) {
+    const double magnitude = std::abs(a + b);
+    if (!std::isfinite(magnitude))
+        return std::abs(0.5 * a + 0.5 * b);
+    if (magnitude > 0 && magnitude < 2 * std::numeric_limits<double>::min())
+        return 0.5 * magnitude + 2 * std::numeric_limits<double>::denorm_min();
+    return 0.5 * magnitude;
+}
+
 // For A_ij != 0, a diagonal D commutes with A if D_ii = D_jj. Choose
 // one imaginary origin on each undirected component before casting to FP32.
 // Only a narrow, one-sided band is shifted: every residual frequency is
@@ -192,39 +251,51 @@ Array center_components(Runtime& rt, std::size_t size, const std::vector<Index>&
 } // namespace
 
 SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
-                       const std::vector<Index>& offsets, const std::vector<Index>& columns,
-                       const std::vector<Complex>& values)
+                       const std::vector<Index>& raw_offsets, const std::vector<Index>& raw_columns,
+                       const std::vector<Complex>& raw_values)
     : SparseFlow(runtime, {}) {
     if (!size)
         throw std::invalid_argument("constant sparse flow requires nonempty coordinates");
     std::lock_guard lock(runtime->mutex);
+    const auto ordered = order_rows(size, raw_offsets, raw_columns, raw_values);
+    const auto& offsets = ordered ? ordered->offsets : raw_offsets;
+    const auto& columns = ordered ? ordered->columns : raw_columns;
+    const auto& values = ordered ? ordered->values : raw_values;
     std::vector<Complex> reduced;
     impl_->component_phases = center_components(*runtime, size, offsets, columns, values, reduced);
     const auto& coefficients = reduced.empty() ? values : reduced;
     auto matrix = runtime->sparse(size, size, offsets, columns, coefficients);
-    std::vector<double> column_sums(size), radii(size);
+    const auto stored = [&](Index k) {
+        return runtime->fp32 ? Complex(static_cast<std::complex<float>>(coefficients[k])) : coefficients[k];
+    };
+    std::vector<double> column_sums(size), real_radii(size), imag_radii(size);
     std::vector<Complex> diagonal(size);
-    std::vector<double> real_diagonal(size);
     for (std::size_t row = 0; row < size; ++row) {
         for (auto k = offsets[row]; k < offsets[row + 1]; ++k) {
             const auto column = static_cast<std::size_t>(columns[k]);
-            const Complex z = runtime->fp32 ? Complex(static_cast<std::complex<float>>(coefficients[k])) : coefficients[k];
+            const auto z = stored(k);
             const double magnitude = std::abs(z);
             if (!std::isfinite(magnitude))
                 throw std::invalid_argument("nonfinite stored sparse coefficient");
-            column_sums[column] += magnitude;
+            column_sums[column] += magnitude > 0 && magnitude < std::numeric_limits<double>::min()
+                ? magnitude + std::numeric_limits<double>::denorm_min() : magnitude;
             if (column == row) {
-                // Both backends use unique assembled coordinates. CPU
-                // also accepts duplicates: preserve the enclosure under
-                // cancellation in any order of their floating-point sum.
-                diagonal[row] += Complex(std::abs(z.real()), std::abs(z.imag()));
-                real_diagonal[row] += z.real();
-            } else {
-                // Gershgorin radii of (A+A*)/2 and (A-A*)/(2i) are both
-                // bounded by half the off-diagonal row plus column sums.
-                radii[column] += magnitude;
-                radii[row] += magnitude;
+                diagonal[row] = z;
+                continue;
             }
+            // Gershgorin on (A+A*)/2 and (A-A*)/(2i) separately.
+            // Pair once, including entries whose transposed position is absent.
+            const auto first = columns.begin() + offsets[column], end = columns.begin() + offsets[column + 1];
+            const auto it = std::lower_bound(first, end, static_cast<Index>(row));
+            const bool paired = it != end && *it == static_cast<Index>(row);
+            if (paired && column < row)
+                continue;
+            const auto opposite = paired ? std::conj(stored(it - columns.begin())) : Complex{};
+            const double h = pair_radius(z, opposite), kappa = pair_radius(z, -opposite);
+            real_radii[row] += h;
+            real_radii[column] += h;
+            imag_radii[row] += kappa;
+            imag_radii[column] += kappa;
         }
     }
     auto& impl = *impl_;
@@ -233,11 +304,11 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
     impl.norm_bound = *std::max_element(column_sums.begin(), column_sums.end());
     impl.field.log_norm = 0;
     for (std::size_t i = 0; i < size; ++i) {
-        impl.field.log_norm = std::max(impl.field.log_norm, real_diagonal[i] + 0.5 * radii[i]);
-        impl.field.real = std::max(impl.field.real, diagonal[i].real() + 0.5 * radii[i]);
-        impl.field.imag = std::max(impl.field.imag, diagonal[i].imag() + 0.5 * radii[i]);
+        impl.field.log_norm = std::max(impl.field.log_norm, diagonal[i].real() + real_radii[i]);
+        impl.field.real = std::max(impl.field.real, std::abs(diagonal[i].real()) + real_radii[i]);
+        impl.field.imag = std::max(impl.field.imag, std::abs(diagonal[i].imag()) + imag_radii[i]);
     }
-    // Allow for rounding in the positive host sums, including hypot.
+    // Cover rounding in the pair magnitudes, radius sums and final bounds.
     const double inflate = 1 + 4 * (1. + values.size()) * std::numeric_limits<double>::epsilon();
     impl.norm_bound *= inflate;
     impl.field.log_norm += (inflate - 1) * impl.field.real;

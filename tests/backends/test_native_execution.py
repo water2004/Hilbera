@@ -617,6 +617,46 @@ def test_krylov_accounts_for_delayed_nonnormal_amplification(environment):
         assert_allclose(actual, expected, rtol=4e-5 if exe.fp32 else 2e-10, atol=1e-17)
 
 
+def test_csr_conjugate_pairs_bound_the_stored_generator(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    size = 64
+    # Broad coherent band, weak one-way couplings and level-dependent losses.
+    # Use binary fractions so reversals and duplicated input terms can be
+    # assembled exactly, even when the small difference is lost by an FP32 cast.
+    upper = 720 + np.arange(size - 1) + 256j
+    diagonal = -.25 - np.arange(size) / 256
+    matrix = diags([-upper.conj(), diagonal, upper], [-1, 0, 1], format="csr").toarray()
+    matrix[10, 3] = .375 - .5j
+    matrix[13, 25] = -.125j
+    matrix[12, 11] += 2.**-18
+    offsets, columns, values = [0], [], []
+    for row in matrix:
+        for col in np.flatnonzero(row)[::-1]:
+            columns.extend([int(col), int(col)])
+            values.extend([row[col] + 2.**30, -2.**30])
+        offsets.append(len(values))
+    flow = SparseFlow(exe.runtime, size, offsets, columns, values)
+    options = Options(0., .09, *exe.tolerances, math.inf)
+    # Change only the lower coherent band's sign: the old radius using |Aij|
+    # priced both generators identically. The skew-Hermitian part now cancels
+    # from the real extent and admits a cheaper oscillatory polynomial.
+    other = matrix.copy()
+    i = np.arange(size - 1)
+    other[i + 1, i] *= -1
+    other = csr_array(other)
+    real_band = SparseFlow(exe.runtime, size, other.indptr.tolist(), other.indices.tolist(), other.data.tolist())
+    assert flow.action_work(options) < real_band.action_work(options)
+    x = np.exp(.23j * np.arange(size)[:, None] * np.array([1., 3.]))
+    dtype = np.complex64 if exe.fp32 else np.complex128
+    expected = expm(options.duration * matrix.astype(dtype).astype(complex)) @ x.astype(dtype)
+    actual = export_array(exe, flow.apply(upload_array(exe, x), options))
+    assert_allclose(actual, expected, rtol=0, atol=5e-5 if exe.fp32 else 1e-9)
+
+
 def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
     from hilbera._core import Options, SparseFlow
     from hilbera.numerics.coordinates import export_array, upload_array

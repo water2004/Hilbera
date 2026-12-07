@@ -260,6 +260,19 @@ subtract a common imaginary origin on each connected component of its exact
 nonzero graph before upload. The final diagonal phase uses double-precision
 frequencies, including for a full matrix request.
 
+For a constant host-assembled CSR flow, duplicate coordinates are combined
+before centering frequencies and converting coefficients to storage precision.
+For each unordered off-diagonal pair, the absolute values of
+$(A_{ij}+\overline{A_{ji}})/2$ and $(A_{ij}-\overline{A_{ji}})/2$
+give separate Gershgorin radii for the Hermitian and skew-Hermitian parts.
+An absent transpose entry contributes zero to the pair. The real and imaginary
+bounds enclose the numerical range, and the largest real upper bound controls
+transient growth. These estimates drive the Chebyshev ellipse, Arnoldi defect
+transport and the work estimate for spectral preparation. With ordered rows
+the search costs $O(\mathrm{nnz}\log(1+d_{\max}))$ with $O(n)$ temporary storage,
+where $d_{\max}$ is the largest row occupancy. Noncanonical input additionally
+uses an ordered CSR copy during preparation.
+
 The exponential kernels, their cost estimates and the checked period algorithm
 live in `cpp/propagation/`. Dynamics supplies the actual action, its proof of
 contractivity where applicable, the interval and RHS dimensions. The adapter
