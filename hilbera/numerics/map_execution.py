@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from functools import cache, cached_property, lru_cache
+from functools import cache, cached_property
 from typing import TYPE_CHECKING
 
 from ..algebra.expression import expression_has_callback
@@ -24,12 +24,12 @@ if TYPE_CHECKING:
 # worst-case payloads. Share the bytes among entries on the same runtime.
 @cache
 def _matrix_cache(exe):
-    return ByteLRU(192 * 2**20, 128)
+    return ByteLRU(192 * 2**20, 128, weak_keys=True)
 
 
 @cache
 def _factor_cache(exe):
-    return ByteLRU(256 * 2**20, 32)
+    return ByteLRU(256 * 2**20, 32, weak_keys=True)
 
 
 def _resident(values, owner):
@@ -71,6 +71,10 @@ class _MapExecution:
     def single(self):
         return (self.output.fp32 or any(child.single for child in self.children) or
                 (self.bound.kind == "kraus" and _kraus_storage(self.bound)[1]))
+
+    @cached_property
+    def exports(self):
+        return {}
 
     @cached_property
     def contains_evolution(self):
@@ -134,11 +138,15 @@ class _MapExecution:
             return r.matmul(coordinates(self), values)
         if kind == "evolution":
             interval = terms[0]
-            flow = _numerical(part, exe)
+            flow = _evolution_flow(part, exe)
             return values if flow is None else flow.apply(values, interval.start, interval.duration, **interval.options)
 
         assert kind == "kraus"
-        operators = _numerical(part, exe)
+        actions = _kraus_actions(exe)
+        operators = actions.get(part)
+        if operators is None:
+            operators = prepare_kraus(lowerer(exe), terms[0], source=part.source, target=part.target)
+            actions.put(part, operators, 0)
         _, placement = terms
         if placement is not None:
             axes, output_axes = placement
@@ -151,7 +159,6 @@ class _MapExecution:
         return pack_columns(part.target, r.kraus_columns(operators, columns), exe)
 
 
-@lru_cache(maxsize=64)
 def _kraus_storage(bound):
     terms = tuple(k.expression for k in bound.terms[0])
     return storage_owners(*terms), single_history(*terms)
@@ -160,39 +167,37 @@ def _kraus_storage(bound):
 def select_plan(bound, owners, backend, device, precision):
     defaults = execution_defaults()
     if backend is device is precision is None:
-        return _plan(bound, frozenset(owners), defaults, None, None, None)
+        return bound.plan(frozenset(owners), defaults, None, None, None)
     backend = validate_selection(backend, device, precision)
-    plan = _plan(bound, frozenset(owners), defaults, backend, device, precision)
+    plan = bound.plan(frozenset(owners), defaults, backend, device, precision)
     output = execution(backend, device=device, precision=precision, owners=(plan.output,), defaults=defaults)
-    return plan if output is plan.output else _export_plan(plan, output)
+    if output is plan.output:
+        return plan
+    if output not in plan.exports:
+        plan.exports[output] = _MapExecution(plan.bound, output, (plan,), export=True)
+    return plan.exports[output]
 
 
-@lru_cache(maxsize=32)
-def _export_plan(plan, output):
-    return _MapExecution(plan.bound, output, (plan,), export=True)
-
-
-@lru_cache(maxsize=128)
-def _plan(bound, owners, defaults, backend, device, precision):
+def build_plan(bound, owners, defaults, backend, device, precision):
     kind, terms = bound.kind, bound.terms
     options = defaults, backend, device, precision
     if kind == "compose":
         left, right = terms
         if right.kind == "layout":
             # A coordinate inclusion need not run on a different device from its consumer.
-            left = _plan(left, owners, *options)
+            left = left.plan(owners, *options)
             right = _MapExecution(right, left.first)
         else:
-            right = _plan(right, owners, *options)
-            left = _plan(left, frozenset((right.output,)), *options)
+            right = right.plan(owners, *options)
+            left = left.plan(frozenset((right.output,)), *options)
         return _MapExecution(bound, left.output, (left, right))
     if kind in ("add", "subtract"):
-        left, right = (_plan(term, owners, *options) for term in terms)
+        left, right = (term.plan(owners, *options) for term in terms)
         output = execution(backend, device=device, precision=precision,
                            owners=(left.output, right.output), defaults=defaults)
         return _MapExecution(bound, output, (left, right))
     if kind == "local":
-        inner = _plan(terms[0], owners, *options)
+        inner = terms[0].plan(owners, *options)
         return _MapExecution(bound, inner.output, (inner,))
     if kind == "evolution":
         interval = terms[0]
@@ -210,25 +215,18 @@ def _plan(bound, owners, defaults, backend, device, precision):
     return _MapExecution(bound, execution(backend, device=device, precision=precision, owners=owners, defaults=defaults))
 
 
-def _numerical(bound, exe):
-    kind, terms = bound.kind, bound.terms
-    if kind == "evolution":
-        interval, silent = terms
-        if not interval.duration:
-            return None
-        model = prepare_dynamics(interval.model, bound.source.space, exe, interval.adapter)
-        return operator_flow(model, bound.source, silent)
-    assert kind == "kraus"
-    return _kraus_actions(exe)(bound)
+def _evolution_flow(bound, exe):
+    interval, silent = bound.terms
+    if not interval.duration:
+        return None
+    model = prepare_dynamics(interval.model, bound.source.space, exe, interval.adapter)
+    return operator_flow(model, bound.source, silent)
 
 
 @cache
 def _kraus_actions(exe):
-    @lru_cache(maxsize=32)
-    def prepare(bound):
-        return prepare_kraus(lowerer(exe), bound.terms[0], source=bound.source, target=bound.target)
-
-    return prepare
+    # Keep the historical entry limit; prepared operator actions may be structured.
+    return ByteLRU(0, 32, weak_keys=True)
 
 
 class _Materialization:
@@ -280,7 +278,7 @@ class _Materialization:
             return lowerer(exe).identity(bound.source.dim)
         if kind == "evolution":
             interval = bound.terms[0]
-            flow = _numerical(bound, exe)
+            flow = _evolution_flow(bound, exe)
             return lowerer(exe).identity(bound.source.dim) if flow is None else flow.matrix(
                 interval.start, interval.duration, **interval.options)
         if part.homogeneous and kind in ("compose", "add", "subtract"):

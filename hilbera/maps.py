@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache, partial
 from typing import TYPE_CHECKING
+from weakref import proxy
 
 from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag
@@ -20,7 +21,7 @@ from .measurement.instrument import (
 from .numerics.coordinates import export_array, frozen_matrix
 from .numerics.execution import validate_selection
 from .numerics.lowering import lowerer, numeric_value, storage_info, storage_owners
-from .numerics.map_execution import coordinates, factor, select_plan
+from .numerics.map_execution import build_plan, coordinates, factor, select_plan
 from .numerics.operator_space import OperatorSpace, includes_layout, pack, require_layout, unpack
 
 _UNPINNED = (None, None, None)
@@ -46,7 +47,7 @@ class EvolutionInterval:
         return dict(rtol=self.rtol, atol=self.atol, max_step=self.max_step)
 
 
-@dataclass(frozen=True, slots=True, eq=False, init=False)
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, init=False)
 class OperatorMap:
     """An immutable expression for a linear map on operators.
 
@@ -61,6 +62,7 @@ class OperatorMap:
     _target: OperatorSpace | None = field(repr=False)
     _bound: _BoundMap | None = field(repr=False)
     _selection: tuple = field(repr=False)
+    _bindings: object = field(init=False, repr=False)
 
     def __init__(self, source_layout: OperatorSpace, target_layout: OperatorSpace, coefficients: ArrayLike):
         require_layout(source_layout)
@@ -75,6 +77,13 @@ class OperatorMap:
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_bound", bound)
         object.__setattr__(self, "_selection", selection)
+        object.__setattr__(self, "_bindings", None)
+
+    def __getstate__(self):
+        return self._kind, self._terms, self._source, self._target, self._bound, self._selection
+
+    def __setstate__(self, state):
+        self._set(*state)
 
     @classmethod
     def _from_terms(cls, kind, terms=(), *, source=None, target=None, bound=None, selection=_UNPINNED):
@@ -143,8 +152,15 @@ class OperatorMap:
             raise SpaceError("operator map needs a joint source layout; pass space= or layout=")
         return OperatorSpace(space)
 
-    @lru_cache(maxsize=64)
     def _bind(self, source: OperatorSpace) -> _BoundMap:
+        # A process-wide strong key would retain the map's imported coefficients.
+        bind = self._bindings
+        if bind is None:
+            bind = lru_cache(maxsize=64)(partial(OperatorMap._bind_layout, proxy(self)))
+            object.__setattr__(self, "_bindings", bind)
+        return bind(source)
+
+    def _bind_layout(self, source: OperatorSpace) -> _BoundMap:
         """Resolve endpoints and Kraus placement without touching numerical data."""
         fixed = self._bound.source if self._bound is not None else self._source
         if fixed is not None and fixed != source:
@@ -391,6 +407,15 @@ class _BoundMap:
     source: OperatorSpace
     target: OperatorSpace
     selection: tuple = _UNPINNED
+
+    def __reduce__(self):
+        # Only symbolic bindings travel with a serialized map.
+        return type(self), (self.kind, self.terms, self.source, self.target, self.selection)
+
+    @cached_property
+    def plan(self):
+        return lru_cache(maxsize=128)(partial(build_plan, self))
+
 
 def _encode(layout, op, exe):
     if op.expression.source is OPEN:

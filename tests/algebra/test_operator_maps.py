@@ -343,3 +343,31 @@ def test_solve_only_caches_lu_and_uses_an_existing_matrix(monkeypatch):
     b.matrix()
     assert_allclose(matrix(b.solve(rhs)), np.diag([5/3, 2/3]))
     assert len(calls) == 2 and calls[-1] is next(iter(pool.entries.values()))[0]
+
+
+def test_discarded_map_releases_bindings_matrices_and_lu(monkeypatch):
+    import gc
+    import pickle
+    from weakref import ref
+    from hilbera.numerics import map_execution
+
+    layout = OperatorSpace(HilbertSpace(Ket(), Ket()))
+    matrices = map_execution.ByteLRU(1024, 8, weak_keys=True)
+    factors = map_execution.ByteLRU(1024, 8, weak_keys=True)
+    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: matrices)
+    monkeypatch.setattr(map_execution, "_factor_cache", lambda exe: factors)
+
+    def evaluate():
+        expression = OperatorMap(layout, layout, np.eye(4) * 3).on(layout=layout)
+        assert_allclose(expression.matrix(), np.eye(4) * 3)
+        expression.solve(layout.decode([1, 0, 0, 1]))
+        assert matrices.bytes == 256 and factors.bytes > 256
+        # An already bound and evaluated map serializes its mathematics.
+        restored = pickle.loads(pickle.dumps(expression))
+        assert_allclose(restored.matrix(), np.eye(4) * 3)
+        return ref(expression._bound)
+
+    binding = evaluate()
+    gc.collect()
+    assert binding() is None
+    assert matrices.bytes == factors.bytes == 0
