@@ -430,7 +430,7 @@ public:
         require(std::get_deleter<std::default_delete<Csr>>(a.storage) != nullptr, "invalid CPU CSR storage");
         const auto& csr = *static_cast<const Csr*>(a.storage.get());
         require(a.rows == csr.offsets.size() - 1 && a.cols == csr.column_count &&
-                a.entries == csr.columns.size(), "invalid CPU CSR shape");
+                a.entries == csr.offsets.back(), "invalid CPU CSR shape");
         if (out.size() == 0) return;
 
         const auto product_scale = static_cast<C>(alpha), previous_scale = static_cast<C>(beta);

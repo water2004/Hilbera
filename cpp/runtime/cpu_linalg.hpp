@@ -2,6 +2,8 @@
 
 #include "runtime.hpp"
 
+#include <Eigen/Core>
+
 #include <algorithm>
 #include <type_traits>
 
@@ -31,10 +33,10 @@ template<class Real>
 struct Csr {
     using C = std::complex<Real>;
     std::size_t column_count = 0;
+    bool contiguous_rows = false;
     std::vector<std::size_t> offsets, columns;
     std::vector<Real> real;
     std::vector<C> complex;
-
 };
 
 template<class Real, class T>
@@ -56,11 +58,24 @@ Csr<Real> make_csr(std::size_t rows, std::size_t cols, const std::vector<Index>&
     Csr<Real> csr;
     csr.column_count = cols;
     csr.offsets.assign(offsets.begin(), offsets.end());
-    csr.columns.reserve(columns.size());
-    for (const auto column : columns) {
-        if (column < 0 || static_cast<std::uint64_t>(column) >= cols)
-            throw std::invalid_argument("CPU index out of bounds");
-        csr.columns.push_back(static_cast<std::size_t>(column));
+    // A row whose columns are consecutive needs just its starting column.
+    // Keep arbitrary, unsorted and duplicate indices in their original order.
+    csr.contiguous_rows = rows < columns.size();
+    for (std::size_t i = 0; i < rows; ++i) {
+        for (auto p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p) {
+            if (columns[p] < 0 || static_cast<std::uint64_t>(columns[p]) >= cols)
+                throw std::invalid_argument("CPU index out of bounds");
+            if (p != csr.offsets[i] && columns[p] - columns[p - 1] != 1)
+                csr.contiguous_rows = false;
+        }
+    }
+    if (csr.contiguous_rows) {
+        csr.columns.resize(rows);
+        for (std::size_t i = 0; i < rows; ++i)
+            if (csr.offsets[i] != csr.offsets[i + 1])
+                csr.columns[i] = static_cast<std::size_t>(columns[csr.offsets[i]]);
+    } else {
+        csr.columns.assign(columns.begin(), columns.end());
     }
     if (std::any_of(values.begin(), values.end(), [](Complex value) { return value.imag() != 0; })) {
         csr.complex.assign(values.begin(), values.end());
@@ -85,8 +100,18 @@ void csr_multiply(const Csr<Real>& csr, Values<Real> rhs, std::size_t rhs_cols,
             const auto* column = input + j * csr.column_count;
             for (std::size_t i = 0; i < rows; ++i) {
                 T sum{};
-                for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
-                    sum += values[p] * column[csr.columns[p]];
+                auto first = csr.offsets[i], end = csr.offsets[i + 1];
+                if (csr.contiguous_rows && first != end) {
+                    using Coeff = std::decay_t<decltype(*values)>;
+                    using Entry = std::decay_t<decltype(*input)>;
+                    const auto length = static_cast<Eigen::Index>(end - first);
+                    Eigen::Map<const Eigen::Array<Coeff, Eigen::Dynamic, 1>> a(values + first, length);
+                    Eigen::Map<const Eigen::Array<Entry, Eigen::Dynamic, 1>> b(column + csr.columns[i], length);
+                    sum = (a * b).sum();
+                } else {
+                    for (auto p = first; p < end; ++p)
+                        sum += values[p] * column[csr.columns[p]];
+                }
                 const auto index = j * rows + i;
                 auto value = scaled(product_scale, sum);
                 if (accumulate) value += scaled(previous_scale, previous[index]);

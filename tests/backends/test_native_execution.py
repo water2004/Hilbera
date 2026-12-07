@@ -43,6 +43,29 @@ def test_cpu_thread_setting_is_shared_across_execution_environments():
         hb.configure(cpu_threads=original)
 
 
+def test_csr_row_spans_and_general_indices(environment):
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    backend, precision = environment
+    exe = execution()
+    # The empty row and variable row lengths also apply to rectangular maps.
+    offsets = [0, 2, 2, 5, 7]
+    indices = [1, 2, 0, 1, 2, 3, 4]
+    layouts = [indices]
+    if backend == "native":
+        layouts.append([2, 1, 0, 0, 3, 4, 2])  # unsorted and repeated columns
+    x = np.arange(15).reshape(5, 3)
+    for columns in layouts:
+        for entries in (np.arange(7.), np.arange(7.) + 0.7j):
+            matrix = csr_array((entries, columns, offsets), shape=(4, 5))
+            a = exe.runtime.sparse(4, 5, offsets, columns, entries.tolist())
+            for b in (x, x + 0.3j):
+                actual = exe.runtime.spmm(a, upload_array(exe, b))
+                assert_allclose(export_array(exe, actual), matrix @ b,
+                                rtol=2e-6 if precision == "fp32" else 2e-15)
+
+
 def test_symbolic_clock_and_gaussian_on_both_precisions(environment):
     _, precision = environment
     g, e = hb.Ket(), hb.Ket()
