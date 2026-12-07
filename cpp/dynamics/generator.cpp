@@ -1,7 +1,7 @@
 #include "dynamics.hpp"
-#include "density_ops.hpp"
-#include "exponential.hpp"
-#include "sparse_exponential.hpp"
+#include "operators/density_ops.hpp"
+#include "propagation/exponential.hpp"
+#include "propagation/sparse_exponential.hpp"
 
 #include <algorithm>
 #include <cmath>

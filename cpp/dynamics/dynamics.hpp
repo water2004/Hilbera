@@ -1,7 +1,7 @@
 #pragma once
 
-#include "integration.hpp"
-#include "operator_action.hpp"
+#include "operators/operator_action.hpp"
+#include "propagation/integration.hpp"
 
 #include <functional>
 #include <optional>

@@ -1,13 +1,12 @@
-#include "runtime.hpp"
-#include "density_ops.hpp"
-#include "dynamics.hpp"
-#include "exponential.hpp"
-#include "host_blas.hpp"
-#include "linear_flow.hpp"
-#include "measurement.hpp"
+#include "dynamics/dynamics.hpp"
+#include "operators/measurement.hpp"
+#include "propagation/exponential.hpp"
+#include "propagation/linear_flow.hpp"
+#include "propagation/spectral.hpp"
+#include "runtime/host_blas.hpp"
+#include "runtime/runtime.hpp"
+#include "runtime/runtime_ops.hpp"
 #include "runtime_abi.hpp"
-#include "runtime_ops.hpp"
-#include "spectral.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/complex.h>

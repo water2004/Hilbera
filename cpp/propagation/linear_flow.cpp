@@ -1,6 +1,6 @@
 #include "linear_flow.hpp"
-#include "density_ops.hpp"
-#include "dynamics.hpp"
+#include "dynamics/dynamics.hpp"
+#include "operators/density_ops.hpp"
 #include "exponential.hpp"
 #include "sparse_exponential.hpp"
 #include "spectral.hpp"
