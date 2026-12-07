@@ -1,0 +1,112 @@
+#pragma once
+
+#include "runtime.hpp"
+
+#include <algorithm>
+#include <type_traits>
+
+namespace hb::cpu_detail {
+
+template<class Real>
+struct Values {
+    using C = std::complex<Real>;
+    const Real* real = nullptr;
+    const C* complex = nullptr;
+    bool is_complex = false;
+
+    template<class T> T get(std::size_t index) const {
+        if constexpr (std::is_same_v<T, Real>)
+            return real[index];
+        else
+            return is_complex ? static_cast<T>(complex[index]) : T(real[index]);
+    }
+
+    double abs(std::size_t index) const {
+        return is_complex ? std::abs(static_cast<Complex>(complex[index]))
+                          : std::abs(static_cast<double>(real[index]));
+    }
+};
+
+template<class Real>
+struct Csr {
+    using C = std::complex<Real>;
+    std::size_t column_count = 0;
+    std::vector<std::size_t> offsets, columns;
+    std::vector<Real> real;
+    std::vector<C> complex;
+
+    Values<Real> values() const {
+        return {real.data(), complex.data(), !complex.empty()};
+    }
+};
+
+template<class Real, class T>
+T scaled(std::complex<Real> weight, T value) {
+    if constexpr (std::is_same_v<T, Real>) return weight.real() * value;
+    else return weight.imag() == 0 ? weight.real() * value : weight * value;
+}
+
+template<class Real>
+Csr<Real> make_csr(std::size_t rows, std::size_t cols, const std::vector<Index>& offsets,
+                   const std::vector<Index>& columns, const std::vector<Complex>& values) {
+    if (columns.size() != values.size())
+        throw std::invalid_argument("CSR column and value counts must agree");
+    if (offsets.size() != rows + 1 || offsets.front() != 0 ||
+        offsets.back() != static_cast<Index>(values.size()) ||
+        !std::is_sorted(offsets.begin(), offsets.end()))
+        throw std::invalid_argument("invalid CSR row offsets");
+
+    Csr<Real> csr;
+    csr.column_count = cols;
+    csr.offsets.assign(offsets.begin(), offsets.end());
+    csr.columns.reserve(columns.size());
+    for (const auto column : columns) {
+        if (column < 0 || static_cast<std::uint64_t>(column) >= cols)
+            throw std::invalid_argument("CPU index out of bounds");
+        csr.columns.push_back(static_cast<std::size_t>(column));
+    }
+    if (std::any_of(values.begin(), values.end(), [](Complex value) { return value.imag() != 0; })) {
+        csr.complex.assign(values.begin(), values.end());
+    } else {
+        csr.real.reserve(values.size());
+        for (const auto value : values)
+            csr.real.push_back(static_cast<Real>(value.real()));
+    }
+    return csr;
+}
+
+template<class Real, class T>
+void csr_multiply(const Csr<Real>& csr, Values<Real> rhs, std::size_t rhs_cols,
+                  T* dest, const T* previous, std::complex<Real> product_scale,
+                  std::complex<Real> previous_scale) {
+    const auto values = csr.values();
+    const auto rows = csr.offsets.size() - 1;
+    const bool accumulate = previous_scale != std::complex<Real>{};
+    // Each pass writes one contiguous dense column in CSR row order.
+    for (std::size_t j = 0; j < rhs_cols; ++j) {
+        const auto rhs_offset = j * csr.column_count, out_offset = j * rows;
+        for (std::size_t i = 0; i < rows; ++i) {
+            T sum{};
+            for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
+                sum += values.template get<T>(p) * rhs.template get<T>(rhs_offset + csr.columns[p]);
+            const auto index = out_offset + i;
+            auto value = scaled(product_scale, sum);
+            if (accumulate) value += scaled(previous_scale, previous[index]);
+            dest[index] = value;
+        }
+    }
+}
+
+template<class Real>
+Factorization factor_lu(Values<Real> input, std::size_t rows);
+
+template<class Real>
+bool complex_lu(const Factorization& factorization);
+
+template<class Real>
+void solve_lu(const Factorization& factorization, Values<Real> rhs,
+              std::size_t rows, std::size_t cols, Real* real, std::complex<Real>* complex);
+
+bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values, Complex* vectors);
+
+} // namespace hb::cpu_detail

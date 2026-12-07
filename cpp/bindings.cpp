@@ -1,6 +1,10 @@
 #include "runtime.hpp"
-#include "propagation.hpp"
+#include "density_ops.hpp"
+#include "dynamics.hpp"
+#include "exponential.hpp"
+#include "linear_flow.hpp"
 #include "measurement.hpp"
+#include "runtime_ops.hpp"
 #include "spectral.hpp"
 
 #include <nanobind/nanobind.h>
@@ -12,98 +16,11 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
-#include <algorithm>
-#include <cmath>
 #include <cstring>
-#include <limits>
 #include <tuple>
 
 namespace nb = nanobind;
 using namespace nb::literals;
-
-namespace hb {
-
-Array product(Runtime& runtime, const Array& a, const Array& b, bool ad = false, bool bd = false) {
-    if ((ad ? a.rows : a.cols) != (bd ? b.cols : b.rows))
-        throw std::invalid_argument("incompatible matrix product");
-    auto out = runtime.empty(ad ? a.cols : a.rows, bd ? b.rows : b.cols);
-    runtime.gemm(out, a, b, ad, bd, 1, 0);
-    return out;
-}
-
-Array combination(Runtime& runtime, const std::vector<Array>& values, const std::vector<Complex>& weights) {
-    if (values.empty() || weights.size() != values.size())
-        throw std::invalid_argument("one weight is required for each array");
-    auto out = runtime.empty(values[0].rows, values[0].cols);
-    for (const auto& a : values)
-        if (a.rows != out.rows || a.cols != out.cols)
-            throw std::invalid_argument("array shapes do not agree");
-    runtime.linear(out, values, weights);
-    return out;
-}
-
-Array placed(Runtime& runtime, const std::vector<Array>& arrays, const std::vector<Indices>& indices,
-             std::size_t rows, std::size_t cols) {
-    if (arrays.size() != indices.size())
-        throw std::invalid_argument("one index set is required for each block");
-    auto out = runtime.zeros(rows, cols);
-    for (std::size_t i = 0; i < arrays.size(); ++i) {
-        if (arrays[i].size() != indices[i].size)
-            throw std::invalid_argument("scatter index count must match the input size");
-        runtime.scatter(out, arrays[i], indices[i]);
-    }
-    return out;
-}
-
-Array kraus_action(Runtime& runtime, const std::vector<Array>& kraus, const Array& rho) {
-    if (kraus.empty())
-        throw std::invalid_argument("a Kraus group cannot be empty");
-    if (rho.rows != rho.cols)
-        throw std::invalid_argument("Kraus input must be an endomorphism");
-    const auto d = kraus[0].rows;
-    return kraus_columns(runtime, kraus, rho.view(rho.size(), 1)).view(d, d);
-}
-
-Array adjoint(Runtime& r, const Array& a) {
-    auto out = r.empty(a.cols, a.rows);
-    r.transform(out, a, true, true);
-    return out;
-}
-
-Array normalized(Runtime& r, const Array& a, bool pure, double budget) {
-    if (pure) {
-        const double weight = r.dot(a, a).real();
-        if (!std::isfinite(weight) || weight <= 0 || std::abs(weight - 1) > budget)
-            throw std::runtime_error("integration lost ket normalization; tighten solver tolerances");
-        return combination(r, {a}, {1 / std::sqrt(weight)});
-    }
-    const auto mass = r.trace(a);
-    const auto dual = adjoint(r, a);
-    if (!std::isfinite(std::abs(mass)) || mass.real() <= 0 || std::abs(mass - 1.0) > budget ||
-        r.max_abs(combination(r, {a, dual}, {1, -1})) > budget)
-        throw std::runtime_error("integration lost density normalization or Hermiticity; tighten solver tolerances");
-    const double s = 0.5 / mass.real();
-    return combination(r, {a, dual}, {s, s});
-}
-
-void validate(Runtime& r, const Array& a, bool pure, bool positivity, double tol) {
-    if (pure) {
-        const double weight = r.dot(a, a).real();
-        if (!std::isfinite(weight) || std::abs(weight - 1) > tol)
-            throw std::invalid_argument("state ket must have unit norm");
-    } else {
-        const auto dual = adjoint(r, a);
-        if (r.max_abs(combination(r, {a, dual}, {1, -1})) > tol)
-            throw std::invalid_argument("density must be Hermitian");
-        const auto mass = r.trace(a);
-        if (!std::isfinite(std::abs(mass)) || std::abs(mass - 1.0) > tol)
-            throw std::invalid_argument("density must have trace one");
-        if (positivity && r.lowest_eigenvalue(combination(r, {a, dual}, {0.5, 0.5})) < -tol)
-            throw std::invalid_argument("density must be positive semidefinite");
-    }
-}
-
-} // namespace hb
 
 NB_MODULE(_core, module) {
     using namespace hb;
@@ -120,12 +37,39 @@ NB_MODULE(_core, module) {
     nb::class_<Indices>(module, "Indices");
     nb::class_<Factorization>(module, "Factorization");
     nb::class_<SparseArray>(module, "SparseArray");
+    nb::enum_<Op>(module, "ScalarOp")
+        .value("const", Op::constant)
+        .value("time", Op::time)
+        .value("callback", Op::callback)
+        .value("add", Op::add)
+        .value("mul", Op::multiply)
+        .value("div", Op::divide)
+        .value("neg", Op::negate)
+        .value("pow", Op::power)
+        .value("conj", Op::conjugate)
+        .value("exp", Op::exp)
+        .value("sin", Op::sin)
+        .value("cos", Op::cos)
+        .value("sqrt", Op::sqrt)
+        .value("log", Op::log)
+        .value("abs", Op::abs);
     nb::class_<Instruction>(module, "Instruction")
-        .def(nb::new_([](std::int32_t op, std::int32_t a, std::int32_t b, Complex c) {
-            return Instruction{static_cast<Op>(op), a, b, c.real(), c.imag()};
-        }));
-    nb::class_<Term>(module, "Term")
-        .def(nb::new_([](const Array& array, Index coefficient) { return Term{array, coefficient}; }));
+        .def(nb::new_([](Op op, std::int32_t a, std::int32_t b, Complex c) {
+            return Instruction{op, a, b, c.real(), c.imag()};
+        }), "op"_a.noconvert(), "a"_a, "b"_a, "c"_a);
+    nb::class_<OperatorAction>(module, "OperatorAction")
+        .def(nb::init<Array>(), "matrix"_a)
+        .def(nb::init<SparseArray, SparseArray>(), "forward"_a, "adjoint"_a)
+        .def(nb::init<SparseArray, SparseArray, Array>(), "forward"_a, "adjoint"_a, "diagonal_rates"_a)
+        .def(nb::init<OperatorAction, std::size_t, Indices, Indices>(),
+             "local"_a, "spectators"_a, "gather"_a, "restore"_a)
+        .def(nb::init<OperatorAction, std::size_t>(), "local"_a, "spectators"_a)
+        .def(nb::init<OperatorAction, OperatorAction>(), "left"_a, "right"_a)
+        .def_static("compose", &OperatorAction::compose, "left"_a, "right"_a)
+        .def_prop_ro("dimension", &OperatorAction::dimension);
+    nb::class_<OperatorTerm>(module, "Term")
+        .def(nb::init<Array, Index>(), "array"_a, "coefficient"_a)
+        .def(nb::init<OperatorAction, Index, Index>(), "action"_a, "coefficient"_a, "conjugate_coefficient"_a);
     nb::class_<Options>(module, "Options")
         .def(nb::new_([](double start, double stop, double rtol, double atol, double max_step) {
             return Options{start, stop, rtol, atol, max_step};
@@ -165,83 +109,49 @@ NB_MODULE(_core, module) {
             std::lock_guard lock(r.mutex); return r.indices(ix);
         }, nogil())
         .def("full", [](Runtime& r, std::size_t rows, std::size_t cols, Complex value) {
-            std::lock_guard lock(r.mutex); auto out = r.empty(rows, cols); r.fill(out, value); return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::full(r, rows, cols, value);
         }, nogil())
         .def("matmul", [](Runtime& r, const Array& a, const Array& b, bool ad, bool bd) {
-            std::lock_guard lock(r.mutex); return product(r, a, b, ad, bd);
+            std::lock_guard lock(r.mutex); return runtime_ops::product(r, a, b, ad, bd);
         }, "a"_a, "b"_a, "adjoint_a"_a = false, "adjoint_b"_a = false, nogil())
         .def("linear", [](Runtime& r, const std::vector<Array>& a, const std::vector<Complex>& c) {
-            std::lock_guard lock(r.mutex); return combination(r, a, c);
+            std::lock_guard lock(r.mutex); return runtime_ops::combination(r, a, c);
         }, nogil())
         .def("transform", [](Runtime& r, const Array& a, bool transpose, bool conjugate) {
-            std::lock_guard lock(r.mutex);
-            auto out = r.empty(transpose ? a.cols : a.rows, transpose ? a.rows : a.cols);
-            r.transform(out, a, transpose, conjugate); return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::transform(r, a, transpose, conjugate);
         }, nogil())
         .def("kron", [](Runtime& r, const Array& a, const Array& b) {
-            std::lock_guard lock(r.mutex);
-            auto out = r.empty(a.rows * b.rows, a.cols * b.cols); r.kron(out, a, b); return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::kron(r, a, b);
         }, nogil())
         .def("place", [](Runtime& r, const std::vector<Array>& a, const std::vector<Indices>& ix,
                          std::size_t rows, std::size_t cols) {
-            std::lock_guard lock(r.mutex); return placed(r, a, ix, rows, cols);
+            std::lock_guard lock(r.mutex); return runtime_ops::placed(r, a, ix, rows, cols);
         }, nogil())
         .def("join_columns", [](Runtime& r, std::size_t rows, const std::vector<Array>& values) {
-            if (values.size() == 1 && values[0].rows == rows)
-                return values[0];
-            std::size_t columns = 0;
-            for (const auto& a : values) {
-                if (a.rows != rows) throw std::invalid_argument("column batches have different row counts");
-                columns += a.cols;
-            }
-            std::lock_guard lock(r.mutex);
-            auto out = r.empty(rows, columns);
-            std::size_t first = 0;
-            for (const auto& a : values) {
-                auto part = out.view(rows, a.cols, first);
-                r.linear(part, {a}, {1});
-                first += a.size();
-            }
-            return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::join_columns(r, rows, values);
         }, nogil())
         .def("gather", [](Runtime& r, const Array& a, const Indices& ix, std::size_t rows, std::size_t cols) {
-            if (ix.size != rows * cols)
-                throw std::invalid_argument("gather result shape does not match index count");
-            std::lock_guard lock(r.mutex); auto out = r.empty(rows, cols); r.gather(out, a, ix, false); return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::gather(r, a, ix, rows, cols);
         }, nogil())
         .def("partial_sum", [](Runtime& r, const Array& a, const Indices& ix, std::size_t rows,
                                std::size_t cols, std::size_t terms) {
-            if (ix.size != rows * cols * terms)
-                throw std::invalid_argument("contraction shape does not match indices");
-            std::lock_guard lock(r.mutex); auto out = r.empty(rows, cols); r.partial_sum(out, a, ix, terms); return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::partial_sum(r, a, ix, rows, cols, terms);
         }, nogil())
         .def("sparse", [](Runtime& r, std::size_t rows, std::size_t cols, const std::vector<Index>& offsets,
                           const std::vector<Index>& columns, const std::vector<Complex>& values) {
             std::lock_guard lock(r.mutex); return r.sparse(rows, cols, offsets, columns, values);
         }, nogil())
         .def("spmm", [](Runtime& r, const SparseArray& a, const Array& b) {
-            if (a.cols != b.rows)
-                throw std::invalid_argument("incompatible sparse matrix product");
-            std::lock_guard lock(r.mutex);
-            auto out = r.empty(a.rows, b.cols);
-            r.spmm(out, a, b, 1, 0);
-            return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::spmm(r, a, b);
         }, nogil())
         .def("diagonal_exp", [](Runtime& r, const Array& rates, const Array& state, double duration) {
-            if (rates.cols != 1 || rates.rows != state.rows || !std::isfinite(duration))
-                throw std::invalid_argument("diagonal generator and state shapes do not match");
-            std::lock_guard lock(r.mutex);
-            auto out = r.empty(state.rows, state.cols);
-            r.diagonal_exp(out, rates, state, duration);
-            return out;
+            std::lock_guard lock(r.mutex); return runtime_ops::diagonal_exp(r, rates, state, duration);
         }, nogil())
         .def("dot", [](Runtime& r, const Array& a, const Array& b) {
-            if (a.size() != b.size()) throw std::invalid_argument("inner product shape mismatch");
-            std::lock_guard lock(r.mutex); return r.dot(a, b);
+            std::lock_guard lock(r.mutex); return runtime_ops::dot(r, a, b);
         }, nogil())
         .def("trace", [](Runtime& r, const Array& a) {
-            if (a.rows != a.cols) throw std::invalid_argument("trace requires a square operator");
-            std::lock_guard lock(r.mutex); return r.trace(a);
+            std::lock_guard lock(r.mutex); return runtime_ops::trace(r, a);
         }, nogil())
         .def("max_abs", [](Runtime& r, const Array& a) {
             std::lock_guard lock(r.mutex); return r.max_abs(a);
@@ -258,17 +168,17 @@ NB_MODULE(_core, module) {
         .def("expm", [](Runtime& r, const Array& a, double scale) {
             std::lock_guard lock(r.mutex); return exponential(r, a, scale);
         }, nogil())
-        .def("kraus", [](Runtime& r, const std::vector<Array>& ops, const Array& rho) {
+        .def("kraus", [](Runtime& r, const std::vector<OperatorAction>& ops, const Array& rho) {
             std::lock_guard lock(r.mutex); return kraus_action(r, ops, rho);
         }, nogil())
-        .def("kraus_columns", [](Runtime& r, const std::vector<Array>& ops, const Array& rho) {
+        .def("kraus_columns", [](Runtime& r, const std::vector<OperatorAction>& ops, const Array& rho) {
             std::lock_guard lock(r.mutex); return kraus_columns(r, ops, rho);
         }, nogil())
         .def("normalized", [](Runtime& r, const Array& a, bool pure, double budget) {
-            std::lock_guard lock(r.mutex); return normalized(r, a, pure, budget);
+            std::lock_guard lock(r.mutex); return runtime_ops::normalized(r, a, pure, budget);
         }, nogil())
         .def("validate", [](Runtime& r, const Array& a, bool pure, bool positivity, double tol) {
-            std::lock_guard lock(r.mutex); validate(r, a, pure, positivity, tol);
+            std::lock_guard lock(r.mutex); runtime_ops::validate(r, a, pure, positivity, tol);
         }, nogil())
         .def("seed", [](Runtime& r, std::uint64_t seed) {
             std::lock_guard lock(r.mutex); r.seed(seed);
@@ -281,14 +191,18 @@ NB_MODULE(_core, module) {
         }, nogil());
 
     nb::class_<Measurement>(module, "Measurement")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::vector<Array>>, double, std::size_t>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::vector<OperatorAction>>,
+                      double, std::size_t, bool>(),
+             "runtime"_a, "groups"_a, "tolerance"_a, "spectators"_a = 1, "verified_complete"_a = false, nogil())
         .def("outcomes", &Measurement::outcomes, nogil())
         .def("sample", &Measurement::sample, nogil());
     nb::class_<NoJumpFlow>(module, "NoJumpFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil());
     nb::class_<Generator>(module, "Generator")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,
-                      std::vector<std::vector<Term>>, std::vector<ScalarCallback>, bool>(), nogil())
+                      std::vector<std::vector<OperatorTerm>>, std::vector<ScalarCallback>, bool,
+                      std::optional<OperatorAction>>(), "runtime"_a, "code"_a, "groups"_a,
+             "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(), nogil())
         .def_prop_ro("is_static", &Generator::is_static)
         .def("verify_hamiltonian", &Generator::verify_hamiltonian, nogil())
         .def("coherent", &Generator::coherent, nogil())
@@ -304,7 +218,8 @@ NB_MODULE(_core, module) {
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::tuple<double, SparseArray, double>>>(), nogil())
         .def("apply", &SparseFlow::apply, nogil());
     nb::class_<SpectralDensity>(module, "SpectralDensity")
-        .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&, std::size_t>(),
+             "runtime"_a, "generator"_a, "hilbert_dimension"_a = 0, nogil())
         .def("apply", &SpectralDensity::apply, nogil());
     module.def("cpu_runtime", &cpu_runtime, nogil());
     module.def("device_runtime", [](nb::capsule capsule) {

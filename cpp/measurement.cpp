@@ -1,0 +1,288 @@
+#include "measurement.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+
+namespace hb {
+
+namespace {
+
+std::size_t extent(std::size_t a, std::size_t b) {
+    if (b && a > (std::numeric_limits<std::size_t>::max)() / b)
+        throw std::overflow_error("measurement array size overflow");
+    return a * b;
+}
+
+void check_index_extent(std::size_t size) {
+    if (size && size - 1 > static_cast<std::size_t>((std::numeric_limits<Index>::max)()))
+        throw std::overflow_error("measurement index exceeds int64");
+}
+
+void verify_complete(Runtime& runtime, const std::vector<std::vector<OperatorAction>>& groups,
+                     std::size_t n, double tolerance) {
+    std::size_t sparse_rows = 0;
+    for (const auto& group : groups)
+        for (const auto& k : group)
+            if (!k.dense())
+                sparse_rows = std::max(sparse_rows, k.rows());
+    constexpr std::size_t capacity = (8 * 1024 * 1024) / sizeof(Complex);
+    const auto width = std::min({n, std::size_t{32},
+                                 std::max(std::size_t{1}, capacity / std::max(n, sparse_rows))});
+    check_index_extent(extent(n, width));
+    auto defect_storage = runtime.empty(n, width);
+    auto basis_storage = sparse_rows ? runtime.empty(n, width) : Array{};
+    auto applied_storage = sparse_rows ? runtime.empty(sparse_rows, width) : Array{};
+    auto returned_storage = sparse_rows ? runtime.empty(n, width) : Array{};
+    auto signs = runtime.empty(width, 1);
+    runtime.fill(signs, sparse_rows ? 1 : -1);
+    std::vector<Index> diagonal(width);
+    OperatorAction::Scratch scratch;
+    for (std::size_t first = 0; first < n;) {
+        const auto count = std::min(width, n - first);
+        diagonal.resize(count);
+        for (std::size_t j = 0; j < count; ++j)
+            diagonal[j] = static_cast<Index>(first + j + j * n);
+        auto defect = defect_storage.view(n, count);
+        auto basis = sparse_rows ? basis_storage.view(n, count) : defect;
+        runtime.fill(basis, 0);
+        runtime.scatter(basis, signs.view(count, 1), runtime.indices(diagonal));
+        if (sparse_rows)
+            runtime.linear(defect, {basis}, {-1});
+        for (const auto& group : groups) {
+            for (const auto& k : group) {
+                // For dense K, use its contiguous column slice directly.
+                if (const auto* dense = k.dense()) {
+                    runtime.gemm(defect, *dense, dense->view(k.rows(), count, first * k.rows()),
+                                 true, false, 1, 1);
+                } else {
+                    auto applied = applied_storage.view(k.rows(), count);
+                    auto returned = returned_storage.view(n, count);
+                    k.apply(runtime, applied, basis, false, scratch);
+                    k.apply(runtime, returned, applied, true, scratch);
+                    runtime.linear(defect, {defect, returned}, {1, 1});
+                }
+            }
+        }
+        if (runtime.max_abs(defect) > (runtime.fp32 ? tolerance : 1e-10))
+            throw std::invalid_argument("incomplete instrument: the sum of K^dagger K must equal identity");
+        first += count;
+    }
+}
+
+} // namespace
+
+Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& state) {
+    if (kraus.empty() || !kraus.front().rows() || !kraus.front().cols())
+        throw std::invalid_argument("a Kraus group cannot be empty");
+    const auto n = kraus.front().cols(), d = kraus.front().rows();
+    const auto in_stride = extent(n, n), left_stride = extent(d, n), out_stride = extent(d, d);
+    if (state.rows != in_stride)
+        throw std::invalid_argument("Kraus input must have one vectorized active block per column");
+    for (const auto& k : kraus)
+        if (k.cols() != n || k.rows() != d)
+            throw std::invalid_argument("incompatible local Kraus shapes");
+
+    const auto count = state.cols;
+    extent(in_stride, count);
+    extent(out_stride, count);
+    auto result = runtime.empty(out_stride, count);
+    if (!count) return result;
+    if (std::all_of(kraus.begin(), kraus.end(), [](const auto& k) { return k.dense(); })) {
+        extent(left_stride, count);
+        auto scratch = runtime.empty(left_stride, count);
+        auto left = scratch.view(d, n), target = result.view(d, d);
+        const auto rho = state.view(n, n);
+        for (std::size_t i = 0; i < kraus.size(); ++i) {
+            const auto& k = *kraus[i].dense();
+            runtime.gemm_batch(left, k, rho, false, false, 1, 0, count, left_stride, 0, in_stride);
+            runtime.gemm_batch(target, left, k, false, true, 1, i == 0 ? 0 : 1,
+                               count, out_stride, left_stride, 0);
+        }
+        return result;
+    }
+
+    auto left = runtime.empty(d, n);
+    auto left_adjoint = runtime.empty(n, d);
+    auto output_adjoint = runtime.empty(d, d);
+    auto contribution = kraus.size() > 1 ? runtime.empty(d, d) : Array{};
+    OperatorAction::Scratch scratch;
+    for (std::size_t j = 0; j < count; ++j) {
+        const auto rho = state.view(n, n, j * in_stride);
+        auto target = result.view(d, d, j * out_stride);
+        for (std::size_t i = 0; i < kraus.size(); ++i) {
+            const auto& k = kraus[i];
+            // Spectator off-diagonal blocks need not be Hermitian.
+            k.apply(runtime, left, rho, false, scratch);
+            runtime.transform(left_adjoint, left, true, true);
+            k.apply(runtime, output_adjoint, left_adjoint, false, scratch);
+            if (i == 0) {
+                runtime.transform(target, output_adjoint, true, true);
+            } else {
+                runtime.transform(contribution, output_adjoint, true, true);
+                runtime.linear(target, {target, contribution}, {1, 1});
+            }
+        }
+    }
+    return result;
+}
+
+Array kraus_action(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& rho) {
+    if (kraus.empty())
+        throw std::invalid_argument("a Kraus group cannot be empty");
+    if (rho.rows != rho.cols)
+        throw std::invalid_argument("Kraus input must be an endomorphism");
+    const auto d = kraus.front().rows();
+    return kraus_columns(runtime, kraus, rho.view(rho.size(), 1)).view(d, d);
+}
+
+Measurement::Measurement(std::shared_ptr<Runtime> engine, std::vector<std::vector<OperatorAction>> groups,
+                         double tolerance, std::size_t spectators, bool verified_complete)
+    : runtime_(std::move(engine)), groups_(std::move(groups)), tol_(tolerance), spectators_(spectators) {
+    if (!runtime_ || !spectators_ || !std::isfinite(tol_) || tol_ < 0)
+        throw std::invalid_argument("invalid measurement configuration");
+    if (groups_.empty() || groups_.front().empty() || !groups_.front().front().cols())
+        throw std::invalid_argument("an instrument requires nonempty Kraus groups");
+    input_dim_ = groups_.front().front().cols();
+    for (const auto& group : groups_) {
+        if (group.empty() || !group.front().rows())
+            throw std::invalid_argument("an instrument requires nonempty Kraus groups");
+        for (const auto& k : group)
+            if (k.cols() != input_dim_ || k.rows() != group.front().rows())
+                throw std::invalid_argument("incompatible local Kraus shapes");
+    }
+
+    if (!verified_complete) {
+        std::lock_guard lock(runtime_->mutex);
+        verify_complete(*runtime_, groups_, input_dim_, tol_);
+    }
+}
+
+std::vector<std::tuple<double, Array, bool>> Measurement::outcomes(const Array& state, bool pure) {
+    std::lock_guard lock(runtime_->mutex);
+    auto branches = probabilities(state, pure);
+    std::vector<std::tuple<double, Array, bool>> result;
+    result.reserve(branches.size());
+    for (auto& branch : branches) {
+        normalize(branch, pure);
+        result.emplace_back(branch.probability, std::move(branch.value), branch.pure);
+    }
+    return result;
+}
+
+std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, bool pure, double draw) {
+    std::lock_guard lock(runtime_->mutex);
+    auto branches = probabilities(state, pure);
+    double total = 0;
+    for (const auto& branch : branches) total += branch.probability;
+    const double threshold = (draw < 0 ? runtime_->uniform() : draw) * total;
+    double cumulative = 0;
+    std::size_t index = 0, last = branches.size();
+    for (; index < branches.size(); ++index) {
+        if (branches[index].probability > 0) last = index;
+        cumulative += branches[index].probability;
+        if (threshold < cumulative) break;
+    }
+    if (index == branches.size()) index = last;
+    auto& branch = branches.at(index);
+    normalize(branch, pure);
+    return {index, std::move(branch.value), branch.pure};
+}
+
+Complex Measurement::mixed_trace(const Array& value, std::size_t d) {
+    if (spectators_ == 1) return runtime_->trace(value);
+    auto plan = std::find_if(trace_plans_.begin(), trace_plans_.end(),
+                             [d](const TracePlan& p) { return p.active_dim == d; });
+    if (plan == trace_plans_.end()) {
+        check_index_extent(value.size());
+        const auto size = extent(d, spectators_);
+        const auto stride = extent(d, d);
+        std::vector<Index> diagonal(size);
+        // A column is one active block; only equal spectator pairs contribute to the trace.
+        for (std::size_t s = 0; s < spectators_; ++s)
+            for (std::size_t i = 0; i < d; ++i)
+                diagonal[i + s * d] = static_cast<Index>(i * (d + 1) + s * (spectators_ + 1) * stride);
+        TracePlan prepared{d, runtime_->indices(diagonal), runtime_->empty(size, 1),
+                           runtime_->empty(size, 1)};
+        runtime_->fill(prepared.ones, 1);
+        trace_plans_.push_back(std::move(prepared));
+        plan = trace_plans_.end() - 1;
+    }
+    runtime_->gather(plan->diagonal, value, plan->indices, false);
+    return runtime_->dot(plan->ones, plan->diagonal);
+}
+
+std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, bool pure) {
+    const auto rows = !pure && spectators_ != 1 ? extent(input_dim_, input_dim_) : input_dim_;
+    const auto cols = pure ? spectators_ : spectators_ == 1 ? input_dim_ : extent(spectators_, spectators_);
+    if (state.rows != rows || state.cols != cols)
+        throw std::invalid_argument("measurement state shape does not match active and spectator dimensions");
+    extent(rows, cols);
+    std::vector<Branch> branches;
+    branches.reserve(groups_.size());
+    double total = 0;
+    OperatorAction::Scratch scratch;
+    for (const auto& group : groups_) {
+        const auto d = group.front().rows();
+        Branch branch{0, {}, pure && group.size() == 1};
+        if (!pure) {
+            const auto blocks = spectators_ == 1 ? state.view(state.size(), 1) : state;
+            branch.value = kraus_columns(*runtime_, group, blocks);
+            if (spectators_ == 1) branch.value = branch.value.view(d, d);
+            const auto weight = mixed_trace(branch.value, d);
+            if (!std::isfinite(weight.real()) || !std::isfinite(weight.imag()) ||
+                std::abs(weight.imag()) > tol_ || weight.real() < -tol_)
+                throw std::invalid_argument("invalid measurement probability");
+            branch.probability = std::max(weight.real(), 0.0);
+        } else if (branch.pure) {
+            extent(d, spectators_);
+            branch.value = runtime_->empty(d, spectators_);
+            group.front().apply(*runtime_, branch.value, state, false, scratch);
+            branch.probability = runtime_->dot(branch.value, branch.value).real();
+        } else {
+            // Each local result occupies one active-fast column of the coarse Kraus stack.
+            const auto joint_dim = extent(d, spectators_);
+            extent(joint_dim, group.size());
+            branch.value = runtime_->empty(joint_dim, group.size());
+            for (std::size_t i = 0; i < group.size(); ++i) {
+                auto local = branch.value.view(d, spectators_, i * joint_dim);
+                group[i].apply(*runtime_, local, state, false, scratch);
+            }
+            branch.probability = runtime_->dot(branch.value, branch.value).real();
+        }
+        if (!std::isfinite(branch.probability) || branch.probability < 0)
+            throw std::invalid_argument("invalid measurement probability");
+        total += branch.probability;
+        branches.push_back(std::move(branch));
+    }
+    if (std::abs(total - 1) > tol_)
+        throw std::invalid_argument("measurement probabilities do not sum to one");
+    return branches;
+}
+
+void Measurement::normalize(Branch& branch, bool input_pure) {
+    if (branch.probability == 0) return;
+    const double weight = input_pure ? std::sqrt(branch.probability) : branch.probability;
+    const double max_scale = runtime_->fp32 ? std::numeric_limits<float>::max()
+                                           : std::numeric_limits<double>::max();
+    if (weight < 1 / max_scale) {
+        const double scale = 1 / std::sqrt(weight);
+        runtime_->linear(branch.value, {branch.value}, {scale});
+        runtime_->linear(branch.value, {branch.value}, {scale});
+    } else {
+        runtime_->linear(branch.value, {branch.value}, {1 / weight});
+    }
+    if (input_pure && !branch.pure) {
+        // Only the requested branch needs a mixture. Normalize its
+        // amplitudes first, so very small probabilities are not squared
+        // into low-precision density storage.
+        const auto n = branch.value.rows;
+        extent(n, n);
+        auto density = runtime_->empty(n, n);
+        runtime_->gemm(density, branch.value, branch.value, false, true, 1, 0);
+        branch.value = std::move(density);
+    }
+}
+
+} // namespace hb

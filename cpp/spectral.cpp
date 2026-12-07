@@ -1,0 +1,139 @@
+#include "spectral.hpp"
+#include "runtime_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string>
+
+namespace hb {
+namespace {
+
+std::vector<Complex> column_norm_squares(Runtime& r, const Array& value) {
+    auto result = r.empty(1, value.cols);
+    auto entry = result.view(1, 1);
+    auto column = value.view(value.rows, 1);
+    r.gemm_batch(entry, column, column, true, false, 1, 0,
+                 value.cols, 1, value.rows, value.rows);
+    return r.download(result);
+}
+
+} // namespace
+
+SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseArray& generator,
+                                 std::size_t hilbert_dimension)
+    : runtime_(std::move(engine)) {
+    auto& r = *runtime_;
+    const auto n = generator.rows;
+    if (!n || n != generator.cols || n > r.eigenbasis_limit())
+        return;
+    std::lock_guard lock(r.mutex);
+    auto identity = runtime_ops::identity(r, n);
+    auto dense = r.empty(n, n);
+    r.spmm(dense, generator, identity, 1, 0);
+    auto basis = r.eigenbasis(dense);
+    if (!basis.values.storage || !basis.vectors.storage)
+        return;
+    auto& V = basis.vectors;
+    Array inverse;
+    try {
+        inverse = r.solve(r.factor(V), identity);
+    } catch (const std::runtime_error& error) {
+        const std::string diagnostic(error.what());
+        if (diagnostic.find("singular") == std::string::npos && diagnostic.find("nonfinite") == std::string::npos)
+            throw;
+        return;
+    }
+    dense = {};
+
+    inverse_norm_ = r.one_norm(inverse);
+    basis_norm_ = r.one_norm(V);
+    basis_trace_bound_ = basis_norm_;
+    if (!std::isfinite(basis_norm_ * inverse_norm_))
+        return;
+    auto error = r.copy(identity);
+    r.gemm(error, V, inverse, false, false, 1, -1);
+    inverse_defect_ = r.one_norm(error);
+
+    // Compare against the actual CSR operator, including all weak couplings.
+    r.spmm(error, generator, V, 1, 0);
+    auto column = error.view(n, 1), eigenvector = V.view(n, 1);
+    auto rate = basis.values.view(1, 1);
+    r.gemm_batch(column, eigenvector, rate, false, false, -1, 1, n, n, n, 1);
+    rate_defect_ = r.one_norm(error);
+    fastest_ = r.max_abs(basis.values);
+    for (auto value : r.download(basis.values))
+        growth_ = std::max(growth_, value.real());
+    if (!std::isfinite(inverse_defect_) || !std::isfinite(rate_defect_) || !std::isfinite(fastest_))
+        return;
+    residuals_ = r.absolute_column_sums(error);
+    if (hilbert_dimension) {
+        // The packed coordinates preserve the Frobenius norm. For a d-by-d
+        // operator, min(entrywise 1-norm, sqrt(d) Frobenius) bounds trace norm.
+        // Only 1-D metadata of the fixed eigenbasis leaves the device here.
+        const double rank_bound = double(hilbert_dimension);
+        auto bounds = r.download(residuals_);
+        const auto squares = column_norm_squares(r, error);
+        for (std::size_t i = 0; i < n; ++i) {
+            const double norm_square = squares[i].real();
+            if (norm_square > 0 && std::isfinite(norm_square))
+                bounds[i] = std::min(bounds[i].real(), std::sqrt(rank_bound * norm_square));
+        }
+        residuals_ = r.upload(1, n, bounds.data());
+        const auto basis_squares = column_norm_squares(r, V);
+        double maximum = 0;
+        for (auto z : basis_squares)
+            maximum = std::max(maximum, z.real());
+        if (maximum > 0 && std::isfinite(maximum))
+            basis_trace_bound_ = std::min(basis_norm_, std::sqrt(rank_bound * maximum));
+    }
+    values_ = std::move(basis.values);
+    vectors_ = std::move(V);
+    inverse_ = std::move(inverse);
+}
+
+std::optional<Array> SpectralDensity::apply(const Array& state, double duration, double rtol) {
+    if (!values_.storage)
+        return std::nullopt;
+    auto& r = *runtime_;
+    // Variation of constants with a trace-norm contractive generator.
+    const double eps = r.fp32 ? std::numeric_limits<float>::epsilon() : std::numeric_limits<double>::epsilon();
+    const double phase_eps = 4 * std::numeric_limits<double>::epsilon() * duration;
+    const double growth = std::exp(growth_ * duration);
+    const double error_bound = growth * (rate_defect_ * duration + basis_norm_ * (8 * eps + phase_eps * fastest_));
+    if (!std::isfinite(error_bound))
+        return std::nullopt;
+    const bool whole_space = inverse_defect_ + inverse_norm_ * error_bound <= rtol;
+    if (!whole_space && state.cols > 32)
+        return std::nullopt;
+    std::lock_guard lock(r.mutex);
+    auto projected = r.empty(state.rows, state.cols);
+    r.gemm(projected, inverse_, state, false, false, 1, 0);
+    auto phased = r.empty(state.rows, state.cols);
+    r.diagonal_exp(phased, values_, projected, duration);
+    if (!whole_space) {
+        const double limit = rtol * r.one_norm(state);
+        const double defect = r.spectral_residual(residuals_, values_, projected, duration);
+        if (!(defect <= limit))
+            return std::nullopt;
+        // Roundoff in a mode's phase scales with that mode's frequency and
+        // its amplitude at the endpoint. The fastest mode need not survive.
+        auto derivative = r.empty(state.rows, state.cols);
+        const auto rate = values_.view(1, 1);
+        for (std::size_t j = 0; j < state.cols; ++j) {
+            auto out = derivative.view(1, 1, j * state.rows);
+            const auto in = phased.view(1, 1, j * state.rows);
+            r.gemm_batch(out, rate, in, false, false, 1, 0, state.rows, 1, 1, 1);
+        }
+        const double rounding = basis_trace_bound_ * (8 * eps * r.one_norm(phased) + phase_eps * r.one_norm(derivative));
+        auto initial_residual = r.copy(state);
+        r.gemm(initial_residual, vectors_, projected, false, false, 1, -1);
+        if (!(defect + rounding + r.one_norm(initial_residual) <= limit))
+            return std::nullopt;
+    }
+    auto result = r.empty(state.rows, state.cols);
+    r.gemm(result, vectors_, phased, false, false, 1, 0);
+    return result;
+}
+
+} // namespace hb

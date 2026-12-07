@@ -16,7 +16,7 @@ def _zero(term):
     return Expression("zero", (), term.source, term.target)
 
 
-def operator_terms(expression):
+def operator_terms(expression, *, split_above=None):
     """Return (scalar expression, constant linear expression) pairs.
 
     Multiplication distributes without changing operator order. A direct sum
@@ -26,11 +26,16 @@ def operator_terms(expression):
 
     @cache
     def visit(expr):
-        if not expression_timed(expr, memo=timed):
+        split = (split_above is not None and expr.source is not None and expr.source.dim > split_above
+                 and expr.operation in ("add", "scale", "dag", "lift"))
+        if not split and not expression_timed(expr, memo=timed):
             return ((_ONE, expr),)
         match expr.operation, expr.args:
             case "add", (a, b):
-                return grouped((*visit(a), *visit(b)))
+                terms = (*visit(a), *visit(b))
+                # Distinct local supports in the same channel are separate
+                # linear actions, even when their scalar coefficients agree.
+                return terms if split else grouped(terms)
             case "scale", (coefficient, term):
                 return tuple((product(coefficient, c), op) for c, op in visit(term))
             case "dag", (term,):

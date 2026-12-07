@@ -6,25 +6,19 @@ from functools import lru_cache
 from math import sin
 
 from ..numerics.fourier import period
-from ..numerics.lowering import lowerer, storage_owners
+from ..numerics.lowering import lowerer
+from ..numerics.sparse_coordinates import csr_entries
 
 
 _ENTRY_BUDGET = 350_000
 
 
-def _entries(exe, value):
-    # Only immutable coefficients are inspected at preparation, never a state.
-    data = array("f" if exe.fp32 else "d")
-    data.frombytes(exe.runtime.download(value))
-    return [(i % value.rows, i // value.rows, complex(re, im))
-            for i, (re, im) in enumerate(zip(data[::2], data[1::2], strict=True)) if re or im]
-
-
 def _coefficients(kernel, layout, silent):
     dim = layout.space.dim
-    groups = kernel.matrix_modes
+    groups = kernel.sparse_modes
     if groups is None:
         return None
+    drift, _, *channels = groups
     axes = set(layout._positions) if layout.blocks else None
     modes = {}
     used = 0
@@ -39,27 +33,26 @@ def _coefficients(kernel, layout, silent):
             out[row, col] = out.get((row, col), 0j) + value
 
     # G rho + rho G^dagger and the original channel-wise recycling terms.
-    for w, g in kernel.amplitude_modes.items():
-        entries = _entries(kernel.exe, g)
+    for w, entries in drift.items():
         if not reserve(2 * dim * len(entries)):
             return None
         left, right = modes.setdefault(w, {}), modes.setdefault(-w, {})
-        for row, col, value in entries:
+        for (row, col), value in entries.items():
             for i in range(0, dim**2, dim):
                 add(left, row + i, col + i, value)
             for i in range(dim):
                 add(right, i + row * dim, i + col * dim, value.conjugate())
-    for i, group in enumerate(groups[1:]):
+    for i, group in enumerate(channels):
         if i in silent:
             continue
-        terms = tuple((w, _entries(kernel.exe, c)) for w, c in group.items())
+        terms = tuple(group.items())
         for w, left in terms:
             for v, right in terms:
                 if not reserve(len(left) * len(right)):
                     return None
                 out = modes.setdefault(w - v, {})
-                for row, col, c in left:
-                    for p, q, d in right:
+                for (row, col), c in left.items():
+                    for (p, q), d in right.items():
                         add(out, row + p * dim, col + q * dim, c * d.conjugate())
 
     result = {}
@@ -143,27 +136,23 @@ def closed_unitary_blocks(kernel, layout):
     """
     if not layout.blocks or layout.space.dim > 256:
         return None
-    groups = kernel.matrix_modes
+    groups = kernel.sparse_modes
     if groups is None:
         return None
-    h, *channels = groups
+    _, h, *channels = groups
     if any(h.keys() - {0}):
         return None
-    d, r = layout.space.dim, kernel.exe.runtime
-    H = h.get(0)
-    losses = [a for mode in channels for a in mode.values()]
+    r = kernel.exe.runtime
+    H = h.get(0, {})
+    losses = {j for channel in channels for terms in channel.values() for _, j in terms}
     start = first = 0
     other, blocks = [], []
     for sector in layout.blocks:
         n = sector.dim
         inside = range(start, start + n)
-        outside = [i for i in range(d) if i not in inside]
-        cross = r.indices([i + j * d for j in inside for i in outside])
-        columns = r.indices([i + j * d for j in inside for i in range(d)])
-        isolated = H is None or r.max_abs(r.gather(H, cross, len(outside) * n, 1)) == 0
-        if isolated and all(r.max_abs(r.gather(L, columns, d * n, 1)) == 0 for L in losses):
-            ix = r.indices([i + j * d for j in inside for i in inside])
-            G = r.full(n, n, 0) if H is None else r.linear([r.gather(H, ix, n, n)], [-1j])
+        isolated = all(i in inside for i, j in H if j in inside)
+        if isolated and not losses.intersection(inside):
+            G = _upload(kernel.exe, n**2, (-1j * H.get((i, j), 0j) for j in inside for i in inside)).view(n, n)
             blocks.append((first, G))
         else:
             other.extend(range(first, first + n**2))
@@ -176,10 +165,10 @@ def closed_unitary_blocks(kernel, layout):
 
 
 class _SparsePlan:
-    def __init__(self, exe, size, operators):
+    def __init__(self, exe, layout, operators):
         from .._core import SparseFlow
 
-        self.exe, self.size = exe, size
+        self.exe, self.layout = exe, layout
         self.flow = SparseFlow(exe.runtime, operators)
         self.static = operators[0][1:] if len(operators) == 1 and operators[0][0] == 0 else None
 
@@ -189,7 +178,7 @@ class _SparsePlan:
         return self.flow.apply(coords, options)
 
     def spectral_action(self, coords, options):
-        if self.static is None or self.size > self.exe.runtime.eigenbasis_limit:
+        if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
             return None
         duration = options.stop - options.start
         if duration * self.static[1] < 128:
@@ -202,7 +191,7 @@ class _SparsePlan:
         r = self.exe.runtime
         # A *requested* full superoperator gets a dense exponential instead
         # of integrating thousands of basis columns with a sparse stepper.
-        basis = lowerer(self.exe).identity(self.size)
+        basis = lowerer(self.exe).identity(self.layout.dim)
         if (result := self.spectral_action(basis, options)) is not None:
             return result
         generator = r.spmm(self.static[0], basis)
@@ -213,7 +202,7 @@ class _SparsePlan:
 def _spectrum(plan):
     from .._core import SpectralDensity
 
-    return SpectralDensity(plan.exe.runtime, plan.static[0])
+    return SpectralDensity(plan.exe.runtime, plan.static[0], plan.layout.space.dim)
 
 
 def prepare_structured(kernel, layout, silent):
@@ -221,10 +210,6 @@ def prepare_structured(kernel, layout, silent):
     from .._core import LinearFlow
 
     if layout.space.dim > 256 or not all(group is not None for group in kernel.modes):
-        return None
-    if kernel.exe.backend == "cuda" and any(storage_owners(expr) for group in kernel.groups for _, expr in group):
-        # A user-provided numerical operator may have been computed on device.
-        # Choose the matrix-free action instead of reading it back for sparsity.
         return None
     modes = _coefficients(kernel, layout, silent)
     if modes is None:
@@ -243,15 +228,7 @@ def prepare_structured(kernel, layout, silent):
     operators = []
     for w, entries in modes.items():
         column_norms = [0.] * size
-        counts = [0] * size
-        columns, values = [], []
-        for (row, col), value in sorted(entries.items()):
-            counts[row] += 1
+        for (_, col), value in entries.items():
             column_norms[col] += abs(value)
-            columns.append(col)
-            values.append(value)
-        offsets = [0]
-        for count in counts:
-            offsets.append(offsets[-1] + count)
-        operators.append((float(w), r.sparse(size, size, offsets, columns, values), max(column_norms)))
-    return _SparsePlan(exe, size, operators)
+        operators.append((float(w), r.sparse(size, size, *csr_entries(size, entries)), max(column_norms)))
+    return _SparsePlan(exe, layout, operators)

@@ -1,8 +1,8 @@
+#include "cpu_linalg.hpp"
 #include "scalar.hpp"
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
-#include <Eigen/LU>
 
 #include <algorithm>
 #include <cmath>
@@ -12,29 +12,12 @@
 #include <utility>
 #include <variant>
 
-#ifdef HILBERA_LAPACK
-// LP64 Fortran ABI, including the trailing lengths of the two character arguments.
-static_assert(sizeof(int) == 4);
-static_assert(sizeof(std::complex<float>) == 2 * sizeof(float));
-static_assert(sizeof(std::complex<double>) == 2 * sizeof(double));
-extern "C" {
-void cgeev_(const char* jobvl, const char* jobvr, const int* n,
-            std::complex<float>* a, const int* lda, std::complex<float>* w,
-            std::complex<float>* vl, const int* ldvl, std::complex<float>* vr, const int* ldvr,
-            std::complex<float>* work, const int* lwork, float* rwork, int* info,
-            std::size_t jobvl_len, std::size_t jobvr_len);
-void zgeev_(const char* jobvl, const char* jobvr, const int* n,
-            std::complex<double>* a, const int* lda, std::complex<double>* w,
-            std::complex<double>* vl, const int* ldvl, std::complex<double>* vr, const int* ldvr,
-            std::complex<double>* work, const int* lwork, double* rwork, int* info,
-            std::size_t jobvl_len, std::size_t jobvr_len);
-}
-#endif
-
 namespace hb {
 namespace {
 
 template<class T> using Matrix = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+
+using cpu_detail::scaled;
 
 constexpr auto infinity = std::numeric_limits<double>::infinity();
 
@@ -62,45 +45,14 @@ bool overlaps(const Array& a, const Array& b) {
 template<class Real>
 class CpuRuntime final : public Runtime {
     using C = std::complex<Real>;
-    using RealLU = Eigen::FullPivLU<Matrix<Real>>;
-    using ComplexLU = Eigen::FullPivLU<Matrix<C>>;
-
     struct Registers { std::vector<Complex> values; };
     using Storage = std::variant<std::vector<Real>, std::vector<C>, Registers>;
-    using LU = std::variant<std::monostate, RealLU, ComplexLU>;
-
-    struct Input {
-        const Real* real = nullptr;
-        const C* complex = nullptr;
-        bool is_complex = false;
-
-        template<class T> T get(std::size_t index) const {
-            if constexpr (std::is_same_v<T, Real>)
-                return real[index];
-            else
-                return is_complex ? static_cast<T>(complex[index]) : T(real[index]);
-        }
-
-        double abs(std::size_t index) const {
-            return is_complex ? std::abs(static_cast<Complex>(complex[index]))
-                              : std::abs(static_cast<double>(real[index]));
-        }
-    };
+    using Input = cpu_detail::Values<Real>;
+    using Csr = cpu_detail::Csr<Real>;
 
     struct Weighted {
         Input input;
         C weight;
-    };
-
-    struct Csr {
-        std::size_t column_count = 0;
-        std::vector<std::size_t> offsets, columns;
-        std::vector<Real> real;
-        std::vector<C> complex;
-
-        Input values() const {
-            return {real.data(), complex.data(), !complex.empty()};
-        }
     };
 
     std::mt19937_64 rng_;
@@ -187,11 +139,6 @@ class CpuRuntime final : public Runtime {
     template<class T> static T conj(T value) {
         if constexpr (std::is_same_v<T, Real>) return value;
         else return std::conj(value);
-    }
-
-    template<class T> static T scaled(C weight, T value) {
-        if constexpr (std::is_same_v<T, Real>) return weight.real() * value;
-        else return weight.imag() == 0 ? weight.real() * value : weight * value;
     }
 
     template<class Entry> void combine(Array& out, std::size_t count, Entry&& entry) {
@@ -465,24 +412,8 @@ public:
         checked_size(rows, 1);
         checked_size(cols, 1);
         checked_size(values.size(), 1);
-        require(columns.size() == values.size(), "CSR column and value counts must agree");
-        require(offsets.size() == rows + 1 && offsets.front() == 0 &&
-                offsets.back() == static_cast<Index>(values.size()) &&
-                std::is_sorted(offsets.begin(), offsets.end()), "invalid CSR row offsets");
-
-        auto csr = std::shared_ptr<Csr>(std::make_unique<Csr>());
-        csr->column_count = cols;
-        csr->offsets.assign(offsets.begin(), offsets.end());
-        csr->columns.reserve(columns.size());
-        for (const auto column : columns)
-            csr->columns.push_back(checked_index(column, cols));
-        if (std::any_of(values.begin(), values.end(), [](Complex value) { return value.imag() != 0; })) {
-            csr->complex.assign(values.begin(), values.end());
-        } else {
-            csr->real.reserve(values.size());
-            for (const auto value : values)
-                csr->real.push_back(static_cast<Real>(value.real()));
-        }
+        auto csr = std::shared_ptr<Csr>(std::make_unique<Csr>(
+            cpu_detail::make_csr<Real>(rows, cols, offsets, columns, values)));
         return {std::move(csr), rows, cols, values.size()};
     }
 
@@ -507,26 +438,13 @@ public:
             return;
         }
 
-        const auto values = csr.values();
-        const bool complex = values.is_complex || is_complex(b) ||
+        const bool complex = !csr.complex.empty() || is_complex(b) ||
                              product_scale.imag() != 0 || previous_scale.imag() != 0;
         write(out, complex, overlaps(out, b), [&](auto* dest) {
             using T = std::remove_pointer_t<decltype(dest)>;
             const auto rhs = input(b);
             const auto* previous = data<T>(out);
-            // Each pass writes one contiguous dense column in CSR row order.
-            for (std::size_t j = 0; j < b.cols; ++j) {
-                const auto rhs_offset = j * b.rows, out_offset = j * out.rows;
-                for (std::size_t i = 0; i < a.rows; ++i) {
-                    T sum{};
-                    for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
-                        sum += values.template get<T>(p) * rhs.template get<T>(rhs_offset + csr.columns[p]);
-                    const auto index = out_offset + i;
-                    auto value = scaled(product_scale, sum);
-                    if (accumulate) value += scaled(previous_scale, previous[index]);
-                    dest[index] = value;
-                }
-            }
+            cpu_detail::csr_multiply(csr, rhs, b.cols, dest, previous, product_scale, previous_scale);
         });
     }
 
@@ -684,97 +602,34 @@ public:
 
     Factorization factor(const Array& a) override {
         require(a.rows == a.cols, "factorization requires a square matrix");
-        auto factorization = std::make_shared<LU>();
-        if (a.rows != 0) {
-            if (!std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");
-            const auto check = [&](const auto& lu) {
-                if (!lu.matrixLU().allFinite() || !lu.isInvertible())
-                    throw std::runtime_error("matrix is numerically singular");
-            };
-            if (is_complex(a))
-                check(factorization->template emplace<ComplexLU>(cmap(data<C>(a), a)));
-            else
-                check(factorization->template emplace<RealLU>(cmap(data<Real>(a), a)));
-        }
-        return {std::move(factorization)};
+        if (a.rows && !std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");
+        return cpu_detail::factor_lu(input(a), a.rows);
     }
 
     Array solve(const Factorization& factorization, const Array& rhs) override {
-        require(factorization.storage != nullptr, "missing CPU factorization");
-        const auto& factor = *static_cast<const LU*>(factorization.storage.get());
+        const bool complex = cpu_detail::complex_lu<Real>(factorization) || is_complex(rhs);
         auto out = empty(rhs.rows, rhs.cols);
-        if (const auto* lu = std::get_if<RealLU>(&factor)) {
-            require(rhs.rows == static_cast<std::size_t>(lu->rows()), "solve dimension mismatch");
-            if (rhs.cols == 0) return out;
-            if (is_complex(rhs)) {
-                promote(out);
-                const auto src = cmap(data<C>(rhs), rhs);
-                auto dest = map(data<C>(out), out);
-                dest.real() = lu->solve(src.real());
-                dest.imag() = lu->solve(src.imag());
-            } else {
-                map(data<Real>(out), out) = lu->solve(cmap(data<Real>(rhs), rhs));
-            }
-        } else if (const auto* lu = std::get_if<ComplexLU>(&factor)) {
-            require(rhs.rows == static_cast<std::size_t>(lu->rows()), "solve dimension mismatch");
-            if (rhs.cols == 0) return out;
-            promote(out);
-            map(data<C>(out), out) = lu->solve(cmap(gemm_input<C>(rhs, gemm_a_), rhs));
-        } else {
-            require(rhs.rows == 0, "solve dimension mismatch");
-        }
+        if (complex) promote(out);
+        cpu_detail::solve_lu(factorization, input(rhs), rhs.rows, rhs.cols,
+                             complex ? nullptr : data<Real>(out), complex ? data<C>(out) : nullptr);
         return out;
     }
 
     std::size_t eigenbasis_limit() const noexcept override {
-#ifdef HILBERA_LAPACK
         return fp32 ? 0 : 2048; // Stiff phase accumulation uses the sparse action in FP32.
-#else
-        return 0;
-#endif
     }
 
-#ifdef HILBERA_LAPACK
     Eigenbasis eigenbasis(const Array& a) override {
-        require(a.rows == a.cols, "eigenbasis requires a square matrix");
-        if (a.rows == 0 || a.rows > eigenbasis_limit()) return {};
-        const auto n = static_cast<int>(a.rows);
-        const auto src = input(a);
-        // GEEV overwrites A; copy into native-precision complex storage.
-        auto matrix = src.is_complex ? std::vector<C>(src.complex, src.complex + a.size())
-                                     : std::vector<C>(src.real, src.real + a.size());
-        const auto finite = [](C z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); };
-        if (!std::all_of(matrix.begin(), matrix.end(), finite)) return {};
-
-        Array values{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.rows), a.rows, 1};
-        Array vectors{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
-        auto* w = data<C>(values);
-        auto* vr = data<C>(vectors);
-        const char jobvl = 'N', jobvr = 'V';
-        const int ldvl = 1;
-        C vl{}, query{};
-        int info = 0, lwork = -1;
-        std::vector<Real> rwork(2 * a.rows);
-        const auto geev = [&](C* work) {
-            if constexpr (std::is_same_v<Real, float>)
-                cgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, w, &vl, &ldvl, vr, &n,
-                       work, &lwork, rwork.data(), &info, 1, 1);
-            else
-                zgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, w, &vl, &ldvl, vr, &n,
-                       work, &lwork, rwork.data(), &info, 1, 1);
-        };
-        geev(&query);
-        const auto recommended = std::ceil(static_cast<double>(query.real()));
-        if (info != 0 || !std::isfinite(recommended) || recommended < 1 ||
-            recommended > (std::numeric_limits<int>::max)()) return {};
-        lwork = (std::max)(2 * n, static_cast<int>(recommended));
-        std::vector<C> work(lwork);
-        geev(work.data());
-        if (info != 0 || !std::all_of(w, w + a.rows, finite) || !std::all_of(vr, vr + a.size(), finite))
-            return {};
-        return {std::move(values), std::move(vectors)};
+        if constexpr (std::is_same_v<Real, double>) {
+            require(a.rows == a.cols, "eigenbasis requires a square matrix");
+            if (!a.rows || a.rows > eigenbasis_limit()) return {};
+            Array values{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.rows), a.rows, 1};
+            Array vectors{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
+            if (cpu_detail::general_eigenbasis(input(a), a.rows, data<C>(values), data<C>(vectors)))
+                return {std::move(values), std::move(vectors)};
+        }
+        return {};
     }
-#endif
 
     Program program(const std::vector<Instruction>& code) override {
         return {std::make_shared<std::vector<Instruction>>(code), code.size()};

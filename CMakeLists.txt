@@ -20,7 +20,10 @@ execute_process(
 )
 find_package(Eigen3 3.4 REQUIRED NO_MODULE HINTS "${HILBERA_EIGEN_PREFIX}")
 
-nanobind_add_module(_core NOMINSIZE cpp/bindings.cpp cpp/cpu_runtime.cpp cpp/propagation.cpp)
+nanobind_add_module(_core NOMINSIZE
+    cpp/bindings.cpp cpp/cpu_runtime.cpp cpp/cpu_linalg.cpp cpp/cpu_eigenbasis.cpp
+    cpp/runtime_ops.cpp cpp/operator_action.cpp cpp/density_ops.cpp cpp/measurement.cpp
+    cpp/generator.cpp cpp/linear_flow.cpp cpp/exponential.cpp cpp/sparse_exponential.cpp cpp/spectral.cpp)
 target_link_libraries(_core PRIVATE Eigen3::Eigen)
 target_compile_definitions(_core PRIVATE EIGEN_DONT_PARALLELIZE)
 if(MINGW)

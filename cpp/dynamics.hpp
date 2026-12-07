@@ -1,71 +1,16 @@
 #pragma once
 
-#include "runtime.hpp"
+#include "integration.hpp"
+#include "operator_action.hpp"
 
 #include <functional>
-#include <limits>
-#include <tuple>
+#include <optional>
 #include <utility>
 
 namespace hb {
 
-struct Options {
-    double start = 0;
-    double stop = 0;
-    double rtol = 1e-9;
-    double atol = 1e-11;
-    double max_step = std::numeric_limits<double>::infinity();
-};
-
 using ScalarCallback = std::function<Complex(double)>;
 using UniformCallback = std::function<double()>;
-
-// These primitives do not acquire runtime.mutex. The caller must hold it.
-Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
-
-// left_drift * rho + rho * right_drift + sum(left * rho * right).
-// Right factors are supplied in their final orientation, with no implicit adjoint.
-Array density_action(Runtime& runtime, const Array& state, const Array& left_drift,
-                     const Array& right_drift,
-                     const std::vector<std::pair<Array, Array>>& recycling = {});
-
-class LinearFlow {
-public:
-    // Sum exp(i * frequency * absolute_time) * matrix. Supply a finite period
-    // only when the mode decomposition proves it; infinity disables reuse.
-    LinearFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes,
-               double period = std::numeric_limits<double>::infinity());
-    ~LinearFlow();
-
-    LinearFlow(const LinearFlow&) = delete;
-    LinearFlow& operator=(const LinearFlow&) = delete;
-
-    // One or more state columns. This acquires runtime.mutex.
-    Array apply(const Array& state, const Options& options) const;
-
-private:
-    friend class NoJumpFlow;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-class SparseFlow {
-public:
-    // Each mode is (angular frequency, immutable CSR matrix, bound on the
-    // maximum absolute column sum). No mode is materialized as a dense array.
-    SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::tuple<double, SparseArray, double>> modes);
-    ~SparseFlow();
-
-    SparseFlow(const SparseFlow&) = delete;
-    SparseFlow& operator=(const SparseFlow&) = delete;
-
-    // One or more state columns. This acquires runtime.mutex.
-    Array apply(const Array& state, const Options& options) const;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 class NoJumpFlow {
 public:
@@ -80,6 +25,12 @@ public:
 
 private:
     friend class Generator;
+    bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
+    bool useful() const noexcept;
+    double fastest() const noexcept;
+    Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
+                            double initial_weight, double threshold,
+                            const std::function<double(const Array&)>& weight) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -89,9 +40,11 @@ public:
     // Groups are the Hamiltonian followed by collapse channels in model order.
     // A callback instruction's a operand is an index into callbacks.
     // Set verified_hamiltonian only with a structural proof for all times.
+    // static_drift, if supplied, must equal -i H - sum(L^dagger L)/2 for all times.
     Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
-              std::vector<std::vector<Term>> groups,
-              std::vector<ScalarCallback> callbacks = {}, bool verified_hamiltonian = false);
+              std::vector<std::vector<OperatorTerm>> groups,
+              std::vector<ScalarCallback> callbacks = {}, bool verified_hamiltonian = false,
+              std::optional<OperatorAction> static_drift = std::nullopt);
     ~Generator();
 
     Generator(const Generator&) = delete;

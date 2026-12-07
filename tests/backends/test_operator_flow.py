@@ -53,8 +53,13 @@ def static_generator(exe, hamiltonians=(), channels=()):
     def terms(values):
         return [core.Term(upload_array(exe, value), 0) for value in values]
 
-    return core.Generator(exe.runtime, [core.Instruction(0, 0, 0, 1)],
+    return core.Generator(exe.runtime, [core.Instruction(getattr(core.ScalarOp, "const"), 0, 0, 1)],
                           [terms(hamiltonians), *(terms((channel,)) for channel in channels)], [], False)
+
+
+def test_native_instruction_requires_scalar_op():
+    with pytest.raises(TypeError):
+        core.Instruction(0, 0, 0, 1)
 
 
 def native_options(start, duration):

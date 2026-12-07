@@ -1,22 +1,21 @@
 """Prepare structure once; run the same native solver on CPU and CUDA."""
 
-from functools import cached_property
+from functools import cached_property, reduce
 from math import inf, tau
+from operator import add
 
-from .._core import Generator, Instruction, NoJumpFlow, Options, Term
+from .._core import Generator, Instruction, NoJumpFlow, Options, ScalarOp, Term
 from ..algebra.expression import expression_timed, scalar_is_real, scalar_programs
-from ..algebra.linear import from_node
+from ..algebra.linear import dag, from_node
 from ..algebra.placement import independent_terms, local_terms
 from ..dynamics.model import Dynamics
 from ..numerics.execution import execution as select, uniform
 from ..numerics.fourier import mode_terms, operator_terms, period
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ket_permutation, ungrouped_density
+from ..numerics.sparse_coordinates import accumulate, sparse_reader
+from .hilbert_action import DENSE_DIM, native_actions, sparse_action
 from .structured_density import closed_unitary_blocks, prepare_structured
-
-
-_OPCODES = dict(zip(("const", "time", "callback", "add", "mul", "div", "neg", "pow", "conj",
-                     "exp", "sin", "cos", "sqrt", "log", "abs"), range(15), strict=True))
 
 
 def _options(exe, start, stop, rtol, atol, max_step, max_frequency=0):
@@ -33,8 +32,8 @@ def _options(exe, start, stop, rtol, atol, max_step, max_frequency=0):
 
 def _lower_terms(model):
     # All coherent terms make a single H. Each dissipator keeps its own L.
-    coherent = tuple(term for expr in model.coherent_terms for term in operator_terms(expr))
-    return (coherent, *(operator_terms(expr) for expr in model.collapse_terms))
+    coherent = tuple(term for expr in model.coherent_terms for term in operator_terms(expr, split_above=DENSE_DIM))
+    return (coherent, *(operator_terms(expr, split_above=DENSE_DIM) for expr in model.collapse_terms))
 
 
 class _Kernel:
@@ -54,7 +53,9 @@ class _Kernel:
             # constant bra-ket coordinate is evaluated only at preparation.
             return sum(lower.scalar(term) * from_node(coeff) for coeff, term in operator_terms(expr)).expression
 
-        code, roots = scalar_programs((coeff for group in self.groups for coeff, _ in group), resolve=get_scalar)
+        coefficients = [coeff for group in self.groups for coeff, _ in group]
+        conjugates = [dag(from_node(coeff)).expression for coeff in coefficients]
+        code, roots = scalar_programs(coefficients + conjugates, resolve=get_scalar)
         instructions, callbacks = [], []
         for name, operands, payload in code:
             if name == "callback":
@@ -65,10 +66,12 @@ class _Kernel:
                 payload = 0j
             else:
                 arguments = (*operands, 0, 0)[:2]
-            instructions.append(Instruction(_OPCODES[name], *arguments, payload))
-        roots = iter(roots)
-        groups = [[Term(lower(expr), next(roots)) for _, expr in group] for group in self.groups]
-        return Generator(exe.runtime, instructions, groups, callbacks, self.verified_hamiltonian)
+            instructions.append(Instruction(getattr(ScalarOp, name), *arguments, payload))
+        forward = iter(roots[:len(coefficients)])
+        conjugate = iter(roots[len(coefficients):])
+        prepare = native_actions(exe)
+        groups = [[Term(prepare(expr), next(forward), next(conjugate)) for _, expr in group] for group in self.groups]
+        return Generator(exe.runtime, instructions, groups, callbacks, self.verified_hamiltonian, self.static_drift)
 
     @cached_property
     def modes(self):
@@ -92,29 +95,69 @@ class _Kernel:
         return max(bands, default=0)
 
     @cached_property
-    def matrix_modes(self):
+    def mode_operators(self):
         if any(group is None for group in self.modes):
             return None
-        return (self._matrix_h, *(self._assemble_modes(modes) for modes in self.modes[1:]))
+        return tuple({w: reduce(add, (z * from_node(term) for z, term in terms)) for w, terms in modes.items()}
+                     for modes in self.modes)
 
     @cached_property
-    def amplitude_modes(self):
-        if self.matrix_modes is None:
+    def sparse_modes(self):
+        if self.mode_operators is None or self.model.space.dim > 256:
             return None
-        r = self.exe.runtime
-        h, *channels = self.matrix_modes
-        terms = {w: [(a, -1j)] for w, a in h.items()}
+        read = sparse_reader(lowerer(self.exe).scalar)
+        groups = tuple({w: read(op.expression) for w, op in group.items()}
+                       for group in (self.drift_operators, *self.mode_operators))
+        return None if any(entries is None for group in groups for entries in group.values()) else groups
+
+    @staticmethod
+    def _coordinate_modes(modes, read):
+        result = {}
+        for frequency, terms in modes.items():
+            entries = result[frequency] = {}
+            for weight, expr in terms:
+                values = read(expr)
+                if values is None:
+                    return None
+                accumulate(entries, values, weight)
+        return result
+
+    @cached_property
+    def drift_operators(self):
+        if self.mode_operators is None:
+            return None
+        h, *channels = self.mode_operators
+        drift = {w: -1j * op for w, op in h.items()}
         for channel in channels:
-            for w, a in channel.items():
-                for v, b in channel.items():
-                    terms.setdefault(w - v, []).append((r.matmul(b, a, True), -0.5))
-        return {w: r.linear([a for a, _ in terms], [c for _, c in terms]) for w, terms in terms.items()}
+            for w, left in channel.items():
+                for v, right in channel.items():
+                    dw = w - v
+                    loss = -0.5 * (dag(right) @ left)
+                    drift[dw] = drift[dw] + loss if dw in drift else loss
+        return drift
+
+    @cached_property
+    def static_drift(self):
+        dim = self.model.space.dim
+        if dim <= DENSE_DIM or self.drift_operators is None:
+            return None
+        read = sparse_reader(lowerer(self.exe).scalar)
+        constant = {}
+        for w, op in self.drift_operators.items():
+            values = read(op.expression)
+            if values is None or (w and values):
+                return None
+            if not w:
+                constant = values
+        return sparse_action(self.exe, dim, constant)
 
     @cached_property
     def waiting_flow(self):
-        if self.amplitude_modes is None:
+        if self.drift_operators is None:
             return None
-        modes = [(w, a) for w, a in self.amplitude_modes.items() if self.exe.runtime.max_abs(a)]
+        lower = lowerer(self.exe)
+        modes = [(w, a) for w, op in self.drift_operators.items()
+                 if self.exe.runtime.max_abs(a := lower(op.expression))]
         return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
 
     @cached_property
@@ -124,6 +167,8 @@ class _Kernel:
         return 0
 
     def waiting(self, duration):
+        if self.model.space.dim > DENSE_DIM:
+            return None
         phase_only = not self.max_frequency and any(modes and any(modes) for modes in self.modes)
         if (not self.max_frequency and not phase_only) or (self.exe.backend == "cuda" and any(
             storage_owners(expr) for group in self.groups for _, expr in group
@@ -140,12 +185,48 @@ class _Kernel:
 
     @cached_property
     def _matrix_h(self):
-        return None if self.modes[0] is None else self._assemble_modes(self.modes[0])
+        return (None if self.model.space.dim > DENSE_DIM or self.modes[0] is None
+                else self._assemble_modes(self.modes[0]))
 
     def _matches_dual(self, a, b):
         r = self.exe.runtime
         defect = a if b is None else r.linear([a, r.transform(b, True, True)], [1, -1])
         return r.max_abs(defect) <= max(1e-12, 16 * self.exe.epsilon) * (1 + r.max_abs(a))
+
+    def _sparse_hermitian(self, modes, partner):
+        read = sparse_reader(lowerer(self.exe).scalar)
+        by_support = {}
+        for frequency, terms in modes.items():
+            for scale, term in terms:
+                local = local_terms(self.model.space, (term,), ())
+                key = None
+                if local is not None:
+                    key, _, (term,), _ = local
+                by_support.setdefault(key, {}).setdefault(frequency, []).append((scale, term))
+
+        def matches(values):
+            if values is None:
+                return False
+            tol = max(1e-12, 16 * self.exe.epsilon)
+            for w, a in values.items():
+                b = values.get(partner(w), {})
+                for (i, j), value in a.items():
+                    if abs(value - b.get((j, i), 0).conjugate()) > tol * (1 + abs(value)):
+                        return False
+                if any(abs(value) > tol * (1 + abs(value)) for (i, j), value in b.items() if (j, i) not in a):
+                    return False
+            return True
+
+        if all(matches(self._coordinate_modes(part, read)) for part in by_support.values()):
+            return True
+        # Contributions with different supports can still cancel. Only
+        # reject if the *total* bounded sparse operator fails the check.
+        combined = self._coordinate_modes(modes, read)
+        if combined is None:
+            return False
+        if not matches(combined):
+            raise ValueError("the total Hamiltonian must be Hermitian")
+        return True
 
     @cached_property
     def verified_hamiltonian(self):
@@ -153,6 +234,8 @@ class _Kernel:
             if not all(self._matches_dual(a, self._matrix_h.get(-w)) for w, a in self._matrix_h.items()):
                 raise ValueError("the total Hamiltonian must be Hermitian")
             return True
+        if self.modes[0] is not None:
+            return self._sparse_hermitian(self.modes[0], lambda w: -w)
         # A real scalar times a Hermitian operator is Hermitian, including
         # nonperiodic envelopes. Group terms with the same coefficient first.
         lower = lowerer(self.exe)
@@ -164,6 +247,8 @@ class _Kernel:
                 groups.setdefault(coefficient, []).append((1, term))
             else:
                 return False
+        if self.model.space.dim > DENSE_DIM:
+            return self._sparse_hermitian(groups, lambda key: key)
         return all(self._matches_dual(a, a) for a in self._assemble_modes(groups).values())
 
 

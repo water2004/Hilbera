@@ -259,3 +259,79 @@ def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(e
     defective = prepare([[0, 1, 0], [0, -1, 1], [0, 0, -1]])
     population = runtime.upload(3, 1, np.array([0, 0, 1], dtype=np.complex128).tobytes())
     assert defective.apply(population, 0.4, tol) is None
+
+
+def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(environment, monkeypatch):
+    from hilbera.numerics.lowering import DeviceLowerer, shape
+
+    _, precision = environment
+    A, B, P, Q = [hb.HilbertSpace(*(hb.Ket() for _ in range(dim))) for dim in (8, 11, 2, 2)]
+    ag, ae, lost_a, *_ = A.basis
+    bg, be, lost_b, *_ = B.basis
+    p0, p1 = P.basis
+    q0, q1 = Q.basis
+    joint = (A & B) & (P & Q)
+    vacuum = p0 & q0
+    initial = ((ae & bg) + (ag & be)) / math.sqrt(2) & vacuum
+    a = (ag @ hb.dag(ae)) & ((p1 @ hb.dag(p0)) & (q0 @ hb.dag(q0)))
+    b = (bg @ hb.dag(be)) & ((p0 @ hb.dag(p0)) & (q1 @ hb.dag(q0)))
+    gamma, loss, omega = 2.0, 0.4, 5.7
+    L = math.sqrt(gamma) * (hb.on(a, joint) + hb.harmonic(omega) * hb.on(b, joint))
+    model = (hb.coherent(0.31 * (ae @ hb.dag(ae) + be @ hb.dag(be))) + hb.dissipator(L)
+             + hb.dissipator(math.sqrt(loss) * (lost_a @ hb.dag(ae)))
+             + hb.dissipator(math.sqrt(loss) * (lost_b @ hb.dag(be))))
+    dipole_a, dipole_b = p1 & q0, p0 & q1
+    instrument = hb.Instrument({
+        "+": [hb.dag((dipole_a + dipole_b) / math.sqrt(2))],
+        "-": [hb.dag((dipole_a - dipole_b) / math.sqrt(2))],
+        "vacuum": [hb.dag(vacuum), hb.dag(p1 & q1)],
+    })
+    lower = DeviceLowerer.__call__
+
+    def no_joint_matrix(self, expr):
+        if shape(expr) == (joint.dim,) * 2:
+            pytest.fail("a full joint operator was materialized")
+        return lower(self, expr)
+
+    monkeypatch.setattr(DeviceLowerer, "__call__", no_joint_matrix)
+    start, jump_at = 0.18, 0.37
+
+    class Draws:
+        draws = iter((math.exp(-(gamma + loss) * jump_at), 0.1, 0.5))
+
+        def random(self):
+            return next(self.draws)
+
+    end = hb.evolve_once(initial, model, 0.52, start=start, rng=Draws())
+    bright, dark, empty = hb.measurement_outcomes(end, instrument)
+    expected = (1 + math.cos(omega * (start + jump_at))) / 2
+    tol = 3e-5 if precision == "fp32" else 2e-9
+    assert bright.probability == pytest.approx(expected, abs=tol)
+    assert dark.probability == pytest.approx(1 - expected, abs=tol)
+    assert empty.probability == 0 and bright.state.space == A & B
+
+
+def test_sparse_exponential_action_on_stiff_defective_generator(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    dim, rate, duration = 104, 60.0, 0.7
+    # Non-normal triangular generator with a single eigenvalue and no
+    # eigenbasis. The exact first column is a scaled Poisson distribution.
+    shift = -rate + 240j
+    A = diags(([shift] * dim, [rate] * (dim - 1)), (0, -1), shape=(dim, dim), format="csr")
+    flow = SparseFlow(exe.runtime, [(0., exe.runtime.sparse(dim, dim, A.indptr.tolist(), A.indices.tolist(),
+                                                          A.data.tolist()), abs(shift) + rate)])
+    initial = upload_array(exe, [[1], *([[0]] * (dim - 1))])
+    rtol, atol = exe.tolerances
+    values = export_array(exe, flow.apply(initial, Options(0., duration, rtol, atol, math.inf))).ravel()
+    p = math.exp(-rate * duration)
+    expected = [p]
+    for i in range(1, dim):
+        p *= rate * duration / i
+        expected.append(p)
+    assert_allclose(values, np.exp(240j * duration) * np.array(expected),
+                    rtol=0, atol=2e-6 if precision == "fp32" else 5e-10)
