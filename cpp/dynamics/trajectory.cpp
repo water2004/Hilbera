@@ -155,7 +155,8 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
             }
             target -= probabilities[i];
         }
-        action.jump(candidate, end.state, chosen, jump_time);
+        if (chosen + 1 != channels)
+            action.jump(candidate, end.state, chosen, jump_time);
         normalize(coords, candidate, probabilities[chosen]);
         if (end.time >= clock.duration)
             return shaped(coords);
