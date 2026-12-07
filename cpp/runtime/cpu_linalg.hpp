@@ -87,37 +87,41 @@ Csr<Real> make_csr(std::size_t rows, std::size_t cols, const std::vector<Index>&
     return csr;
 }
 
+template<class Real, class T, class Coeff, class Entry>
+void csr_multiply_values(const Csr<Real>& csr, const Coeff* values, const Entry* input,
+                         std::size_t rhs_cols, T* dest, const T* previous,
+                         std::complex<Real> product_scale, std::complex<Real> previous_scale) {
+    const auto rows = csr.offsets.size() - 1;
+    const bool accumulate = previous_scale != std::complex<Real>{};
+    for (std::size_t j = 0; j < rhs_cols; ++j) {
+        const auto* column = input + j * csr.column_count;
+        for (std::size_t i = 0; i < rows; ++i) {
+            T sum{};
+            const auto first = csr.offsets[i], end = csr.offsets[i + 1];
+            if (csr.contiguous_rows && first != end) {
+                const auto length = static_cast<Eigen::Index>(end - first);
+                Eigen::Map<const Eigen::Array<Coeff, Eigen::Dynamic, 1>> a(values + first, length);
+                Eigen::Map<const Eigen::Array<Entry, Eigen::Dynamic, 1>> b(column + csr.columns[i], length);
+                sum = (a * b).sum();
+            } else {
+                for (auto p = first; p < end; ++p)
+                    sum += values[p] * column[csr.columns[p]];
+            }
+            const auto index = j * rows + i;
+            auto value = scaled(product_scale, sum);
+            if (accumulate) value += scaled(previous_scale, previous[index]);
+            dest[index] = value;
+        }
+    }
+}
+
 template<class Real, class T>
 void csr_multiply(const Csr<Real>& csr, Values<Real> rhs, std::size_t rhs_cols,
                   T* dest, const T* previous, std::complex<Real> product_scale,
                   std::complex<Real> previous_scale) {
-    const auto rows = csr.offsets.size() - 1;
-    const bool accumulate = previous_scale != std::complex<Real>{};
-    // Resolve real/complex storage once. Each column then uses contiguous
-    // CSR values, including the real-by-complex products common in loss terms.
+    // Resolve real/complex storage once, including real-by-complex loss terms.
     const auto multiply = [&](const auto* values, const auto* input) {
-        for (std::size_t j = 0; j < rhs_cols; ++j) {
-            const auto* column = input + j * csr.column_count;
-            for (std::size_t i = 0; i < rows; ++i) {
-                T sum{};
-                auto first = csr.offsets[i], end = csr.offsets[i + 1];
-                if (csr.contiguous_rows && first != end) {
-                    using Coeff = std::decay_t<decltype(*values)>;
-                    using Entry = std::decay_t<decltype(*input)>;
-                    const auto length = static_cast<Eigen::Index>(end - first);
-                    Eigen::Map<const Eigen::Array<Coeff, Eigen::Dynamic, 1>> a(values + first, length);
-                    Eigen::Map<const Eigen::Array<Entry, Eigen::Dynamic, 1>> b(column + csr.columns[i], length);
-                    sum = (a * b).sum();
-                } else {
-                    for (auto p = first; p < end; ++p)
-                        sum += values[p] * column[csr.columns[p]];
-                }
-                const auto index = j * rows + i;
-                auto value = scaled(product_scale, sum);
-                if (accumulate) value += scaled(previous_scale, previous[index]);
-                dest[index] = value;
-            }
-        }
+        csr_multiply_values(csr, values, input, rhs_cols, dest, previous, product_scale, previous_scale);
     };
     if constexpr (std::is_same_v<T, Real>) {
         multiply(csr.real.data(), rhs.real);

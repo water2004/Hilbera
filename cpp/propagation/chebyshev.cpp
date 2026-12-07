@@ -18,7 +18,7 @@ ActionPolynomial action_polynomial(double bound, FieldExtents field, double dura
     if (!(span > 0) || !std::isfinite(span) || width < 2 * min_normal || width > 1 / min_normal)
         return best;
     const double p = field.imag / width, q = field.real / width;
-    // Corner on the ellipse: p²/cosh²(a) + q²/sinh²(a) = 1.
+    // Corner on the ellipse: (p/cosh(a))^2 + (q/sinh(a))^2 = 1.
     const double delta = 1 - p * p - q * q;
     const double ellipse = q == 0 ? 0 :
         std::asinh(std::sqrt(q) * std::sqrt(2 * q / (std::hypot(delta, 2 * q) + delta)));
@@ -39,8 +39,8 @@ ActionPolynomial action_polynomial(double bound, FieldExtents field, double dura
             if (!(a > ellipse))
                 return false;
             // |J_k(x)| <= exp(x sinh(a)-ka), |T_k(z)| <= exp(k*ellipse).
-            // Sum the tail from m+1. exp(-hA) adds exp(x*q), Crouzeix–
-            // Palencia adds 1+sqrt(2) on W(A), including nonnormal A.
+            // Sum the tail from m+1. exp(-hA) adds exp(x*q); the
+            // Crouzeix-Palencia bound adds 1+sqrt(2), even for nonnormal A.
             const double log_error = log_prefactor + x * q + std::sqrt((order - x) * (order + x))
                 + order * (ellipse - a) - std::log(-std::expm1(ellipse - a));
             return log_error + std::log(double(steps)) <= log_budget;
@@ -79,7 +79,7 @@ Array chebyshev_action(Runtime& rt, const Array& state, double duration, const S
 
     auto current = rt.copy(state), work = rt.empty(state.rows, state.cols);
     auto u = rt.empty(state.rows, state.cols), v = rt.empty(state.rows, state.cols);
-    // Clenshaw recurrence for i^k T_k(A/(ib)). Its plus sign absorbs i².
+    // Clenshaw recurrence for i^k T_k(A/(ib)). Its plus sign absorbs i^2.
     // One polynomial acts on every column, regardless of their magnitudes.
     for (std::size_t s = 0; s < steps; ++s) {
         rt.linear(u, {current}, {weights.back()});
