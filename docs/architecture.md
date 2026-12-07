@@ -142,6 +142,8 @@ never the endpoint or a factorization derived from it. A constant generator
 and an exactly separated feed-forward block can cache by duration alone.
 An explicit coordinate evaluation reuses shared submaps for the lifetime of
 that calculation, including matrices too large for the persistent cache.
+Explicitly computed constant endpoints are also reusable by later state
+applications, with a byte-limited cache; application alone does not populate it.
 
 ### Native execution
 

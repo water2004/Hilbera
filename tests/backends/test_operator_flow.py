@@ -212,6 +212,20 @@ def test_harmonic_resonance_and_silent_recycling(spectators):
     assert_allclose(silent.apply(initial, start, duration, **OPTIONS), remaining * initial)
 
 
+def test_prepared_constant_endpoint_is_reused_for_state_application(monkeypatch):
+    space = space_of(11)
+    h = unit(11, 1, 0) + unit(11, 0, 1)
+    flow = HostFlow(coherent(op(space, h)), OperatorSpace(space), ())
+    endpoint = flow.matrix(0, .375, **OPTIONS)
+
+    def no_new_propagation(*args):
+        pytest.fail("recomputed an explicitly materialized constant endpoint")
+
+    monkeypatch.setattr(flow.flow.linear, "spectral_action", no_new_propagation)
+    initial = np.eye(11**2)[:, 0]
+    assert_allclose(flow.apply(initial, 4, .375, **OPTIONS), endpoint @ initial)
+
+
 def test_invalid_fourier_hamiltonian_and_layout_are_rejected():
     layout = blocks_of(1, 1, 1)
     space = layout.space

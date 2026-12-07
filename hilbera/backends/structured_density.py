@@ -11,6 +11,8 @@ from ..numerics.sparse_coordinates import SPARSE_LIMIT, csr_entries, number_byte
 
 
 _materialized_feed = OrderedDict()
+_constant_endpoints = OrderedDict()
+_CONSTANT_ENDPOINT_BYTES = 256 * 2**20
 
 
 def _coefficients(kernel, layout, silent):
@@ -212,9 +214,19 @@ class _SparsePlan:
     def apply(self, coords, options):
         if (feed := _materialized_feed.get(self)) is not None:
             return feed.apply(coords, options)
+        if (entry := self._constant_endpoint(options)) is not None:
+            return self.exe.runtime.matmul(entry, coords)
         if (result := self.spectral_action(coords, options)) is not None:
             return result
         return self.flow.apply(coords, options)
+
+    def _constant_endpoint(self, options):
+        if (entry := _constant_endpoints.get(self)) is not None:
+            duration, rtol, matrix, _ = entry
+            if duration == options.stop - options.start and rtol <= options.rtol:
+                _constant_endpoints.move_to_end(self)
+                return matrix
+        return None
 
     def spectral_action(self, coords, options):
         if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
@@ -236,14 +248,26 @@ class _SparsePlan:
             return None if feed is None else feed.matrix(options)
         if self.static is None:
             return None
+        if (entry := self._constant_endpoint(options)) is not None:
+            return entry
         r = self.exe.runtime
         # A *requested* full superoperator gets a dense exponential instead
         # of integrating thousands of basis columns with a sparse stepper.
         basis = lowerer(self.exe).identity(self.layout.dim)
-        if (result := self.spectral_action(basis, options)) is not None:
-            return result
-        generator = r.spmm(self.static, basis)
-        return r.expm(generator, options.stop - options.start)
+        duration = options.stop - options.start
+        result = self.spectral_action(basis, options)
+        if result is None:
+            result = r.expm(r.spmm(self.static, basis), duration)
+        # Retain at most one explicitly requested endpoint per generator.
+        # A state-only application never pays to construct a dense matrix.
+        size = self.layout.dim**2 * (8 if self.exe.fp32 else 16)
+        if size <= _CONSTANT_ENDPOINT_BYTES:
+            _constant_endpoints.pop(self, None)
+            used = sum(entry[3] for entry in _constant_endpoints.values())
+            while used + size > _CONSTANT_ENDPOINT_BYTES:
+                used -= _constant_endpoints.popitem(last=False)[1][3]
+            _constant_endpoints[self] = duration, options.rtol, result, size
+        return result
 
 
 @lru_cache(maxsize=2)
