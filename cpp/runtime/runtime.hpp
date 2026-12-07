@@ -58,6 +58,7 @@ struct Factorization {
 struct SparseArray {
     std::shared_ptr<void> storage;
     std::size_t rows, cols, entries;
+    double one_norm_bound; // computed from the host coefficients at upload
 };
 
 struct Eigenbasis {

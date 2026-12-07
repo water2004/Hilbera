@@ -117,13 +117,15 @@ Array LindbladEvolution::constant_action(const Array& state, Action& action, con
             return propagate_sparse_drift(rt, *drift, state, 0, clock, 0, -1).state;
         }
     }
+    const auto field = action.recycles() ? FieldExtents::trace_contraction(kernel.dimension())
+                                          : FieldExtents::contraction();
     if (kernel.materializes_groups()) {
         const auto& g = action.prepare_matrix(clock.left);
         const auto bound = action.dense_bound(g);
         return exponential_action(rt, state, bound, duration, [&](Array& out, const Array& in, double scale) {
             action.with_matrix(out, in, g);
             rt.linear(out, {out}, {scale});
-        }, clock.rtol, clock.atol);
+        }, clock.rtol, clock.atol, -1, field);
     }
     // A rejected preparation still leaves the constant linear action. Its
     // Krylov projection needs neither dense coordinates nor diagonalizability.
@@ -132,7 +134,7 @@ Array LindbladEvolution::constant_action(const Array& state, Action& action, con
             action(out, in, clock.left);
             if (scale != 1)
                 rt.linear(out, {out}, {scale});
-        }, clock.rtol, clock.atol);
+        }, clock.rtol, clock.atol, -1, field);
 }
 
 Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
@@ -340,12 +342,14 @@ Array Generator::density_projected(const Array& state, const Options& options,
             prove(clock.left, nullptr);
             checked_time = clock.left;
         }
+        const auto field = action.recycles() ? FieldExtents::trace_contraction(kernel.dimension())
+                                             : FieldExtents::contraction();
         auto result = exponential_action(rt, state, std::numeric_limits<double>::infinity(), clock.duration,
             [&](Array& out, const Array& in, double scale) {
                 restricted_action(out, in, clock.left);
                 if (scale != 1)
                     rt.linear(out, {out}, {scale});
-            }, clock.rtol, clock.atol);
+            }, clock.rtol, clock.atol, -1, field);
         check_finite(rt, result);
         return result;
     }

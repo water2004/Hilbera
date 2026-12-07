@@ -150,7 +150,8 @@ KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, do
 }
 
 std::pair<Array, std::size_t> krylov_action(Runtime& rt, const Array& state, double bound, double duration,
-                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan) {
+                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan,
+                                           FieldExtents field) {
     // Normalize the time variable when a tiny FP32 rate could produce
     // an unrepresentable reciprocal during Arnoldi normalization.
     const bool rescale = rt.fp32 && (representable_scale(true, duration) != duration ||
@@ -162,8 +163,11 @@ std::pair<Array, std::size_t> krylov_action(Runtime& rt, const Array& state, dou
         if (part != factor)
             scaled_copy(rt, out, out, factor / part);
     };
-    return detail::sparse_exponential_action(
-        rt, state, rescale ? 1. : duration, rtol, atol, action, plan.basis, plan.cycles);
+    // Legacy matrix actions can supply an induced one-norm alone:
+    // mu_2(A) <= ||A||_2 <= sqrt(n) ||A||_1.
+    const double log_norm = std::min(field.log_norm, std::sqrt(double(state.rows)) * bound);
+    return detail::sparse_exponential_action(rt, state, rescale ? 1. : duration, rtol, atol, action,
+        plan.basis, plan.cycles, log_norm * factor, field.semigroup_cap);
 }
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
@@ -178,7 +182,7 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
     Array output;
     std::size_t completed = 0;
     if (!polynomial.steps || plan.cycles > 1) {
-        std::tie(output, completed) = krylov_action(rt, state, bound, duration, apply, rtol, atol, plan);
+        std::tie(output, completed) = krylov_action(rt, state, bound, duration, apply, rtol, atol, plan, field);
         if (completed == state.cols)
             return output;
     }
@@ -188,7 +192,8 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
     if (!tail.storage) {
         // A finite endpoint can have unrepresentable polynomial intermediates.
         // The one-norm plan can use scaled Arnoldi on these state columns.
-        tail = exponential_action(rt, pending, bound, duration, apply, rtol, atol, entries_per_row);
+        field.imag = 0; // Keep the growth certificate on the fallback.
+        tail = exponential_action(rt, pending, bound, duration, apply, rtol, atol, entries_per_row, field);
     }
     if (!completed)
         return tail;

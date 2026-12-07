@@ -1,3 +1,4 @@
+#include "csr_bound.hpp"
 #include "cpu_linalg.hpp"
 #include "host_blas.hpp"
 #include "scalar.hpp"
@@ -422,7 +423,7 @@ public:
         checked_size(values.size(), 1);
         auto csr = std::shared_ptr<Csr>(std::make_unique<Csr>(
             cpu_detail::make_csr<Real>(rows, cols, offsets, columns, values)));
-        return {std::move(csr), rows, cols, values.size()};
+        return {std::move(csr), rows, cols, values.size(), csr_one_norm_bound(cols, columns, values, fp32)};
     }
 
     void spmm(Array& out, const SparseArray& a, const Array& b, Complex alpha, Complex beta) override {

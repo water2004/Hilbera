@@ -121,7 +121,8 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
     };
     const double row_work = drift.row_work();
     const auto propagate = [&](Array& out, double duration, bool) {
-        out = exponential_action(rt, state, drift.norm_bound(), duration, apply, rtol, clock.atol, row_work);
+        out = exponential_action(rt, state, drift.norm_bound(), duration, apply, rtol, clock.atol,
+                                 row_work, FieldExtents::contraction());
     };
     Array next;
     if (threshold < 0) {
@@ -132,7 +133,8 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
         return wait_on_propagator(rt, next, elapsed, clock, initial_weight, threshold, propagate, weight);
     const auto plan = krylov_plan(state.rows, row_work, rtol, double(scale.steps) * scale.degree);
     if (plan.cycles > 1) {
-        auto [trial, completed] = krylov_action(rt, state, drift.norm_bound(), remaining, apply, rtol, clock.atol, plan);
+        auto [trial, completed] = krylov_action(rt, state, drift.norm_bound(), remaining, apply,
+                                                rtol, clock.atol, plan, FieldExtents::contraction());
         if (completed == state.cols)
             return wait_on_propagator(rt, trial, elapsed, clock, initial_weight, threshold, propagate,
                                       weight, weight(trial));

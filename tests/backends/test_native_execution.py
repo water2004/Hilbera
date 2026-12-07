@@ -576,6 +576,30 @@ def test_sparse_exponential_action_on_stiff_defective_generator(environment):
                     rtol=0, atol=2e-6 if precision == "fp32" else 5e-10)
 
 
+def test_krylov_accounts_for_delayed_nonnormal_amplification(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    size = 120
+    rates = [1.] * 20 + [100.] * (size - 21)
+    generator = diags([rates], [-1], shape=(size, size), format="csr")
+    csr = (generator.indptr.tolist(), generator.indices.tolist(), generator.data.tolist())
+    resident = exe.runtime.sparse(size, size, *csr)
+    flows = (SparseFlow(exe.runtime, size, *csr), SparseFlow(exe.runtime, [(0., resident)], 100.),
+             SparseFlow(exe.runtime, [(0., resident)]))
+    expected = np.ones(size)
+    for j, rate in enumerate(rates, 1):
+        expected[j] = expected[j - 1] * rate / j
+    assert expected[99] > 100.
+    initial = upload_array(exe, np.eye(size, 1))
+    options = Options(0., 1., *exe.tolerances, math.inf)
+    for flow in flows:
+        actual = export_array(exe, flow.apply(initial, options))[:, 0]
+        assert_allclose(actual, expected, rtol=4e-5 if exe.fp32 else 2e-10, atol=1e-17)
+
+
 def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
     from hilbera._core import Options, SparseFlow
     from hilbera.numerics.coordinates import export_array, upload_array
@@ -872,8 +896,8 @@ def test_arnoldi_resolves_finite_residual_with_underflowing_square(environment):
     rate = float(np.float32(1e-40)) if precision == "fp32" else 1e-200
     duration = 1. / rate
     csr = exe.runtime.sparse(2, 2, [0, 0, 1], [0], [rate])
-    # No supplied norm bound: the matrix-free Arnoldi route must distinguish
-    # this nonzero residual from an exactly invariant starting column.
+    # The opaque CSR route must distinguish a nonzero stored rate from zero
+    # even when its square underflows.
     flow = SparseFlow(exe.runtime, [(0., csr)])
     result = flow.apply(upload_array(exe, [[1], [0]]), Options(0., duration, *exe.tolerances, math.inf))
     assert_allclose(export_array(exe, result)[:, 0], [1, 1], atol=2e-6 if precision == "fp32" else 1e-13)

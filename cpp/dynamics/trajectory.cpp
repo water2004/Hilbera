@@ -117,7 +117,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
             };
             const auto propagate = [&](Array& out, double delay, bool) {
                 out = exponential_action(rt, initial, std::numeric_limits<double>::infinity(), delay,
-                                         apply, rtol, clock.atol);
+                                         apply, rtol, clock.atol, -1, FieldExtents::contraction());
             };
             end = wait_on_propagator(rt, waiting, elapsed, clock, initial_weight, threshold, propagate, weight);
         } else {

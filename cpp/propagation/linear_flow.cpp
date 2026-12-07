@@ -117,7 +117,14 @@ struct SparseFlow::Impl {
 
 SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
                        double one_norm_bound, double period)
-    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound, period)) {}
+    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound, period)) {
+    if (!impl_->fastest) {
+        double bound = 0;
+        for (const auto& mode : impl_->modes)
+            bound += mode.second.one_norm_bound;
+        impl_->norm_bound = std::min(impl_->norm_bound, bound);
+    }
+}
 
 namespace {
 
@@ -197,6 +204,7 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
     auto matrix = runtime->sparse(size, size, offsets, columns, coefficients);
     std::vector<double> column_sums(size), radii(size);
     std::vector<Complex> diagonal(size);
+    std::vector<double> real_diagonal(size);
     for (std::size_t row = 0; row < size; ++row) {
         for (auto k = offsets[row]; k < offsets[row + 1]; ++k) {
             const auto column = static_cast<std::size_t>(columns[k]);
@@ -210,6 +218,7 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
                 // also accepts duplicates: preserve the enclosure under
                 // cancellation in any order of their floating-point sum.
                 diagonal[row] += Complex(std::abs(z.real()), std::abs(z.imag()));
+                real_diagonal[row] += z.real();
             } else {
                 // Gershgorin radii of (A+A*)/2 and (A-A*)/(2i) are both
                 // bounded by half the off-diagonal row plus column sums.
@@ -222,13 +231,16 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
     impl.dim = size;
     impl.entries = matrix.entries;
     impl.norm_bound = *std::max_element(column_sums.begin(), column_sums.end());
+    impl.field.log_norm = 0;
     for (std::size_t i = 0; i < size; ++i) {
+        impl.field.log_norm = std::max(impl.field.log_norm, real_diagonal[i] + 0.5 * radii[i]);
         impl.field.real = std::max(impl.field.real, diagonal[i].real() + 0.5 * radii[i]);
         impl.field.imag = std::max(impl.field.imag, diagonal[i].imag() + 0.5 * radii[i]);
     }
     // Allow for rounding in the positive host sums, including hypot.
     const double inflate = 1 + 4 * (1. + values.size()) * std::numeric_limits<double>::epsilon();
     impl.norm_bound *= inflate;
+    impl.field.log_norm += (inflate - 1) * impl.field.real;
     impl.field.real *= inflate;
     impl.field.imag *= inflate;
     impl.modes.emplace_back(0., std::move(matrix));

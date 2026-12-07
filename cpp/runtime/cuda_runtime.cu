@@ -1,3 +1,4 @@
+#include "csr_bound.hpp"
 #include "cuda_kernels.cuh"
 #include "cuda_resources.cuh"
 
@@ -621,7 +622,7 @@ public:
             check(cusparseCreateConstCsr(&csr->descriptor, m, n, nnz, csr->offsets.get(), csr->columns.get(),
                                         csr->values.get(), CUSPARSE_INDEX_64I, CUSPARSE_INDEX_64I,
                                         CUSPARSE_INDEX_BASE_ZERO, state_type()), "create cuSPARSE CSR descriptor");
-        return {std::move(csr), rows, cols, values.size()};
+        return {std::move(csr), rows, cols, values.size(), csr_one_norm_bound(cols, columns, values, fp32)};
     }
 
     void spmm(Array& out, const SparseArray& a, const Array& b, Complex alpha, Complex beta) override {

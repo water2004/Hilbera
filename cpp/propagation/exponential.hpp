@@ -3,6 +3,8 @@
 #include "runtime/runtime.hpp"
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <functional>
 #include <utility>
 
@@ -46,9 +48,18 @@ private:
     Array term_, work_;
 };
 
-// Bounds for the real and imaginary parts of the Euclidean numerical range.
+// Enclose the numerical range and bound the growth of its exponential.
 struct FieldExtents {
     double real = 0, imag = 0;
+    // ||exp(tA)||_2 <= min(exp(t*log_norm), semigroup_cap).
+    double log_norm = std::numeric_limits<double>::infinity();
+    double semigroup_cap = std::numeric_limits<double>::infinity();
+
+    static FieldExtents contraction() { return {0, 0, 0, 1}; }
+    static FieldExtents trace_contraction(std::size_t dimension) {
+        // ||X||_F <= ||X||_trace <= sqrt(d) ||X||_F for d-by-d operators.
+        return {0, 0, std::numeric_limits<double>::infinity(), std::sqrt(double(dimension))};
+    }
 };
 ActionPolynomial action_scale(double norm_times_duration, double rtol, double epsilon);
 ActionPolynomial action_polynomial(double bound, FieldExtents field, double duration,
@@ -66,7 +77,8 @@ KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, do
 
 // The count is the prefix of RHS columns accepted before polynomial work became cheaper.
 std::pair<Array, std::size_t> krylov_action(Runtime& rt, const Array& state, double bound, double duration,
-                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan);
+                                           const ScaledAction& apply, double rtol, double atol, KrylovPlan plan,
+                                           FieldExtents field = {});
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
                          const ScaledAction& apply, double rtol, double atol,

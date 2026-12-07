@@ -13,7 +13,8 @@ namespace hb::detail {
 // (Sidje, ACM TOMS 24(1), 1998). A rejected step reuses its Krylov basis.
 std::pair<Array, std::size_t> sparse_exponential_action(
     Runtime& rt, const Array& state, double duration, double rtol, double atol,
-    const SparseExponentialAction& apply, std::size_t basis_size, double cycle_budget) {
+    const SparseExponentialAction& apply, std::size_t basis_size, double cycle_budget,
+    double log_norm, double semigroup_cap) {
     constexpr std::size_t max_trials = 1000000;
     const auto m = std::min(state.rows, basis_size);
     const auto pitch = m + 2;
@@ -114,6 +115,37 @@ std::pair<Array, std::size_t> sparse_exponential_action(
             }
             // Only the small projected matrix crosses the host boundary.
             Eigen::Map<Eigen::MatrixXcd> matrix(projected.data(), n, n);
+            // For the corrected Arnoldi action, the remaining forcing is
+            // A v_{k+1} times the integral of the last Hessenberg component.
+            // Restrict its ODE to successive trailing principal blocks:
+            // each new component is forced through one subdiagonal. Their
+            // product gives h^(k+1)/(k+1)! after the final two integrals
+            // (Jawecki, Auzinger & Koch, BIT 2020, sec. 5).
+            const bool certified = !invariant && (std::isfinite(log_norm) || std::isfinite(semigroup_cap));
+            if (!invariant && !certified) {
+                if (std::isfinite(cycle_budget))
+                    return {col ? output : Array{}, col};
+                throw std::runtime_error("cannot bound non-invariant Krylov amplification");
+            }
+            double log_defect = 0, projected_growth = 0;
+            if (certified) {
+                log_defect = std::log(avnorm) - std::lgamma(k + 2.);
+                for (std::size_t j = 0; j < k; ++j)
+                    log_defect += std::log(std::abs(matrix(j + 1, j)));
+                if (std::isfinite(semigroup_cap) && log_norm > 0) {
+                    // A trace-norm contraction has a dimension-dependent
+                    // 2-norm cap. Bound its small *projected* subproblems
+                    // separately via the Hermitian part, retaining cancellation.
+                    for (std::size_t i = 0; i < k; ++i) {
+                        double radius = 0;
+                        for (std::size_t j = 0; j < k; ++j)
+                            if (i != j)
+                                radius += std::abs(0.5 * matrix(i, j) + 0.5 * std::conj(matrix(j, i)));
+                        projected_growth = std::max(projected_growth, matrix(i, i).real() + radius);
+                    }
+                    projected_growth = std::min(projected_growth, log_norm);
+                }
+            }
             double carrier = 0;
             if (invariant && n > 1) {
                 const double center = matrix.diagonal().imag().mean();
@@ -166,9 +198,20 @@ std::pair<Array, std::size_t> sparse_exponential_action(
                 const double absolute = atol * (std::min(1., input_magnitude) / scale);
                 const double budget = 0.5 * (absolute + rtol * candidate)
                     * (step / duration) / beta;
-                const double growth = error == 0 ? 4.0
-                    : std::clamp(0.8 * std::pow(budget / error, 1.0 / k), 0.1, 4.0);
-                if (std::isfinite(candidate) && (error == 0 || (std::isfinite(error) && error <= budget))) {
+                double log_ratio = error == 0 ? -std::numeric_limits<double>::infinity() :
+                    std::log(error) - std::log(budget);
+                if (certified && avnorm > 0) {
+                    // Transport each local defect to the *final* time. The
+                    // projected and trailing blocks have log norm <= mu_2(A).
+                    // Alternatively use a known full semigroup norm cap and
+                    // the projected log norm for this step alone.
+                    const double transport = std::min(std::max(0., log_norm) * remaining,
+                        std::log(semigroup_cap) + projected_growth * step);
+                    const double log_bound = log_defect + (k + 1) * std::log(step) + transport;
+                    log_ratio = std::max(log_ratio, log_bound - std::log(budget));
+                }
+                const double growth = std::clamp(0.8 * std::exp(-log_ratio / k), 0.1, 4.0);
+                if (std::isfinite(candidate) && log_ratio <= 0) {
                     // The accepted projected step measures the bandwidth seen by
                     // this input. If repeated orthogonalization would cost more
                     // than the independently bounded block polynomial, switch
@@ -182,6 +225,11 @@ std::pair<Array, std::size_t> sparse_exponential_action(
                     step *= growth;
                     break;
                 }
+                // A rejected step this short has already lost the work
+                // comparison. Do not shrink it to unrepresentable times
+                // just to establish a first *accepted* cost observation.
+                if (!invariant && remaining == duration && remaining / step > cycle_budget)
+                    return {col ? output : Array{}, col};
                 step *= std::isfinite(growth) ? std::min(growth, 0.8) : 0.25;
             }
         }
