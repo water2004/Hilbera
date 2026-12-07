@@ -590,3 +590,29 @@ def test_fp32_dense_hermitian_with_nearby_levels_uses_hilbert_action():
     expected = (u @ rho @ u.conj().T).ravel(order="F")
     actual = flow.apply(coords, 0, dt, rtol=None, atol=None, max_step=None)
     assert_allclose(export_array(exe, actual)[:, 0], expected, rtol=0, atol=2e-6)
+
+
+def test_constant_payload_expires_with_a_model_operand():
+    import gc
+    from weakref import ref
+    from hilbera.algebra.expression import Expression
+    from hilbera.backends import structured_density
+    from hilbera.dynamics.model import Dynamics
+    from hilbera.numerics.retention import ByteLRU
+
+    space = space_of(2)
+    pool = ByteLRU(1024, 8)
+    retained = Expression("identity", (), space, space)
+
+    def populate():
+        second = Expression("identity", (), space, space)
+        model = Dynamics(None, (retained, second), ())
+        key = structured_density._constant_key(model, OperatorSpace(space), ())
+        structured_density._retain_for_model(pool, key, "prepared", 256)
+        assert pool.get(key) == "prepared"
+        return ref(second)
+
+    expired = populate()
+    gc.collect()
+    assert expired() is None
+    assert pool.bytes == 0

@@ -35,6 +35,13 @@ def _constant_key(model, layout, silent):
             tuple(map(ref, model.collapse_terms)), tuple(silent))
 
 
+def _retain_for_model(pool, key, value, nbytes):
+    coherent, collapse = key[2:4]
+    owners = tuple(term() for group in (coherent, collapse) for term in group)
+    if all(term is not None for term in owners):
+        pool.put(key, value, nbytes, owners=owners)
+
+
 def _constant_endpoint(exe, key, options):
     entry = _endpoints(exe).get(key)
     if entry is not None:
@@ -46,7 +53,7 @@ def _constant_endpoint(exe, key, options):
 
 def _retain_constant(exe, key, options, matrix):
     size = matrix.rows * matrix.cols * (8 if exe.fp32 else 16)
-    _endpoints(exe).put(key, (options.duration, options.rtol, matrix), size)
+    _retain_for_model(_endpoints(exe), key, (options.duration, options.rtol, matrix), size)
     return matrix
 
 
@@ -300,7 +307,7 @@ class _SparseDensityFlow:
 
             self.accumulated_work = 0.
             basis = SpectralDensity(self.exe.runtime, self.static, self.layout.space.dim)
-            bases.put(self.key, basis, basis.storage_bytes)
+            _retain_for_model(bases, self.key, basis, basis.storage_bytes)
         return basis.apply(coords, options.duration, options.rtol)
 
     def matrix(self, options):
