@@ -161,6 +161,14 @@ defers worker creation until the first parallel BLAS call, so an initial
 `configure(cpu_threads=...)` also controls pool allocation. The loader
 does not change the process environment.
 
+Small CPU projections onto a tall basis and the corresponding single-vector
+updates stream the basis on the caller when its stored matrix fits the L2
+cache size reported by Eigen and the BLAS limit exceeds one. Square basis
+changes and multiple right-hand sides retain BLAS dispatch. Indexed CPU CSR
+streams four RHS columns per coefficient load, with a single-column tail and
+a separate contiguous-row dot kernel. Each output is accumulated in row
+order on the caller. These operations add no worker pool or thread setting.
+
 Ordinary calls bind and prepare automatically. Each runtime has a bounded
 model cache keyed by symbolic generator, space and adapter; density flows
 are cached separately by layout and selected collapse indices within that
@@ -245,7 +253,7 @@ available.
 | Diagonal drift or diagonal Fourier density modes | Integrate the diagonal entries and multiply each row by its exponential. A constant no-recycling density uses the two-sided amplitude action $U\rho U^\dagger$. | Diagonality is proved on the generator. Each nonzero Fourier mode uses its integrated phase over the requested absolute interval. |
 | Constant dense exponential | Choose a polynomial degree and scaling that minimize matrix products including squarings. Evaluate polynomial blocks using precomputed powers. A repeated constant amplitude interval can amortize the matrix over subsequent calls. | The induced one-norm and storage precision determine scaling. A dominant common imaginary shift can be removed analytically before squaring. The radius limits the Taylor truncation defect in exact arithmetic. Roundoff and conditioning still affect forward error. |
 | Constant linear action on one or more columns | Scaled Taylor and, for a known CSR numerical range, Chebyshev polynomials share each matrix action across columns. Restarted Arnoldi builds a basis per column. The measured first cycle can switch the remaining columns to a common polynomial. | Polynomial plans bound truncation in exact arithmetic. Arnoldi reorthogonalizes twice, scales its absolute budget by the initial column magnitude and checks a projected error estimate together with an upper bound on the transported defect when growth data are available. |
-| Constant contractive density state or explicit endpoint | Skip a triangular generator with a proved Jordan coupling. Price the current direct action or materialization against preparation and spectral execution. Compare streaming CSR work with blocked dense products, including squarings for a full exponential. One expensive request can fund setup. Smaller requests can accumulate savings. Model-scoped caches retain the preparation across durations, including failed decompositions. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
+| Constant contractive density state or explicit endpoint | Skip a triangular generator with a proved Jordan coupling. Price the current direct action or materialization against preparation and spectral execution. Compare streaming CSR work with blocked dense products, including squarings for a full exponential. One expensive request can fund setup. Smaller requests can accumulate savings. Model-scoped caches retain the preparation across durations, including failed decompositions. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, batch the basis transforms within the workspace budget and test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
 | Finite harmonics and genuine periodicity | Proved one-way transfer uses the off-diagonal block of an augmented exponential. Dense and CSR modes can use the same period-power algorithm. Price integration of two full one-period bases and powering against propagating the actual columns for all cycles. | Check the phase of each mode over the skipped cycles and compare coarse/fine powered endpoints on the input, including the tail. Retain absolute phase at jumps. Unproved or rejected timed shortcuts use adaptive Dormand–Prince with frequency and user step limits. |
 | Explicit matrix or linear solve | With no recycling the full endpoint is $\overline U\otimes U$. For a recycling flow compare full dense exponentiation with batched factored or sparse actions. The sparse builder writes batches directly into the output. A solve factors the resulting matrix and reuses LU for further right-hand sides. | A common polynomial bounds the truncation defect in an induced norm across the entire sparse matrix in exact arithmetic. Independent column integrations only establish their own endpoint checks. State application continues to use the solver's whole-space or input-specific checks. |
 | Stochastic waiting | Use the proven waiting generator's actual frequency band, including cancellation of collapse phases. Diagonal, independent-factor, invariant-block and constant sparse actions all use the same joint survival threshold. For diagonal drift, reduce bright population or loss directly in double precision. A declined sparse Krylov trial can localize the crossing within a Taylor step. Other crossings use safeguarded survival interpolation and bisection. | Use the norm squared of the joint ket or the trace of the unnormalized mixed state. Evaluate every original collapse channel at the absolute event time and sample from its weight. A prepared basis or period consumes no random draw. |
@@ -348,6 +356,16 @@ calls. The host receives sampled labels or scalar acceptance decisions,
 not a downloaded state. A coarse Kraus outcome retains its mixed conditional
 state. For a ket input, normalize the selected Kraus amplitudes before forming
 their density. This avoids underflow in the raw density of a rare outcome.
+
+Independent repetitions can run in separate spawned processes. Each process
+retains its own prepared model, numerical scratch and BLAS limit. When the
+number of workers uses the CPU budget, configure one BLAS thread per process.
+Assign the random stream by repetition ID and pass the same `rng=` through
+all stochastic operations in that repetition. A worker can then take another
+ID without changing the draws assigned to either history. The per-preparation
+density-flow cache synchronizes its LRU bookkeeping and evaluates a miss
+outside the cache lock, so callbacks can reenter. Concurrent misses may each
+prepare an equivalent flow.
 
 When a trajectory is split at a breakpoint, the next numerical segment starts
 from the sampled conditional state. Reinitializing the survival threshold at

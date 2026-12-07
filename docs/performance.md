@@ -4,6 +4,8 @@ The [second-stage solver study](solver-study.cn.md) compares stiff, nonnormal ac
 
 The [third-stage execution study](execution-study.cn.md) reports local-operator batch counts, first-use eigenbasis costs and independent NV readout and microwave comparisons across three revisions.
 
+The [fourth-stage CPU study](cpu-parallel-study.cn.md) measures the real sparse propagation and spectral preparation on one to eight pinned CPUs, along with latency, memory and reproducible throughput for independent two-node trajectories.
+
 ## Linux CPU solver strategy
 
 The baseline is main at `e1836c4`. Both checkouts used local Release builds on
