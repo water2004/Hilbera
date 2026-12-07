@@ -692,3 +692,44 @@ def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environmen
     phase = np.diag([1., np.exp(-1j * omega * delay)])
     expected[:2, :2] = phase @ rho[2:, 2:] @ phase.conj().T
     assert_allclose(hb.matrix(final), expected, rtol=0, atol=3e-6 if environment[1] == "fp32" else 2e-12)
+
+
+def test_exponential_carrier_and_long_interval_use_the_stored_rates(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    dtype = np.complex64 if precision == "fp32" else np.complex128
+    for frequency, coupling, duration in ((1e12, .5, 1.), (2e-40, .5e-40, 1e40)):
+        generator = np.array([[1j * frequency, coupling], [-coupling, 1j * frequency]], dtype=dtype)
+        theta = float(generator[0, 1].real) * duration
+        carrier = np.exp(1j * float(generator[0, 0].imag) * duration)
+        expected = carrier * np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])
+        actual = export_array(exe, exe.runtime.expm(upload_array(exe, generator), duration))
+        tol = 2e-6 if precision == "fp32" else 1e-13
+        assert_allclose(actual, expected, rtol=0, atol=tol)
+        csr = exe.runtime.sparse(2, 2, [0, 2, 4], [0, 1, 0, 1], generator.ravel().tolist())
+        flow = SparseFlow(exe.runtime, [(0., csr)], np.linalg.norm(generator.astype(complex), 1))
+        options = Options(0., duration, *exe.tolerances, math.inf)
+        first = flow.apply(upload_array(exe, [[1], [0]]), options)
+        assert_allclose(export_array(exe, first)[:, 0], expected[:, 0], rtol=0, atol=tol)
+
+
+
+def test_arnoldi_resolves_finite_residual_with_underflowing_square(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    rate = float(np.float32(1e-40)) if precision == "fp32" else 1e-200
+    duration = 1. / rate
+    csr = exe.runtime.sparse(2, 2, [0, 0, 1], [0], [rate])
+    # No supplied norm bound: the matrix-free Arnoldi route must distinguish
+    # this nonzero residual from an exactly invariant starting column.
+    flow = SparseFlow(exe.runtime, [(0., csr)])
+    result = flow.apply(upload_array(exe, [[1], [0]]), Options(0., duration, *exe.tolerances, math.inf))
+    assert_allclose(export_array(exe, result)[:, 0], [1, 1], atol=2e-6 if precision == "fp32" else 1e-13)

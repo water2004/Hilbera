@@ -22,11 +22,28 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
     auto hessenberg = rt.zeros(pitch, m);
     auto products = rt.empty(m, 1);
     auto work = rt.empty(state.rows, 1);
+    const double min_normal = rt.fp32 ? double(std::numeric_limits<float>::min())
+                                      : std::numeric_limits<double>::min();
+    Array scaled_norm;
     const auto norm = [&](const Array& x) {
-        const double value = rt.dot(x, x).real();
-        if (!std::isfinite(value) || value < 0)
+        const double square = rt.dot(x, x).real();
+        if (std::isfinite(square) && square >= min_normal)
+            return std::sqrt(square);
+        // A squared norm can underflow or overflow on a finite vector.
+        // Only an actual zero residual proves an invariant Krylov subspace.
+        const double magnitude = rt.max_abs(x);
+        if (!std::isfinite(magnitude))
             throw std::runtime_error("nonfinite sparse Arnoldi norm");
-        return std::sqrt(value);
+        if (!magnitude)
+            return 0.;
+        if (!scaled_norm.storage)
+            scaled_norm = rt.empty(x.rows, x.cols);
+        const double scale = std::max(magnitude, min_normal);
+        rt.linear(scaled_norm, {x}, {1. / scale});
+        const double value = scale * std::sqrt(rt.dot(scaled_norm, scaled_norm).real());
+        if (!std::isfinite(value))
+            throw std::runtime_error("unrepresentable sparse Arnoldi norm");
+        return value;
     };
 
     for (std::size_t col = 0; col < state.cols; ++col) {
@@ -40,8 +57,7 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                 throw std::runtime_error("nonfinite sparse exponential state");
             if (magnitude == 0)
                 break;
-            const double scale = std::max(magnitude, rt.fp32
-                ? double(std::numeric_limits<float>::min()) : std::numeric_limits<double>::min());
+            const double scale = std::max(magnitude, min_normal);
             auto first = basis.view(state.rows, 1);
             rt.linear(first, {current}, {1.0 / scale});
             const double beta = norm(first);
@@ -71,7 +87,10 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                 auto subdiagonal = hessenberg.view(1, 1, (k - 1) * pitch + k);
                 rt.fill(subdiagonal, residual);
                 auto next = basis.view(state.rows, 1, k * state.rows);
-                rt.linear(next, {work}, {1.0 / residual});
+                const double normalizer = std::max(residual, min_normal);
+                rt.linear(next, {work}, {1.0 / normalizer});
+                if (residual < min_normal)
+                    rt.linear(next, {next}, {min_normal / residual});
             }
             double avnorm = 0;
             if (!invariant) {
@@ -93,7 +112,20 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                 projected[k + 1 + k * n] = 1;
             }
             // Only the small projected matrix crosses the host boundary.
-            const Eigen::Map<const Eigen::MatrixXcd> matrix(projected.data(), n, n);
+            Eigen::Map<Eigen::MatrixXcd> matrix(projected.data(), n, n);
+            double carrier = 0;
+            if (invariant && n > 1) {
+                const double center = matrix.diagonal().imag().mean();
+                const double bound = matrix.cwiseAbs().colwise().sum().maxCoeff();
+                if (std::abs(center) > bound * 0.5) {
+                    Eigen::MatrixXcd centered = matrix;
+                    centered.diagonal().array() -= Complex(0, center);
+                    if (centered.cwiseAbs().colwise().sum().maxCoeff() <= bound * 0.5) {
+                        matrix = centered;
+                        carrier = center;
+                    }
+                }
+            }
             Eigen::MatrixXcd exp(n, n);
             for (;;) {
                 if (++trials > max_trials)
@@ -107,6 +139,8 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                     const std::shared_lock lock(host_blas::thread_limit);
                     exp = (step * matrix).exp();
                 }
+                if (carrier)
+                    exp.col(0) *= std::exp(Complex(0, carrier * step));
                 if (!exp.col(0).allFinite()) {
                     step *= 0.25;
                     continue;

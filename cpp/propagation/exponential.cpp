@@ -1,5 +1,6 @@
 #include "exponential.hpp"
 #include "sparse_exponential.hpp"
+#include "integration.hpp"
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
@@ -11,6 +12,37 @@ namespace hb {
 using runtime_ops::check_finite;
 using runtime_ops::copy_to;
 using runtime_ops::identity;
+
+namespace {
+
+// Runtime coefficients are complex<double> at the interface but are cast to
+// the selected storage before multiplication. A finite product can need a
+// scale outside FP32's range (a subnormal rate on a long interval).
+double representable_scale(bool fp32, double x) {
+    if (!fp32 || x == 0)
+        return x;
+    if (std::abs(x) > std::numeric_limits<float>::max())
+        return std::copysign(std::ldexp(1., 127), x);
+    if (std::abs(x) < std::numeric_limits<float>::min())
+        return std::copysign(double(std::numeric_limits<float>::min()), x);
+    return x;
+}
+
+void scaled_copy(Runtime& rt, Array& out, const Array& in, double scale) {
+    if (!std::isfinite(scale))
+        throw std::runtime_error("nonfinite exponential scaling factor");
+    const Array* source = &in;
+    for (;;) {
+        const double part = representable_scale(rt.fp32, scale);
+        rt.linear(out, {*source}, {part});
+        if (part == scale)
+            return;
+        scale /= part;
+        source = &out;
+    }
+}
+
+} // namespace
 
 bool RecentDurations::repeated(double duration) {
     if (std::find(durations_.begin(), durations_.end(), duration) != durations_.end())
@@ -34,7 +66,7 @@ TaylorScale contractive_scale(double span, double rtol, bool fp32) {
         // (h ||A||)^(degree+1)/(degree+1)!. Allocate this across all steps.
         const double log_steps = ((degree + 1) * log_span - std::lgamma(degree + 2) - log_budget) / degree;
         const double steps = std::ceil(std::max({1.0, span / max_scaled_norm, std::exp(log_steps)}));
-        if (steps < double(std::numeric_limits<std::size_t>::max()) && steps * degree < cost) {
+        if (steps <= double(max_integration_steps) && steps * degree < cost) {
             result = {static_cast<std::size_t>(steps), degree};
             cost = steps * degree;
         }
@@ -50,7 +82,11 @@ void TaylorStep::apply(Array& out, const Array& in, double duration, int degree,
     copy_to(runtime_, out, in);
     const auto* previous = &in;
     for (int k = 1; k <= degree; ++k) {
-        action(work_, *previous, duration / k);
+        const double factor = duration / k;
+        const double part = representable_scale(runtime_.fp32, factor);
+        action(work_, *previous, part);
+        if (part != factor)
+            scaled_copy(runtime_, work_, work_, factor / part);
         runtime_.linear(out, {out, work_}, {1, 1});
         std::swap(term_, work_);
         previous = &term_;
@@ -73,7 +109,7 @@ TaylorScale action_scale(double span, double rtol, double epsilon) {
         const double log_steps = ((degree + 1) * std::log(span) + 2 * radius -
                                   std::lgamma(degree + 2) - log_budget) / degree;
         const double steps = std::ceil(std::max({1.0, span / radius, std::exp(log_steps)}));
-        if (steps < double(std::numeric_limits<std::size_t>::max()) && steps * degree < products) {
+        if (steps <= double(max_integration_steps) && steps * degree < products) {
             polynomial = {static_cast<std::size_t>(steps), degree};
             products = steps * degree;
         }
@@ -120,8 +156,19 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
                                              : std::numeric_limits<double>::infinity();
     const auto [basis, cycles] = krylov_plan(state.rows, entries_per_row, rtol, products);
     if (!polynomial.steps || cycles > 1) {
-        const auto action = [&](Array& out, const Array& in) { apply(out, in, 1); };
-        auto result = detail::sparse_exponential_action(rt, state, duration, rtol, atol, action, basis, cycles);
+        // Normalize the time variable when a tiny FP32 rate could produce
+        // an unrepresentable reciprocal during Arnoldi normalization.
+        const bool rescale = rt.fp32 && (representable_scale(true, duration) != duration ||
+                                         (bound < std::numeric_limits<float>::min() && duration > 1));
+        const double factor = rescale ? duration : 1.;
+        const double part = representable_scale(rt.fp32, factor);
+        const auto action = [&](Array& out, const Array& in) {
+            apply(out, in, part);
+            if (part != factor)
+                scaled_copy(rt, out, out, factor / part);
+        };
+        auto result = detail::sparse_exponential_action(rt, state, rescale ? 1. : duration,
+                                                       rtol, atol, action, basis, cycles);
         if (result.storage)
             return result;
     }
@@ -130,6 +177,8 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
 
 Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
                         TaylorScale polynomial) {
+    if (!polynomial.steps || polynomial.degree <= 0)
+        throw std::invalid_argument("an exponential polynomial requires a finite step plan");
     const double step = duration / polynomial.steps;
     auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);
     TaylorStep evaluator(rt, state);
@@ -188,13 +237,47 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     const auto n = generator.rows;
     if (!n)
         return rt.empty(0, 0);
-    const double bound = rt.one_norm(generator);
+    double bound = rt.one_norm(generator);
     if (!std::isfinite(bound))
         throw std::runtime_error("nonfinite constant generator");
     auto id = identity(rt, n);
     if (scale == 0 || bound == 0)
         return id;
 
+    if (n == 1) {
+        auto result = rt.empty(1, 1);
+        rt.diagonal_exp(result, generator, id, scale);
+        check_finite(rt, result);
+        return result;
+    }
+
+    // A common rotation commutes exactly with every matrix. If it dominates
+    // the one-norm, repeated squaring needlessly amplifies a tiny phase or
+    // amplitude error. Center only when it saves a factor two in scaling.
+    Array operand = generator;
+    Complex carrier = 1;
+    if (std::log2(bound) + std::log2(std::abs(scale)) > 0) {
+        double frequency = rt.trace(generator).imag() / double(n);
+        if (rt.fp32)
+            frequency = static_cast<float>(frequency);
+        if (std::isfinite(frequency) && std::abs(frequency) > 0.5 * bound) {
+            auto centered = rt.empty(n, n);
+            rt.linear(centered, {generator, id}, {1, Complex(0, -frequency)});
+            const double reduced = rt.one_norm(centered);
+            if (reduced <= 0.5 * bound) {
+                const double angle = frequency * scale;
+                if (!std::isfinite(angle))
+                    throw std::runtime_error("nonfinite exponential phase");
+                carrier = {std::cos(angle), std::sin(angle)};
+                if (!reduced) {
+                    rt.linear(id, {id}, {carrier});
+                    return id;
+                }
+                operand = std::move(centered);
+                bound = reduced;
+            }
+        }
+    }
     static const auto single = dense_polynomials(std::numeric_limits<float>::epsilon());
     static const auto dbl = dense_polynomials(std::numeric_limits<double>::epsilon());
     const auto& candidates = rt.fp32 ? single : dbl;
@@ -214,7 +297,8 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     // Paterson–Stockmeyer: form I, X, ..., X^stride, then evaluate blocks
     // of coefficients in powers of X^stride. No LU solve or eigenbasis.
     std::vector<Array> powers{std::move(id), rt.empty(n, n)};
-    rt.linear(powers[1], {generator}, {std::ldexp(scale, -squares)});
+    scaled_copy(rt, powers[1], operand, std::ldexp(scale, -squares));
+    operand = {};
     for (int k = 2; k <= best.stride; ++k) {
         powers.push_back(rt.empty(n, n));
         rt.gemm(powers[k], powers[1], powers[k - 1], false, false, 1, 0);
@@ -239,6 +323,8 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
         rt.gemm(work, result, result, false, false, 1, 0);
         std::swap(result, work);
     }
+    if (carrier != Complex(1))
+        rt.linear(result, {result}, {carrier});
     check_finite(rt, result);
     return result;
 }
