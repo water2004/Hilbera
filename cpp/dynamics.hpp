@@ -36,7 +36,6 @@ private:
     friend class Generator;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     bool useful(bool mixed) const noexcept;
-    bool factorized() const noexcept;
     double fastest() const noexcept;
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold,

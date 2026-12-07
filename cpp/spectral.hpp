@@ -6,6 +6,22 @@
 
 namespace hb {
 
+// Reusable eigenbasis of a constant, contractive amplitude generator.
+class SpectralAmplitude {
+public:
+    SpectralAmplitude(Runtime& runtime, const Array& generator);
+    double error_bound(double duration) const;
+    Array matrix(Runtime& runtime, double duration) const;
+
+private:
+    struct Mode {
+        double real, magnitude, residual;
+    };
+    Array values_, vectors_, inverse_;
+    std::vector<Mode> modes_;
+    double inverse_norm_ = 0, inverse_defect_ = 0, condition_ = 0, growth_ = 0;
+};
+
 // Optional acceleration for a constant CP, trace-nonincreasing flow.
 class SpectralDensity {
 public:

@@ -984,8 +984,8 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     Impl::Action action(impl, Flow::no_jump, mixed, no_recycle);
     const bool constant = impl.dim && action.constant();
     const auto* rates = constant && !mixed ? impl.stationary_rates(true, clock.left) : nullptr;
-    const bool product = structured && prepared->factorized();
-    const bool exact = rates || (!product && constant && impl.small_exponential(action));
+    // A prepared drift can reuse its blocks even when a full exponential fits.
+    const bool exact = rates || (!structured && constant && impl.small_exponential(action));
     const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
     if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
         sparse_drift = nullptr;

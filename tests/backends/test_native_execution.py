@@ -3,6 +3,7 @@ import math
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from scipy.linalg import expm
 from scipy.sparse import csr_array, diags
 
 import hilbera as hb
@@ -148,6 +149,36 @@ def test_constant_trajectory_with_medium_dense_operators(environment):
     state = hb.evolve_once(g, model, duration)
     expected = hb.matrix(math.cos(180 * duration) * g - 1j * math.sin(180 * duration) * e)
     assert_allclose(hb.matrix(state), expected, rtol=0, atol=2e-5 if precision == "fp32" else 2e-10)
+
+
+@pytest.mark.parametrize("coupling", [3.0, 2.0], ids=["diagonalizable", "exceptional-point"])
+def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, coupling):
+    _, precision = environment
+    matter = hb.HilbertSpace(*(hb.Ket() for _ in range(72)))
+    g0, g1, e0, e1 = matter.basis[:4]
+    s0, s1 = hb.Ket(), hb.Ket()
+    hb.HilbertSpace(s0, s1)
+    emission = math.sqrt(2) * (g0 @ hb.dag(e0)) + math.sqrt(10) * (g1 @ hb.dag(e1))
+    H = coupling * (e0 @ hb.dag(e1) + e1 @ hb.dag(e0)) + .4 * (g1 @ hb.dag(g1))
+    initial = ((e0 & s0) + (e1 & s1)) / math.sqrt(2)
+    prepared = hb.compile(hb.coherent(H) + hb.dissipator(emission), space=initial.space)
+
+    duration, jump_time = .3, .1
+    # At coupling=2 the two eigenvectors of this drift coalesce.
+    drift = np.array([[-1, -1j * coupling], [-1j * coupling, -5]])
+    before = expm(jump_time * drift) / math.sqrt(2)
+    threshold = np.linalg.norm(before)**2
+    after = np.array([math.sqrt(2), math.sqrt(10) * np.exp(-.4j * (duration - jump_time))])[:, None] * before
+    after /= np.linalg.norm(after)
+    expected = np.zeros((matter.dim, 2), dtype=complex)
+    expected[:2] = after
+    for rtol in (None, 1e-12) if precision == "fp64" else (None,):
+        class Draws:
+            random = staticmethod(iter((threshold, .4, .5)).__next__)
+
+        final = hb.evolve_once(initial, prepared, duration, rng=Draws(), rtol=rtol)
+        assert_allclose(hb.matrix(final).reshape(expected.shape), expected, rtol=0,
+                        atol=2e-5 if precision == "fp32" else 3e-11)
 
 
 def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch):

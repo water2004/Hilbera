@@ -9,6 +9,21 @@
 namespace hb {
 namespace {
 
+Array inverse_eigenbasis(Runtime& r, const Array& vectors, const Array& identity) {
+    try {
+        return r.solve(r.factor(vectors), identity);
+    } catch (const std::runtime_error& error) {
+        const std::string diagnostic(error.what());
+        if (diagnostic.find("singular") == std::string::npos && diagnostic.find("nonfinite") == std::string::npos)
+            throw;
+        return {};
+    }
+}
+
+double euclidean_norm_bound(Runtime& r, const Array& matrix) {
+    return std::sqrt(r.one_norm(matrix)) * std::sqrt(r.one_norm(runtime_ops::transform(r, matrix, true, false)));
+}
+
 std::vector<Complex> column_norm_squares(Runtime& r, const Array& value) {
     auto result = r.empty(1, value.cols);
     auto entry = result.view(1, 1);
@@ -19,6 +34,70 @@ std::vector<Complex> column_norm_squares(Runtime& r, const Array& value) {
 }
 
 } // namespace
+
+SpectralAmplitude::SpectralAmplitude(Runtime& r, const Array& generator) {
+    const auto n = generator.rows;
+    if (!n || n > r.eigenbasis_limit())
+        return;
+    auto basis = r.eigenbasis(generator);
+    if (!basis.values.storage || !basis.vectors.storage)
+        return;
+
+    auto& V = basis.vectors;
+    const auto identity = runtime_ops::identity(r, n);
+    auto inverse = inverse_eigenbasis(r, V, identity);
+    if (!inverse.storage)
+        return;
+    inverse_norm_ = euclidean_norm_bound(r, inverse);
+    condition_ = euclidean_norm_bound(r, V) * inverse_norm_;
+
+    auto error = r.copy(identity);
+    r.gemm(error, V, inverse, false, false, 1, -1);
+    inverse_defect_ = euclidean_norm_bound(r, error);
+    r.gemm(error, generator, V, false, false, 1, 0);
+    auto column = error.view(n, 1), eigenvector = V.view(n, 1), rate = basis.values.view(1, 1);
+    r.gemm_batch(column, eigenvector, rate, false, false, -1, 1, n, n, n, 1);
+    const auto residuals = r.download(r.absolute_column_sums(error));
+    const auto values = r.download(basis.values);
+    if (!std::isfinite(condition_) || !std::isfinite(inverse_defect_))
+        return;
+    modes_.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double magnitude = std::abs(values[i]), residual = residuals[i].real();
+        if (!std::isfinite(magnitude) || !std::isfinite(residual))
+            return;
+        growth_ = std::max(growth_, values[i].real());
+        modes_.push_back({values[i].real(), magnitude, residual});
+    }
+    values_ = std::move(basis.values);
+    vectors_ = std::move(V);
+    inverse_ = std::move(inverse);
+}
+
+double SpectralAmplitude::error_bound(double duration) const {
+    if (!values_.storage)
+        return std::numeric_limits<double>::infinity();
+    // Duhamel's formula with a contractive drift. A decaying mode bounds its
+    // integrated residual by its own lifetime, even for a stiff long interval.
+    double residual_square = 0, phase_scale = 0;
+    for (const auto& mode : modes_) {
+        const double span = mode.real < 0 ? std::min(duration, -1 / mode.real) : duration;
+        const double defect = span * mode.residual;
+        residual_square += defect * defect;
+        phase_scale = std::max(phase_scale, mode.magnitude * std::exp(std::min(0.0, mode.real) * duration));
+    }
+    const double eps = std::numeric_limits<double>::epsilon();
+    const double rounding = eps * condition_ * (8 * modes_.size() + 4 * duration * phase_scale);
+    return std::exp(growth_ * duration) * (inverse_defect_ + inverse_norm_ * std::sqrt(residual_square) + rounding);
+}
+
+Array SpectralAmplitude::matrix(Runtime& r, double duration) const {
+    const auto n = vectors_.rows;
+    auto scaled = r.empty(n, n), result = r.empty(n, n);
+    r.diagonal_exp(scaled, values_, inverse_, duration);
+    r.gemm(result, vectors_, scaled, false, false, 1, 0);
+    return result;
+}
 
 SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseArray& generator,
                                  std::size_t hilbert_dimension)
@@ -35,15 +114,9 @@ SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseAr
     if (!basis.values.storage || !basis.vectors.storage)
         return;
     auto& V = basis.vectors;
-    Array inverse;
-    try {
-        inverse = r.solve(r.factor(V), identity);
-    } catch (const std::runtime_error& error) {
-        const std::string diagnostic(error.what());
-        if (diagnostic.find("singular") == std::string::npos && diagnostic.find("nonfinite") == std::string::npos)
-            throw;
+    auto inverse = inverse_eigenbasis(r, V, identity);
+    if (!inverse.storage)
         return;
-    }
     dense = {};
 
     inverse_norm_ = r.one_norm(inverse);

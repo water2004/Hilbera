@@ -3,6 +3,7 @@
 #include "dynamics.hpp"
 #include "exponential.hpp"
 #include "sparse_exponential.hpp"
+#include "spectral.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,7 @@ struct LinearFlow::Impl {
         double duration;
         Array base;
         std::vector<Array> transfer;
+        double spectral_error = 0;
     };
 
     std::shared_ptr<Runtime> runtime;
@@ -49,6 +51,7 @@ struct LinearFlow::Impl {
     Indices source, target, transfer_index;
     std::vector<Array> feed_blocks;
     std::vector<Endpoint> cache;
+    std::optional<SpectralAmplitude> amplitude_spectrum;
 
     Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& input, double p)
         : runtime(std::move(rt)), period(p) {
@@ -194,9 +197,9 @@ struct LinearFlow::Impl {
         transfer_index = rt.indices(transfer);
     }
 
-    Endpoint endpoint(double duration, bool retain = true) {
+    Endpoint endpoint(double duration, bool retain = true, double spectral_budget = 0) {
         for (std::size_t i = 0; i < cache.size(); ++i) {
-            if (cache[i].duration == duration) {
+            if (cache[i].duration == duration && cache[i].spectral_error <= spectral_budget) {
                 auto result = cache[i];
                 std::rotate(cache.begin() + i, cache.begin() + i + 1, cache.end());
                 return result;
@@ -211,7 +214,14 @@ struct LinearFlow::Impl {
             result.base = rt.upload(dim, dim, factors.data());
             check_finite(rt, result.base);
         } else if (base.storage) {
-            result.base = exponential(rt, base, duration);
+            const double defect = amplitude_spectrum ? amplitude_spectrum->error_bound(duration)
+                                                      : std::numeric_limits<double>::infinity();
+            if (defect <= spectral_budget) {
+                result.base = amplitude_spectrum->matrix(rt, duration);
+                result.spectral_error = defect;
+            } else {
+                result.base = exponential(rt, base, duration);
+            }
         }
         if (!feed_blocks.empty()) {
             // The off-diagonal block of this exponential is the convolution
@@ -667,6 +677,8 @@ struct NoJumpFlow::Impl {
             block.positions = r.indices(positions);
             block.id = identity(r, n);
             block.exact = block.flow->modes.empty() || !block.flow->feed_blocks.empty();
+            if (!r.fp32 && block.flow->modes.empty() && block.flow->base.storage)
+                block.flow->amplitude_spectrum.emplace(r, block.flow->base);
             if (!block.exact) {
                 block.offset = compact_size;
                 compact_size += n * n;
@@ -709,11 +721,12 @@ struct NoJumpFlow::Impl {
     struct Workspace {
         Impl& owner;
         bool mixed;
+        double spectral_budget;
         Array amplitude, integral, diagonal, sandwich;
         std::vector<Complex> weights;
 
-        Workspace(Impl& impl, bool is_mixed)
-            : owner(impl), mixed(is_mixed), amplitude(impl.runtime->empty(impl.dim, impl.dim)) {
+        Workspace(Impl& impl, bool is_mixed, double budget)
+            : owner(impl), mixed(is_mixed), spectral_budget(budget), amplitude(impl.runtime->empty(impl.dim, impl.dim)) {
             if (owner.diagonal_positions.size) {
                 integral = owner.runtime->empty(owner.diagonal_positions.size, 1);
                 diagonal = owner.runtime->empty(integral.rows, 1);
@@ -748,7 +761,7 @@ struct NoJumpFlow::Impl {
                 if (!block.exact) {
                     transition = compact.view(n, n, block.offset);
                 } else if (block.flow->modes.empty()) {
-                    auto base = block.flow->endpoint(duration, retain).base;
+                    auto base = block.flow->endpoint(duration, retain, spectral_budget).base;
                     if (base.storage)
                         transition = std::move(base);
                 } else {
@@ -883,6 +896,9 @@ struct NoJumpFlow::Impl {
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold, Weight weight) {
         auto& rt = *runtime;
+        // Leave room for norm evaluation and, for density input, both sides
+        // of the amplitude action. Tensor factors share the same budget.
+        const double spectral_budget = clock.rtol / (mixed ? 32 : 16);
         if (!factors.empty()) {
             auto out = rt.empty(state.rows, state.cols);
             std::array<Array, 2> work;
@@ -891,7 +907,7 @@ struct NoJumpFlow::Impl {
             std::vector<Workspace> local;
             local.reserve(factors.size());
             for (auto& factor : factors)
-                local.emplace_back(*factor.flow, false);
+                local.emplace_back(*factor.flow, false, spectral_budget / factors.size());
             OperatorAction::Scratch scratch;
             const auto product = [&](Array& target, double duration, bool retain) {
                 const Array* input = &state;
@@ -940,7 +956,7 @@ struct NoJumpFlow::Impl {
             }
             threshold = -1;
         }
-        Workspace workspace(*this, mixed);
+        Workspace workspace(*this, mixed, spectral_budget);
         auto out = rt.empty(state.rows, state.cols);
         if (!compact_size) {
             const auto exact = [&](Array& target, double duration, bool retain) {
@@ -1030,7 +1046,6 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
 }
 
 bool NoJumpFlow::useful(bool mixed) const noexcept { return impl_->useful && (!mixed || impl_->factors.empty()); }
-bool NoJumpFlow::factorized() const noexcept { return !impl_->factors.empty(); }
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,

@@ -181,8 +181,12 @@ remainder bound give a tractable step count. A trajectory searches for a
 survival crossing within the enclosing polynomial step, with a tighter
 error budget for the event time. A bounded FP64 no-jump model with exactly
 disconnected drift blocks can also use block exponentials for constant
-generators. This happens before a stiff constant trajectory can take the
-restarted Arnoldi path. Channel selection still uses the original collapse
+generators. Each constant block can reuse an eigenbasis across different
+jump-time probes. A bound using the inverse defect, eigenvector residuals,
+mode lifetimes, and phase roundoff controls when to use the spectral action;
+the general block exponential remains valid for defective or poorly
+conditioned blocks. This happens before a stiff constant trajectory can take
+the restarted Arnoldi path. Channel selection still uses the original collapse
 operators and the norm of the joint state. Constant FP64 drift also admits
 a tensor product of local exponentials when `tensor_drift.py` proves that
 its sum of Hamiltonian and loss terms acts on disjoint axes. The proof uses
