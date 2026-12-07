@@ -6,7 +6,7 @@ from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache, partial
 from typing import TYPE_CHECKING
-from weakref import proxy
+from weakref import proxy, ref
 
 from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag
@@ -21,7 +21,7 @@ from .measurement.instrument import (
 from .numerics.coordinates import export_array, frozen_matrix
 from .numerics.execution import validate_selection
 from .numerics.lowering import lowerer, numeric_value, storage_info, storage_owners
-from .numerics.map_execution import build_plan, coordinates, factor, select_plan
+from .numerics.map_execution import build_plan, coordinates, export_plan, factor, select_plan
 from .numerics.operator_space import OperatorSpace, includes_layout, pack, require_layout, unpack
 
 _UNPINNED = (None, None, None)
@@ -414,7 +414,11 @@ class _BoundMap:
 
     @cached_property
     def plan(self):
-        return lru_cache(maxsize=128)(partial(build_plan, self))
+        return lru_cache(maxsize=128)(partial(build_plan, ref(self)))
+
+    @cached_property
+    def export_plan(self):
+        return lru_cache(maxsize=32)(export_plan)
 
 
 def _encode(layout, op, exe):

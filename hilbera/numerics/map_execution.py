@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import cache, cached_property
 from typing import TYPE_CHECKING
+from weakref import ReferenceType, ref
 
 from ..algebra.expression import expression_has_callback
 from ..dynamics.preparation import dynamics_owners, operator_flow, prepare_dynamics
@@ -42,15 +43,20 @@ def _resident(values, owner):
 
 @dataclass(frozen=True)
 class _MapExecution:
-    bound: _BoundMap
+    binding: ReferenceType[_BoundMap]
     output: Execution
     children: tuple[_MapExecution, ...] = ()
     export: bool = False
 
+    @property
+    def bound(self):
+        # The operation holds its bound root and hence all child bindings.
+        return self.binding()
+
     @cached_property
     def _hash(self):
         # Cache matrices/factors by actual stage environments, not by unused defaults.
-        return hash((self.bound, self.output, self.children, self.export))
+        return hash((self.binding, self.output, self.children, self.export))
 
     def __hash__(self):
         return self._hash
@@ -71,10 +77,6 @@ class _MapExecution:
     def single(self):
         return (self.output.fp32 or any(child.single for child in self.children) or
                 (self.bound.kind == "kraus" and _kraus_storage(self.bound)[1]))
-
-    @cached_property
-    def exports(self):
-        return {}
 
     @cached_property
     def contains_evolution(self):
@@ -173,12 +175,15 @@ def select_plan(bound, owners, backend, device, precision):
     output = execution(backend, device=device, precision=precision, owners=(plan.output,), defaults=defaults)
     if output is plan.output:
         return plan
-    if output not in plan.exports:
-        plan.exports[output] = _MapExecution(plan.bound, output, (plan,), export=True)
-    return plan.exports[output]
+    return bound.export_plan(plan, output)
 
 
-def build_plan(bound, owners, defaults, backend, device, precision):
+def export_plan(plan, output):
+    return _MapExecution(plan.binding, output, (plan,), export=True)
+
+
+def build_plan(binding, owners, defaults, backend, device, precision):
+    bound = binding()
     kind, terms = bound.kind, bound.terms
     options = defaults, backend, device, precision
     if kind == "compose":
@@ -186,19 +191,19 @@ def build_plan(bound, owners, defaults, backend, device, precision):
         if right.kind == "layout":
             # A coordinate inclusion need not run on a different device from its consumer.
             left = left.plan(owners, *options)
-            right = _MapExecution(right, left.first)
+            right = _MapExecution(ref(right), left.first)
         else:
             right = right.plan(owners, *options)
             left = left.plan(frozenset((right.output,)), *options)
-        return _MapExecution(bound, left.output, (left, right))
+        return _MapExecution(binding, left.output, (left, right))
     if kind in ("add", "subtract"):
         left, right = (term.plan(owners, *options) for term in terms)
         output = execution(backend, device=device, precision=precision,
                            owners=(left.output, right.output), defaults=defaults)
-        return _MapExecution(bound, output, (left, right))
+        return _MapExecution(binding, output, (left, right))
     if kind == "local":
         inner = terms[0].plan(owners, *options)
-        return _MapExecution(bound, inner.output, (inner,))
+        return _MapExecution(binding, inner.output, (inner,))
     if kind == "evolution":
         interval = terms[0]
         if interval.duration:
@@ -206,13 +211,13 @@ def build_plan(bound, owners, defaults, backend, device, precision):
     elif kind == "kraus":
         owners = owners | _kraus_storage(bound)[0]
     elif kind == "layout" and len(owners) == 1:
-        return _MapExecution(bound, next(iter(owners)))
+        return _MapExecution(binding, next(iter(owners)))
     stage_backend, stage_device, stage_precision = bound.selection
     if stage_backend is not None:
         backend = stage_backend
         device = None if backend != "cuda" else (device if stage_device is None else stage_device)
     precision = stage_precision or precision
-    return _MapExecution(bound, execution(backend, device=device, precision=precision, owners=owners, defaults=defaults))
+    return _MapExecution(binding, execution(backend, device=device, precision=precision, owners=owners, defaults=defaults))
 
 
 def _evolution_flow(bound, exe):

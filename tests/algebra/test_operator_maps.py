@@ -367,7 +367,12 @@ def test_discarded_map_releases_bindings_matrices_and_lu(monkeypatch):
         assert_allclose(restored.matrix(), np.eye(4) * 3)
         return ref(expression._bound)
 
-    binding = evaluate()
-    gc.collect()
-    assert binding() is None
-    assert matrices.bytes == factors.bytes == 0
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        binding = evaluate()
+        assert binding() is None
+        assert matrices.bytes == factors.bytes == 0
+    finally:
+        if enabled:
+            gc.enable()
