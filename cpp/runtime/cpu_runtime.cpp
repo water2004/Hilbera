@@ -177,6 +177,14 @@ class CpuRuntime final : public Runtime {
                 const auto left = weighted_[0].input, right = weighted_[1].input;
                 for (std::size_t i = 0; i < out.size(); ++i)
                     result[i] = left.template get<T>(i) + right.template get<T>(i);
+            } else if (weighted_.size() == 3 && weighted_[0].weight == C{1} &&
+                       weighted_[1].weight == C{1} && weighted_[2].weight.imag() == 0) {
+                // Clenshaw adds two recurrence vectors and a real multiple
+                // of the initial state, including when result aliases one input.
+                const auto a = weighted_[0].input, b = weighted_[1].input, c = weighted_[2].input;
+                const Real weight = weighted_[2].weight.real();
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    result[i] = (a.template get<T>(i) + b.template get<T>(i)) + weight * c.template get<T>(i);
             } else {
                 for (std::size_t i = 0; i < out.size(); ++i) {
                     T sum{};
@@ -540,6 +548,14 @@ public:
             double sum = 0;
             for (std::size_t i = 0; i < a.size(); ++i)
                 sum += static_cast<double>(left.real[i]) * right.real[i];
+            return sum;
+        }
+        if (left.is_complex && right.is_complex && left.complex == right.complex) {
+            // Norms of resident kets and Kraus branches use the same input twice.
+            // Widen before squaring so rare FP32 branches retain their weight.
+            double sum = 0;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                sum += std::norm(static_cast<Complex>(left.complex[i]));
             return sum;
         }
         Complex sum{};
