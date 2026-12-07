@@ -49,8 +49,9 @@ The initial defaults are native CPU and FP64. `configure` changes only the
 arguments supplied. Each numerical call first uses any explicit
 `backend=`, `device=` and `precision=`, then inherits unspecified settings
 from its resident numerical inputs, then uses the defaults. Conflicting
-inputs require the conflicting setting to be specified. A CUDA device
-ordinal selects CUDA if no backend is named. QuTiP is FP64 only.
+inputs require the conflicting setting to be specified. A device ordinal
+selects CUDA if no backend is named, including in `hb.configure(device=0)`.
+QuTiP is FP64 only.
 
 An explicit change moves the data needed for that call. The original value
 keeps its storage; switching FP32/FP64 on the same GPU stays on the device.

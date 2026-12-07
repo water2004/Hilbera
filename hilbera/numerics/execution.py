@@ -113,9 +113,9 @@ _defaults = ("native", 0, "fp64")
 _lock = RLock()
 
 
-def backend_name(backend):
+def _backend_name(backend, device):
     if backend is None:
-        return None
+        return "cuda" if device is not None else None
     if isinstance(backend, str) and backend in BUILTINS:
         return backend
     for name, builtin in BUILTINS.items():
@@ -125,13 +125,13 @@ def backend_name(backend):
 
 
 def validate_selection(backend, device, precision):
-    name = backend_name(backend)
+    name = _backend_name(backend, device)
     if precision is not None and precision not in ("fp32", "fp64"):
         raise ValueError("precision must be 'fp32' or 'fp64'")
     if name == "qutip" and precision == "fp32":
         raise ValueError("QuTiP supports fp64 only")
     if device is not None:
-        if name is not None and name != "cuda":
+        if name != "cuda":
             raise ValueError("device is only specified for the CUDA backend")
         if isinstance(device, bool) or not isinstance(device, Integral) or device < 0:
             raise ValueError("CUDA device must be a nonnegative ordinal")
@@ -139,10 +139,11 @@ def validate_selection(backend, device, precision):
 
 
 def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threads=None):
-    """Update only the supplied defaults, optionally reseeding the chosen stream.
+    """Update supplied defaults; a device ordinal alone selects CUDA.
 
     Previously evaluated objects retain their environment. cpu_threads sets a
-    process-wide limit for Hilbera's own OpenBLAS instance.
+    process-wide limit for Hilbera's own OpenBLAS instance. seed reseeds the
+    chosen stream.
     """
     name = validate_selection(backend, device, precision)
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**64):
@@ -152,7 +153,7 @@ def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threa
         raise ValueError("cpu_threads must be a positive 32-bit signed integer")
     global _defaults
     with _lock:
-        update = name is not None or device is not None or precision is not None or seed is not None
+        update = name is not None or precision is not None or seed is not None
         if update:
             name = name or _defaults[0]
             precision = precision or _defaults[2]
@@ -195,8 +196,7 @@ def execution(backend=None, *, device=None, precision=None, owners=(), defaults=
                 return _execution(default_name, default_device if default_name == "cuda" else None, default_precision)
         if len(owners) == 1:
             return next(iter(owners))
-    name = backend_name(backend)
-    name = _inherit("backend", "cuda" if name is None and device is not None else name, owners, default_name)
+    name = _inherit("backend", _backend_name(backend, device), owners, default_name)
     precision = _inherit("precision", precision, owners, default_precision)
     validate_selection(name, device, precision)
     if name == "cuda":

@@ -31,6 +31,11 @@ def test_partial_configuration_and_runtime_random_streams():
         hb.configure()
         hb.configure(cpu_threads=hb.cpu_threads())
         assert execution() is single
+        with pytest.raises(ValueError, match="device is only specified for the CUDA backend"):
+            hb.configure(backend=hb.NATIVE, device=0)
+        with pytest.raises(ValueError, match="CUDA device must be a nonnegative ordinal"):
+            hb.configure(device=-1)
+        assert execution() is single
         expected = [hb.measure(psi, measurement)[0] for _ in range(12)]
         hb.configure(seed=431)
         measured = [hb.measure(psi, measurement)[0] for _ in range(5)]
@@ -87,9 +92,10 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeyp
         pytest.fail("device-resident continuation exported a full array")
 
     try:
-        hb.configure(backend=hb.CUDA, precision="fp32")
+        hb.configure(backend=hb.NATIVE, precision="fp32")
+        hb.configure(device=0)
         hb.configure(cpu_threads=hb.cpu_threads())
-        assert execution() is cuda
+        assert execution() is execution(device=0) is cuda
         hb.configure(backend=hb.NATIVE, precision="fp64")
         with monkeypatch.context() as m:
             m.setattr(Runtime, "copy_from", count)
@@ -123,7 +129,7 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
     L = g @ hb.dag(e)
     decay = hb.dissipator(L)
     quiet = hb.evolution_map(decay, .2, no_jump=(L,), layout=layout, backend=hb.NATIVE, precision="fp64")
-    total = hb.evolution_map(decay, .4, space=space, backend=hb.CUDA, precision="fp32")
+    total = hb.evolution_map(decay, .4, space=space, device=0, precision="fp32")
     K = (n0 @ hb.dag(space.left @ g) + n1 @ hb.dag(excited)) / sqrt(2)
     output = hb.kraus_map([K], backend=hb.CUDA, precision="fp64")
     chain = output @ total @ quiet

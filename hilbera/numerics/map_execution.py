@@ -188,8 +188,8 @@ def _plan(bound, owners, defaults, backend, device, precision):
     elif kind == "layout" and len(owners) == 1:
         return _MapExecution(bound, next(iter(owners)))
     stage_backend, stage_device, stage_precision = bound.selection
-    if stage_backend is not None or stage_device is not None:
-        backend = stage_backend or "cuda"
+    if stage_backend is not None:
+        backend = stage_backend
         device = None if backend != "cuda" else (device if stage_device is None else stage_device)
     precision = stage_precision or precision
     return _MapExecution(bound, execution(backend, device=device, precision=precision, owners=owners, defaults=defaults))

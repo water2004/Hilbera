@@ -124,8 +124,9 @@ state, Hamiltonian and collapse terms consistently.
 `configure` changes only explicitly supplied defaults. Each operation
 resolves backend, CUDA ordinal, and precision from explicit settings, then
 unique resident input settings, then defaults. A device ordinal without a
-named backend selects CUDA. Conflicts require the relevant explicit
-setting; unsupported backend/precision combinations fail. Symbolic models
+named backend selects CUDA for both configuration and per-call settings.
+Conflicts require the relevant explicit setting; unsupported
+backend/precision combinations fail. Symbolic models
 are unchanged by selection. Numerical leaves retain their owner and dtype.
 
 An explicit target authorizes migration when needed. Compatible CPU

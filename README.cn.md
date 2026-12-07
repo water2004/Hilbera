@@ -30,7 +30,7 @@ hb.configure(backend="native", precision="fp64", seed=7)
 # hb.configure(backend="qutip", precision="fp64", seed=7)
 ```
 
-初始缺省值是原生 CPU、FP64。`configure` 只更新传入的设置。每次计算先采用显式的 `backend=`、`device=` 和 `precision=`，其余设置先从输入数值对象继承，再使用全局缺省值。多个输入有冲突时，须显式指定冲突的设置。单独指定设备编号表示选择 CUDA；QuTiP 只支持 FP64。
+初始缺省值是原生 CPU、FP64。每次计算先采用显式的 `backend=`、`device=` 和 `precision=`，其余设置先从输入数值对象继承，再使用全局缺省值。多个输入有冲突时，须显式指定冲突的设置。单独指定设备编号即选择 CUDA；例如 `hb.configure(device=0)` 会切换缺省后端，同时保留原有精度。QuTiP 只支持 FP64。
 
 显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 可以单独迁移数值对象；不指定目标的 `hb.transfer(value)` 迁移到全局缺省环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
 
