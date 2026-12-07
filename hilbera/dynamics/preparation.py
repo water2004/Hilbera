@@ -1,8 +1,6 @@
 """Bind dynamics and reuse numerical preparations across endpoint operations."""
 
 import atexit
-from collections import OrderedDict
-from dataclasses import dataclass, field
 from functools import cache, lru_cache
 
 from ..algebra.linear import Operator, SpaceError
@@ -45,10 +43,14 @@ def adapter_and_backend(backend):
     return None, backend
 
 
-@dataclass(eq=False, slots=True)
 class _PreparedDynamics:
-    generator: Prepared
-    flows: OrderedDict = field(default_factory=OrderedDict)
+    __slots__ = ("generator", "flow")
+
+    def __init__(self, generator: Prepared):
+        self.generator = generator
+        # Cache bookkeeping is synchronized while the adapter may reenter Python
+        # or release the GIL during preparation. Keep the cache local to this model.
+        self.flow = lru_cache(maxsize=8)(lambda layout, silent: generator.operator_flow(layout, silent))
 
 
 @cache
@@ -69,16 +71,7 @@ def prepare_dynamics(model, space, exe, adapter=None):
 
 
 def operator_flow(prepared, layout, silent):
-    key = layout, silent
-    flow = prepared.flows.get(key)
-    if flow is not None:
-        prepared.flows.move_to_end(key)
-        return flow
-    flow = prepared.generator.operator_flow(layout, silent)
-    prepared.flows[key] = flow
-    if len(prepared.flows) > 8:
-        prepared.flows.popitem(last=False)
-    return flow
+    return prepared.flow(layout, silent)
 
 
 def silent_channels(model, no_jump):
