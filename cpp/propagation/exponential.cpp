@@ -1,5 +1,6 @@
 #include "exponential.hpp"
 #include "sparse_exponential.hpp"
+#include "chebyshev.hpp"
 #include "integration.hpp"
 #include "runtime/runtime_ops.hpp"
 
@@ -52,14 +53,14 @@ bool RecentDurations::repeated(double duration) {
     return false;
 }
 
-TaylorScale contractive_scale(double span, double rtol, bool fp32) {
+ActionPolynomial contractive_scale(double span, double rtol, bool fp32) {
     if (!std::isfinite(span) || span <= 0)
         return {};
     const double budget = std::min(0.01, std::log1p(rtol / 8));
     const double max_scaled_norm = fp32 ? 1.5 : 3.0;
     const auto log_span = std::log(span);
     const auto log_budget = std::log(budget);
-    TaylorScale result;
+    ActionPolynomial result;
     double cost = std::numeric_limits<double>::infinity();
     for (const int degree : {8, 12, 16, 20, 24, 28, 32}) {
         // Contractivity bounds the integral remainder of exp(h A) by
@@ -93,14 +94,14 @@ void TaylorStep::apply(Array& out, const Array& in, double duration, int degree,
     }
 }
 
-TaylorScale action_scale(double span, double rtol, double epsilon) {
+ActionPolynomial action_scale(double span, double rtol, double epsilon) {
     if (!std::isfinite(span) || !(span > 0))
         return {};
     const double log_budget = std::log(std::log1p(std::min(0.01, rtol / 8)));
     // Keep cancellation inside each Taylor sum small relative to the
     // requested accuracy. This also bounds the relative truncation defect.
     const double radius = std::max(0.5, 0.5 * std::log(rtol / (8 * epsilon)));
-    TaylorScale polynomial;
+    ActionPolynomial polynomial;
     double products = std::numeric_limits<double>::infinity();
     for (const int degree : {4, 8, 12, 18, 24, 32, 40, 48}) {
         // E = exp(-hA)T_m(hA)-I commutes with A. For s steps, relative
@@ -148,10 +149,10 @@ KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, do
 }
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
-                         const ScaledAction& apply, double rtol, double atol, double entries_per_row) {
+                         const ScaledAction& apply, double rtol, double atol, double entries_per_row, FieldExtents field) {
     if (bound == 0 || duration == 0)
         return rt.copy(state);
-    const auto polynomial = action_scale(bound * duration, rtol, runtime_ops::storage_epsilon(rt));
+    const auto polynomial = action_polynomial(bound, field, duration, rtol, runtime_ops::storage_epsilon(rt));
     const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
                                              : std::numeric_limits<double>::infinity();
     const auto [basis, cycles] = krylov_plan(state.rows, entries_per_row, rtol, products);
@@ -172,13 +173,21 @@ Array exponential_action(Runtime& rt, const Array& state, double bound, double d
         if (result.storage)
             return result;
     }
-    return polynomial_action(rt, state, duration, apply, polynomial);
+    return polynomial_action(rt, state, duration, apply, polynomial, bound, rtol, atol);
 }
 
 Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
-                        TaylorScale polynomial) {
+                        ActionPolynomial polynomial, double bound, double rtol, double atol) {
     if (!polynomial.steps || polynomial.degree <= 0)
         throw std::invalid_argument("an exponential polynomial requires a finite step plan");
+    if (polynomial.chebyshev_width) {
+        auto result = chebyshev_action(rt, state, duration, apply, polynomial);
+        if (result.storage && std::isfinite(rt.max_abs(result)))
+            return result;
+        // Finite endpoints can have unrepresentable intermediate terms.
+        // Retry the original input with the one-norm plan and scaled Arnoldi.
+        return exponential_action(rt, state, bound, duration, apply, rtol, atol);
+    }
     const double step = duration / polynomial.steps;
     auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);
     TaylorStep evaluator(rt, state);

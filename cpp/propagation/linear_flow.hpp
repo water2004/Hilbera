@@ -42,6 +42,10 @@ public:
     SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
                double one_norm_bound = std::numeric_limits<double>::infinity(),
                double period = std::numeric_limits<double>::infinity());
+    SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
+               const std::vector<Index>& offsets, const std::vector<Index>& columns,
+               const std::vector<Complex>& values);
+    std::optional<SparseArray> constant_mode() const;
     ~SparseFlow();
     double action_work(const Options& options) const;
 

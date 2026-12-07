@@ -255,18 +255,12 @@ def closed_unitary_blocks(kernel, layout, groups):
 
 
 class _SparseDensityFlow:
-    def __init__(self, exe, layout, operators, static_norm, key, prepare_feed, period, feed_work):
-        from .._core import SparseFlow
-
+    def __init__(self, exe, layout, flow, fastest, key, prepare_feed, feed_work):
         self.exe, self.layout = exe, layout
-        # Coordinate analysis computes an induced one-norm before upload.
-        # Allow for rounding into the selected complex storage precision.
-        bound = float("inf") if static_norm is None else static_norm * (1 + 2 * exe.epsilon)
-        self.flow = SparseFlow(exe.runtime, operators, bound, period)
-        self.static = operators[0][1] if static_norm is not None else None
+        self.flow, self.fastest = flow, fastest
+        self.static = flow.constant_mode
         self.prepare_feed = prepare_feed
         self.feed_work = feed_work
-        self.fastest = max(abs(w) for w, _ in operators)
         self.key = key
         self.accumulated_work = 0.
         self.feed = None
@@ -328,7 +322,7 @@ class _SparseDensityFlow:
 
 def prepare_structured(kernel, layout, silent, groups):
     """Pick a bounded dense, diagonal, or CSR representation of known modes."""
-    from .._core import LinearFlow
+    from .._core import LinearFlow, SparseFlow
 
     size, exe = layout.dim, kernel.exe
     r = exe.runtime
@@ -356,13 +350,11 @@ def prepare_structured(kernel, layout, silent, groups):
         matrices = [(float(w), _dense(exe, size, entries)) for w, entries in modes.items()]
         return LinearFlow(r, matrices, period(modes))
 
-    static_norm = None
     if modes.keys() == {0}:
-        column_norms = [0.] * size
-        for (_, col), value in modes[0].items():
-            column_norms[col] += abs(value)
-        static_norm = max(column_norms)
-    operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
+        flow = SparseFlow(r, size, *csr_entries(size, modes[0]))
+    else:
+        operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
+        flow = SparseFlow(r, operators, period=period(modes))
     feed_work, support = inf, None
     harmonic = [entries for w, entries in modes.items() if w]
     # A state-only feed may need a bounded dense base and augmented blocks.
@@ -383,8 +375,8 @@ def prepare_structured(kernel, layout, silent, groups):
         recovered = None if hilbert is None else density_generator_modes(hilbert, layout, silent)
         return None if recovered is None else _feed_forward(exe, size, recovered, support)
 
-    return _SparseDensityFlow(exe, layout, operators, static_norm, _constant_key(kernel.model, layout, silent),
-                              prepare_feed if static_norm is None else None, period(modes), feed_work)
+    return _SparseDensityFlow(exe, layout, flow, max(map(abs, modes)), _constant_key(kernel.model, layout, silent),
+                              prepare_feed if harmonic else None, feed_work)
 
 
 class DensityFlow:

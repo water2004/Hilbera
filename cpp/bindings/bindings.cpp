@@ -254,6 +254,9 @@ NB_MODULE(_core, module) {
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, SparseArray>>, double, double>(),
              "runtime"_a, "modes"_a, "one_norm_bound"_a = std::numeric_limits<double>::infinity(),
              "period"_a = std::numeric_limits<double>::infinity(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::size_t, const std::vector<Index>&,
+                      const std::vector<Index>&, const std::vector<Complex>&>(), nogil())
+        .def_prop_ro("constant_mode", &SparseFlow::constant_mode)
         .def("apply", &SparseFlow::apply, nogil())
         .def("matrix", &SparseFlow::matrix, nogil())
         .def("action_work", &SparseFlow::action_work);

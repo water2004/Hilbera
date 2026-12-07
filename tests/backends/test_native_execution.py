@@ -537,6 +537,36 @@ def test_sparse_exponential_action_on_stiff_defective_generator(environment):
                     rtol=0, atol=2e-6 if precision == "fp32" else 5e-10)
 
 
+def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    size, duration = 192, .27
+    dtype = np.complex64 if exe.fp32 else np.complex128
+    # Each pair is defective. The off-diagonal term survives even in the
+    # very small input column, which carries an unnormalized branch weight.
+    frequencies = np.linspace(-2500., 2500., size // 2)
+    rates = np.linspace(.01, 2., size // 2)
+    diagonal = (-rates + 1j * frequencies).astype(dtype).astype(complex)
+    coupling = (.7 * rates).astype(dtype).astype(complex)
+    subdiagonal = np.zeros(size - 1)
+    subdiagonal[::2] = coupling.real
+    matrix = diags([np.repeat(diagonal, 2), subdiagonal], [0, -1], format="csr")
+    flow = SparseFlow(exe.runtime, size, matrix.indptr.tolist(), matrix.indices.tolist(), matrix.data.tolist())
+    rng = np.random.default_rng(83)
+    inputs = (rng.normal(size=(size, 3)) + 1j * rng.normal(size=(size, 3))).astype(dtype)
+    inputs *= [1., 1e-10, 0.]
+    expected = inputs.astype(complex)
+    expected[1::2] += (duration * coupling)[:, None] * inputs[::2]
+    expected *= np.repeat(np.exp(duration * diagonal), 2)[:, None]
+    options = Options(0., duration, *exe.tolerances, math.inf)
+    result = export_array(exe, flow.apply(upload_array(exe, inputs), options))
+    scale = np.array([1., 1e-10, 1.])
+    assert_allclose(result / scale, expected / scale, rtol=0, atol=2e-4 if exe.fp32 else 3e-10)
+
+
 @pytest.mark.parametrize("dim, matrix_free", [(144, False), (257, True)])
 def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch, dim, matrix_free):
     from hilbera.numerics.lowering import DeviceLowerer, shape

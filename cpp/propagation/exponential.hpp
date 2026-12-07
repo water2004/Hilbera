@@ -24,13 +24,14 @@ private:
     std::size_t next_ = 0;
 };
 
-struct TaylorScale {
+struct ActionPolynomial {
     std::size_t steps = 0;
     int degree = 0;
+    double chebyshev_width = 0; // zero selects the Taylor basis
 };
 
 // A forward error budget for the exponential of a contraction generator.
-TaylorScale contractive_scale(double norm_times_duration, double rtol, bool fp32);
+ActionPolynomial contractive_scale(double norm_times_duration, double rtol, bool fp32);
 
 using ScaledAction = std::function<void(Array&, const Array&, double)>;
 
@@ -44,7 +45,13 @@ private:
     Array term_, work_;
 };
 
-TaylorScale action_scale(double norm_times_duration, double rtol, double epsilon);
+// Bounds for the real and imaginary parts of the Euclidean numerical range.
+struct FieldExtents {
+    double real = 0, imag = 0;
+};
+ActionPolynomial action_scale(double norm_times_duration, double rtol, double epsilon);
+ActionPolynomial action_polynomial(double bound, FieldExtents field, double duration,
+                                   double rtol, double epsilon);
 
 struct KrylovPlan {
     std::size_t basis;
@@ -52,12 +59,12 @@ struct KrylovPlan {
 };
 
 Array polynomial_action(Runtime& rt, const Array& state, double duration, const ScaledAction& apply,
-                        TaylorScale polynomial);
+                        ActionPolynomial polynomial, double bound, double rtol, double atol);
 
 KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double polynomial_products);
 
 Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
                          const ScaledAction& apply, double rtol, double atol,
-                         double entries_per_row = -1);
+                         double entries_per_row = -1, FieldExtents field = {});
 
 } // namespace hb

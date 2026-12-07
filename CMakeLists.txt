@@ -46,7 +46,7 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/dynamics/scalar_program.cpp cpp/dynamics/lindblad.cpp cpp/dynamics/evolution.cpp
         cpp/dynamics/no_jump.cpp cpp/dynamics/trajectory.cpp
         cpp/propagation/linear_flow.cpp cpp/propagation/harmonic_flow.cpp cpp/propagation/periodic.cpp
-        cpp/propagation/exponential.cpp
+        cpp/propagation/chebyshev.cpp cpp/propagation/exponential.cpp
         cpp/propagation/sparse_exponential.cpp cpp/propagation/spectral.cpp)
     target_include_directories(_core PRIVATE cpp)
     target_link_libraries(_core PRIVATE Eigen3::Eigen LAPACK::LAPACK)

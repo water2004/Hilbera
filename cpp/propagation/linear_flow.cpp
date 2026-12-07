@@ -66,6 +66,7 @@ struct SparseFlow::Impl {
     std::shared_ptr<Runtime> runtime;
     std::size_t dim = 0;
     double fastest = 0, norm_bound, entries = 0, period;
+    FieldExtents field;
     std::vector<double> frequencies;
     std::optional<CyclePair> cycle_pair;
     std::vector<std::pair<double, SparseArray>> modes;
@@ -110,6 +111,59 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
                        double one_norm_bound, double period)
     : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound, period)) {}
 
+SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
+                       const std::vector<Index>& offsets, const std::vector<Index>& columns,
+                       const std::vector<Complex>& values)
+    : SparseFlow(runtime, {}) {
+    if (!size)
+        throw std::invalid_argument("constant sparse flow requires nonempty coordinates");
+    std::lock_guard lock(runtime->mutex);
+    auto matrix = runtime->sparse(size, size, offsets, columns, values);
+    std::vector<double> column_sums(size), radii(size);
+    std::vector<Complex> diagonal(size);
+    for (std::size_t row = 0; row < size; ++row) {
+        for (auto k = offsets[row]; k < offsets[row + 1]; ++k) {
+            const auto column = static_cast<std::size_t>(columns[k]);
+            const Complex z = runtime->fp32 ? Complex(static_cast<std::complex<float>>(values[k])) : values[k];
+            const double magnitude = std::abs(z);
+            if (!std::isfinite(magnitude))
+                throw std::invalid_argument("nonfinite stored sparse coefficient");
+            column_sums[column] += magnitude;
+            if (column == row) {
+                // Both backends use unique assembled coordinates. CPU
+                // also accepts duplicates: preserve the enclosure under
+                // cancellation in any order of their floating-point sum.
+                diagonal[row] += Complex(std::abs(z.real()), std::abs(z.imag()));
+            } else {
+                // Gershgorin radii of (A+A*)/2 and (A-A*)/(2i) are both
+                // bounded by half the off-diagonal row plus column sums.
+                radii[column] += magnitude;
+                radii[row] += magnitude;
+            }
+        }
+    }
+    auto& impl = *impl_;
+    impl.dim = size;
+    impl.entries = matrix.entries;
+    impl.norm_bound = *std::max_element(column_sums.begin(), column_sums.end());
+    for (std::size_t i = 0; i < size; ++i) {
+        impl.field.real = std::max(impl.field.real, diagonal[i].real() + 0.5 * radii[i]);
+        impl.field.imag = std::max(impl.field.imag, diagonal[i].imag() + 0.5 * radii[i]);
+    }
+    // Allow for rounding in the positive host sums, including hypot.
+    const double inflate = 1 + 4 * (1. + values.size()) * std::numeric_limits<double>::epsilon();
+    impl.norm_bound *= inflate;
+    impl.field.real *= inflate;
+    impl.field.imag *= inflate;
+    impl.modes.emplace_back(0., std::move(matrix));
+}
+
+std::optional<SparseArray> SparseFlow::constant_mode() const {
+    if (impl_->modes.size() == 1 && impl_->fastest == 0)
+        return impl_->modes.front().second;
+    return std::nullopt;
+}
+
 SparseFlow::~SparseFlow() = default;
 
 double SparseFlow::action_work(const Options& options) const {
@@ -117,8 +171,8 @@ double SparseFlow::action_work(const Options& options) const {
     const Clock clock(options, *impl.runtime);
     if (!clock.duration || !impl.entries)
         return 0;
-    const auto plan = action_scale(impl.norm_bound * clock.duration, clock.rtol,
-                                   runtime_ops::storage_epsilon(*impl.runtime));
+    const auto plan = action_polynomial(impl.norm_bound, impl.field, clock.duration, clock.rtol,
+                                        runtime_ops::storage_epsilon(*impl.runtime));
     // A cost estimate for one RHS. The actual action may finish much sooner
     // on an invariant Krylov subspace. The caller also sees previous calls.
     return plan.steps ? double(plan.steps) * plan.degree * (impl.entries + 2 * impl.dim)
@@ -135,8 +189,8 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
     const auto n = impl.dim;
     if (!n || !clock.duration || impl.modes.empty())
         return identity(rt, n);
-    const auto plan = action_scale(impl.norm_bound * clock.duration, clock.rtol,
-                                   runtime_ops::storage_epsilon(rt));
+    const auto plan = action_polynomial(impl.norm_bound, impl.field, clock.duration, clock.rtol,
+                                        runtime_ops::storage_epsilon(rt));
     // Sparse products for all basis columns versus a single dense GEMM.
     // This conservatively favors blocked dense BLAS, whose scaling/squaring
     // actually needs several GEMMs. Both routes have the same requested output.
@@ -166,7 +220,8 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
         if (use_actions) {
             // One polynomial for the entire space; its bound applies to all
             // linear combinations of the returned columns.
-            const auto advanced = polynomial_action(rt, in, clock.duration, action, plan);
+            const auto advanced = polynomial_action(rt, in, clock.duration, action, plan, impl.norm_bound,
+                                                    clock.rtol, clock.atol);
             runtime_ops::copy_to(rt, out, advanced);
         } else {
             action(out, in, 1);
@@ -195,7 +250,7 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
             impl.action(out, in, 0, scale);
         };
         result = exponential_action(rt, state, impl.norm_bound, clock.duration, action,
-                                    clock.rtol, clock.atol, impl.entries / impl.dim);
+                                    clock.rtol, clock.atol, impl.entries / impl.dim, impl.field);
     } else {
         clock.max_step = std::min(clock.max_step, harmonic_step_phase / impl.fastest);
         const auto adaptive = [&](const Array& in, Clock interval, const std::vector<Complex>& anchors) {
