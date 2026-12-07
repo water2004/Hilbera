@@ -25,36 +25,16 @@ Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapse
     if (threshold < 0 || survival > threshold)
         return {waiting, clock.duration, false};
 
-    double lo = 0, hi = remaining, wlo = initial_weight, whi = survival;
-    double previous_span = std::numeric_limits<double>::infinity();
-    while (hi - lo > 8 * std::numeric_limits<double>::epsilon() * hi) {
-        const double span = hi - lo;
-        // Interpolate in log-survival (exact for a single decay rate).
-        const double fraction = whi > 0 && wlo > whi && threshold > 0
-            ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
-            : (wlo - threshold) / (wlo - whi);
-        const double trial = lo + span * fraction;
-        // A stalled interpolation must be followed by bisection. At least
-        // every two trials halve the bracket, even on a dark-state plateau.
-        const double mid = span <= previous_span * 0.5 && lo < trial && trial < hi
-            ? trial : lo + span * 0.5;
-        if (mid == lo || mid == hi)
-            break;
-        previous_span = span;
-        apply(waiting, mid, false);
-        const double w = weight(waiting);
-        if (std::abs(w - threshold) <= 2 * storage_epsilon(rt) * threshold)
-            return {waiting, elapsed + mid, true};
-        if (w > threshold) {
-            lo = mid;
-            wlo = w;
-        } else {
-            hi = mid;
-            whi = w;
-        }
-    }
-    apply(waiting, hi, false);
-    return {waiting, elapsed + hi, true};
+    double last = remaining;
+    const double event = survival_crossing(0, remaining, initial_weight, survival, threshold,
+        [&](double probe) {
+            apply(waiting, probe, false);
+            last = probe;
+            return weight(waiting);
+        }, 2 * storage_epsilon(rt) * threshold, 8 * std::numeric_limits<double>::epsilon());
+    if (last != event)
+        apply(waiting, event, false);
+    return {waiting, elapsed + event, true};
 }
 
 Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& drift, const Array& state,

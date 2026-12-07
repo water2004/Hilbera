@@ -13,11 +13,8 @@ from ..numerics.fourier import operator_terms, period
 from ..numerics.lindblad_structure import LindbladStructure
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import native_actions, sparse_action
+from ..numerics.sparse_coordinates import sparse_reader
 from ..numerics.tensor_drift import factorized_drift
-
-
-# Preparation is worthwhile only for a long timed interval on this scale.
-_TIMED_WAIT_PHASE_THRESHOLD = 24
 
 
 def solver_options(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
@@ -112,13 +109,30 @@ class NativeGenerator:
         return NoJumpFlow(self.exe.runtime, self.model.space.dim, local)
 
     @cached_property
-    def amplitude_scale(self):
-        matrices = self.structure.hamiltonian_matrices
-        return max(self.exe.runtime.max_abs(h) for h in matrices.values()) if matrices else 0
+    def waiting_frequency(self):
+        """Bound the band of the drift even when a dense wait is uneconomical."""
+        if self.static_drift is not None:
+            return 0
+        bound = self.structure.max_frequency
+        if not bound or self.structure.drift_operators is None:
+            return bound
+        # Exact sparse cancellation may remove the fastest cross terms of a
+        # channel. An unknown representation retains its full symbolic band.
+        modes = self.structure.drift_operators
+        read = sparse_reader(self.structure.lower.scalar)
+        for w in sorted(modes, key=abs, reverse=True):
+            if not w:
+                break
+            values = read(modes[w].expression)
+            if values is None or values:
+                return abs(w)
+        return 0
 
     def waiting(self, duration, *, mixed=False):
         if not mixed and self.drift_factors:
             return self.product_waiting
+        if "waiting_flow" in self.__dict__:
+            return self.waiting_flow
         if not NoJumpFlow.fits(self.model.space.dim, 1):
             return None
         # Block analysis can inspect bounded prepared coordinates on the host.
@@ -127,11 +141,21 @@ class NativeGenerator:
             storage_owners(expr) for group in self.structure.groups for _, expr in group
         ):
             return None
-        frequency = self.structure.max_frequency
-        if frequency:
-            if duration * max(self.amplitude_scale, float(frequency)) < _TIMED_WAIT_PHASE_THRESHOLD:
+        modes = self.structure.modes
+        if any(group is None for group in modes):
+            return None
+        if self.structure.timed:
+            # A dense drift requires one square product per pair of modes in
+            # each channel. Compare with the six RHS evaluations per accepted
+            # RK step and the phase-limited step count before paying for it.
+            dim = self.model.space.dim
+            rhs_terms = len(modes[0]) + 2 * sum(len(group) for group in modes[1:])
+            products = sum(len(group)**2 for group in modes[1:])
+            steps = max(1, duration * float(self.structure.max_frequency) / (tau / 8))
+            columns = dim if mixed else 1
+            if 6 * steps * columns * max(rhs_terms, 1) < dim * products:
                 return None
-        elif self.exe.fp32 and not any(modes and any(modes) for modes in self.structure.modes):
+        elif self.exe.fp32:
             # FP32 block-exponential roundoff in the survival root can spoil fast phases.
             return None
         return self.waiting_flow

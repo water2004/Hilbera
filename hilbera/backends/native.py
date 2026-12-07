@@ -62,7 +62,7 @@ class _Prepared:
         waiting = kernel.waiting(duration, mixed=mixed)
         # Prepared waiting uses the frequencies of H and sum(L^dagger L).
         # A phase present only in L is evaluated at the event, not integrated.
-        max_frequency = 0 if waiting is not None else kernel.structure.max_frequency
+        max_frequency = 0 if waiting is not None else kernel.waiting_frequency
         options = solver_options(exe, start, duration, rtol, atol, max_step,
                                  max_frequency, timed=kernel.structure.timed)
         draw = None if rng is None else lambda: uniform(rng)

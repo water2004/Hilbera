@@ -62,6 +62,45 @@ constexpr double dense_weights[7][4] = {
     {0, 40617522./29380423, -110615467./29380423, 69997945./29380423}
 };
 
+// Survival decreases along a physical no-jump interval. A log-linear
+// interpolation is exact for one decay rate; bisect after a stalled trial.
+// Dense-output callers can require a bracket down to representable times.
+template<class Weight>
+double survival_crossing(double lo, double hi, double wlo, double whi, double threshold,
+                         Weight evaluate, double weight_tolerance = 0, double time_tolerance = 0) {
+    double previous_span = std::numeric_limits<double>::infinity();
+    while (hi - lo > time_tolerance * hi) {
+        const double span = hi - lo;
+        const double fraction = whi > 0 && wlo > whi && threshold > 0
+            ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
+            : (wlo - threshold) / (wlo - whi);
+        const double trial = lo + span * fraction;
+        const double mid = span <= previous_span * 0.5 && lo < trial && trial < hi
+            ? trial : lo + span * 0.5;
+        if (mid == lo || mid == hi)
+            break;
+        previous_span = span;
+        const double w = evaluate(mid);
+        if (weight_tolerance && std::abs(w - threshold) <= weight_tolerance)
+            return mid;
+        if (w > threshold) {
+            lo = mid;
+            wlo = w;
+        } else {
+            hi = mid;
+            whi = w;
+            if (w == threshold) {
+                // With an exactly rounded survival, verify the left neighbour
+                // before returning. A flat section must keep its bracket.
+                const double before = std::nextafter(mid, lo);
+                if (before == lo || evaluate(before) > threshold)
+                    return mid;
+            }
+        }
+    }
+    return hi;
+}
+
 class Integrator {
     Runtime& rt_;
     std::array<Array, 7> slopes_;
@@ -144,22 +183,19 @@ public:
             if (!std::isfinite(error))
                 growth = 0.2;
             if (accept) {
-                if (threshold >= 0 && measure(next_, end) <= threshold) {
-                    double low = elapsed, high = end;
-                    for (;;) {
-                        const double mid = low + (high - low) * 0.5;
-                        if (mid == low || mid == high)
-                            break;
-                        interpolate((mid - elapsed) / h, h);
-                        if (measure(stage_, mid) <= threshold)
-                            high = mid;
-                        else
-                            low = mid;
+                if (threshold >= 0) {
+                    const double survival = measure(next_, end);
+                    if (survival <= threshold) {
+                        const double event = survival_crossing(elapsed, end, measure(current_, elapsed), survival,
+                            threshold, [&](double probe) {
+                                interpolate((probe - elapsed) / h, h);
+                                return measure(stage_, probe);
+                            });
+                        if (event == end)
+                            return {next_, end, true};
+                        interpolate((event - elapsed) / h, h);
+                        return {stage_, event, true};
                     }
-                    if (high == end)
-                        return {next_, end, true};
-                    interpolate((high - elapsed) / h, h);
-                    return {stage_, high, true};
                 }
                 if (end == clock.duration)
                     return {next_, end, false};

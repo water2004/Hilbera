@@ -181,7 +181,8 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
                         atol=2e-5 if precision == "fp32" else 3e-11)
 
 
-def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch):
+@pytest.mark.parametrize("prepared", [True, False], ids=["prepared-wait", "direct-wait"])
+def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch, prepared):
     from hilbera.backends import native
 
     _, precision = environment
@@ -201,6 +202,8 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
         return options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=timed)
 
     monkeypatch.setattr(native, "solver_options", record_bound)
+    if not prepared:
+        monkeypatch.setattr(native.NativeGenerator, "waiting", lambda self, duration, *, mixed: None)
 
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)
@@ -210,7 +213,7 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     matter = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
     theta = amplitude / beat * (math.sin(beat * (start + duration)) - math.sin(beat * start))
     expected = matter & (math.cos(theta) * up - 1j * math.sin(theta) * down)
-    assert bounds == [(.05, 0)]
+    assert bounds == [(.05, 0 if prepared else beat)]
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0,
                     atol=2e-3 if precision == "fp32" else 5e-8)
 
@@ -585,3 +588,47 @@ def test_dense_exponential_on_a_complex_jordan_block(environment):
         expected = sum(np.diag(np.full(9 - k, t**k / math.factorial(k)), k) for k in range(9))
         actual = export_array(exe, exe.runtime.expm(matrix, t))
         assert_allclose(actual, np.exp(t * shift) * expected, rtol=tolerance, atol=tolerance)
+
+
+def test_checked_period_power_for_multiple_rhs(environment):
+    from hilbera._core import LinearFlow, Options
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    dim, omega, start = 36, 3.0, .17
+    period = 2 * math.pi / omega
+    duration = 8 * period + .37
+    swaps = np.kron(np.eye(dim // 2), [[0, 1], [1, 0]])
+    mode = upload_array(exe, -.5j * swaps)
+    flow = LinearFlow(exe.runtime, [(omega, mode), (-omega, mode)], period)
+    options = Options(start, duration, *exe.tolerances, math.inf)
+    angle = (math.sin(omega * (start + duration)) - math.sin(omega * start)) / omega
+    expected = math.cos(angle) * np.eye(dim) - 1j * math.sin(angle) * swaps
+    for columns in (np.eye(dim), swaps[:, ::2]):
+        actual = export_array(exe, flow.apply(upload_array(exe, columns), options))
+        assert_allclose(actual, expected @ columns, rtol=0, atol=8e-5 if exe.fp32 else 2e-9)
+
+
+def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
+    ground, excited = hb.Ket(), hb.Ket()
+    space = hb.HilbertSpace(ground, excited)
+    z = ground @ hb.dag(ground) - excited @ hb.dag(excited)
+    x = ground @ hb.dag(excited) + excited @ hb.dag(ground)
+    model = hb.coherent(hb.time_coefficient(lambda t: 1 + .4 * t) * z) + hb.dissipator(x)
+    intervals, start, tail = (.08, .13, .09, .17), 3.5, .15
+
+    class Draws:
+        random = staticmethod(iter([u for h in intervals for u in (math.exp(-h), .25)] + [.1]).__next__)
+
+    psi = np.array([1., 1j]) / math.sqrt(2)
+    result = hb.evolve_once(hb.ket(space, psi), model, sum(intervals) + tail, start=start, rng=Draws(),
+                            rtol=1e-11, atol=1e-13, backend="native", precision="fp64")
+    t = start
+    for index, h in enumerate((*intervals, tail)):
+        theta = h * (1 + .4 * (t + h / 2))
+        psi = np.exp([-1j * theta, 1j * theta]) * psi
+        if index < len(intervals):
+            psi = psi[::-1]
+        t += h
+    assert_allclose(hb.matrix(result).ravel(), psi, atol=3e-11, rtol=0)
