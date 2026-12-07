@@ -6,7 +6,6 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import cache, cached_property, lru_cache
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from ..algebra.expression import expression_has_callback
 from ..dynamics.preparation import dynamics_owners, operator_flow, prepare_dynamics
@@ -14,15 +13,23 @@ from ..measurement.channels import prepare_kraus
 from .execution import execution, execution_defaults, validate_selection
 from .lowering import lowerer, single_history, storage_owners
 from .operator_space import basis_batches, expand_layout, grouped_density, pack_columns, ungrouped_density, unpack
+from .retention import ByteLRU
 
 if TYPE_CHECKING:
     from ..maps import _BoundMap
     from .execution import Execution
 
 
-_MAX_MATRIX_BYTES = 16 * 2**20
-_MAX_FACTOR_BYTES = 64 * 2**20
-_materialized = WeakKeyDictionary()
+# The old per-entry limits multiplied by their entry counts gave these
+# worst-case payloads. Share the bytes among entries on the same runtime.
+@cache
+def _matrix_cache(exe):
+    return ByteLRU(192 * 2**20, 128)
+
+
+@cache
+def _factor_cache(exe):
+    return ByteLRU(256 * 2**20, 32)
 
 
 def _resident(values, owner):
@@ -84,7 +91,7 @@ class _MapExecution:
         part, exe = self.bound, self.output
         kind, terms = part.kind, part.terms
         r = exe.runtime
-        if self.homogeneous and (matrix := _reusable_matrix(part, exe)) is not None:
+        if self.homogeneous and (matrix := _matrix_cache(exe).get(self)) is not None:
             return r.matmul(matrix, read(exe))
         if self.export:
             (child,) = self.children
@@ -116,7 +123,7 @@ class _MapExecution:
         if kind == "layout":
             return expand_layout(part.source, part.target, values, exe)
         if kind == "coordinates":
-            return r.matmul(_numerical(part, exe), values)
+            return r.matmul(coordinates(self), values)
         if kind == "evolution":
             interval = terms[0]
             flow = _numerical(part, exe)
@@ -196,21 +203,7 @@ def _plan(bound, owners, defaults, backend, device, precision):
 
 
 def _numerical(bound, exe):
-    size = bound.source.dim * bound.target.dim * (8 if exe.fp32 else 16)
-    if bound.kind == "coordinates" and size > _MAX_MATRIX_BYTES:
-        return _prepare_numerical(bound, exe)
-    return _cached_numerical(bound, exe)
-
-
-@lru_cache(maxsize=32)
-def _cached_numerical(bound, exe):
-    return _prepare_numerical(bound, exe)
-
-
-def _prepare_numerical(bound, exe):
     kind, terms = bound.kind, bound.terms
-    if kind == "coordinates":
-        return exe.runtime.upload(bound.target.dim, bound.source.dim, terms[0])
     if kind == "evolution":
         interval, silent = terms
         if not interval.duration:
@@ -218,63 +211,51 @@ def _prepare_numerical(bound, exe):
         model = prepare_dynamics(interval.model, bound.source.space, exe, interval.adapter)
         return operator_flow(model, bound.source, silent)
     assert kind == "kraus"
-    return prepare_kraus(lowerer(exe), terms[0], source=bound.source, target=bound.target)
+    return _kraus_actions(exe)(bound)
 
 
-def _reusable_matrix(bound, exe):
-    per_execution = _materialized.get(bound)
-    return None if per_execution is None else per_execution.get(exe)
+@cache
+def _kraus_actions(exe):
+    @lru_cache(maxsize=32)
+    def prepare(bound):
+        return prepare_kraus(lowerer(exe), bound.terms[0], source=bound.source, target=bound.target)
+
+    return prepare
 
 
 def coordinates(plan):
-    if not plan.export and plan.bound.kind == "coordinates":
-        return _numerical(plan.bound, plan.output)
-    if plan.has_callback or plan.coordinate_bytes > _MAX_MATRIX_BYTES:
-        return _materialize_coordinates(plan)
-    if plan.homogeneous and (matrix := _reusable_matrix(plan.bound, plan.output)) is not None:
-        return matrix
-    return _cached_coordinates(plan)
-
-
-@lru_cache(maxsize=12)
-def _cached_coordinates(plan):
-    value = _materialize_coordinates(plan)
-    # A heterogeneous matrix can be used for a solve, but multiplying by it
-    # would bypass the precision changes and stage-wise rounding of application.
-    if plan.homogeneous:
-        _materialized.setdefault(plan.bound, WeakValueDictionary())[plan.output] = value
-    return value
-
-
-def _materialize_coordinates(plan):
-    # Reuse shared operands even when too large for the persistent matrix cache.
+    if (value := _matrix_cache(plan.output).get(plan)) is not None:
+        return value
+    # Count edges in the materialization DAG once. Shared immutable operands
+    # remain live until their last use even when every result exceeds the byte budget.
     references = Counter()
-    if plan.homogeneous and not plan.has_callback and plan.coordinate_bytes > _MAX_MATRIX_BYTES:
-        pending = [plan]
-        while pending:
-            for child in pending.pop().children:
-                key = child.bound, child.output
-                references[key] += 1
-                if references[key] == 1:
-                    pending.append(child)
-    reused = {part: count for part, count in references.items() if count > 1}
-    values = {}
+    pending = [plan]
+    while pending:
+        parent = pending.pop()
+        if parent.export or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
+            for child in parent.children:
+                if not child.has_callback:
+                    references[child] += 1
+                    if references[child] > 1:
+                        continue
+                pending.append(child)
+    shared = {}
 
     def operand(part):
-        key = part.bound, part.output
-        count = reused.get(key, 0)
-        value = values.get(key)
+        if part.has_callback:
+            return materialize(part)
+        cache = _matrix_cache(part.output)
+        value = shared.get(part)
         if value is None:
-            if references and part.bound.kind != "coordinates" and part.coordinate_bytes > _MAX_MATRIX_BYTES:
-                value = materialize(part)
-            else:
-                value = coordinates(part)
-        if count > 1:
-            values[key] = value
-            reused[key] -= 1
-        elif count:
-            values.pop(key, None)
-            del reused[key]
+            value = cache.get(part)
+        if value is None:
+            value = materialize(part)
+            cache.put(part, value, part.coordinate_bytes)
+        if references[part] > 1:
+            shared[part] = value
+            references[part] -= 1
+        else:
+            shared.pop(part, None)
         return value
 
     def materialize(part):
@@ -283,6 +264,8 @@ def _materialize_coordinates(plan):
         if part.export:
             (child,) = part.children
             return exe.import_array(child.output, operand(child))
+        if kind == "coordinates":
+            return exe.runtime.upload(bound.target.dim, bound.source.dim, bound.terms[0])
         if kind == "identity":
             return lowerer(exe).identity(bound.source.dim)
         if kind == "evolution":
@@ -299,15 +282,15 @@ def _materialize_coordinates(plan):
         basis = basis_batches(part.first, bound.source.dim, workspace)
         return exe.runtime.join_columns(bound.target.dim, [part.apply(_resident(batch, part.first)) for batch in basis])
 
-    return materialize(plan)
+    return operand(plan)
 
 
 def factor(plan):
-    if plan.has_callback or plan.coordinate_bytes > _MAX_FACTOR_BYTES:
-        return plan.output.runtime.factor(coordinates(plan))
-    return _cached_factor(plan)
-
-
-@lru_cache(maxsize=4)
-def _cached_factor(plan):
-    return plan.output.runtime.factor(coordinates(plan))
+    cache = _factor_cache(plan.output)
+    if (factorization := cache.get(plan)) is not None:
+        return factorization
+    factorization = plan.output.runtime.factor(coordinates(plan))
+    if not plan.has_callback:
+        # Dense LU and at most two arrays of pivot indices (host or device).
+        cache.put(plan, factorization, plan.coordinate_bytes + 16 * plan.bound.source.dim)
+    return factorization

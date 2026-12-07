@@ -125,7 +125,8 @@ def test_materialization_reuses_shared_operands_without_persistent_cache(monkeyp
         calls.append(1)
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(map_execution, "_MAX_MATRIX_BYTES", 0)
+    disabled = map_execution.ByteLRU(0, 0)
+    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: disabled)
     monkeypatch.setattr(DensityFlow, "matrix", count)
     phase = np.exp(-.3j)
     expected = np.diag([2, phase**2 + phase, phase.conjugate()**2 + phase.conjugate(), 2])
@@ -246,3 +247,38 @@ def test_instrument_map_keeps_each_outcomes_weight_without_conditioning():
     assert_allclose(matrix((kept + miss) @ x), matrix(x))
     with pytest.raises(KeyError):
         instrument_map(instrument, "unknown")
+
+
+def test_explicit_map_retention_is_bounded_per_runtime(monkeypatch):
+    from hilbera import coherent, evolution_map
+    from hilbera.backends.structured_density import DensityFlow
+    from hilbera.numerics import map_execution
+
+    g, e = Ket(), Ket()
+    space = HilbertSpace(g, e)
+    drive = coherent(e @ dag(e))
+    a, b = (evolution_map(drive, duration, space=space) for duration in (0.2, 0.7))
+    pools = {}
+    calls = []
+
+    def pool(exe):
+        if exe not in pools:
+            pools[exe] = map_execution.ByteLRU(256, 10)
+        return pools[exe]
+
+    original = DensityFlow.matrix
+
+    def count(self, *args, **kwargs):
+        calls.append(self.kernel.exe.precision)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(map_execution, "_matrix_cache", pool)
+    monkeypatch.setattr(DensityFlow, "matrix", count)
+    a.matrix(precision="fp64")
+    b.matrix(precision="fp32")
+    a.matrix(precision="fp64")
+    b.matrix(precision="fp64")
+    a.matrix(precision="fp64")
+    b.matrix(precision="fp32")
+    assert calls == ["fp64", "fp32", "fp64", "fp64"]
+    assert sorted(p.bytes for p in pools.values()) == [128, 256]
