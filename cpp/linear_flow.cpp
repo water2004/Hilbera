@@ -903,6 +903,22 @@ struct NoJumpFlow::Impl {
             // One norm and one threshold on the whole ket; jumps are not factorized.
             return exact_wait(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
         }
+        if (std::isfinite(period) && fastest > 0 && std::abs(clock.start) > period) {
+            // Only the periodic drift clock is rebased. Generator still evaluates
+            // every collapse operator at the original absolute event time.
+            const double remainder = std::remainder(clock.start, period);
+            const auto anchor = phase(fastest, clock.start) * std::conj(phase(fastest, remainder));
+            const double start = remainder + std::arg(anchor) / fastest;
+            const auto same_phase = [&](double w) {
+                return std::abs(phase(w, start) - phase(w, clock.start)) <= 0.125 * clock.rtol;
+            };
+            if (std::all_of(diagonal_frequencies.begin(), diagonal_frequencies.end(), same_phase) &&
+                std::all_of(blocks.begin(), blocks.end(), [&](const Block& block) {
+                    const auto& frequencies = block.flow->frequencies;
+                    return std::all_of(frequencies.begin(), frequencies.end(), same_phase);
+                }))
+                clock = Clock({start, clock.duration, clock.rtol, clock.atol, clock.max_step}, rt);
+        }
         bool known_jump = false;
         if (scalar_loss >= 0 && threshold >= 0) {
             if (scalar_loss > 0 && threshold > 0) {

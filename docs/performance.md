@@ -170,6 +170,10 @@ step even though it cancels out of the waiting drift. The measured CPU
 endpoint fell from about 26 s to 1.4 s at `rtol=1e-9`, with no change to
 absolute jump phases. Starts at the same beat phase agreed in ket 2-norm
 to $5.4\times10^{-11}$ after removing a global phase.
+Rebasing only the proven periodic drift within its period brought the same
+late pulse to 24 ms after preparation, with a same-phase ket distance below
+$4\times10^{-13}$. Collapse operators are still evaluated at the original
+absolute event time.
 
 ### Stiff block regression
 

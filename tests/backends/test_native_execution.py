@@ -156,8 +156,12 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     _, precision = environment
     g0, g1, e = hb.Ket(), hb.Ket(), hb.Ket()
     hb.HilbertSpace(g0, g1, e)
+    up, down = hb.Ket(), hb.Ket()
+    hb.HilbertSpace(up, down)
     omega, start, delay = 20_000., 4036.152, .13
+    beat, amplitude, duration = 7.3, .7, .4
     L = ((g0 @ hb.dag(e)) + hb.harmonic(omega) * (g1 @ hb.dag(e))) / math.sqrt(2)
+    H = amplitude * hb.cos(beat * hb.t) * (up @ hb.dag(down) + down @ hb.dag(up))
     bounds = []
     options = native._options
 
@@ -170,8 +174,11 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)
 
-    state = hb.evolve_once(e, hb.dissipator(L), .4, start=start, max_step=.05, rng=Draws())
-    expected = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
+    state = hb.evolve_once(e & up, hb.coherent(H) + hb.dissipator(L), duration,
+                           start=start, max_step=.05, rtol=1e-11 if precision == "fp64" else None, rng=Draws())
+    matter = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
+    theta = amplitude / beat * (math.sin(beat * (start + duration)) - math.sin(beat * start))
+    expected = matter & (math.cos(theta) * up - 1j * math.sin(theta) * down)
     assert bounds == [(.05, 0)]
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0,
                     atol=2e-3 if precision == "fp32" else 5e-8)
