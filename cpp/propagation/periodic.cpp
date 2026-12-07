@@ -64,9 +64,12 @@ Array checked_period_power(Runtime& rt, const Array& state, const Clock& clock, 
             return {};
         anchors.push_back(anchor);
     }
-    const bool cached = cycle_pair && cycle_pair->start == clock.start && cycle_pair->count == count &&
-                        cycle_pair->rtol == clock.rtol && cycle_pair->atol == clock.atol &&
-                        cycle_pair->max_step == clock.max_step;
+    // One-period solves depend on the per-cycle accuracy, not the number of
+    // powers requested later. A more accurate pair can serve a shorter pulse.
+    const bool cached = cycle_pair && cycle_pair->start == clock.start &&
+                        cycle_pair->rtol / cycle_pair->count <= clock.rtol / count &&
+                        cycle_pair->atol / cycle_pair->count <= clock.atol / count &&
+                        cycle_pair->max_step <= clock.max_step;
     if (!cached && !period_power_worthwhile(count, dim, state.cols))
         return {};
     // Binary powering is dense even when each derivative is sparse. At

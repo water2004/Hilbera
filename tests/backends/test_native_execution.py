@@ -789,7 +789,6 @@ def test_checked_period_power_for_multiple_rhs(environment, storage):
     exe = execution()
     dim, omega, start = 36, 3.0, .17
     period = 2 * math.pi / omega
-    duration = 8 * period + .37
     swaps = np.kron(np.eye(dim // 2), [[0, 1], [1, 0]])
     if storage == "dense":
         mode = upload_array(exe, -.5j * swaps)
@@ -798,10 +797,14 @@ def test_checked_period_power_for_multiple_rhs(environment, storage):
         csr = csr_array(-.5j * swaps)
         mode = exe.runtime.sparse(dim, dim, csr.indptr.tolist(), csr.indices.tolist(), csr.data.tolist())
         flow = SparseFlow(exe.runtime, [(omega, mode), (-omega, mode)], period=period)
-    options = Options(start, duration, *exe.tolerances, math.inf)
-    angle = (math.sin(omega * (start + duration)) - math.sin(omega * start)) / omega
-    expected = math.cos(angle) * np.eye(dim) - 1j * math.sin(angle) * swaps
-    for columns in (np.eye(dim), swaps[:, ::2]):
+    # A shorter request at the same phase may reuse the first, tighter
+    # period pair. Moving the start changes the monodromy and the tail.
+    for t0, cycles, columns in ((start, 8, np.eye(dim)), (start, 5, swaps[:, ::2]),
+                                (start + .41, 5, swaps[:, ::2])):
+        duration = cycles * period + .37
+        options = Options(t0, duration, *exe.tolerances, math.inf)
+        angle = (math.sin(omega * (t0 + duration)) - math.sin(omega * t0)) / omega
+        expected = math.cos(angle) * np.eye(dim) - 1j * math.sin(angle) * swaps
         actual = export_array(exe, flow.apply(upload_array(exe, columns), options))
         assert_allclose(actual, expected @ columns, rtol=0, atol=8e-5 if exe.fp32 else 2e-9)
 

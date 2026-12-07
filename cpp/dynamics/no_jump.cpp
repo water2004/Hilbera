@@ -457,8 +457,8 @@ struct NoJumpFlow::Impl {
     const PeriodMap& period_map(double start, const Clock& clock, std::uint64_t count,
                                 PeriodMap* temporary) {
         for (const auto& memo : period_cache) {
-            if (memo.start == start && memo.count == count && memo.rtol == clock.rtol && memo.atol == clock.atol &&
-                memo.max_step == clock.max_step)
+            if (memo.start == start && memo.rtol / memo.count <= clock.rtol / count &&
+                memo.atol / memo.count <= clock.atol / count && memo.max_step <= clock.max_step)
                 return memo;
         }
         PeriodMap maps{start, clock.rtol, clock.atol, clock.max_step, count, {}};
