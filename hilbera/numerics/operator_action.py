@@ -51,14 +51,15 @@ def _csr_pair(exe, expr):
             r.sparse(cols, rows, adj_offsets, adj_indices, adj_values))
 
 
-def native_actions(lower):
+def native_actions(lower, *, batched=False):
     from .._core import OperatorAction
 
     exe = lower.exe
     read = sparse_reader(lower.scalar)
+    item_bytes = 8 if exe.fp32 else 16
 
     def lift(operand, ambient, axes):
-        inner = prepare(operand)
+        inner = prepare(operand, True)
         count = len(factors(ambient))
         rest = ambient.dim // operand.source.dim
         if axes == tuple(range(count - len(axes), count)):
@@ -66,8 +67,22 @@ def native_actions(lower):
         gather, restore, _, _ = ket_permutation(exe, ambient, axes)
         return OperatorAction(inner, rest, gather, restore)
 
+    def coordinate_action(rows, cols, coordinates):
+        if not coordinates:
+            return OperatorAction.zero(rows, cols)
+        dense_bytes = rows * cols * item_bytes
+        # One dense array supports both directions. CSR actions retain
+        # separate forward/adjoint values, indices and row pointers.
+        csr_bytes = 2 * len(coordinates) * (item_bytes + 8) + (rows + cols + 2) * 8
+        if dense_bytes <= max(4096, csr_bytes) and not (
+                rows == cols and all(i == j for i, j in coordinates)):
+            positions = exe.runtime.indices([i + rows*j for i, j in coordinates])
+            values = exe.runtime.upload(len(coordinates), 1, number_bytes(coordinates.values()))
+            return OperatorAction(exe.runtime.place([values], [positions], rows, cols))
+        return sparse_action(exe, rows, cols, coordinates)
+
     @cache
-    def prepare(expr):
+    def prepare(expr, batch=batched):
         rows, cols = shape(expr)
         if expr.operation == "identity":
             return OperatorAction.identity(rows)
@@ -93,40 +108,37 @@ def native_actions(lower):
                 axes, _, (inner,), _ = local
                 return lift(inner, expr.source, axes)
 
+        # A compact local matrix consumes one batch directly. Resolve placement
+        # first so spectator identities never become entries in this candidate.
+        # Reuse the small dense storage allowance from coordinate lowering.
+        if (batch and expr.operation in ("tensor", "sum", "stack_kets", "stack_bras")
+                and rows * cols * item_bytes <= 4096):
+            coordinates = read(expr)
+            if coordinates is not None:
+                return coordinate_action(rows, cols, coordinates)
+
         match expr.operation, expr.args:
             case "tensor", (a, b):
-                return OperatorAction(prepare(a), prepare(b))
+                return OperatorAction(prepare(a, batch), prepare(b, batch))
             case "sum" | "stack_kets" | "stack_bras", (a, b):
-                return OperatorAction.blocks(prepare(a), prepare(b), expr.operation != "stack_bras",
+                return OperatorAction.blocks(prepare(a, batch), prepare(b, batch), expr.operation != "stack_bras",
                                              expr.operation != "stack_kets")
             case "dag", (operand,):
-                return prepare(operand).dual()
+                return prepare(operand, batch).dual()
             case "scale", (coefficient, operand):
-                return prepare(operand).scaled(lower.scalar(coefficient))
+                return prepare(operand, batch).scaled(lower.scalar(coefficient))
 
         coordinates = read(expr)
         if coordinates is not None:
-            if not coordinates:
-                return OperatorAction.zero(rows, cols)
-            item_bytes = 8 if exe.fp32 else 16
-            dense_bytes = rows * cols * item_bytes
-            # One dense array supports both directions. CSR actions retain
-            # separate forward/adjoint values, indices and row pointers.
-            csr_bytes = 2 * len(coordinates) * (item_bytes + 8) + (rows + cols + 2) * 8
-            if dense_bytes <= max(4096, csr_bytes) and not (
-                    rows == cols and all(i == j for i, j in coordinates)):
-                positions = exe.runtime.indices([i + rows*j for i, j in coordinates])
-                values = exe.runtime.upload(len(coordinates), 1, number_bytes(coordinates.values()))
-                return OperatorAction(exe.runtime.place([values], [positions], rows, cols))
-            return sparse_action(exe, rows, cols, coordinates)
+            return coordinate_action(rows, cols, coordinates)
 
         match expr.operation, expr.args:
             case "add", (a, b):
-                return OperatorAction.add(prepare(a), prepare(b))
+                return OperatorAction.add(prepare(a, batch), prepare(b, batch))
             case "compose", (a, b):
-                return OperatorAction.compose(prepare(a), prepare(b))
+                return OperatorAction.compose(prepare(a, batch), prepare(b, batch))
             case "power", (operand, exponent):
-                base, result = prepare(operand), OperatorAction.identity(rows)
+                base, result = prepare(operand, batch), OperatorAction.identity(rows)
                 while exponent:
                     if exponent & 1:
                         result = OperatorAction.compose(result, base)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from ..algebra.linear import Ket
+from ..algebra.spaces import factors
 from ..algebra.states import DensityOperator
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution, uniform
@@ -41,7 +42,7 @@ def _compile(instrument, exe, spectators=1):
         valid = trace_preserving(operators, lower, dim, tolerance if exe.fp32 or single else 1e-10)
     if valid is False:
         raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
-    prepare = native_actions(lower)
+    prepare = native_actions(lower, batched=spectators > 1)
     groups = [[prepare(k.expression) for k in group] for group in instrument.outcomes.values()]
     return Measurement(exe.runtime, groups, tolerance, spectators, valid is True)
 
@@ -68,11 +69,19 @@ def _prepared(state, instrument, backend, device, precision):
         return coords, placed, exe, _compile(placed, exe), None, single
     axes, output_axes = geometry
     if isinstance(state, Ket):
-        gather, _, active, rest = ket_permutation(exe, state.space, axes)
-        coords = exe.runtime.gather(coords, gather, active, rest)
+        if _trailing_axes(state.space, axes):
+            coords = coords.view(instrument.source.dim, spectators)
+        else:
+            gather, _, active, rest = ket_permutation(exe, state.space, axes)
+            coords = exe.runtime.gather(coords, gather, active, rest)
     else:
         coords = grouped_density(exe, coords.view(state.space.dim**2, 1), state.space, axes)
     return coords, placed, exe, _compile(instrument, exe, spectators), output_axes, single
+
+
+def _trailing_axes(space, axes):
+    count = len(factors(space))
+    return axes == tuple(range(count - len(axes), count))
 
 
 def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
@@ -82,6 +91,8 @@ def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
         r, d = exe.runtime, target.dim
         if not axes:
             values = values.view(d, 1) if pure else values.view(d, d)
+        elif pure and _trailing_axes(target, axes):
+            values = values.view(d, 1)
         elif pure:
             _, restore, _, _ = ket_permutation(exe, target, axes)
             values = r.gather(values, restore, d, 1)
