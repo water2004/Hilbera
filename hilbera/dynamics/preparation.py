@@ -1,5 +1,6 @@
 """Bind dynamics and reuse numerical preparations across endpoint operations."""
 
+import atexit
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
@@ -57,6 +58,10 @@ def _preparer(exe):
         return _PreparedDynamics(adapter.prepare(model._on(space), execution=exe))
 
     return prepare
+
+
+# Release native generators while their Python coefficient callbacks can still be destroyed.
+atexit.register(_preparer.cache_clear)
 
 
 def prepare_dynamics(model, space, exe, adapter=None):
