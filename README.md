@@ -6,8 +6,11 @@ Hilbera is a finite-dimensional quantum mechanics library. The examples below pu
 
 ## Install and configure
 
-Build the default CPU backend with `python -m pip install ".[arrays]"` (Python
-3.11+, a C++17 compiler, and CMake). The `arrays` extra enables NumPy array
+Build the CPU backend with `python -m pip install ".[arrays]"` (Python
+3.11+, a C++17 compiler, CMake, and LP64 OpenBLAS with LAPACK enabled).
+Set CMake's `CMAKE_PREFIX_PATH` if OpenBLAS is outside its default search
+path. For a source build on Windows, `HILBERA_BLAS_DLL_DIR` can point to the
+OpenBLAS runtime DLL directory. The `arrays` extra enables NumPy array
 inspection via `matrix`; it is optional for execution. Install `.[qutip]`
 to use the optional FP64 QuTiP reference backend.
 
@@ -21,12 +24,6 @@ python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON
 On Windows use an MSVC toolchain supported by your CUDA toolkit and make its
 DLLs available (usually via `CUDA_PATH`). For distributable builds replace
 `native` with the target CUDA architecture list.
-
-For larger CPU matrix products, a source build can use an installed
-[LP64 BLAS](https://cmake.org/cmake/help/latest/module/FindBLAS.html) via
-`--config-settings cmake.define.HILBERA_BLAS=ON`. Set CMake's
-`CMAKE_PREFIX_PATH` if the installation is outside the default search path.
-On Windows, `HILBERA_BLAS_DLL_DIR` can point to its runtime DLL directory.
 
 ~~~python
 import hilbera as hb

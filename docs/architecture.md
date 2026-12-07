@@ -24,7 +24,7 @@ result. A new experiment should compose these parts using ordinary Python.
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
 | `backends/` | Native solver preparation, structure-based representations and the QuTiP adapter | Backend contract, bound model and numerical analysis |
-| `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen or optional CUDA libraries |
+| `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen, OpenBLAS/LAPACK and optional CUDA libraries |
 | `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
 | `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
 | `measurement/channels.py`, `operations.py` | Kraus preparation and layout checks; probabilities, conditional states and sampling | Instrument, shared operator actions and numerical states |
@@ -165,14 +165,16 @@ CPU storage, scalar execution and sampling live in `cpu_runtime.cpp`, with
 factorizations, CSR products, and eigenbasis preparation in `cpu_linalg.cpp`
 and `cpu_eigenbasis.cpp`. CUDA resources and kernel implementations are
 separated from runtime dispatch (`cuda_resources.cuh`, `cuda_kernels.cuh`,
-and `cuda_runtime.cu`). Eigen can use optional BLAS/LAPACK; CUDA uses cuBLAS,
-cuSPARSE, cuSOLVER and native kernels. Both runtimes share the trajectory and
+and `cuda_runtime.cu`). CPU builds require LP64 OpenBLAS with LAPACK enabled.
+Eigen uses its BLAS for matrix products; general CPU eigensolves use its
+LAPACK directly. CUDA uses cuBLAS, cuSPARSE, cuSOLVER and native kernels.
+Both runtimes share the trajectory and
 integration algorithms and execute the same scalar programs. CPU can call an
 opaque Python coefficient; CUDA rejects it without transferring the model.
 
 A stiff, constant FP64 sparse density generator can additionally prepare an
-eigenbasis, up to 2,048 active coordinates, with Eigen, optional LAPACK, or
-CUDA 13.2+.
+eigenbasis, up to 2,048 active coordinates, with LAPACK on CPU or cuSOLVER
+with CUDA 13.2+.
 The shortcut checks the eigenvector and inverse residuals against the original
 operator. For a few input columns it checks the actual reconstruction and
 weights each mode's trace-norm residual by its amplitude and decay. A poorly

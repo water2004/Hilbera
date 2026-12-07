@@ -1,8 +1,7 @@
 #include "cpu_linalg.hpp"
 
-#ifndef HILBERA_LAPACK
-#include <Eigen/Eigenvalues>
-#else
+#include <algorithm>
+#include <cmath>
 #include <limits>
 
 // LP64 Fortran ABI, including the trailing lengths of the character arguments.
@@ -13,21 +12,19 @@ extern "C" void zgeev_(const char* jobvl, const char* jobvr, const int* n,
                        hb::Complex* vl, const int* ldvl, hb::Complex* vr, const int* ldvr,
                        hb::Complex* work, const int* lwork, double* rwork, int* info,
                        std::size_t jobvl_len, std::size_t jobvr_len);
-#endif
 
 namespace hb::cpu_detail {
 
 bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values, Complex* vectors) {
     const auto size = rows * rows;
-    std::vector<Complex> matrix;
-    if (!input.is_complex)
-        matrix.assign(input.real, input.real + size);
-    const auto* source = input.is_complex ? input.complex : matrix.data();
-    const auto finite = [](Complex z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); };
-    if (!std::all_of(source, source + size, finite)) return false;
-#ifdef HILBERA_LAPACK
     // GEEV overwrites its input.
-    if (input.is_complex) matrix.assign(source, source + size);
+    std::vector<Complex> matrix;
+    if (input.is_complex)
+        matrix.assign(input.complex, input.complex + size);
+    else
+        matrix.assign(input.real, input.real + size);
+    const auto finite = [](Complex z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); };
+    if (!std::all_of(matrix.begin(), matrix.end(), finite)) return false;
     const auto n = static_cast<int>(rows);
     const char jobvl = 'N', jobvr = 'V';
     const int ldvl = 1;
@@ -46,14 +43,6 @@ bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values,
     std::vector<Complex> work(lwork);
     geev(work.data());
     if (info != 0) return false;
-#else
-    const auto n = static_cast<Eigen::Index>(rows);
-    const Eigen::Map<const Eigen::MatrixXcd> mapped(source, n, n);
-    const Eigen::ComplexEigenSolver<Eigen::MatrixXcd> solver(mapped, true);
-    if (solver.info() != Eigen::Success) return false;
-    std::copy_n(solver.eigenvalues().data(), rows, values);
-    std::copy_n(solver.eigenvectors().data(), size, vectors);
-#endif
     return std::all_of(values, values + rows, finite) && std::all_of(vectors, vectors + size, finite);
 }
 

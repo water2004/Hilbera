@@ -5,11 +5,11 @@ from numpy.testing import assert_allclose, assert_array_equal
 from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, operator, time_coefficient
 from hilbera.algebra.expression import Expression
 from hilbera.numerics.coordinates import export_array, upload_array
-from hilbera.numerics.execution import execution
+from hilbera.numerics.execution import _core_module, execution
 from hilbera.numerics.fourier import operator_modes, period
 from hilbera.numerics.lowering import lowerer
 
-core = pytest.importorskip("hilbera._core")
+core = _core_module()
 
 
 def space_of(dim):

@@ -3,7 +3,6 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 pytest.importorskip("qutip")
-pytest.importorskip("hilbera._core")
 
 from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, identity, time_coefficient
 from hilbera.backends.qutip import prepare

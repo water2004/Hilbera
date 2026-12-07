@@ -6,7 +6,9 @@ Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下
 
 ## 安装与配置
 
-用 `python -m pip install ".[arrays]"` 构建原生 CPU 后端。需要 Python 3.11 或更新版本、C++17 编译器和 CMake。`arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
+用 `python -m pip install ".[arrays]"` 构建原生 CPU 后端。需要 Python 3.11 或更新版本、C++17 编译器、CMake，以及启用 LAPACK 的 LP64 OpenBLAS。若 OpenBLAS 不在默认搜索路径，可用 CMake 的 `CMAKE_PREFIX_PATH` 指定安装位置。Windows 源码构建可通过 `HILBERA_BLAS_DLL_DIR` 指定运行时 DLL 目录。
+
+`arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
 
 有兼容的 NVIDIA 驱动和 CUDA 工具链时，可同时构建 CUDA 后端：
 
@@ -15,8 +17,6 @@ python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON
 ```
 
 Windows 使用 CUDA 工具链支持的 MSVC，并确保进程能加载工具链 DLL（通常通过 `CUDA_PATH`）。为别的显卡构建时，将 `native` 换成目标架构列表。
-
-大型 CPU 矩阵乘法可在构建时通过 `--config-settings cmake.define.HILBERA_BLAS=ON` 使用系统中的 [LP64 BLAS](https://cmake.org/cmake/help/latest/module/FindBLAS.html)。非标准安装路径可用 CMake 的 `CMAKE_PREFIX_PATH` 指定。Windows 下可将 `HILBERA_BLAS_DLL_DIR` 指向相应 DLL 目录。
 
 ```python
 import hilbera as hb

@@ -35,6 +35,8 @@
 - Keep generic integration and exponential algorithms separate from quantum
   generators and instruments. Bind using native enum names and keep math out
   of the nanobind wrappers.
+- CPU builds require LP64 OpenBLAS with LAPACK. Fail on a missing or
+  incompatible dependency rather than shipping a slower build variant.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

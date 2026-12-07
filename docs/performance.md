@@ -35,7 +35,7 @@ The dense model used seeded complex Gaussian matrices (seed 331): $H$
 was symmetrized and scaled by $1/\sqrt{192}$; the independent collapse
 matrix by $0.4/\sqrt{192}$. The drive coefficient was
 $1+0.5\cos(3.2t)$, the initial state was basis ket 0, and each interval
-lasted 0.45 µs. With the optional OpenBLAS 0.3.34 build, the warm CPU FP64
+lasted 0.45 µs. With OpenBLAS 0.3.34, the warm CPU FP64
 time was **737 ms with one thread** and **289 ms with four threads**.
 FP32 with four BLAS threads took **29.5 ms** and differed from the FP64
 reference by $3.76\times10^{-7}$, matching the CUDA FP32 error scale.
@@ -127,7 +127,7 @@ column is the largest matrix-entry error over the tested endpoints.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Python Native `f85d9bb`, OpenBLAS ×4 | 0.218 | 6.00 | 8.7 | 8.5 | $1.54\times10^{-12}$ / $1.54\times10^{-12}$ |
 | C++ CPU `3280b44`, default | 0.077 | 60.06 | 59,980 | 77,340 | $5.30\times10^{-8}$ / $2.04\times10^{-8}$ |
-| C++ CPU, default Eigen | 0.061 | 43.28 | 15.7 | 10.3 | $4.52\times10^{-13}$ / $4.52\times10^{-13}$ |
+| C++ CPU, historical Eigen-only build | 0.061 | 43.28 | 15.7 | 10.3 | $4.52\times10^{-13}$ / $4.52\times10^{-13}$ |
 | C++ CPU, OpenBLAS ×4 | 0.066 | 5.19 | 7.6 | 7.5 | $6.73\times10^{-13}$ / $6.73\times10^{-13}$ |
 | CUDA | 0.075 | 5.50 | 2.7 | 1.6 | $9.59\times10^{-13}$ / $9.59\times10^{-13}$ |
 
@@ -136,10 +136,10 @@ explicit stepper even for this constant generator. Its large imaginary
 frequencies and decay scales forced many steps. The previous optional CPU
 and CUDA eigenbases accelerated the `1e-8` case but failed their acceptance
 bound at `1e-9`. The new check uses the actual projection residuals, their
-decay and final phase error. Eigen made the reusable path available in the
-default build. It is still expensive to prepare: 43.2 s here, versus 5.11 s
-with four OpenBLAS threads and 5.43 s on CUDA. The small warm timings do not
-include those costs.
+decay and final phase error. Preparing the reusable eigenbasis took 43.2 s
+in the older Eigen-only build, 5.11 s with four OpenBLAS threads and 5.43 s
+on CUDA. Native CPU builds now require OpenBLAS with LAPACK. The small warm
+timings do not include preparation.
 
 When the eigenbasis is rejected or not available, the constant sparse
 action no longer falls back to explicit RK. The restarted Arnoldi route

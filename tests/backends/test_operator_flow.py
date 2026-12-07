@@ -11,9 +11,9 @@ from hilbera import CUDA, NATIVE, HilbertSpace, Ket, OperatorSpace, coherent, co
 from hilbera import harmonic, matrix, operator, t, time_coefficient
 from hilbera.dynamics.preparation import operator_flow
 from hilbera.numerics.coordinates import export_array, upload_array
-from hilbera.numerics.execution import execution
+from hilbera.numerics.execution import _core_module, execution
 
-core = pytest.importorskip("hilbera._core")
+core = _core_module()
 
 
 OPTIONS = dict(rtol=1e-10, atol=1e-12, max_step=None)

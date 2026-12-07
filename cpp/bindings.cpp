@@ -21,7 +21,13 @@
 namespace nb = nanobind;
 using namespace nb::literals;
 
+extern "C" char* openblas_get_config();
+
 NB_MODULE(_core, module) {
+    const char* blas = openblas_get_config();
+    if (std::strstr(blas, "USE64BITINT") || std::strstr(blas, "NO_LAPACK "))
+        throw nb::import_error("Hilbera requires LP64 OpenBLAS with LAPACK enabled");
+
     using namespace hb;
     using nogil = nb::call_guard<nb::gil_scoped_release>;
     static_assert(sizeof(Complex) == 2 * sizeof(double));
