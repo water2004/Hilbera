@@ -198,6 +198,14 @@ template<class Z> struct ReadDot {
     }
 };
 
+template<class Z> struct ReadNormSquared {
+    const Z* data;
+    __device__ double operator()(std::size_t i) const {
+        const double re = data[i].x, im = data[i].y;
+        return re * re + im * im;
+    }
+};
+
 struct RealSum {
     __device__ double operator()(double a, double b) const { return a + b; }
 };

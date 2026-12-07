@@ -97,8 +97,8 @@ class CudaRuntime final : public Runtime {
     // Runtime::mutex is reserved for higher-level, multi-operation transactions.
     std::mutex calls_;
     std::shared_ptr<void> partial_, scalar_, info_, rng_, rng_batch_;
-    std::shared_ptr<void> sparse_workspace_;
-    std::size_t sparse_workspace_bytes_ = 0;
+    std::shared_ptr<void> workspace_;
+    std::size_t workspace_bytes_ = 0;
     int next_uniform_ = uniform_batch_size;
 
     struct Call {
@@ -124,12 +124,12 @@ class CudaRuntime final : public Runtime {
         return allocate_buffer(stream_, count, item_size, kind, lo, hi);
     }
 
-    void* sparse_workspace(std::size_t needed) {
-        if (needed > sparse_workspace_bytes_) {
-            sparse_workspace_ = allocate(needed, 1);
-            sparse_workspace_bytes_ = needed;
+    void* workspace(std::size_t needed) {
+        if (needed > workspace_bytes_) {
+            workspace_ = allocate(needed, 1);
+            workspace_bytes_ = needed;
         }
-        return sparse_workspace_.get();
+        return workspace_.get();
     }
 
     const DeviceDelete& allocation(const std::shared_ptr<void>& storage) const {
@@ -220,15 +220,24 @@ class CudaRuntime final : public Runtime {
     }
 
     template<class T, class Reader, class Combine>
-    T reduce(std::size_t n, Reader read, Combine combine) {
-        if (!n) return {};
+    void reduce_to(T* out, std::size_t n, Reader read, Combine combine) {
+        if (!n) {
+            check(cudaMemsetAsync(out, 0, sizeof(T), stream()), "clear CUDA reduction");
+            return;
+        }
         const auto count = blocks(n);
         auto* work = static_cast<T*>(partial_.get());
-        auto* out = static_cast<T*>(scalar_.get());
         reduce_kernel<<<count, block_size, 0, stream()>>>(count == 1 ? out : work, n, read, combine);
         if (count > 1)
             reduce_kernel<<<1, block_size, 0, stream()>>>(out, count, ReadPartial<T>{work}, combine);
         launch_check();
+    }
+
+    template<class T, class Reader, class Combine>
+    T reduce(std::size_t n, Reader read, Combine combine) {
+        if (!n) return {};
+        auto* out = static_cast<T*>(scalar_.get());
+        reduce_to(out, n, read, combine);
         return read_scalar(out);
     }
 
@@ -681,7 +690,7 @@ public:
                 check(cusparseSpMV_bufferSize(handle, op, &x, csr.descriptor, operands.input, &y,
                                               operands.output, type, alg, &needed), "query cuSPARSE SpMV workspace");
                 check(cusparseSpMV(handle, op, &x, csr.descriptor, operands.input, &y, operands.output,
-                                   type, alg, sparse_workspace(needed)), "cuSPARSE CSR SpMV");
+                                   type, alg, workspace(needed)), "cuSPARSE CSR SpMV");
                 return;
             }
             constexpr auto alg = CUSPARSE_SPMM_CSR_ALG1;
@@ -693,7 +702,7 @@ public:
             check(cusparseSpMM_bufferSize(handle, op, op, &x, csr.descriptor, operands.input, &y,
                                           operands.output, type, alg, &needed), "query cuSPARSE SpMM workspace");
             check(cusparseSpMM(handle, op, op, &x, csr.descriptor, operands.input, &y, operands.output,
-                               type, alg, sparse_workspace(needed)), "cuSPARSE CSR SpMM");
+                               type, alg, workspace(needed)), "cuSPARSE CSR SpMM");
         });
     }
 
@@ -753,6 +762,24 @@ public:
             return reduce<cuDoubleComplex>(a.size(), ReadDot<Z>{ap, bp}, ComplexSum{});
         });
         return {result.x, result.y};
+    }
+
+    std::vector<double> squared_norms(const std::vector<Array>& arrays) override {
+        if (arrays.size() <= 1) return Runtime::squared_norms(arrays);
+        Call call(*this);
+        std::vector<double> weights(arrays.size());
+        const auto bytes = product(weights.size(), sizeof(double));
+        auto* out = static_cast<double*>(workspace(bytes));
+        precision([&](auto z) {
+            using Z = decltype(z);
+            for (std::size_t i = 0; i < arrays.size(); ++i) {
+                const auto& a = arrays[i];
+                reduce_to(out + i, a.size(), ReadNormSquared<Z>{ptr<Z>(a)}, RealSum{});
+            }
+        });
+        to_host(weights.data(), out, bytes);
+        synchronize_stream();
+        return weights;
     }
 
     Complex trace(const Array& a) override {

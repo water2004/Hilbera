@@ -128,6 +128,13 @@ public:
                                       double duration, DecayPart part) = 0;
 
     virtual Complex dot(const Array& a, const Array& b) = 0; // conjugate-linear in a
+    // Independent physical weights, accumulated in double before host readback.
+    virtual std::vector<double> squared_norms(const std::vector<Array>& arrays) {
+        std::vector<double> weights;
+        weights.reserve(arrays.size());
+        for (const auto& a : arrays) weights.push_back(dot(a, a).real());
+        return weights;
+    }
     virtual Complex trace(const Array& a) = 0;
     virtual double max_abs(const Array& a) = 0; // nonfinite values return infinity
     virtual double one_norm(const Array& a) = 0;

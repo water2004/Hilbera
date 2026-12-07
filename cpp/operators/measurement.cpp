@@ -241,7 +241,8 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
     extent(rows, cols);
     std::vector<Branch> branches;
     branches.reserve(groups_.size());
-    double total = 0;
+    std::vector<Array> norm_inputs;
+    if (pure) norm_inputs.reserve(groups_.size());
     const auto tolerance = std::max(tol_, input_tol);
     OperatorAction::Scratch scratch;
     for (const auto& group : groups_) {
@@ -260,7 +261,6 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
             extent(d, spectators_);
             branch.value = runtime_->empty(d, spectators_);
             group.front().apply(*runtime_, branch.value, state, false, scratch);
-            branch.probability = runtime_->dot(branch.value, branch.value).real();
         } else {
             // Each local result occupies one active-fast column of the coarse Kraus stack.
             const auto joint_dim = extent(d, spectators_);
@@ -270,12 +270,18 @@ std::vector<Measurement::Branch> Measurement::probabilities(const Array& state, 
                 auto local = branch.value.view(d, spectators_, i * joint_dim);
                 group[i].apply(*runtime_, local, state, false, scratch);
             }
-            branch.probability = runtime_->dot(branch.value, branch.value).real();
         }
-        if (!std::isfinite(branch.probability) || branch.probability < 0)
-            throw std::invalid_argument("invalid measurement probability");
-        total += branch.probability;
+        if (pure) norm_inputs.push_back(branch.value);
         branches.push_back(std::move(branch));
+    }
+    const auto weights = pure ? runtime_->squared_norms(norm_inputs) : std::vector<double>{};
+    double total = 0;
+    for (std::size_t i = 0; i < branches.size(); ++i) {
+        auto& weight = branches[i].probability;
+        if (pure) weight = weights[i];
+        if (!std::isfinite(weight) || weight < 0)
+            throw std::invalid_argument("invalid measurement probability");
+        total += weight;
     }
     if (std::abs(total - 1) > tolerance)
         throw std::invalid_argument("measurement probabilities do not sum to one");
