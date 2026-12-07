@@ -60,6 +60,7 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $crt = Get-ChildItem -LiteralPath (Join-Path $vs 'VC/Redist/MSVC') -Directory |
+              Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } |
               Sort-Object { [version] $_.Name } -Descending |
               ForEach-Object { Get-ChildItem -Path "$($_.FullName)/x64/Microsoft.VC*.CRT" -Directory } |
               Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'msvcp140.dll') } |

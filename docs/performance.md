@@ -151,3 +151,37 @@ SciPy `expm_multiply` took 12.0 s on the same compressed CSR matrix. The
 Arnoldi route does not assume diagonalizability, but it is still slow for a
 wide spectral band. Reusing an accepted eigenbasis can be worthwhile for
 repeated endpoints; that speedup does not apply to the general case.
+
+### OpenBLAS thread limits
+
+These runs use the repaired Windows CPU wheel (OpenBLAS 0.3.34) on the
+same i7-12700K, with no startup thread environment override. The default
+limit was 20 logical CPUs. The other runs set the limit through
+`configure(cpu_threads=...)`. The four workloads above use the same physical
+inputs, FP64, `rtol=1e-9` and `atol=1e-11` at every limit.
+
+| Workload (first / warm) | Default (20) | 1 thread | 4 threads |
+| --- | ---: | ---: | ---: |
+| Driven density, 3 levels (ms) | 2.73 / 0.190 | 4.64 / 0.204 | 3.06 / 0.182 |
+| Driven density, 192 levels (ms) | 1321 / 775 | 2319 / 1817 | 1272 / 912 |
+| Sparse trajectory and measurement, 23,328 levels (ms) | 12.0 / 6.33 | 12.4 / 6.22 | 12.6 / 6.18 |
+| Stiff block, 1,800 coordinates (s / ms) | 6.92 / 9.05 | 9.97 / 8.15 | 6.37 / 6.11 |
+
+Dense first endpoints include model preparation; sparse trajectory preparation
+is separate (68, 82 and 79 ms, respectively). The stiff block's first times
+include model and eigenbasis preparation; its warm endpoint is at 0.40 us.
+At 0.41 us its warm times were 8.38, 9.02 and 11.42 ms. The largest entry
+errors against the references were $1.1\times10^{-10}$ (three-level),
+$1.25\times10^{-11}$ (dense), and $7.83\times10^{-13}$ (stiff). All three
+trajectory samples gave the same counts with the same seed (135, 39, 126).
+
+Threads helped the dense workload and eigenbasis preparation. They made
+little difference for the small system or sparse trajectories. In a clean
+CPython 3.12 process, loading OpenBLAS at its default limit committed about
+2.4 GiB of private memory while the working set stayed near 23 MiB. Changing
+the limit to one after initialization did not release the buffers. With
+`OPENBLAS_NUM_THREADS=1` set before process launch, the same process had about
+12 MiB of private commit after loading OpenBLAS and 141 MiB after its first
+LAPACK call. For parallel trajectory workers, set the startup limit before
+launching the workers. The [OpenBLAS runtime variables](https://www.openmathlib.org/OpenBLAS/docs/runtime_variables/)
+describe the available controls.

@@ -30,7 +30,7 @@ hb.configure(backend="native", precision="fp64", seed=7)
 
 默认使用原生 CPU、FP64。配置只影响数值计算，物理模型不变。同一随机流在演化和测量中连续使用。CUDA 中已经求值的态和映射留在设备上；`matrix` 显式导出一份坐标。切换设备或精度后，用 `hb.transfer(value)` 显式迁移已有数值对象，原对象保留原来的存储和精度。
 
-`hb.configure(cpu_threads=2)` 设置 Hilbera 所链接的 OpenBLAS 实例在当前进程里的线程上限，`hb.cpu_threads()` 返回实际生效的上限。默认沿用 OpenBLAS 的启动设置，并在能取得进程 CPU 亲和性信息时检查上限。外层并行计算独立轨迹时，可以在各工作进程启动时设为 `cpu_threads=1`。
+`hb.configure(cpu_threads=2)` 设置 Hilbera 所链接的 OpenBLAS 实例在当前进程里的线程上限，`hb.cpu_threads()` 返回实际生效的上限。默认沿用 OpenBLAS 的启动设置，并在能取得 CPU 亲和性信息时按可用逻辑核数限制上限。用多个进程跑独立轨迹时，建议在启动进程前设置 `OPENBLAS_NUM_THREADS=1`。这样也能减少 Windows 上 OpenBLAS 启动时分配的缓冲区；在 Python 中调低线程数不会释放已分配的缓冲区。
 
 ## 电子与核：从超精细哈密顿量到演化
 
