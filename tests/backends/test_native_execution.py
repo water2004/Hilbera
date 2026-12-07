@@ -907,3 +907,31 @@ def test_arnoldi_preserves_small_input_column_weights(environment):
     for index in (0, 1):
         assert_allclose(result[:, index] / weights[index], reference, atol=3*rtol)
     assert_array_equal(result[:, 2], 0)
+
+
+def test_constant_sparse_components_restore_carriers_on_every_column(environment):
+    from scipy.linalg import block_diag
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    size, duration = 18, .37
+    weights = [1., 1e-17, 3e4]
+    x = np.exp(1j * np.arange(size)[:, None] / 3) * weights
+    generators, endpoints = [], []
+    for length, carrier in ((9, 1e8 + .25), (7, -1e8 - .6), (2, 0.)):
+        drift = np.diag(-.2 + 1j*np.linspace(-.45, .35, length))
+        drift += np.diag(np.full(length-1, .31-.14j), 1)
+        if not carrier:
+            drift[0, 0] = 0  # This component has a missing CSR diagonal.
+        raw = drift + 1j * carrier * np.eye(length)
+        generators.append(raw)
+        endpoints.append(np.exp(1j*carrier*duration) * expm(duration*(raw - 1j*carrier*np.eye(length))))
+    a = csr_array(block_diag(*generators))
+    expected = block_diag(*endpoints)
+    flow = SparseFlow(exe.runtime, size, a.indptr.tolist(), a.indices.tolist(), a.data.tolist())
+    options = Options(0., duration, *exe.tolerances, np.inf)
+    assert_allclose(export_array(exe, flow.matrix(options)), expected, atol=3e-6)
+    result = export_array(exe, flow.apply(upload_array(exe, x), options))
+    assert_allclose(result / weights, (expected @ x) / weights, atol=4e-6)

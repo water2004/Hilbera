@@ -4,6 +4,8 @@
 #include "integration.hpp"
 #include "periodic.hpp"
 
+#include <numeric>
+
 namespace hb {
 
 using runtime_ops::check_finite;
@@ -67,6 +69,7 @@ struct SparseFlow::Impl {
     std::size_t dim = 0;
     double fastest = 0, norm_bound, entries = 0, period;
     FieldExtents field;
+    Array component_phases;
     std::vector<double> frequencies;
     std::optional<CyclePair> cycle_pair;
     std::vector<std::pair<double, SparseArray>> modes;
@@ -95,6 +98,11 @@ struct SparseFlow::Impl {
         }
     }
 
+    void restore_phases(Array& result, double duration) const {
+        if (component_phases.storage)
+            runtime->diagonal_exp(result, component_phases, result, duration);
+    }
+
     void action(Array& out, const Array& in, double time, double scale,
                 const std::vector<Complex>& anchors = {}) const {
         for (std::size_t i = 0; i < modes.size(); ++i) {
@@ -111,6 +119,71 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
                        double one_norm_bound, double period)
     : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound, period)) {}
 
+namespace {
+
+// For A_ij != 0, a diagonal D commutes with A if D_ii = D_jj. Choose
+// one imaginary origin on each undirected component before casting to FP32.
+// Only a narrow, one-sided band is shifted: every residual frequency is
+// smaller than its original one. A missing diagonal thus needs no fill.
+Array center_components(Runtime& rt, std::size_t size, const std::vector<Index>& offsets,
+                        const std::vector<Index>& columns, const std::vector<Complex>& values,
+                        std::vector<Complex>& reduced) {
+    if (!rt.fp32 || offsets.size() != size + 1 || offsets.front() != 0 ||
+        columns.size() != values.size() || offsets.back() != static_cast<Index>(values.size()))
+        return {}; // The ordinary upload validates malformed input.
+    std::vector<std::size_t> parent(size), diagonal(size, values.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    const auto root = [&](std::size_t i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    };
+    for (std::size_t row = 0; row < size; ++row) {
+        if (offsets[row] > offsets[row + 1] || offsets[row + 1] > offsets.back())
+            return {};
+        for (auto k = offsets[row]; k < offsets[row + 1]; ++k) {
+            const auto col = static_cast<std::size_t>(columns[k]);
+            if (col >= size)
+                return {};
+            if (col == row) {
+                if (diagonal[row] != values.size() || !std::isfinite(values[k].imag()))
+                    return {};
+                diagonal[row] = k;
+            } else if (values[k] != Complex{}) {
+                parent[root(row)] = root(col);
+            }
+        }
+    }
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> lo(size, inf), hi(size, -inf);
+    for (std::size_t row = 0; row < size; ++row) {
+        const auto bin = root(row);
+        parent[row] = bin; // Flatten the full path for the restoration pass.
+        const double omega = diagonal[row] == values.size() ? 0 : values[diagonal[row]].imag();
+        lo[bin] = std::min(lo[bin], omega);
+        hi[bin] = std::max(hi[bin], omega);
+    }
+    std::vector<Complex> phases(size);
+    for (std::size_t row = 0; row < size; ++row) {
+        const auto bin = parent[row];
+        if (lo[bin] <= 0 && hi[bin] >= 0)
+            continue;
+        const double width = hi[bin] - lo[bin];
+        if (width > std::min(std::abs(lo[bin]), std::abs(hi[bin])))
+            continue;
+        const double center = lo[bin] + 0.5 * width;
+        if (reduced.empty())
+            reduced = values;
+        phases[row] = Complex(0, center);
+        reduced[diagonal[row]] -= phases[row];
+    }
+    return reduced.empty() ? Array{} : rt.registers(size, phases.data());
+}
+
+} // namespace
+
 SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
                        const std::vector<Index>& offsets, const std::vector<Index>& columns,
                        const std::vector<Complex>& values)
@@ -118,13 +191,16 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
     if (!size)
         throw std::invalid_argument("constant sparse flow requires nonempty coordinates");
     std::lock_guard lock(runtime->mutex);
-    auto matrix = runtime->sparse(size, size, offsets, columns, values);
+    std::vector<Complex> reduced;
+    impl_->component_phases = center_components(*runtime, size, offsets, columns, values, reduced);
+    const auto& coefficients = reduced.empty() ? values : reduced;
+    auto matrix = runtime->sparse(size, size, offsets, columns, coefficients);
     std::vector<double> column_sums(size), radii(size);
     std::vector<Complex> diagonal(size);
     for (std::size_t row = 0; row < size; ++row) {
         for (auto k = offsets[row]; k < offsets[row + 1]; ++k) {
             const auto column = static_cast<std::size_t>(columns[k]);
-            const Complex z = runtime->fp32 ? Complex(static_cast<std::complex<float>>(values[k])) : values[k];
+            const Complex z = runtime->fp32 ? Complex(static_cast<std::complex<float>>(coefficients[k])) : coefficients[k];
             const double magnitude = std::abs(z);
             if (!std::isfinite(magnitude))
                 throw std::invalid_argument("nonfinite stored sparse coefficient");
@@ -159,7 +235,7 @@ SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::size_t size,
 }
 
 std::optional<SparseArray> SparseFlow::constant_mode() const {
-    if (impl_->modes.size() == 1 && impl_->fastest == 0)
+    if (impl_->modes.size() == 1 && impl_->fastest == 0 && !impl_->component_phases.storage)
         return impl_->modes.front().second;
     return std::nullopt;
 }
@@ -189,6 +265,12 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
     const auto n = impl.dim;
     if (!n || !clock.duration || impl.modes.empty())
         return identity(rt, n);
+    if (!impl.norm_bound) {
+        auto result = identity(rt, n);
+        impl.restore_phases(result, clock.duration);
+        check_finite(rt, result);
+        return result;
+    }
     const auto plan = action_polynomial(impl.norm_bound, impl.field, clock.duration, clock.rtol,
                                         runtime_ops::storage_epsilon(rt));
     // Sparse products for all basis columns versus a single dense GEMM.
@@ -229,7 +311,8 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
         }
     }
     if (!use_actions)
-        return exponential(rt, result, clock.duration);
+        result = exponential(rt, result, clock.duration);
+    impl.restore_phases(result, clock.duration);
     check_finite(rt, result);
     return result;
 }
@@ -268,6 +351,7 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
         if (!result.storage)
             result = adaptive(state, clock, {});
     }
+    impl.restore_phases(result, clock.duration);
     check_finite(rt, result);
     return result;
 }
