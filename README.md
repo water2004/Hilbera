@@ -45,12 +45,22 @@ hb.configure(backend="native", precision="fp64", seed=7)
 # hb.configure(backend="qutip", precision="fp64", seed=7)
 ~~~
 
-This sets the numerical environment, independent of the model. The native
-CPU backend in FP64 is the default. Sampling advances the configured stream
-across evolutions and measurements. CUDA retains evaluated states and maps
-on the selected device. `matrix` explicitly exports a copy. After switching
-devices or precision, use `hb.transfer(value)` to migrate an existing
-numerical expression; the original keeps its storage and precision.
+The initial defaults are native CPU and FP64. `configure` changes only the
+arguments supplied. Each numerical call first uses any explicit
+`backend=`, `device=` and `precision=`, then inherits unspecified settings
+from its resident numerical inputs, then uses the defaults. Conflicting
+inputs require the conflicting setting to be specified. A CUDA device
+ordinal selects CUDA if no backend is named. QuTiP is FP64 only.
+
+An explicit change moves the data needed for that call. The original value
+keeps its storage; switching FP32/FP64 on the same GPU stays on the device.
+`hb.transfer(value, backend=..., device=..., precision=...)` moves numerical
+leaves explicitly, and `hb.transfer(value)` targets the configured defaults.
+`matrix` exports coordinates to the host. Each runtime has a continuing
+random stream shared by evolution and measurement. `configure(seed=...)`
+restarts only the selected stream; simply switching environments does not.
+Seed each environment you use to reproduce a mixed-backend run, or supply
+an explicit `rng` to the sampling operations.
 
 `hb.configure(cpu_threads=2)` sets the process-wide thread limit for the
 OpenBLAS instance linked to Hilbera. `hb.cpu_threads()` reports the effective
@@ -127,6 +137,18 @@ psi_shot = evolve_once(psi0, dynamics, ns(100))
 
 Each `dissipator(...)` adds its own channel. `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
 
+With CUDA installed, the same model can run successive intervals in different environments:
+
+~~~python
+psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.CUDA, precision="fp32")
+psi_shot = evolve_once(psi_shot, dynamics, ns(20))  # Same GPU and precision
+Iz_mean = expectation(psi_shot, Iz)               # Reduction on the GPU
+psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.NATIVE, precision="fp64")
+~~~
+
+The model in this example is time independent. For a time-dependent model,
+pass the absolute `start=` of each interval as usual.
+
 For an envelope and a carrier, use the symbolic time `t` in microseconds.
 Here $\omega$ is in rad/µs and $\Omega$ is in MHz:
 
@@ -148,9 +170,9 @@ for absolute time, `breakpoints=` for known discontinuities, and
 default tolerances; use FP64 when small rates, detunings, or tight tolerances
 require it. Time and scalar phase remain double precision in both modes.
 
-Repeated calls automatically reuse numerical preparations. Optional
-`compile(dynamics, space=electron & nucleus)` prepares ahead of time or
-binds an `OperatorSpace` layout for deterministic density evolution.
+Repeated calls automatically reuse numerical preparations. Pass
+`layout=` directly to `evolve` or `evolution_map` to use a verified
+invariant block layout.
 
 ## Photon measurement and conditional state
 
@@ -188,7 +210,20 @@ read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
 ~~~
 
-The map retains its Kraus operators, evolution intervals, and composition. Once the context is known, `source` and `target` describe the Hilbert spaces without running a solver. `compile` prepares reusable actions; use `read_then_wait.matrix()` only when you explicitly need the superoperator matrix. For a square map, `E.solve(rhs)` uses a coordinate factorization. If the output cannot determine the input space uniquely, pass `space=` or `layout=`. An `OperatorSpace` selects coordinates, such as invariant direct-sum blocks.
+The map retains its Kraus operators, evolution intervals, and composition. Use
+`read_then_wait.on(joint.space)` to bind the source without running a solver.
+`OperatorSpace` selects coordinates, such as invariant direct-sum blocks.
+Composition permits lossless layout expansion, but does not discard coherences.
+An evolution or Kraus stage can specify its own backend, device and precision;
+a composition passes its weighted intermediate operators from stage to stage.
+For a sum or difference with conflicting outputs, use
+`E.apply(rho, backend=..., precision=...)` to choose the common environment.
+These arguments do not override settings explicitly fixed on individual stages.
+
+Use `E.matrix()` only when you need the superoperator coordinates.
+`E.solve(rhs)` uses a factorization and returns an unnormalized operator.
+Both accept execution settings for the final matrix or solve; use `space=`
+or `layout=` if the source cannot be inferred.
 
 ## Optical driving across a direct sum
 

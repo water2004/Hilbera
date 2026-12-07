@@ -14,13 +14,14 @@ result. A new experiment should compose these parts using ordinary Python.
 | `algebra/spaces.py` | Primitive spaces, composites, bases, tensor traversal and explicit space maps | Linear maps |
 | `algebra/placement.py` | Space placement, active support and disjoint tensor components | Spaces and expressions |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
-| `numerics/execution.py` | Runtime selection, precision and continuing random stream | Lazy native runtime factories |
+| `numerics/execution.py` | Default settings, input-based environment selection, migration and continuing random streams | Built-in adapter names and lazy native runtime factories |
 | `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
 | `numerics/operator_action.py`, `sparse_coordinates.py` | Shared lowering to Hilbert-space actions and bounded symbolic sparse coordinates | Bound expressions, basis order and execution |
 | `numerics/fourier.py` | Separate scalar coefficients from constant terms; retain exact frequencies | Algebra |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
 | `numerics/basis_order.py`, `operator_space.py` | Basis permutations; full and blocked density coordinates and grouping | Spaces and execution |
-| `maps.py` | Operator-map expressions, layout binding, preparation and explicit coordinate solves | Algebra, instruments, numerical coordinates, and prepared density flows |
+| `maps.py` | Operator-map expressions, layout binding, application and solve interfaces | Algebra, instruments and numerical map execution |
+| `numerics/map_execution.py` | Stage environments, streamable actions, explicit endpoint matrices and factorizations | Bound map terms, prepared density flows and Kraus actions |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
 | `backends/` | Native solver preparation, structure-based representations and the QuTiP adapter | Backend contract, bound model and numerical analysis |
@@ -70,15 +71,18 @@ identity, a composition, a sum or difference, or explicit coordinates.
 Binding checks the source and target spaces and chooses layouts. It passes
 the resulting target of one map to the next, so a destructive measurement
 can remove a tensor factor without normalizing the surviving operator.
-Arithmetic branches must agree on input and output layouts. A difference
-of maps need not be positive. A no-jump selection keeps loss and omits only
-the selected recycling terms.
+Arithmetic branches must agree on the Hilbert endpoints. Composition may
+embed a blocked output into a wider input layout and arithmetic can use a
+shared wider output layout. No implicit narrowing drops coordinates. A
+difference of maps need not be positive. A no-jump selection keeps loss
+and omits only the selected recycling terms.
 
 The Hilbert endpoints, numerical layouts, and executable preparations are
 separate. `source`, `target`, `source_layout`, and `target_layout` do not
 lower operators or construct solvers. An `OperatorSpace` may specify an
 ordered direct-sum partition; its numeric indices are generated only when
-needed. `compile(map, space=...)` attaches reusable actions. Kraus maps,
+needed. `map.on(space=..., layout=...)` binds the source without preparing
+numerics. Kraus maps,
 instruments, and ordinary operator application use the same rectangular
 Hilbert-space action as dynamics. Evolution maps use the backend's linear
 density flow. A blocked layout is checked on the entire selected operator
@@ -91,7 +95,15 @@ measurement removes a factor.
 endpoint relation permits it. For ambiguous relations, such as an
 unbound destructive operation, the caller supplies the source. Explicit
 materialization and solves can reuse combined endpoint matrices and LU
-factorizations on the selected device. A full local map can act on joint operator blocks indexed
+factorizations on the selected device. Heterogeneous stages keep their own
+settings. A composition forwards packed coordinates to each stage without
+building its matrix. Addition and subtraction apply both branches to the
+same input and resolve a common destination; explicit settings on
+`apply`, `matrix`, or `solve` resolve conflicts and supplement stage settings
+where they are not pinned. Explicit matrices of heterogeneous maps apply
+the stages to batches of basis operators and are not substituted for
+ordinary application. Their error includes any intermediate FP32 rounding.
+A full local map can act on joint operator blocks indexed
 by spectator pairs, preserving their coherences; a reduced block layout
 does not define an action on discarded coordinates.
 
@@ -109,14 +121,28 @@ state, Hamiltonian and collapse terms consistently.
 
 ## Numerical Boundary
 
-`configure` selects the process's default backend, device, precision and
-random stream. Symbolic models can be reused unchanged. Numerical leaves retain
-their owner and dtype. All CUDA arrays, indices and prepared operators belong
-to the runtime's stream; an incompatible owner is an error. Use `transfer`
-for explicit migration and `matrix` for host export. QuTiP uses the same
-FP64 host coordinates and converts them at its solver boundary only. CPU
-and CUDA storage and arithmetic are complex64 or complex128 as selected.
-Absolute time, scalar registers, and probability control use double precision.
+`configure` changes only explicitly supplied defaults. Each operation
+resolves backend, CUDA ordinal, and precision from explicit settings, then
+unique resident input settings, then defaults. A device ordinal without a
+named backend selects CUDA. Conflicts require the relevant explicit
+setting; unsupported backend/precision combinations fail. Symbolic models
+are unchanged by selection. Numerical leaves retain their owner and dtype.
+
+An explicit target authorizes migration when needed. Compatible CPU
+storage is reused, including FP64 host coordinates shared with the QuTiP
+adapter. A same-device CUDA cast orders the two runtime streams with events
+and converts the array on the device. CPU/CUDA transfers and transfers
+between distinct CUDA devices use native host staging where necessary.
+`transfer` can select a target explicitly; `matrix` requests host export.
+Moving data does not normalize it or change its Hilbert space. A precision
+change revalidates normalized states when they are used as states, with a
+tolerance that accounts for earlier FP32 roundoff. Absolute time, scalar
+registers, and probability control use double precision.
+
+Each available backend/device/precision tuple retains its runtime and
+continuing random stream. A seed resets only the selected stream; binding,
+preparation, and migration do not draw random numbers. An explicit
+`rng.random()` overrides the runtime stream for that operation.
 
 `configure(cpu_threads=...)` sets a limit on Hilbera's linked OpenBLAS
 instance. It is not part of the execution cache key and is not stored on
@@ -131,12 +157,15 @@ defers worker creation until the first parallel BLAS call, so an initial
 `configure(cpu_threads=...)` also controls pool allocation. The loader
 does not change the process environment.
 
-Ordinary calls bind and prepare automatically, caching by model, Hilbert
-space, execution and layout. Explicitly compiled dynamics pins its
-environment; a symbolic map can be prepared in a new environment unless its
-terms pin one. A prepared dynamics supplies `coherent` for ket endpoints,
+Ordinary calls bind and prepare automatically. Each runtime has a bounded
+model cache keyed by symbolic generator, space and adapter; density flows
+are cached separately by layout and selected collapse indices within that
+preparation. Switching defaults does not clear these caches. Lowered
+coordinates, native endpoints and explicit matrix or LU caches have their
+own size limits. A prepared generator supplies `coherent` for ket endpoints,
 `once` for sampled endpoints, and `operator_flow(layout, silent)` for linear
-density propagation. The density action is shared by evolution and maps.
+density propagation. A custom `Backend` factory takes the bound dynamics
+and the selected `execution=`. The density action is shared by evolution and maps.
 `silent` contains indices in the original collapse list: it removes
 recycling only. Endpoint caches are separate from preparation; they include
 absolute phase and solver options where necessary. Opaque callbacks can
@@ -238,8 +267,9 @@ operator. For a few input columns it checks the actual reconstruction and
 weights each mode's trace-norm residual by its amplitude and decay. A poorly
 conditioned or insufficiently accurate candidate uses the Arnoldi action on
 the same device. Two recent factorizations
-are retained independently of the input state and elapsed time. No spectral
-cache is built at `compile` time. The FP32 path uses the sparse flow directly.
+are retained independently of the input state and elapsed time. They are
+built when an eligible propagation first needs them. The FP32 path uses
+the sparse flow directly.
 
 On independent tensor factors the deterministic propagators commute at all
 times, so they can act consecutively on the joint state. Common spectator

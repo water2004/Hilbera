@@ -1,5 +1,28 @@
 # Native performance
 
+### Automatic preparation and environment selection
+
+Compared with explicit preparation on `048c3ce`, using matched Windows
+Release builds, CPython 3.12, one OpenBLAS thread, and the RTX 2000 Ada.
+All cases use FP64, `rtol=1e-9` and `atol=1e-11`. First use includes
+model preparation after runtime selection; warm values are medians of
+five timed batches, synchronized before and after each batch. Export is
+outside the timing. The old and new coordinate arrays were bitwise equal
+within each backend for all three cases.
+
+| Model | CPU first, old -> new (ms) | CPU warm (ms) | CUDA first, old -> new (ms) | CUDA warm (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Three-level constant decay | 2.36 -> 2.27 | 0.0108 -> 0.0113 | 47.1 -> 47.3 | 0.246 -> 0.223 |
+| Two weighted decay maps | 0.76 -> 0.65 | 0.0090 -> 0.0099 | 6.34 -> 2.34 | 0.264 -> 0.262 |
+| Driven local open system, 36 joint levels | 6.32 -> 6.49 | 3.99 -> 4.10 | 17.1 -> 17.5 | 12.10 -> 12.18 |
+
+First-use CUDA latency varied between runs. The sub-microsecond CPU
+overhead on the smallest warm calls is visible at that scale. These are
+same-environment timings; an explicit CPU/GPU switch additionally moves
+the live state and needed numerical inputs.
+
+### Original native comparison
+
 These timings compare the Python Native implementation at `f85d9bb` with
 the C++ and CUDA implementations on Windows, Python 3.12, an Intel
 i7-12700K and an NVIDIA RTX 2000 Ada (CUDA 13.2, driver 596.36). The reference

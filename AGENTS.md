@@ -14,15 +14,17 @@
   adapters consume the model; model code must not consume backend objects.
   Read [the architecture](docs/architecture.md) before crossing module layers.
 - Treat runtime, device, precision and RNG state as numerical concerns.
-  Retain numerical ownership through composed operations. Require explicit
-  export or migration; do not silently fall back or round a stored value.
+  Resolve explicit settings before resident inputs and defaults. Keep
+  resident values in place unless the caller chooses a different environment;
+  move or cast without normalizing, and never silently fall back.
 - Keep symbolic scalar evaluation and the propagation loop native on CPU and
   CUDA. Ordinary calls prepare automatically. Use the shared scalar program
   and proved structure instead of backend-specific physics rules.
 - Preserve map operands, evolution intervals, and selected collapse channels
-  in symbolic form. Space and layout queries only bind types. Preparation
-  must not materialize a superoperator; explicit matrix inspection or a
-  coordinate solve may. Keep unnormalized branch weights.
+  in symbolic form. Space/layout binding is mathematical; execution prepares
+  automatically. Apply heterogeneous stages in order without materializing a
+  superoperator. Keep unnormalized branch weights and never drop coherences
+  to make two layouts agree.
 - Reuse resolved tensor support and the same linear density action for
   deterministic endpoints and maps. Preserve structure-based shortcuts
   only where their mathematical conditions are verified; leave room for

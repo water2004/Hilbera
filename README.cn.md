@@ -30,7 +30,9 @@ hb.configure(backend="native", precision="fp64", seed=7)
 # hb.configure(backend="qutip", precision="fp64", seed=7)
 ```
 
-默认使用原生 CPU、FP64。配置只影响数值计算，物理模型不变。同一随机流在演化和测量中连续使用。CUDA 中已经求值的态和映射留在设备上；`matrix` 显式导出一份坐标。切换设备或精度后，用 `hb.transfer(value)` 显式迁移已有数值对象，原对象保留原来的存储和精度。
+初始缺省值是原生 CPU、FP64。`configure` 只更新传入的设置。每次计算先采用显式的 `backend=`、`device=` 和 `precision=`，其余设置先从输入数值对象继承，再使用全局缺省值。多个输入有冲突时，须显式指定冲突的设置。单独指定设备编号表示选择 CUDA；QuTiP 只支持 FP64。
+
+显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 可以单独迁移数值对象；不指定目标的 `hb.transfer(value)` 迁移到全局缺省环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
 
 `hb.configure(cpu_threads=2)` 设置 Hilbera 所链接的 OpenBLAS 实例在当前进程里的线程上限，`hb.cpu_threads()` 返回实际生效的上限。默认沿用 OpenBLAS 的启动设置，并在能取得 CPU 亲和性信息时按可用逻辑核数限制上限。Windows wheel 在第一次需要并行 BLAS 运算时才创建自己的线程池。用多个进程跑独立轨迹时，在工作进程的初始化函数里先调用 `hb.configure(cpu_threads=1)` 即可，无需设置环境变量，也不会改变 NumPy 或 SciPy 的线程池。源码构建若链接系统 OpenBLAS，线程池何时创建由系统库决定。
 
@@ -99,6 +101,17 @@ psi_shot = evolve_once(psi0, dynamics, ns(100))
 
 两项 `dissipator` 保留两个独立跳跃通道。`evolve` 解主方程，返回平均密度算符；`evolve_once` 抽取一次随机演化，只返回末态。传入混合态时，单次演化保持密度算符表示。`expectation(rho, Iz)` 计算 $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$，只需给出核算符 `Iz`。
 
+安装 CUDA 后，同一模型可以分段选择不同的执行环境：
+
+```python
+psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.CUDA, precision="fp32")
+psi_shot = evolve_once(psi_shot, dynamics, ns(20))  # 继续使用同一块 GPU 和 FP32
+Iz_mean = expectation(psi_shot, Iz)               # 在 GPU 上计算期望值
+psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.NATIVE, precision="fp64")
+```
+
+此处的模型不含时。若模型含时，各段仍须用 `start=` 指定绝对起始时刻。
+
 高斯包络与载波可直接用符号时间 `t` 表达。这里时间用 µs，$\omega$ 用 rad/µs，$\Omega$ 用 MHz：
 
 ```python
@@ -113,7 +126,7 @@ psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500),
 
 原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
 
-模型第一次演化时自动准备，后续同一空间上的调用会复用。需要提前准备或选定不变分块时，可显式调用 `compile(dynamics, space=electron & nucleus)`，也可用 `layout=` 指定算符空间布局。
+模型首次计算时自动准备，后续同一空间与执行环境上的调用复用准备结果。需要指定不变分块时，直接向 `evolve` 或 `evolution_map` 传入 `layout=`。
 
 ## 光场测量：读出光子，留下物质态
 
@@ -151,7 +164,9 @@ read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
 ```
 
-映射保留 Kraus 算符、演化时间和组合关系。确定上下文后，查询 `source` 和 `target` 只解析空间，不运行求解器。`compile` 准备可复用的计算；确实需要超算符矩阵时，再调用 `read_then_wait.matrix()`。对于坐标维度相同的映射，`E.solve(rhs)` 通过矩阵分解求解；若无法从右侧算符唯一确定输入空间，就传入 `space=` 或 `layout=`。`OperatorSpace` 用来指定坐标布局，例如直和空间中的不变分块。
+映射保留 Kraus 算符、演化时间和组合关系。`read_then_wait.on(joint.space)` 只绑定输入空间，不运行求解器。`OperatorSpace` 可指定直和空间中的不变分块；组合时允许无损扩展布局，不会丢弃相干项。演化和 Kraus 映射可以各自指定后端、设备和精度，复合按顺序传递带权中间态。如果相加或相减的输出环境不同，用 `E.apply(rho, backend=..., precision=...)` 指定共同环境；各阶段显式设定的执行环境仍然有效。
+
+需要超算符坐标时使用 `E.matrix()`，解线性方程时使用 `E.solve(rhs)`，结果保留迹权重。两者都接受最终数值环境的设置。若无法唯一推断输入空间，传入 `space=` 或 `layout=`。
 
 ## 基态与激发态：直和中的光学跃迁
 
