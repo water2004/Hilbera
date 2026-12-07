@@ -380,6 +380,26 @@ public:
         });
     }
 
+    void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
+                   std::size_t rows, const Indices& order) override {
+        require(in.cols == out.cols && src <= in.rows && rows <= in.rows - src &&
+                dst <= out.rows && rows <= out.rows - dst && (!order.size || order.size == rows) &&
+                !overlaps(out, in), "invalid batched row copy");
+        write(out, is_complex(in), false, [&](auto* dest) {
+            using T = std::remove_pointer_t<decltype(dest)>;
+            const auto source = input(in);
+            const auto* indices = order.size ? index_data(order).data() : nullptr;
+            for (std::size_t j = 0; j < in.cols; ++j) {
+                const auto start = j * in.rows + src;
+                auto* column = dest + j * out.rows + dst;
+                for (std::size_t i = 0; i < rows; ++i) {
+                    const auto k = indices ? checked_index(indices[i], rows) : i;
+                    column[i] = source.template get<T>(start + k);
+                }
+            }
+        });
+    }
+
     void scatter(Array& out, const Array& a, const Indices& ix) override {
         require(a.size() == ix.size, "scatter index count mismatch");
         if (a.size() == 0) return;

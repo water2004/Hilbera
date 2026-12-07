@@ -21,7 +21,8 @@ void apply_density(Runtime& rt, Array& out, const Array& in, const Array& left_d
         return;
     const std::size_t d = left_drift.rows, plane = d * d;
     auto rho = in.view(d, d), target = out.view(d, d);
-    rt.gemm_batch(target, left_drift, rho, false, false, 1, 0, in.cols, plane, 0, plane);
+    auto batch = out.view(d, d * in.cols);
+    rt.gemm(batch, left_drift, in.view(d, d * in.cols), false, false, 1, 0);
     rt.gemm_batch(target, rho, right_drift, false, adjoint, 1, 1, in.cols, plane, plane, 0);
     recycling([&](const Array& left, const Array& right, bool right_adjoint) {
         apply_sandwich(rt, out, in, left, right, right_adjoint, scratch, 1);

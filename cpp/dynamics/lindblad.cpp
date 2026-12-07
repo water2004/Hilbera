@@ -381,15 +381,6 @@ void LindbladKernel::Action::drift(Array& out, const Array& in, const ScalarProg
     }
 }
 
-void LindbladKernel::Action::adjoints(Array& out, const Array& in) {
-    auto& r = kernel.rt();
-    const auto d = kernel.dim;
-    for (std::size_t first = 0; first < in.size(); first += d * d) {
-        auto target = out.view(d, d, first);
-        r.transform(target, in.view(d, d, first), true, true);
-    }
-}
-
 void LindbladKernel::Action::channel_sandwich(Array& out, const Array& in, const Group& group, const ScalarProgram& vm) {
     auto& r = kernel.rt();
     auto first = scratch_view(r, channel_left, in.rows, in.cols);
@@ -398,9 +389,9 @@ void LindbladKernel::Action::channel_sandwich(Array& out, const Array& in, const
     // Adjointing the intermediate applies the same summed L on the
     // other side, including all cross terms of this one channel.
     scratch.apply(r, first, in, group, vm.registers());
-    adjoints(dual, first);
+    runtime_ops::transpose_view(r, dual, first, first.rows, true);
     scratch.apply(r, second, dual, group, vm.registers());
-    adjoints(out, second);
+    runtime_ops::transpose_view(r, out, second, second.cols, true);
 }
 
 void LindbladKernel::Action::with_actions(Array& out, const Array& in, const ScalarProgram* vm) {
@@ -410,8 +401,7 @@ void LindbladKernel::Action::with_actions(Array& out, const Array& in, const Sca
     }
     auto& r = kernel.rt();
     const auto d = kernel.dim, plane = d * d;
-    constexpr std::size_t capacity = (8 * 1024 * 1024) / sizeof(Complex);
-    const auto width = std::min(std::size_t{8}, std::max(std::size_t{1}, capacity / plane));
+    const auto width = runtime_ops::batch_width(r, plane, in.cols);
     for (std::size_t start = 0; start < in.cols; start += width) {
         const auto cols = d * std::min(width, in.cols - start);
         const auto input = in.view(d, cols, start * plane);
@@ -420,9 +410,9 @@ void LindbladKernel::Action::with_actions(Array& out, const Array& in, const Sca
         auto right = scratch_view(r, reflected_action, d, cols);
         auto extra = scratch_view(r, contribution, d, cols);
         drift(target, input, vm);
-        adjoints(dual, input);
+        runtime_ops::transpose_view(r, dual, input, d, true);
         drift(right, dual, vm);
-        adjoints(extra, right);
+        runtime_ops::transpose_view(r, extra, right, cols, true);
         r.linear(target, {target, extra}, {1, 1});
         for (std::size_t i = 0; i < recycle.size(); ++i) {
             if (recycle[i] && !kernel.groups[i + 1].terms.empty()) {

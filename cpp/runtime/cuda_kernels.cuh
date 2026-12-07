@@ -139,6 +139,15 @@ __global__ void gather_kernel(Z* out, const Z* a, const Index* ix, std::size_t n
 }
 
 template<class Z>
+__global__ void copy_rows_kernel(Z* out, std::size_t out_stride, const Z* in, std::size_t in_stride,
+                                 const Index* order, std::size_t rows, std::size_t count) {
+    for (auto i = thread_index(); i < count; i += grid_stride()) {
+        const auto col = i / rows, row = i % rows;
+        out[col * out_stride + row] = in[col * in_stride + (order ? order[row] : row)];
+    }
+}
+
+template<class Z>
 __global__ void scatter_kernel(Z* out, const Z* a, const Index* ix, std::size_t n) {
     for (auto i = thread_index(); i < n; i += grid_stride()) out[ix[i]] = a[i];
 }

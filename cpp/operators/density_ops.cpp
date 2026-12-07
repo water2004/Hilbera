@@ -16,13 +16,16 @@ std::size_t square_dimension(std::size_t rows) {
 void apply_diagonal_sandwich(Runtime& rt, Array& out, const Array& in, const Array& rates,
                             double duration, Array& scratch) {
     const auto d = rates.rows;
-    auto adjoint = runtime_ops::scratch_view(rt, scratch, d, d);
-    for (std::size_t j = 0; j < in.cols; ++j) {
-        auto column = out.view(d, d, j * d * d);
-        rt.diagonal_exp(column, rates, in.view(d, d, j * d * d), duration);
-        rt.transform(adjoint, column, true, true);
+    const auto plane = d * d;
+    const auto width = runtime_ops::batch_width(rt, plane, in.cols);
+    for (std::size_t start = 0; start < in.cols; start += width) {
+        const auto cols = d * std::min(width, in.cols - start);
+        auto target = out.view(d, cols, start * plane);
+        auto adjoint = runtime_ops::scratch_view(rt, scratch, d, cols);
+        rt.diagonal_exp(target, rates, in.view(d, cols, start * plane), duration);
+        runtime_ops::transpose_view(rt, adjoint, target, d, true);
         rt.diagonal_exp(adjoint, rates, adjoint, duration);
-        rt.transform(column, adjoint, true, true);
+        runtime_ops::transpose_view(rt, target, adjoint, cols, true);
     }
 }
 
@@ -31,15 +34,15 @@ void apply_sandwich(Runtime& rt, Array& out, const Array& in, const Array& left,
     if (!in.cols)
         return;
     const std::size_t d = left.rows, plane = d * d;
-    constexpr std::size_t scratch_elements = (16 * 1024 * 1024) / sizeof(Complex);
-    const auto width = std::min({in.cols, std::size_t{32}, std::max(std::size_t{1}, scratch_elements / plane)});
+    const auto width = runtime_ops::batch_width(rt, plane, in.cols);
     if (scratch.size() < plane * width)
         scratch = rt.empty(plane, width);
     auto work = scratch.view(d, d);
     for (std::size_t first = 0; first < in.cols; first += width) {
         const auto count = std::min(width, in.cols - first);
-        auto rho = in.view(d, d, first * plane), target = out.view(d, d, first * plane);
-        rt.gemm_batch(work, left, rho, false, false, 1, 0, count, plane, 0, plane);
+        auto target = out.view(d, d, first * plane);
+        auto batch = scratch.view(d, d * count);
+        rt.gemm(batch, left, in.view(d, d * count, first * plane), false, false, 1, 0);
         rt.gemm_batch(target, work, right, false, adjoint, 1, beta, count, plane, plane, 0);
     }
 }

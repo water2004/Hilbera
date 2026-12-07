@@ -78,7 +78,6 @@ public:
         OperatorAction::Scratch drift_scratch;
 
         void drift(Array& out, const Array& in, const ScalarProgram* vm);
-        void adjoints(Array& out, const Array& in);
         void channel_sandwich(Array& out, const Array& in, const Group& group, const ScalarProgram& vm);
         void with_actions(Array& out, const Array& in, const ScalarProgram* vm);
     };

@@ -91,40 +91,32 @@ Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, 
     extent(out_stride, count);
     auto result = runtime.empty(out_stride, count);
     if (!count) return result;
-    if (std::all_of(kraus.begin(), kraus.end(), [](const auto& k) { return k.dense(); })) {
-        extent(left_stride, count);
-        auto scratch = runtime.empty(left_stride, count);
-        auto left = scratch.view(d, n), target = result.view(d, d);
-        const auto rho = state.view(n, n);
-        for (std::size_t i = 0; i < kraus.size(); ++i) {
-            const auto& k = *kraus[i].dense();
-            runtime.gemm_batch(left, k, rho, false, false, 1, 0, count, left_stride, 0, in_stride);
-            runtime.gemm_batch(target, left, k, false, true, 1, i == 0 ? 0 : 1,
-                               count, out_stride, left_stride, 0);
-        }
-        return result;
-    }
-
-    auto left = runtime.empty(d, n);
-    auto left_adjoint = runtime.empty(n, d);
-    auto output_adjoint = runtime.empty(d, d);
-    auto contribution = kraus.size() > 1 ? runtime.empty(d, d) : Array{};
+    const auto width = runtime_ops::batch_width(runtime, std::max(left_stride, out_stride), count);
+    Array left_storage, adjoint_storage, right_storage, contribution_storage;
     OperatorAction::Scratch scratch;
-    for (std::size_t j = 0; j < count; ++j) {
-        const auto rho = state.view(n, n, j * in_stride);
-        auto target = result.view(d, d, j * out_stride);
+    for (std::size_t start = 0; start < count; start += width) {
+        const auto batch = std::min(width, count - start);
+        const auto rho = state.view(n, n * batch, start * in_stride);
+        auto target = result.view(d, d * batch, start * out_stride);
+        auto left = runtime_ops::scratch_view(runtime, left_storage, d, n * batch);
         for (std::size_t i = 0; i < kraus.size(); ++i) {
             const auto& k = kraus[i];
-            // Spectator off-diagonal blocks need not be Hermitian.
             k.apply(runtime, left, rho, false, scratch);
-            runtime.transform(left_adjoint, left, true, true);
-            k.apply(runtime, output_adjoint, left_adjoint, false, scratch);
-            if (i == 0) {
-                runtime.transform(target, output_adjoint, true, true);
-            } else {
-                runtime.transform(contribution, output_adjoint, true, true);
-                runtime.linear(target, {target, contribution}, {1, 1});
+            if (const auto* matrix = k.dense()) {
+                auto planes = target.view(d, d);
+                runtime.gemm_batch(planes, left.view(d, n), *matrix, false, true, 1, i ? 1 : 0,
+                                   batch, out_stride, left_stride, 0);
+                continue;
             }
+            // Reflect the complete batch, including non-Hermitian spectator
+            // coherence blocks. Its n axis becomes contiguous for the second K.
+            auto adjoint = runtime_ops::scratch_view(runtime, adjoint_storage, n, d * batch);
+            runtime_ops::transpose_view(runtime, adjoint, left, d, true);
+            auto right = runtime_ops::scratch_view(runtime, right_storage, d, d * batch);
+            k.apply(runtime, right, adjoint, false, scratch);
+            auto term = i ? runtime_ops::scratch_view(runtime, contribution_storage, d, d * batch) : target;
+            runtime_ops::transpose_view(runtime, term, right, d * batch, true);
+            if (i) runtime.linear(target, {target, term}, {1, 1});
         }
     }
     return result;

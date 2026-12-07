@@ -542,6 +542,26 @@ public:
         });
     }
 
+    void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
+                   std::size_t rows, const Indices& order) override {
+        Call call(*this);
+        check_array(out, state_kind());
+        check_array(in, state_kind());
+        require(in.cols == out.cols && src <= in.rows && rows <= in.rows - src &&
+                dst <= out.rows && rows <= out.rows - dst && (!order.size || order.size == rows),
+                "invalid CUDA batched row copy");
+        reject_overlap(out, in);
+        const auto count = product(rows, in.cols);
+        if (!count) return;
+        const auto* indices = order.size ? index_ptr(order, rows, false) : nullptr;
+        precision([&](auto z) {
+            using Z = decltype(z);
+            copy_rows_kernel<<<blocks(count), block_size, 0, stream()>>>(
+                ptr<Z>(out) + dst, out.rows, ptr<Z>(in) + src, in.rows, indices, rows, count);
+            launch_check();
+        });
+    }
+
     void scatter(Array& out, const Array& a, const Indices& ix) override {
         Call call(*this);
         check_array(out, state_kind());

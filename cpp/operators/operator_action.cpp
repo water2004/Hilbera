@@ -87,26 +87,9 @@ struct OperatorAction::Data {
             after->apply(rt, out, middle, dual, child, alpha);
             return;
         }
-        case Kind::blocks: {
-            const bool join_input = dual ? split_rows : split_cols;
-            const bool join_output = dual ? split_cols : split_rows;
-            const auto leading_in = first->input(dual), leading_out = first->output(dual);
-            for (std::size_t j = 0; j < in.cols; ++j) {
-                const auto x = in.view(leading_in, 1, j * in.rows);
-                const auto y = in.view(second->input(dual), 1, j * in.rows + (join_input ? leading_in : 0));
-                auto a = out.view(leading_out, 1, j * out.rows);
-                first->apply(rt, a, x, dual, child, alpha);
-                if (join_output) {
-                    auto b = out.view(second->output(dual), 1, j * out.rows + leading_out);
-                    second->apply(rt, b, y, dual, child, alpha);
-                } else {
-                    auto b = scratch_view(rt, scratch.output, leading_out, 1);
-                    second->apply(rt, b, y, dual, child, alpha);
-                    rt.linear(a, {a, b}, {1, 1});
-                }
-            }
+        case Kind::blocks:
+            apply_blocks(rt, out, in, dual, scratch, child, alpha);
             return;
-        }
         case Kind::tensor:
             apply_tensor(rt, out, in, dual, scratch, child, alpha);
             return;
@@ -118,9 +101,37 @@ struct OperatorAction::Data {
         }
     }
 
-    static std::size_t batch_width(std::size_t entries, std::size_t columns) {
-        constexpr std::size_t capacity = (8 * 1024 * 1024) / sizeof(Complex);
-        return std::min({columns, std::size_t{32}, std::max(std::size_t{1}, capacity / entries)});
+    void apply_blocks(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child,
+                      Complex alpha) const {
+        const bool split_input = dual ? split_rows : split_cols;
+        const bool split_output = dual ? split_cols : split_rows;
+        const auto width = runtime_ops::batch_width(rt, std::max(in.rows, out.rows), in.cols);
+        for (std::size_t begin = 0; begin < in.cols; begin += width) {
+            const auto count = std::min(width, in.cols - begin);
+            const auto batch = in.view(in.rows, count, begin * in.rows);
+            auto target = out.view(out.rows, count, begin * out.rows);
+            const auto block = [&](const Data& op, std::size_t src, std::size_t dst, bool add) {
+                const auto n = op.input(dual), d = op.output(dual);
+                auto x = batch;
+                if (split_input && count == 1) {
+                    x = batch.view(n, 1, src);
+                } else if (split_input) {
+                    x = scratch_view(rt, scratch.input, n, count);
+                    rt.copy_rows(x, 0, batch, src, n);
+                }
+                const bool pack = split_output && count > 1;
+                auto y = pack || add ? scratch_view(rt, scratch.output, d, count)
+                                     : target.view(d, count, dst);
+                op.apply(rt, y, x, dual, child, alpha);
+                if (pack)
+                    rt.copy_rows(target, dst, y, 0, d);
+                else if (add)
+                    rt.linear(target, {target, y}, {1, 1});
+            };
+            block(*first, 0, 0, false);
+            block(*second, split_input ? first->input(dual) : 0, split_output ? first->output(dual) : 0,
+                  !split_output);
+        }
     }
 
     void apply_tensor(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child,
@@ -128,25 +139,21 @@ struct OperatorAction::Data {
         const auto a = first->input(dual), b = second->input(dual);
         const auto p = first->output(dual), q = second->output(dual);
         const auto middle = product(a, q), largest = std::max(middle, out.rows);
-        const auto width = batch_width(largest, in.cols);
+        const auto width = runtime_ops::batch_width(rt, largest, in.cols);
         auto transposed = scratch_view(rt, scratch.input, middle, width);
         auto operated = scratch_view(rt, scratch.output, largest, width);
-        // B acts on the contiguous axis of A tensor B. Transpose each
-        // intermediate column so A acts on its contiguous axis next.
+        // Fast-to-slow axes (q,a,count) -> (a,count,q). After A acts on
+        // the contiguous a axis, rotate (p,count,q) back to (q,p,count).
         for (std::size_t begin = 0; begin < in.cols; begin += width) {
             const auto count = std::min(width, in.cols - begin);
             auto current = operated.view(q, a * count);
             second->apply(rt, current, in.view(b, a * count, begin * in.rows), dual, child);
-            for (std::size_t j = 0; j < count; ++j) {
-                auto target = transposed.view(a, q, j * middle);
-                rt.transform(target, current.view(q, a, j * middle), true, false);
-            }
+            auto packed = transposed.view(a, q * count);
+            runtime_ops::transpose_view(rt, packed, current, q, false);
             auto next = operated.view(p, q * count);
-            first->apply(rt, next, transposed.view(a, q * count), dual, child, alpha);
-            for (std::size_t j = 0; j < count; ++j) {
-                auto target = out.view(q, p, (begin + j) * out.rows);
-                rt.transform(target, next.view(p, q, j * out.rows), true, false);
-            }
+            first->apply(rt, next, packed, dual, child, alpha);
+            auto target = out.view(q, p * count, begin * out.rows);
+            runtime_ops::transpose_view(rt, target, next, p * count, false);
         }
     }
 
@@ -158,21 +165,17 @@ struct OperatorAction::Data {
             first->apply(rt, grouped, in.view(local, spectators * in.cols), dual, child, alpha);
             return;
         }
-        const auto width = batch_width(rows, in.cols);
-        auto gathered = scratch_view(rt, scratch.input, local, spectators * width);
-        auto operated = scratch_view(rt, scratch.output, local, spectators * width);
+        const auto width = runtime_ops::batch_width(rt, rows, in.cols);
+        auto gathered = scratch_view(rt, scratch.input, rows, width);
+        auto operated = scratch_view(rt, scratch.output, rows, width);
         for (std::size_t begin = 0; begin < in.cols; begin += width) {
             const auto count = std::min(width, in.cols - begin);
-            for (std::size_t j = 0; j < count; ++j) {
-                auto column = gathered.view(local, spectators, j * rows);
-                rt.gather(column, in.view(rows, 1, (begin + j) * rows), gather, false);
-            }
+            auto packed = gathered.view(rows, count);
+            rt.copy_rows(packed, 0, in.view(rows, count, begin * rows), 0, rows, gather);
             auto batch = operated.view(local, spectators * count);
-            first->apply(rt, batch, gathered.view(local, spectators * count), dual, child, alpha);
-            for (std::size_t j = 0; j < count; ++j) {
-                auto column = out.view(rows, 1, (begin + j) * rows);
-                rt.gather(column, batch.view(local, spectators, j * rows), restore, false);
-            }
+            first->apply(rt, batch, packed.view(local, spectators * count), dual, child, alpha);
+            auto target = out.view(rows, count, begin * rows);
+            rt.copy_rows(target, 0, batch.view(rows, count), 0, rows, restore);
         }
     }
 };

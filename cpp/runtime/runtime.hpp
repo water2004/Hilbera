@@ -108,6 +108,10 @@ public:
     // A negative gather index contributes zero; scatter indices are unique.
     // partial_sum groups indices in order [output0 terms, output1 terms, ...].
     virtual void gather(Array& out, const Array& a, const Indices& ix, bool add) = 0;
+    // Copy a row slab across every column of disjoint arrays. Optional indices
+    // permute the rows within the source slab and are shared by all columns.
+    virtual void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
+                           std::size_t rows, const Indices& order = {}) = 0;
     virtual void scatter(Array& out, const Array& a, const Indices& ix) = 0;
     virtual void partial_sum(Array& out, const Array& a, const Indices& ix,
                              std::size_t terms) = 0;

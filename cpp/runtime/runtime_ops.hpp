@@ -2,12 +2,28 @@
 
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <limits>
 
 namespace hb::runtime_ops {
 
 inline double storage_epsilon(const Runtime& rt) {
     return rt.fp32 ? std::numeric_limits<float>::epsilon() : std::numeric_limits<double>::epsilon();
+}
+
+// Bound temporary arrays by bytes per column, allowing one complete column.
+inline std::size_t batch_width(const Runtime& rt, std::size_t entries, std::size_t columns) {
+    constexpr std::size_t workspace = 8 * 1024 * 1024;
+    const auto bytes = rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
+    return std::min(columns, std::max(std::size_t{1}, workspace / bytes / entries));
+}
+
+// Transpose the whole batch by treating its fast rows as one matrix axis.
+// No per-plane index table or submission is needed.
+inline void transpose_view(Runtime& rt, Array& out, const Array& in, std::size_t rows, bool conjugate) {
+    const auto cols = in.size() / rows;
+    auto target = out.view(cols, rows);
+    rt.transform(target, in.view(rows, cols), true, conjugate);
 }
 
 // The caller holds the runtime mutex.
