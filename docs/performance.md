@@ -2,6 +2,8 @@
 
 The [second-stage solver study](solver-study.cn.md) compares stiff, nonnormal actions, trajectory events and memory lifetimes against the first-stage branch at `642c9f0`. It includes first-use costs, SciPy results and measured endpoint errors.
 
+The [third-stage execution study](execution-study.cn.md) reports local-operator batch counts, first-use eigenbasis costs and independent NV readout and microwave comparisons across three revisions.
+
 ## Linux CPU solver strategy
 
 The baseline is main at `e1836c4`. Both checkouts used local Release builds on
