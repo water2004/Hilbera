@@ -2,6 +2,7 @@
 #include "evolution.hpp"
 #include "no_jump.hpp"
 #include "propagation/periodic.hpp"
+#include "propagation/exponential.hpp"
 
 namespace hb {
 
@@ -61,7 +62,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const bool constant = kernel.dimension() && action.constant();
     const auto* rates = constant && !mixed ? kernel.stationary_rates(true, clock.left) : nullptr;
     // A prepared drift can reuse its blocks even when a full exponential fits.
-    const bool exact = rates || (!structured && constant && evolution.fits_exponential(action));
+    const bool exact = rates || (!structured && constant && evolution.wants_propagator(action, state.cols, clock));
     const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
     if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
         sparse_drift = nullptr;
@@ -74,9 +75,9 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
         return shaped(coords);
     }
 
-    auto waiting = exact ? rt.empty(flat.rows, flat.cols) : Array{};
+    auto waiting = (exact || constant) ? rt.empty(flat.rows, flat.cols) : Array{};
     std::unique_ptr<Integrator> integrator;
-    if (!exact && !structured && !sparse_drift)
+    if (!constant && !structured)
         integrator = std::make_unique<Integrator>(rt, flat);
     Array candidate;
     const auto channels = kernel.channel_count();
@@ -104,6 +105,20 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
                     evolution.apply_exponential(out, initial, action, duration, remember);
             };
             end = wait_on_propagator(rt, waiting, elapsed, clock, initial_weight, threshold, apply, weight);
+        } else if (constant) {
+            // Constant mixed and matrix-free drifts retain an exponential
+            // action even when a dense sandwich would exceed its workspace.
+            const double rtol = std::max(8 * storage_epsilon(rt), clock.rtol / 16);
+            const auto apply = [&](Array& target, const Array& in, double scale) {
+                action(target, in, clock.left);
+                if (scale != 1)
+                    rt.linear(target, {target}, {scale});
+            };
+            const auto propagate = [&](Array& out, double delay, bool) {
+                out = exponential_action(rt, initial, std::numeric_limits<double>::infinity(), delay,
+                                         apply, rtol, clock.atol);
+            };
+            end = wait_on_propagator(rt, waiting, elapsed, clock, initial_weight, threshold, propagate, weight);
         } else {
             end = integrator->run(initial, elapsed, clock, std::ref(action), weight, threshold);
         }

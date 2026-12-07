@@ -10,7 +10,6 @@ namespace hb {
 Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
 // Guard speculative dense preparation. Explicit matrix requests own their output.
 bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0);
-inline constexpr std::size_t exponential_limit = 64;
 
 struct TaylorScale {
     std::size_t steps = 0;
@@ -32,6 +31,17 @@ private:
     Array term_, work_;
 };
 
-Array taylor_action(Runtime& rt, const Array& state, double bound, double duration, const ScaledAction& apply);
+TaylorScale action_scale(double norm_times_duration, double rtol, double epsilon);
+
+struct KrylovPlan {
+    std::size_t basis;
+    double cycles;
+};
+
+KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double polynomial_products);
+
+Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
+                         const ScaledAction& apply, double rtol, double atol,
+                         double entries_per_row = -1);
 
 } // namespace hb

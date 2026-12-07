@@ -20,6 +20,7 @@ inline Complex phase(double frequency, double time) {
     return {std::cos(angle), std::sin(angle)};
 }
 
+bool period_power_worthwhile(double count, std::size_t dimension, std::size_t columns);
 bool periodic_phase_matches(double frequency, double period, double count, double rtol);
 Clock period_step(const Runtime& rt, const Clock& clock, double duration, double count, double factor);
 Array apply_period_power(Runtime& rt, Array power, std::uint64_t cycles, const Array& state);

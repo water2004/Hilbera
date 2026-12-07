@@ -12,10 +12,10 @@ namespace hb::detail {
 // Restarted Arnoldi with the two-term local error estimate of EXPOKIT
 // (Sidje, ACM TOMS 24(1), 1998). A rejected step reuses its Krylov basis.
 Array sparse_exponential_action(Runtime& rt, const Array& state, double duration,
-                                double rtol, double atol, const SparseExponentialAction& apply) {
-    constexpr std::size_t max_basis = 36;
+                                double rtol, double atol, const SparseExponentialAction& apply,
+                                std::size_t basis_size, double cycle_budget) {
     constexpr std::size_t max_trials = 1000000;
-    const auto m = std::min(state.rows, max_basis);
+    const auto m = std::min(state.rows, basis_size);
     const auto pitch = m + 2;
     auto output = rt.empty(state.rows, state.cols);
     auto basis = rt.empty(state.rows, m + 1);
@@ -130,6 +130,13 @@ Array sparse_exponential_action(Runtime& rt, const Array& state, double duration
                 const double growth = error == 0 ? 4.0
                     : std::clamp(0.8 * std::pow(budget / error, 1.0 / k), 0.1, 4.0);
                 if (std::isfinite(candidate) && (error == 0 || (std::isfinite(error) && error <= budget))) {
+                    // The accepted projected step measures the bandwidth seen by
+                    // this input. If repeated orthogonalization would cost more
+                    // than the independently bounded block polynomial, switch
+                    // before advancing any column. An invariant basis always wins.
+                    if (!invariant && col == 0 && remaining == duration && step < remaining &&
+                        remaining / (step * growth) > cycle_budget)
+                        return {};
                     rt.linear(current, {work}, {scale});
                     remaining -= step;
                     step *= growth;

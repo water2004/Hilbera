@@ -1,8 +1,18 @@
 #include "periodic.hpp"
 #include "harmonic_flow.hpp"
+#include "exponential.hpp"
 #include "integration.hpp"
 
 namespace hb {
+
+bool period_power_worthwhile(double count, std::size_t dimension, std::size_t columns) {
+    // Direct RK advances the given columns for every cycle. The two checked
+    // cycle solves advance a full basis with tighter local tolerances. For
+    // the embedded order-four estimate, step counts scale as tol^(-1/5).
+    const double solve_columns = dimension * (std::pow(count / coarse_period_factor, 0.2)
+                                            + std::pow(count / fine_period_factor, 0.2));
+    return count * columns > solve_columns;
+}
 
 bool periodic_phase_matches(double frequency, double period, double count, double rtol) {
     return count * std::abs(phase(frequency, period) - Complex(1)) <= rtol * 0.05;
@@ -35,7 +45,8 @@ Array apply_period_power(Runtime& rt, Array power, std::uint64_t cycles, const A
 
 Array HarmonicFlow::periodic(const Array& state, const Clock& clock) {
     const double count = std::floor(clock.duration / period);
-    if (!std::isfinite(period) || count < 4 || count > 1e9 || dim > 32)
+    if (!std::isfinite(period) || count < 1 || count >= 0x1p53 ||
+        !fits_dense_exponential(runtime, dim, 8))
         return {};
     const double tail = std::fma(-count, period, clock.duration);
     if (tail < 0 || tail >= period)
@@ -47,10 +58,13 @@ Array HarmonicFlow::periodic(const Array& state, const Clock& clock) {
             return {};
         anchors.push_back(phase(frequency, clock.start));
     }
-    const auto id = runtime_ops::identity(rt, dim);
-    const auto endpoint = [&](double tightness) {
-        auto cycle = adaptive(id, period_step(rt, clock, period, count, tightness), anchors);
-        auto repeated = apply_period_power(rt, std::move(cycle), static_cast<std::uint64_t>(count), state);
+    const bool cached = cycle_pair && cycle_pair->start == clock.start && cycle_pair->count == count &&
+                        cycle_pair->rtol == clock.rtol && cycle_pair->atol == clock.atol &&
+                        cycle_pair->max_step == clock.max_step;
+    if (!cached && !period_power_worthwhile(count, dim, state.cols))
+        return {};
+    const auto endpoint = [&](const Array& cycle, double tightness) {
+        auto repeated = apply_period_power(rt, cycle, static_cast<std::uint64_t>(count), state);
         return adaptive(repeated, period_step(rt, clock, tail, count, tightness), anchors);
     };
     if (clock.rtol * coarse_period_factor / count < 8 * runtime_ops::storage_epsilon(rt))
@@ -58,7 +72,15 @@ Array HarmonicFlow::periodic(const Array& state, const Clock& clock) {
     // Check the applied endpoint, including the amplification from powering
     // a nonnormal period matrix and propagating the remaining tail.
     try {
-        auto coarse = endpoint(coarse_period_factor), fine = endpoint(fine_period_factor);
+        if (!cached) {
+            auto id = runtime_ops::identity(rt, dim);
+            auto coarse = adaptive(id, period_step(rt, clock, period, count, coarse_period_factor), anchors);
+            auto fine = adaptive(id, period_step(rt, clock, period, count, fine_period_factor), anchors);
+            cycle_pair = CyclePair{clock.start, count, clock.rtol, clock.atol, clock.max_step,
+                                   std::move(coarse), std::move(fine)};
+        }
+        auto coarse = endpoint(cycle_pair->coarse, coarse_period_factor);
+        auto fine = endpoint(cycle_pair->fine, fine_period_factor);
         auto delta = rt.empty(state.rows, state.cols);
         rt.linear(delta, {coarse, fine}, {1, -1});
         if (rt.error(coarse, fine, delta, clock.rtol, clock.atol) <= 0.25)

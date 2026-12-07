@@ -287,6 +287,12 @@ const Array* OperatorAction::diagonal_rates() const noexcept {
     return data_ && data_->rates.storage ? &data_->rates : nullptr;
 }
 
+double OperatorAction::row_work() const noexcept {
+    if (data_->kind == Data::Kind::sparse)
+        return double(data_->forward.entries) / data_->rows;
+    return double(data_->cols);
+}
+
 double OperatorAction::norm_bound() const noexcept {
     return data_ ? data_->norm_bound : std::numeric_limits<double>::infinity();
 }

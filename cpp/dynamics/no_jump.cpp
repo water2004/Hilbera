@@ -4,7 +4,6 @@
 #include "propagation/exponential.hpp"
 #include "propagation/harmonic_flow.hpp"
 #include "propagation/periodic.hpp"
-#include "propagation/sparse_exponential.hpp"
 
 #include <map>
 #include <numeric>
@@ -71,10 +70,12 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
         drift.apply(rt, out, in, false, scratch, alpha);
     };
     auto next = rt.empty(state.rows, state.cols);
-    if (!scale.steps) {
+    const double row_work = drift.row_work();
+    const double products = scale.steps ? double(scale.steps) * scale.degree : std::numeric_limits<double>::infinity();
+    const auto krylov = krylov_plan(state.rows, row_work, rtol, products);
+    if (threshold < 0 || !scale.steps || krylov.cycles > 1) {
         const auto propagate = [&](Array& out, double duration, bool) {
-            out = detail::sparse_exponential_action(rt, state, duration, rtol, clock.atol,
-                [&](Array& target, const Array& in) { apply(target, in, 1); });
+            out = exponential_action(rt, state, drift.norm_bound(), duration, apply, rtol, clock.atol, row_work);
         };
         if (threshold < 0) {
             propagate(next, remaining, false);
@@ -159,14 +160,14 @@ struct NoJumpFlow::Impl {
                 throw std::invalid_argument("local no-jump generator and tensor axes disagree");
             factors.push_back({std::make_unique<Impl>(runtime, n, std::move(values)), gather, restore});
         }
-        useful = true;
+        useful = std::all_of(factors.begin(), factors.end(), [](const Factor& f) { return f.flow->useful; });
     }
 
     Impl(std::shared_ptr<Runtime> rt, std::size_t n, std::vector<Complex> constant)
         : runtime(std::move(rt)), dim(n), period(std::numeric_limits<double>::infinity()) {
         std::map<double, std::vector<Complex>> host;
         host.emplace(0, std::move(constant));
-        prepare_blocks(host, dim);
+        prepare_blocks(host);
     }
 
     Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& modes, double p)
@@ -193,10 +194,10 @@ struct NoJumpFlow::Impl {
                     it->second[i] += entries[i];
             }
         }
-        prepare_blocks(host, exponential_limit);
+        prepare_blocks(host);
     }
 
-    void prepare_blocks(const std::map<double, std::vector<Complex>>& host, std::size_t block_limit) {
+    void prepare_blocks(const std::map<double, std::vector<Complex>>& host) {
         auto& r = *runtime;
         // If A + A^dagger is one constant scalar, the original global
         // threshold already determines the waiting time without a root solve.
@@ -248,7 +249,7 @@ struct NoJumpFlow::Impl {
                 diagonal.push_back(rows.front());
                 continue;
             }
-            if (n > block_limit)
+            if (!fits_dense_exponential(r, n, host.size() + 2))
                 return;
 
             Block block;
@@ -412,7 +413,7 @@ struct NoJumpFlow::Impl {
         // Reuse the same monodromy for repeated preparations at the initial phase.
         // After a jump the phase is generally different, so let the localizer run.
         const double whole = std::floor(clock.duration / period);
-        if (elapsed != 0 || whole < 4 || whole > 1e9)
+        if (elapsed != 0 || whole < 1 || whole >= 0x1p53 || !period_power_worthwhile(whole, 1, 1))
             return {};
         const auto count = static_cast<std::uint64_t>(whole);
         std::uint64_t budget = 1;
@@ -614,8 +615,12 @@ NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
 NoJumpFlow::~NoJumpFlow() = default;
 
 bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
-    constexpr std::size_t entry_limit = 512 * 1024;
-    return dimension && dimension <= 192 && modes <= entry_limit / (dimension * dimension);
+    // Host proof uses complex doubles for every mode, including on FP32
+    // runtimes. Budget simultaneous downloaded modes, block/augmented
+    // mode copies and square staging (positions, basis and workspace).
+    constexpr std::size_t capacity = (8 * 1024 * 1024) / sizeof(Complex);
+    return dimension && modes <= capacity / 3 &&
+           dimension <= capacity / dimension / (3 * modes + 5);
 }
 
 bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const noexcept {

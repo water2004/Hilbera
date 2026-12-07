@@ -26,7 +26,10 @@ private:
 class SpectralDensity {
 public:
     SpectralDensity(std::shared_ptr<Runtime> engine, const SparseArray& generator, std::size_t hilbert_dimension = 0);
-    std::optional<Array> apply(const Array& state, double duration, double rtol);
+    std::optional<Array> apply(const Array& state, double duration, double rtol, bool whole_space_only = false);
+    std::size_t storage_bytes() const {
+        return (values_.size() + vectors_.size() + inverse_.size() + residuals_.size()) * sizeof(Complex);
+    }
 
 private:
     std::shared_ptr<Runtime> runtime_;

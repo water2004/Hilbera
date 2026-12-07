@@ -13,9 +13,6 @@ using runtime_ops::storage_epsilon;
 
 namespace {
 constexpr Complex minus_i{0, -1};
-// Above this size, apply weighted Hilbert-space terms without materializing
-// every timed group. The separate constant-propagator budget lives in evolution.
-constexpr std::size_t timed_group_matrix_limit = 64;
 } // namespace
 
 void LindbladKernel::TermScratch::apply(Runtime& rt, Array& out, const Array& in, const Group& group,
@@ -77,6 +74,13 @@ LindbladKernel::LindbladKernel(std::shared_ptr<Runtime> rt, std::vector<Instruct
     }
     if (static_drift && (!dim || static_drift->dimension() != dim))
         throw std::invalid_argument("static drift must match the generator dimension");
+    // Combining already dense terms saves repeated products. Preserve
+    // sparse and lifted actions, and cap group matrices/losses separately
+    // from a solver's workspace and endpoint retention.
+    constexpr std::size_t group_workspace = 8 * 1024 * 1024;
+    const auto entries = group_workspace / (runtime->fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
+    const bool dense = std::all_of(groups.begin(), groups.end(), [](const Group& group) { return group.dense(); });
+    materialize = dense && dim && dim <= entries / dim / (2 * groups.size() + 3);
     coherent_vm = make_program(code, 1);
     if (groups.size() > 1)
         full_vm = make_program(code, groups.size());
@@ -95,11 +99,7 @@ ScalarProgram LindbladKernel::make_program(const std::vector<Instruction>& code,
     return ScalarProgram(code, std::move(live));
 }
 
-bool LindbladKernel::materializes_groups() const { return dim <= timed_group_matrix_limit; }
-
-bool LindbladKernel::all_terms_dense() const {
-    return std::all_of(groups.begin(), groups.end(), [](const Group& group) { return group.dense(); });
-}
+bool LindbladKernel::materializes_groups() const { return materialize; }
 
 const OperatorAction* LindbladKernel::proven_drift(bool full) const {
     return static_drift && (full || !has_collapse) ? &*static_drift : nullptr;
@@ -501,11 +501,10 @@ Array LindbladKernel::Action::liouvillian(const Array& g) {
 
 double LindbladKernel::Action::dense_bound(const Array& g) const {
     auto& rt = kernel.rt();
-    const auto dim = kernel.dim;
-    double bound = double(dim) * rt.max_abs(g) * (density ? 2 : 1);
+    double bound = rt.one_norm(g) * (density ? 2 : 1);
     for (std::size_t i = 0; i < recycle.size(); ++i) {
         if (recycle[i]) {
-            const double channel = double(dim) * rt.max_abs(kernel.groups[i + 1].matrix);
+            const double channel = rt.one_norm(kernel.groups[i + 1].matrix);
             bound += channel * channel;
         }
     }

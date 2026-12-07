@@ -31,6 +31,8 @@ public:
     const Array* dense() const noexcept;
     const Array* diagonal_rates() const noexcept;
     double norm_bound() const noexcept;
+    // Multiply-adds per output row for a CSR action; a dense bound otherwise.
+    double row_work() const noexcept;
 
     struct Scratch {
         Array input, output;

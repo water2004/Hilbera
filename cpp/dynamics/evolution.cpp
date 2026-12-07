@@ -25,20 +25,33 @@ std::vector<bool> recycle_mask(std::size_t count, const std::vector<Index>& sile
 
 } // namespace
 
-bool LindbladEvolution::fits_exponential(const Action& action) const {
-    const auto dim = kernel.dimension();
-    if (action.recycles())
-        return dim <= exponential_limit / dim;
-    if (dim <= exponential_limit)
-        return true;
-    // Above the small dense cutoff, only amortize a Hilbert-space exponential
-    // when the terms are already dense and the working storage fits.
-    if (!kernel.all_terms_dense())
+bool LindbladEvolution::wants_propagator(const Action& action, std::size_t columns, const Clock& clock) const {
+    const auto d = kernel.dimension();
+    if (!d)
         return false;
-    constexpr std::size_t workspace_bytes = 8 * 1024 * 1024;
-    const auto bytes_per_number = kernel.rt().fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
-    const auto entries = workspace_bytes / bytes_per_number / (2 * (kernel.channel_count() + 1) + endpoint_limit + 8);
-    return dim <= entries / dim;
+    for (const auto& endpoint : endpoints)
+        if (endpoint.mode == action.mode && endpoint.duration == clock.duration && endpoint.recycle == action.recycle)
+            return true;
+    if (action.recycles()) {
+        // A dense recycling generator acts on d squared coordinates. Amortize
+        // its construction only when propagating a full basis of operators.
+        return columns / d >= d && fits_dense_exponential(kernel.rt(), d * d, 2);
+    }
+    if (!fits_dense_exponential(kernel.rt(), d, 2 * kernel.channel_count() + 3))
+        return false;
+    const auto* drift = action.proven_drift();
+    if (!drift || action.density || columns >= d)
+        return true;
+    // Forming a propagator costs square products, the polynomial only
+    // actions on the requested columns. The contraction remainder controls
+    // how many of these actions the actual duration would require.
+    const double span = drift->norm_bound() * clock.duration;
+    const auto polynomial = contractive_scale(span, clock.rtol, kernel.rt().fp32);
+    const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
+                                             : std::numeric_limits<double>::infinity();
+    const double squarings = std::max(0.0, std::log2(span));
+    return products * (drift->row_work() + 2) * columns > (6 + squarings) * double(d) * d;
+
 }
 
 Array LindbladEvolution::propagator(Action& action, double duration, bool remember) {
@@ -53,9 +66,16 @@ Array LindbladEvolution::propagator(Action& action, double duration, bool rememb
     const auto& g = action.prepare_matrix(0);
     auto result = exponential(kernel.rt(), action.recycles() ? action.liouvillian(g) : g, duration);
     if (remember) {
-        if (endpoints.size() == endpoint_limit)
-            endpoints.erase(endpoints.begin());
-        endpoints.push_back({action.mode, duration, action.recycle, result});
+        const std::size_t bytes = result.size() * (kernel.rt().fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
+        constexpr std::size_t cache_bytes = 8 * 1024 * 1024;
+        if (bytes <= cache_bytes) {
+            while (!endpoints.empty() && (endpoints.size() == endpoint_limit || retained_bytes > cache_bytes - bytes)) {
+                retained_bytes -= endpoints.front().bytes;
+                endpoints.erase(endpoints.begin());
+            }
+            endpoints.push_back({action.mode, duration, action.recycle, result, bytes});
+            retained_bytes += bytes;
+        }
     }
     return result;
 }
@@ -78,7 +98,7 @@ Array LindbladEvolution::constant_action(const Array& state, Action& action, con
             return out;
         }
     }
-    if (fits_exponential(action)) {
+    if (wants_propagator(action, state.cols, clock)) {
         auto out = rt.empty(state.rows, state.cols);
         apply_exponential(out, state, action, duration, true);
         return out;
@@ -89,15 +109,22 @@ Array LindbladEvolution::constant_action(const Array& state, Action& action, con
             return propagate_sparse_drift(rt, *drift, state, 0, clock, 0, -1).state;
         }
     }
-    if (!kernel.materializes_groups())
-        return {};
-    // Medium-sized density actions still avoid building a Liouvillian.
-    const auto& g = action.prepare_matrix(0);
-    const double bound = action.dense_bound(g);
-    return taylor_action(rt, state, bound, duration, [&](Array& out, const Array& in, double scale) {
-        action.with_matrix(out, in, g);
-        rt.linear(out, {out}, {scale});
-    });
+    if (kernel.materializes_groups()) {
+        const auto& g = action.prepare_matrix(clock.left);
+        const auto bound = action.dense_bound(g);
+        return exponential_action(rt, state, bound, duration, [&](Array& out, const Array& in, double scale) {
+            action.with_matrix(out, in, g);
+            rt.linear(out, {out}, {scale});
+        }, clock.rtol, clock.atol);
+    }
+    // A rejected preparation still leaves the constant linear action. Its
+    // Krylov projection needs neither dense coordinates nor diagonalizability.
+    return exponential_action(rt, state, std::numeric_limits<double>::infinity(), duration,
+        [&](Array& out, const Array& in, double scale) {
+            action(out, in, clock.left);
+            if (scale != 1)
+                rt.linear(out, {out}, {scale});
+        }, clock.rtol, clock.atol);
 }
 
 Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
@@ -169,6 +196,21 @@ std::optional<Array> Generator::density_matrix(const Options& options, const std
     const auto& g = action.prepare_matrix(clock.left);
     Array result;
     if (action.recycles()) {
+        const auto order = d * d;
+        constexpr std::size_t explicit_workspace = 256 * 1024 * 1024;
+        const auto scalar_bytes = rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
+        if (order > explicit_workspace / (8 * scalar_bytes) / order)
+            return std::nullopt;
+        const double span = action.dense_bound(g) * clock.duration;
+        const auto action_scale = contractive_scale(span, clock.rtol, rt.fp32);
+        // Factored application uses two d-by-d products for the drift and
+        // each recycling channel, for each of d² columns. A dense polynomial
+        // uses products of order d² plus squarings as its span grows.
+        const auto channels = std::count(recycle.begin(), recycle.end(), true);
+        const double factored = 2.0 * (1 + channels) * action_scale.steps * action_scale.degree;
+        const double direct = d * (4 + std::log2(1 + span));
+        if (factored && factored < direct)
+            return std::nullopt;
         result = exponential(rt, action.liouvillian(g), clock.duration);
     } else {
         const auto amplitude = exponential(rt, g, clock.duration);
@@ -209,11 +251,13 @@ Array Generator::density_projected(const Array& state, const Options& options,
     auto lifted = rt.empty(full_size, width), image = rt.empty(full_size, width);
     LindbladKernel::Action action(kernel, GeneratorMode::density, true, recycle);
     const bool constant = action.constant();
-    const bool small_constant = constant && size <= exponential_limit;
+    // Proving a restricted layout already visits every retained basis
+    // column. Saving their images costs no additional generator actions.
+    const bool assemble = constant && (restricted || state.cols >= size) && fits_dense_exponential(rt, size, 1);
 
     std::vector<Indices> basis;
     Array ones, zeros;
-    if (restricted || small_constant) {
+    if (restricted || assemble) {
         if (full_size > static_cast<std::size_t>(std::numeric_limits<Index>::max()) / width)
             throw std::invalid_argument("projected density basis exceeds runtime index range");
         ones = rt.empty(width, 1);
@@ -254,7 +298,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
         }
     };
 
-    if (small_constant) {
+    if (assemble) {
         auto compressed = rt.empty(size, size);
         prove(clock.left, &compressed);
         auto propagator = exponential(rt, compressed, clock.duration);
@@ -285,6 +329,20 @@ Array Generator::density_projected(const Array& state, const Options& options,
             }
         }
     };
+    if (constant) {
+        if (restricted) {
+            prove(clock.left, nullptr);
+            checked_time = clock.left;
+        }
+        auto result = exponential_action(rt, state, std::numeric_limits<double>::infinity(), clock.duration,
+            [&](Array& out, const Array& in, double scale) {
+                restricted_action(out, in, clock.left);
+                if (scale != 1)
+                    rt.linear(out, {out}, {scale});
+            }, clock.rtol, clock.atol);
+        check_finite(rt, result);
+        return result;
+    }
     Integrator integrator(rt, state);
     auto result = integrator.run(state, 0, clock, restricted_action, [](const Array&) { return 0.0; }).state;
     check_finite(rt, result);

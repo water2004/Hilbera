@@ -51,13 +51,18 @@ private:
         std::vector<Array> transfer;
         double spectral_error = 0;
     };
+    struct CyclePair {
+        double start, count, rtol, atol, max_step;
+        Array coarse, fine;
+    };
     static constexpr std::size_t endpoint_limit = 12;
 
     Runtime& runtime;
     std::size_t dim = 0, cache_capacity = endpoint_limit;
     double fastest = 0, period;
+    std::optional<CyclePair> cycle_pair;
     Array base;
-    std::vector<Complex> diagonal;
+    Array diagonal;
     std::vector<double> frequencies, carriers;
     std::vector<Array> modes;
     Indices source, target, transfer_index;

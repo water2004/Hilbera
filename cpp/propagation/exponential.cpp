@@ -1,4 +1,5 @@
 #include "exponential.hpp"
+#include "sparse_exponential.hpp"
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
@@ -19,13 +20,13 @@ TaylorScale contractive_scale(double span, double rtol, bool fp32) {
     const auto log_span = std::log(span);
     const auto log_budget = std::log(budget);
     TaylorScale result;
-    double cost = 250000;
+    double cost = std::numeric_limits<double>::infinity();
     for (const int degree : {8, 12, 16, 20, 24, 28, 32}) {
         // Contractivity bounds the integral remainder of exp(h A) by
         // (h ||A||)^(degree+1)/(degree+1)!. Allocate this across all steps.
         const double log_steps = ((degree + 1) * log_span - std::lgamma(degree + 2) - log_budget) / degree;
         const double steps = std::ceil(std::max({1.0, span / max_scaled_norm, std::exp(log_steps)}));
-        if (steps * degree < cost) {
+        if (steps < double(std::numeric_limits<std::size_t>::max()) && steps * degree < cost) {
             result = {static_cast<std::size_t>(steps), degree};
             cost = steps * degree;
         }
@@ -48,21 +49,79 @@ void TaylorStep::apply(Array& out, const Array& in, double duration, int degree,
     }
 }
 
-Array taylor_action(Runtime& rt, const Array& state, double bound, double duration, const ScaledAction& apply) {
-    if (bound == 0)
-        return rt.copy(state);
-    // Keep the polynomial in a small norm ball; outside this work budget
-    // the adaptive integrator is cheaper than a long scaled Taylor product.
-    const double chunks = std::ceil(bound * duration / 0.75);
-    if (!std::isfinite(chunks) || chunks > 32)
+TaylorScale action_scale(double span, double rtol, double epsilon) {
+    if (!std::isfinite(span) || !(span > 0))
         return {};
-    const int count = std::max(1, static_cast<int>(chunks));
-    const double h = duration / count;
+    const double log_budget = std::log(std::log1p(std::min(0.01, rtol / 8)));
+    // Keep cancellation inside each Taylor sum small relative to the
+    // requested accuracy. This also bounds the relative truncation defect.
+    const double radius = std::max(0.5, 0.5 * std::log(rtol / (8 * epsilon)));
+    TaylorScale polynomial;
+    double products = std::numeric_limits<double>::infinity();
+    for (const int degree : {4, 8, 12, 18, 24, 32, 40, 48}) {
+        // E = exp(-hA)T_m(hA)-I commutes with A. For s steps, relative
+        // endpoint error in the induced norm is <= exp(s*||E||)-1, with
+        // ||E|| <= exp(2*radius) (span/s)^(m+1)/(m+1)!.
+        const double log_steps = ((degree + 1) * std::log(span) + 2 * radius -
+                                  std::lgamma(degree + 2) - log_budget) / degree;
+        const double steps = std::ceil(std::max({1.0, span / radius, std::exp(log_steps)}));
+        if (steps < double(std::numeric_limits<std::size_t>::max()) && steps * degree < products) {
+            polynomial = {static_cast<std::size_t>(steps), degree};
+            products = steps * degree;
+        }
+    }
+
+    return polynomial;
+}
+
+KrylovPlan krylov_plan(std::size_t rows, double entries_per_row, double rtol, double products) {
+    // Compare work per RHS in scalar multiply-adds. A CSR action visits its
+    // entries once; two Gram-Schmidt passes visit four growing basis panels.
+    // Unknown matrix-free actions are charged as dense rows. The projected
+    // exponential also costs O(k^3). A finite subspace keeps its full basis
+    // if it fits; the candidate cap bounds per-call Krylov storage.
+    const double row_cost = entries_per_row >= 0 ? entries_per_row : double(rows);
+    const double log_budget = std::log(std::log1p(std::min(0.01, rtol / 8)));
+    std::size_t basis = 1;
+    double cycle_work = 0, best = std::numeric_limits<double>::infinity();
+    for (const std::size_t candidate : {12, 20, 32, 48, 64}) {
+        const auto k = std::min(candidate, rows);
+        const double m = double(k);
+        const double work = m * (row_cost + 2 * (m + 1) + m * m / rows);
+        // The first omitted term suggests the span covered by one basis.
+        // A residual-accepted step below replaces this estimate at execution.
+        const double cover = std::exp((std::lgamma(m + 1) + log_budget) / m);
+        const double cost = k == rows ? work : work / cover;
+        if (cost < best || k == rows) {
+            basis = k;
+            best = cost;
+            cycle_work = work;
+        }
+        if (k == rows)
+            break;
+    }
+    return {basis, products * (row_cost + 2) / cycle_work};
+}
+
+Array exponential_action(Runtime& rt, const Array& state, double bound, double duration,
+                         const ScaledAction& apply, double rtol, double atol, double entries_per_row) {
+    if (bound == 0 || duration == 0)
+        return rt.copy(state);
+    const auto polynomial = action_scale(bound * duration, rtol, runtime_ops::storage_epsilon(rt));
+    const double products = polynomial.steps ? double(polynomial.steps) * polynomial.degree
+                                             : std::numeric_limits<double>::infinity();
+    const auto [basis, cycles] = krylov_plan(state.rows, entries_per_row, rtol, products);
+    if (!polynomial.steps || cycles > 1) {
+        const auto action = [&](Array& out, const Array& in) { apply(out, in, 1); };
+        auto result = detail::sparse_exponential_action(rt, state, duration, rtol, atol, action, basis, cycles);
+        if (result.storage)
+            return result;
+    }
+    const double step = duration / polynomial.steps;
     auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);
-    TaylorStep polynomial(rt, state);
-    const int order = rt.fp32 ? 10 : 16;
-    for (int step = 0; step < count; ++step) {
-        polynomial.apply(next, current, h, order, apply);
+    TaylorStep evaluator(rt, state);
+    for (std::size_t j = 0; j < polynomial.steps; ++j) {
+        evaluator.apply(next, current, step, polynomial.degree, apply);
         std::swap(current, next);
     }
     return current;

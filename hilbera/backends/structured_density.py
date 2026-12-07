@@ -1,26 +1,42 @@
 """Select and reuse native density propagators for full and blocked layouts."""
 
-from collections import OrderedDict
 from cmath import exp
-from functools import lru_cache
+from functools import cache
 from math import sin
 
 from ..numerics.fourier import period
 from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support
 from ..numerics.lowering import lowerer
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
+from ..numerics.retention import ByteLRU
 from ..numerics.sparse_coordinates import csr_entries, number_bytes
 from .native_generator import solver_options
 
 
-_SPECTRAL_WORK_THRESHOLD = 128
+@cache
+def _spectra(exe):
+    # Two dense eigenvector matrices plus eigenvalues and residual norms.
+    return ByteLRU(256 * 2**20, 128)
 
-# Explicit matrix users can retain feed preparations and constant endpoints.
-# Keep these independent of the smaller cache of spectral bases.
-_FEED_CACHE_SIZE = 2
-_CONSTANT_ENDPOINT_BYTES = 256 * 2**20
-_feed_plans = OrderedDict()
-_constant_matrices = OrderedDict()
+
+@cache
+def _endpoints(exe):
+    return ByteLRU(256 * 2**20, 128)
+
+
+def _constant_endpoint(exe, key, options):
+    entry = _endpoints(exe).get(key)
+    if entry is not None:
+        duration, rtol, matrix = entry
+        if duration == options.duration and rtol <= options.rtol:
+            return matrix
+    return None
+
+
+def _retain_constant(exe, key, options, matrix):
+    size = matrix.rows * matrix.cols * (8 if exe.fp32 else 16)
+    _endpoints(exe).put(key, (options.duration, options.rtol, matrix), size)
+    return matrix
 
 
 def _upload(exe, size, values):
@@ -89,12 +105,16 @@ class _DiagonalDensityFlow:
 class _ClosedUnitaryBlocks:
     def __init__(self, exe, indices, blocks, size):
         self.exe, self.indices, self.blocks, self.size = exe, indices, blocks, size
+        self.last_duration, self.last_operators = None, None
 
-    @lru_cache(maxsize=12)
     def _endpoints(self, duration):
         from .._core import OperatorAction
 
-        return [OperatorAction(self.exe.runtime.expm(generator, duration)) for _, generator in self.blocks]
+        if self.last_duration != duration:
+            self.last_operators = [OperatorAction(self.exe.runtime.expm(generator, duration))
+                                   for _, generator in self.blocks]
+            self.last_duration = duration
+        return self.last_operators
 
     def apply(self, coords, options):
         if coords.cols != 1:
@@ -155,75 +175,71 @@ class _SparseDensityFlow:
         from .._core import SparseFlow
 
         self.exe, self.layout = exe, layout
-        self.flow = SparseFlow(exe.runtime, operators)
+        # Coordinate analysis computes an induced one-norm before upload.
+        # Allow for rounding into the selected complex storage precision.
+        bound = float("inf") if static_norm is None else static_norm * (1 + 2 * exe.epsilon)
+        self.flow = SparseFlow(exe.runtime, operators, bound)
         self.static = operators[0][1] if static_norm is not None else None
-        self.static_norm = static_norm
+        self.static_norm = bound
+        self.entries = len(modes.get(0, ()))
         self.modes = modes if any(modes) else None
+        self.key = object()  # retaining an endpoint must not retain the whole generator
+        self.accumulated_work = 0.
+        self.feed_checked = False
+        self.feed = None
 
     def apply(self, coords, options):
-        if (feed := _feed_plans.get(self)) is not None:
-            return feed.apply(coords, options)
-        if (entry := self._constant_endpoint(options)) is not None:
+        if self.feed is not None:
+            return self.feed.apply(coords, options)
+        if (entry := _constant_endpoint(self.exe, self.key, options)) is not None:
             return self.exe.runtime.matmul(entry, coords)
         if (result := self.spectral_action(coords, options)) is not None:
             return result
         return self.flow.apply(coords, options)
 
-    def _constant_endpoint(self, options):
-        if (entry := _constant_matrices.get(self)) is not None:
-            duration, rtol, matrix, _ = entry
-            if duration == options.duration and rtol <= options.rtol:
-                _constant_matrices.move_to_end(self)
-                return matrix
-        return None
+    def spectral_action(self, coords, options, *, explicit=False):
+        size = self.layout.dim
+        if self.static is None or size > self.exe.runtime.eigenbasis_limit:
+            return None
+        bases = _spectra(self.exe)
+        basis = bases.get(self.key)
+        if basis is None:
+            if explicit:
+                # Direct scaling/squaring already produces the requested matrix.
+                return None
+            # An unshifted polynomial needs work proportional to ||tA|| for a
+            # broad band. Count sparse products vs. two dense basis transforms
+            # per RHS, and amortize cubic eigensystem setup across calls.
+            direct = coords.cols * max(1., options.duration * self.static_norm) * (self.entries + 2 * size)
+            saving = direct - 2 * size**2 * coords.cols
+            if saving <= 0:
+                return None
+            self.accumulated_work += saving
+            if self.accumulated_work < size**3:
+                return None
+            from .._core import SpectralDensity
 
-    def spectral_action(self, coords, options):
-        if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
-            return None
-        duration = options.duration
-        if duration * self.static_norm < _SPECTRAL_WORK_THRESHOLD:
-            return None
-        return _spectral_basis(self).apply(coords, duration, options.rtol)
+            self.accumulated_work = 0.
+            basis = SpectralDensity(self.exe.runtime, self.static, self.layout.space.dim)
+            bases.put(self.key, basis, basis.storage_bytes)
+        return basis.apply(coords, options.duration, options.rtol, explicit)
 
     def matrix(self, options):
         if self.modes is not None:
-            if self not in _feed_plans:
-                prepared = _feed_forward(self.exe, self.layout.dim, self.modes)
-                if len(_feed_plans) >= _FEED_CACHE_SIZE:
-                    _feed_plans.popitem(last=False)
-                _feed_plans[self] = prepared
-            _feed_plans.move_to_end(self)
-            feed = _feed_plans.get(self)
-            return None if feed is None else feed.matrix(options)
+            if not self.feed_checked:
+                self.feed = _feed_forward(self.exe, self.layout.dim, self.modes)
+                self.feed_checked = True
+            return None if self.feed is None else self.feed.matrix(options)
         if self.static is None:
             return None
-        if (entry := self._constant_endpoint(options)) is not None:
+        if (entry := _constant_endpoint(self.exe, self.key, options)) is not None:
             return entry
         r = self.exe.runtime
-        # A *requested* full superoperator gets a dense exponential instead
-        # of integrating thousands of basis columns with a sparse stepper.
         basis = lowerer(self.exe).identity(self.layout.dim)
-        duration = options.duration
-        result = self.spectral_action(basis, options)
+        result = self.spectral_action(basis, options, explicit=True)
         if result is None:
-            result = r.expm(r.spmm(self.static, basis), duration)
-        # Retain at most one explicitly requested endpoint per generator.
-        # A state-only application never pays to construct a dense matrix.
-        size = self.layout.dim**2 * (8 if self.exe.fp32 else 16)
-        if size <= _CONSTANT_ENDPOINT_BYTES:
-            _constant_matrices.pop(self, None)
-            used = sum(entry[3] for entry in _constant_matrices.values())
-            while used + size > _CONSTANT_ENDPOINT_BYTES:
-                used -= _constant_matrices.popitem(last=False)[1][3]
-            _constant_matrices[self] = duration, options.rtol, result, size
-        return result
-
-
-@lru_cache(maxsize=2)
-def _spectral_basis(plan):
-    from .._core import SpectralDensity
-
-    return SpectralDensity(plan.exe.runtime, plan.static, plan.layout.space.dim)
+            result = r.expm(r.spmm(self.static, basis), options.duration)
+        return _retain_constant(self.exe, self.key, options, result)
 
 
 def prepare_structured(kernel, layout, silent):
@@ -262,6 +278,7 @@ def prepare_structured(kernel, layout, silent):
 class DensityFlow:
     def __init__(self, kernel, layout, silent):
         self.kernel, self.layout, self.silent = kernel, layout, silent
+        self.endpoint_key = object()
         structure = kernel.structure
         self.linear = prepare_structured(kernel, layout, silent) if structure.verified_hamiltonian else None
         # Only a completed coefficient pass has checked the entire layout,
@@ -281,6 +298,8 @@ class DensityFlow:
             return self.linear.apply(coords, options)
         if self.layout.blocks:
             return kernel.core.density_projected(coords, options, self.layout._positions, self.silent)
+        if not structure.timed and (matrix := _constant_endpoint(kernel.exe, self.endpoint_key, options)) is not None:
+            return kernel.exe.runtime.matmul(matrix, coords)
         return kernel.core.density(coords, options, self.silent)
 
     def matrix(self, start, duration, **options):
@@ -289,13 +308,18 @@ class DensityFlow:
                 self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options))
             if materialized is not None:
                 return materialized
-        if self.linear is None and not self.layout.blocks and self.kernel.model.space.dim:
-            # The requested output already has d**4 entries. Form a static
-            # Liouvillian on its Runtime instead of integrating d**2 columns.
-            native = solver_options(self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options)
+        if self.linear is None and not self.layout.blocks and not self.kernel.structure.timed:
+            exe = self.kernel.exe
+            native = solver_options(exe, start, duration, **options)
+            cached = _constant_endpoint(exe, self.endpoint_key, native)
+            if cached is not None:
+                return cached
+            # Compare exponentiating the requested full matrix to advancing
+            # batches with the factored Hilbert action. Only retain a direct
+            # exponential for later arbitrary RHS (column-wise atol differs).
             matrix = self.kernel.core.density_matrix(native, self.silent)
             if matrix is not None:
-                return matrix
+                return _retain_constant(exe, self.endpoint_key, native, matrix)
         return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
 
 

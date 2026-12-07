@@ -43,7 +43,6 @@ public:
     std::size_t channel_count() const { return groups.size() - 1; }
     bool empty_hamiltonian() const { return groups.front().terms.empty(); }
     bool materializes_groups() const;
-    bool all_terms_dense() const;
     bool supports_prepared_wait() const;
     void check_waiting_hamiltonian(double time);
     void begin_operation();
@@ -89,7 +88,7 @@ private:
     std::vector<ScalarCallback> callbacks;
     std::vector<Group> groups;
     std::size_t dim = 0;
-    bool timed = false, has_collapse = false;
+    bool timed = false, has_collapse = false, materialize = false;
     const bool verified_hamiltonian;
     const std::optional<OperatorAction> static_drift;
     ScalarProgram coherent_vm, full_vm;

@@ -41,21 +41,25 @@ HarmonicFlow::HarmonicFlow(Runtime& rt, const std::vector<std::pair<double, Arra
         }
     }
     constexpr std::size_t byte_limit = 8 * 1024 * 1024;
-    if (dim && dim <= exponential_limit) {
+    if (fits_dense_exponential(runtime, dim, modes.size() + 2)) {
         auto drift = base.storage ? runtime.download(base) : std::vector<Complex>(dim * dim);
         bool diagonal_base = true;
         for (std::size_t col = 0; col < dim; ++col)
             for (std::size_t row = 0; row < dim; ++row)
                 diagonal_base = diagonal_base && (row == col || drift[row + col * dim] == Complex{});
         if (diagonal_base && base.storage) {
+            std::vector<Complex> rates(dim);
             for (std::size_t i = 0; i < dim; ++i)
-                diagonal.push_back(drift[i + i * dim]);
+                rates[i] = drift[i + i * dim];
+            diagonal = runtime.upload(dim, 1, rates.data());
         }
-        if (!modes.empty() && modes.size() <= byte_limit / (dim * dim * sizeof(Complex))) {
+        if (!modes.empty() && modes.size() <= byte_limit / (dim * dim * sizeof(Complex)))
             prepare_feed(drift);
-            const std::size_t entry = dim * dim + source.size * target.size * feed_blocks.size();
-            cache_capacity = std::min(endpoint_limit, byte_limit / (entry * sizeof(Complex)));
-        }
+    }
+    if (dim) {
+        const auto entries = dim * dim + source.size * target.size * feed_blocks.size();
+        const auto numbers = byte_limit / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
+        cache_capacity = std::min(endpoint_limit, numbers / entries);
     }
 }
 
@@ -194,11 +198,10 @@ HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, doub
     }
     auto& rt = runtime;
     Endpoint result{duration, {}, {}};
-    if (!diagonal.empty()) {
-        std::vector<Complex> factors(dim * dim);
-        for (std::size_t i = 0; i < dim; ++i)
-            factors[i + i * dim] = std::exp(diagonal[i] * duration);
-        result.base = rt.upload(dim, dim, factors.data());
+    if (diagonal.storage) {
+        auto id = runtime_ops::identity(rt, dim);
+        result.base = rt.empty(dim, dim);
+        rt.diagonal_exp(result.base, diagonal, id, duration);
         check_finite(rt, result.base);
     } else if (base.storage) {
         // A fixed-duration cache hit needs no eigensystem. Prepare it only
@@ -306,14 +309,26 @@ Array HarmonicFlow::adaptive(const Array& state, Clock clock, const std::vector<
 }
 
 Array HarmonicFlow::advance(const Array& state, const Clock& clock) {
-    if (has_feed() || (modes.empty() && dim <= exponential_limit))
+    if (has_feed())
         return exact(state, clock.start, clock.duration);
     if (modes.empty()) {
+        if (diagonal.storage) {
+            auto out = runtime.empty(state.rows, state.cols);
+            runtime.diagonal_exp(out, diagonal, state, clock.duration);
+            return out;
+        }
+        for (const auto& entry : cache)
+            if (entry.duration == clock.duration && entry.spectral_error == 0)
+                return exact(state, clock.start, clock.duration);
+        // Many right-hand sides amortize a square exponential; the ordinary
+        // action can work directly on its columns.
+        if (state.cols >= dim && fits_dense_exponential(runtime, dim))
+            return exact(state, clock.start, clock.duration);
         const auto apply = [&](Array& target, const Array& in, double scale) {
             runtime.gemm(target, base, in, false, false, scale, 0);
         };
-        auto result = taylor_action(runtime, state, dim * runtime.max_abs(base), clock.duration, apply);
-        return result.storage ? result : exact(state, clock.start, clock.duration);
+        return exponential_action(runtime, state, runtime.one_norm(base), clock.duration,
+                                  apply, clock.rtol, clock.atol);
     }
     auto result = periodic(state, clock);
     return result.storage ? result : adaptive(state, clock);

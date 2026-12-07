@@ -39,7 +39,8 @@ private:
 class SparseFlow {
 public:
     // Each mode is an angular frequency and an immutable CSR matrix.
-    SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes);
+    SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
+               double one_norm_bound = std::numeric_limits<double>::infinity());
     ~SparseFlow();
 
     SparseFlow(const SparseFlow&) = delete;

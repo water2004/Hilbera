@@ -1,8 +1,8 @@
 #include "linear_flow.hpp"
 #include "harmonic_flow.hpp"
+#include "exponential.hpp"
 #include "integration.hpp"
 #include "periodic.hpp"
-#include "sparse_exponential.hpp"
 
 namespace hb {
 
@@ -56,13 +56,15 @@ Array LinearFlow::apply(const Array& state, const Options& options) const {
 struct SparseFlow::Impl {
     std::shared_ptr<Runtime> runtime;
     std::size_t dim = 0;
-    double fastest = 0;
+    double fastest = 0, norm_bound, entries = 0;
     std::vector<std::pair<double, SparseArray>> modes;
 
-    Impl(std::shared_ptr<Runtime> rt, std::vector<std::pair<double, SparseArray>> input)
-        : runtime(std::move(rt)) {
+    Impl(std::shared_ptr<Runtime> rt, std::vector<std::pair<double, SparseArray>> input, double bound)
+        : runtime(std::move(rt)), norm_bound(bound) {
         if (!runtime)
             throw std::invalid_argument("sparse flow requires a runtime");
+        if (!(bound >= 0))
+            throw std::invalid_argument("a sparse exponential needs a nonnegative norm bound");
         modes.reserve(input.size());
         for (auto& [frequency, matrix] : input) {
             if (!std::isfinite(frequency) ||
@@ -72,6 +74,7 @@ struct SparseFlow::Impl {
             dim = matrix.rows;
             if (!matrix.entries)
                 continue;
+            entries += matrix.entries;
             modes.emplace_back(frequency, std::move(matrix));
             fastest = std::max(fastest, std::abs(frequency));
         }
@@ -87,8 +90,9 @@ struct SparseFlow::Impl {
     }
 };
 
-SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes)
-    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes))) {}
+SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes,
+                       double one_norm_bound)
+    : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes), one_norm_bound)) {}
 
 SparseFlow::~SparseFlow() = default;
 
@@ -105,11 +109,11 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
 
     Array result;
     if (!impl.fastest) {
-        const auto action = [&](Array& out, const Array& in) {
-            impl.action(out, in, 0, 1);
+        const auto action = [&](Array& out, const Array& in, double scale) {
+            impl.action(out, in, 0, scale);
         };
-        result = detail::sparse_exponential_action(rt, state, clock.duration, clock.rtol,
-                                                   clock.atol, action);
+        result = exponential_action(rt, state, impl.norm_bound, clock.duration, action,
+                                    clock.rtol, clock.atol, impl.entries / impl.dim);
     } else {
         clock.max_step = std::min(clock.max_step, harmonic_step_phase / impl.fastest);
         const auto action = [&](Array& out, const Array& in, double time) {

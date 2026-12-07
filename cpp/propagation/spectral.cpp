@@ -165,7 +165,7 @@ SpectralDensity::SpectralDensity(std::shared_ptr<Runtime> engine, const SparseAr
     inverse_ = std::move(inverse);
 }
 
-std::optional<Array> SpectralDensity::apply(const Array& state, double duration, double rtol) {
+std::optional<Array> SpectralDensity::apply(const Array& state, double duration, double rtol, bool whole_space_only) {
     if (!values_.storage)
         return std::nullopt;
     auto& r = *runtime_;
@@ -177,9 +177,23 @@ std::optional<Array> SpectralDensity::apply(const Array& state, double duration,
     if (!std::isfinite(error_bound))
         return std::nullopt;
     const bool whole_space = inverse_defect_ + inverse_norm_ * error_bound <= rtol;
-    if (!whole_space && state.cols > 32)
+    if (!whole_space && whole_space_only)
         return std::nullopt;
     std::lock_guard lock(r.mutex);
+    if (!whole_space && state.cols > 1) {
+        // Relative acceptance is per right-hand side. A large column must
+        // never hide a projection error on a much smaller independent one.
+        auto result = r.empty(state.rows, state.cols);
+        for (std::size_t j = 0; j < state.cols; ++j) {
+            const auto offset = j * state.rows;
+            auto column = apply(state.view(state.rows, 1, offset), duration, rtol);
+            if (!column)
+                return std::nullopt;
+            auto destination = result.view(state.rows, 1, offset);
+            runtime_ops::copy_to(r, destination, *column);
+        }
+        return result;
+    }
     auto projected = r.empty(state.rows, state.cols);
     r.gemm(projected, inverse_, state, false, false, 1, 0);
     auto phased = r.empty(state.rows, state.cols);
