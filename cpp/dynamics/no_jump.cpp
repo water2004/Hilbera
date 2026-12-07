@@ -1,0 +1,536 @@
+#include "no_jump.hpp"
+#include "operators/density_ops.hpp"
+#include "operators/operator_action.hpp"
+#include "propagation/exponential.hpp"
+#include "propagation/harmonic_flow.hpp"
+#include "propagation/periodic.hpp"
+
+#include <map>
+#include <numeric>
+
+namespace hb {
+
+using runtime_ops::copy_to;
+using runtime_ops::identity;
+
+struct NoJumpFlow::Impl {
+    struct Factor {
+        std::unique_ptr<Impl> flow;
+        Indices gather, restore;
+    };
+
+    struct Block {
+        std::unique_ptr<HarmonicFlow> flow;
+        Indices positions;
+        Array id;
+        double carrier = 0;
+        std::size_t offset = 0;
+        bool exact = false;
+    };
+
+    struct PeriodMap {
+        double start, rtol, atol, max_step;
+        std::uint64_t count;
+        std::vector<std::pair<Array, Array>> blocks;
+    };
+
+    std::shared_ptr<Runtime> runtime;
+    std::size_t dim = 0, compact_size = 0;
+    double period, fastest = 0, driven_fastest = 0;
+    double scalar_loss = -1;
+    bool useful = false;
+    Indices diagonal_positions;
+    Array diagonal_ones, compact_identity;
+    std::vector<double> diagonal_frequencies;
+    std::vector<Array> diagonal_rates;
+    std::vector<Block> blocks;
+    std::vector<Factor> factors;
+    std::vector<PeriodMap> period_cache;
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t dimension,
+         std::vector<NoJumpFlow::LocalDrift> local)
+        : runtime(std::move(rt)), dim(dimension), period(std::numeric_limits<double>::infinity()) {
+        if (!runtime || !dim || local.empty())
+            throw std::invalid_argument("a product no-jump flow needs a runtime and local generators");
+        std::lock_guard lock(runtime->mutex);
+        for (auto& [n, values, gather, restore] : local) {
+            if (!NoJumpFlow::fits(n, 1) || values.size() != n * n || dim % n ||
+                gather.size != dim || restore.size != dim)
+                throw std::invalid_argument("local no-jump generator and tensor axes disagree");
+            factors.push_back({std::make_unique<Impl>(runtime, n, std::move(values)), gather, restore});
+        }
+        useful = true;
+    }
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t n, std::vector<Complex> constant)
+        : runtime(std::move(rt)), dim(n), period(std::numeric_limits<double>::infinity()) {
+        std::map<double, std::vector<Complex>> host;
+        host.emplace(0, std::move(constant));
+        prepare_blocks(host, dim);
+    }
+
+    Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& modes, double p)
+        : runtime(std::move(rt)), period(p) {
+        if (!runtime || !(period > 0))
+            throw std::invalid_argument("no-jump flow requires a runtime and a positive period or infinity");
+        for (const auto& [w, matrix] : modes) {
+            if (!std::isfinite(w) || !matrix.storage || !matrix.rows || matrix.rows != matrix.cols ||
+                (dim && dim != matrix.rows))
+                throw std::invalid_argument("no-jump modes require finite frequencies and matching square matrices");
+            dim = matrix.rows;
+            fastest = std::max(fastest, std::abs(w));
+        }
+        if (!NoJumpFlow::fits(dim, modes.size()))
+            return;
+
+        auto& r = *runtime;
+        std::lock_guard lock(r.mutex);
+        std::map<double, std::vector<Complex>> host;
+        for (const auto& [w, matrix] : modes) {
+            auto entries = r.download(matrix);
+            if (auto [it, inserted] = host.try_emplace(w, std::move(entries)); !inserted) {
+                for (std::size_t i = 0; i < entries.size(); ++i)
+                    it->second[i] += entries[i];
+            }
+        }
+        prepare_blocks(host, exponential_limit);
+    }
+
+    void prepare_blocks(const std::map<double, std::vector<Complex>>& host, std::size_t block_limit) {
+        auto& r = *runtime;
+        // If A + A^dagger is one constant scalar, the original global
+        // threshold already determines the waiting time without a root solve.
+        const auto base = host.find(0);
+        const double loss = base == host.end() ? 0 : -2 * base->second[0].real();
+        bool scalar = std::isfinite(loss) && loss >= 0;
+        for (const auto& [w, entries] : host) {
+            const auto dual = host.find(-w);
+            for (std::size_t j = 0; j < dim && scalar; ++j) {
+                for (std::size_t i = 0; i < dim && scalar; ++i) {
+                    const auto adjoint = dual == host.end() ? Complex{} : std::conj(dual->second[j + i * dim]);
+                    scalar = entries[i + j * dim] + adjoint == Complex(w == 0 && i == j ? -loss : 0);
+                }
+            }
+        }
+        if (scalar)
+            scalar_loss = loss;
+
+        std::vector<std::size_t> parent(dim);
+        std::iota(parent.begin(), parent.end(), 0);
+        const auto root = [&](std::size_t i) {
+            while (parent[i] != i) {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        };
+        for (const auto& [w, entries] : host) {
+            for (std::size_t j = 0; j < dim; ++j) {
+                for (std::size_t i = 0; i < dim; ++i) {
+                    const auto value = entries[i + j * dim];
+                    if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
+                        throw std::invalid_argument("no-jump mode matrices must be finite");
+                    if (value != Complex{})
+                        parent[root(i)] = root(j);
+                }
+            }
+        }
+        std::vector<std::vector<std::size_t>> connected(dim);
+        for (std::size_t i = 0; i < dim; ++i)
+            connected[root(i)].push_back(i);
+
+        std::vector<std::size_t> diagonal;
+        for (const auto& rows : connected) {
+            const std::size_t n = rows.size();
+            if (n == 0)
+                continue;
+            if (n == 1) {
+                diagonal.push_back(rows.front());
+                continue;
+            }
+            if (n > block_limit)
+                return;
+
+            Block block;
+            std::vector<std::pair<double, Array>> local;
+            std::vector<Index> positions;
+            for (auto j : rows)
+                for (auto i : rows)
+                    positions.push_back(static_cast<Index>(i + j * dim));
+            for (const auto& [w, entries] : host) {
+                std::vector<Complex> values;
+                for (auto i : positions)
+                    values.push_back(entries[i]);
+                if (w == 0) {
+                    double low = values[0].imag(), high = low;
+                    for (std::size_t i = 1; i < n; ++i) {
+                        low = std::min(low, values[i + i * n].imag());
+                        high = std::max(high, values[i + i * n].imag());
+                    }
+                    block.carrier = low / 2 + high / 2;
+                    for (std::size_t i = 0; i < n; ++i)
+                        values[i + i * n] -= Complex(0, block.carrier);
+                }
+                if (std::any_of(values.begin(), values.end(), [](Complex z) { return z != Complex{}; }))
+                    local.emplace_back(w, r.upload(n, n, values.data()));
+            }
+            block.flow = std::make_unique<HarmonicFlow>(r, local, period);
+            block.positions = r.indices(positions);
+            block.id = identity(r, n);
+            block.exact = block.flow->has_exact_action();
+            block.flow->prepare_contractive_spectrum();
+            if (!block.exact) {
+                block.offset = compact_size;
+                compact_size += n * n;
+                driven_fastest = std::max(driven_fastest, block.flow->bandwidth());
+            }
+            blocks.push_back(std::move(block));
+        }
+
+        if (!diagonal.empty()) {
+            std::vector<Index> positions;
+            for (auto i : diagonal)
+                positions.push_back(static_cast<Index>(i + i * dim));
+            diagonal_positions = r.indices(positions);
+            diagonal_ones = r.empty(diagonal.size(), 1);
+            r.fill(diagonal_ones, 1);
+            for (const auto& [w, entries] : host) {
+                std::vector<Complex> values;
+                for (auto i : positions)
+                    values.push_back(entries[i]);
+                if (std::any_of(values.begin(), values.end(), [](Complex z) { return z != Complex{}; })) {
+                    diagonal_frequencies.push_back(w);
+                    diagonal_rates.push_back(r.upload(diagonal.size(), 1, values.data()));
+                }
+            }
+        }
+
+        useful = !compact_size || !diagonal.empty() || blocks.size() > 1 ||
+                 blocks.front().carrier != 0 || std::isfinite(period);
+        if (useful && compact_size) {
+            compact_identity = r.empty(compact_size, 1);
+            for (const auto& block : blocks) {
+                if (!block.exact) {
+                    auto target = compact_identity.view(block.id.rows, block.id.cols, block.offset);
+                    copy_to(r, target, block.id);
+                }
+            }
+        }
+    }
+
+    struct Workspace {
+        Impl& owner;
+        bool mixed;
+        double spectral_budget;
+        Array amplitude, integral, diagonal, sandwich;
+        std::vector<Complex> weights;
+
+        Workspace(Impl& impl, bool is_mixed, double budget)
+            : owner(impl), mixed(is_mixed), spectral_budget(budget), amplitude(impl.runtime->empty(impl.dim, impl.dim)) {
+            if (owner.diagonal_positions.size) {
+                integral = owner.runtime->empty(owner.diagonal_positions.size, 1);
+                diagonal = owner.runtime->empty(integral.rows, 1);
+                weights.resize(owner.diagonal_frequencies.size());
+            }
+        }
+
+        const Array& propagator(const Array& compact, double start, double duration, bool retain) {
+            auto& rt = *owner.runtime;
+            rt.fill(amplitude, 0);
+            const auto& frequencies = owner.diagonal_frequencies;
+            if (owner.diagonal_positions.size) {
+                if (frequencies.empty()) {
+                    rt.scatter(amplitude, owner.diagonal_ones, owner.diagonal_positions);
+                } else if (frequencies.size() == 1 && frequencies[0] == 0) {
+                    rt.diagonal_exp(diagonal, owner.diagonal_rates.front(), owner.diagonal_ones, duration);
+                    rt.scatter(amplitude, diagonal, owner.diagonal_positions);
+                } else {
+                    for (std::size_t i = 0; i < frequencies.size(); ++i) {
+                        const double w = frequencies[i], half = w * (duration * 0.5);
+                        const double scale = half == 0 ? duration : duration * (std::sin(half) / half);
+                        weights[i] = scale * phase(w, start) * phase(w, duration * 0.5);
+                    }
+                    rt.linear(integral, owner.diagonal_rates, weights);
+                    rt.diagonal_exp(diagonal, integral, owner.diagonal_ones, 1);
+                    rt.scatter(amplitude, diagonal, owner.diagonal_positions);
+                }
+            }
+            for (auto& block : owner.blocks) {
+                const auto n = block.id.rows;
+                auto transition = block.id;
+                if (!block.exact) {
+                    transition = compact.view(n, n, block.offset);
+                } else {
+                    transition = block.flow->exact_matrix(block.id, start, duration, retain, spectral_budget);
+                }
+                if (block.carrier != 0) {
+                    auto shifted = rt.empty(n, n);
+                    rt.linear(shifted, {transition}, {phase(block.carrier, duration)});
+                    transition = std::move(shifted);
+                }
+                rt.scatter(amplitude, transition, block.positions);
+            }
+            return amplitude;
+        }
+
+        void apply(Array& out, const Array& in, const Array& compact, double start, double duration, bool retain) {
+            auto& rt = *owner.runtime;
+            propagator(compact, start, duration, retain);
+            if (mixed)
+                apply_sandwich(rt, out, in, amplitude, amplitude, true, sandwich, 0);
+            else
+                rt.gemm(out, amplitude, in, false, false, 1, 0);
+        }
+    };
+
+    const PeriodMap& period_map(double start, const Clock& clock, std::uint64_t count) {
+        for (const auto& memo : period_cache) {
+            if (memo.start == start && memo.count == count && memo.rtol == clock.rtol && memo.atol == clock.atol &&
+                memo.max_step == clock.max_step)
+                return memo;
+        }
+        PeriodMap maps{start, clock.rtol, clock.atol, clock.max_step, count, {}};
+        for (auto& block : blocks) {
+            if (block.exact)
+                continue;
+            std::vector<Complex> anchors;
+            for (double w : block.flow->angular_frequencies())
+                anchors.push_back(phase(w, start));
+            const auto solve = [&](double factor) {
+                return block.flow->adaptive(block.id, period_step(*runtime, clock, period, count, factor), anchors);
+            };
+            maps.blocks.emplace_back(solve(coarse_period_factor), solve(fine_period_factor));
+        }
+        if (period_cache.size() == 4)
+            period_cache.erase(period_cache.begin());
+        period_cache.push_back(std::move(maps));
+        return period_cache.back();
+    }
+
+    template<class Weight>
+    std::pair<double, Array> periodic_prefix(Workspace& work, const Array& state, const Clock& clock,
+                                            double elapsed, double threshold, Weight weight) {
+        // Reuse the same monodromy for repeated preparations at the initial phase.
+        // After a jump the phase is generally different, so let the localizer run.
+        const double whole = std::floor(clock.duration / period);
+        if (elapsed != 0 || whole < 4 || whole > 1e9)
+            return {};
+        const auto count = static_cast<std::uint64_t>(whole);
+        std::uint64_t budget = 1;
+        while (budget < count)
+            budget *= 2;
+        if (clock.rtol * coarse_period_factor / budget < 8 * epsilon(*runtime))
+            return {};
+        for (const auto& block : blocks) {
+            if (!block.exact) {
+                for (double w : block.flow->angular_frequencies()) {
+                    const double at_end = clock.start + whole * period;
+                    if (!std::isfinite(w * period) || !std::isfinite(w * at_end) ||
+                        !periodic_phase_matches(w, period, whole, clock.rtol) ||
+                        std::abs(phase(w, at_end) - phase(w, clock.start)) > clock.rtol * 0.125)
+                        return {};
+                }
+            }
+        }
+        try {
+            auto& rt = *runtime;
+            auto frames = rt.empty(compact_size, 1), coarse = rt.empty(state.rows, state.cols);
+            auto fine = rt.empty(state.rows, state.cols), error = rt.empty(state.rows, state.cols);
+            const auto trial = [&](const PeriodMap& memo, Array& out, std::uint64_t n, bool refined) {
+                std::size_t i = 0;
+                for (auto& block : blocks) {
+                    if (block.exact)
+                        continue;
+                    const auto& pair = memo.blocks[i++];
+                    auto matrix = apply_period_power(rt, refined ? pair.second : pair.first, n, block.id);
+                    auto into = frames.view(block.id.rows, block.id.cols, block.offset);
+                    copy_to(rt, into, matrix);
+                }
+                work.apply(out, state, frames, clock.start, double(n) * period, true);
+            };
+            std::uint64_t lo = 0;
+            Array last;
+            const double margin = 64 * epsilon(rt) * weight(state);
+            // Only skip whole periods with both an endpoint error check and
+            // survival above threshold. Refine the reusable period rather than
+            // abandoning it when a superposition exposes a larger error.
+            while (clock.rtol * coarse_period_factor / budget > 8 * epsilon(rt)) {
+                const auto& memo = period_map(clock.start, clock, budget);
+                std::uint64_t hi = count + 1, n = count;
+                while (n > lo && n < hi) {
+                    if (double(n) * period > clock.duration)
+                        return {};
+                    trial(memo, coarse, n, false);
+                    trial(memo, fine, n, true);
+                    rt.linear(error, {coarse, fine}, {1, -1});
+                    if (!(rt.error(coarse, fine, error, clock.rtol, clock.atol) <= 0.125))
+                        break;
+                    const double a = weight(coarse), b = weight(fine);
+                    if (threshold < 0 || std::min(a, b) > threshold + 8 * std::abs(a - b) + margin) {
+                        lo = n;
+                        if (!last.storage)
+                            last = rt.empty(state.rows, state.cols);
+                        copy_to(rt, last, fine);
+                    } else {
+                        hi = n;
+                    }
+                    n = lo + (hi - lo) / 2;
+                }
+                if (n == lo || budget > std::numeric_limits<std::uint64_t>::max() / 8)
+                    break;
+                budget *= 8;
+            }
+            return {double(lo) * period, last};
+        } catch (const std::runtime_error&) {
+            return {};
+        }
+    }
+
+    template<class Weight>
+    Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
+                            double initial_weight, double threshold, Weight weight) {
+        auto& rt = *runtime;
+        // Leave room for norm evaluation and, for density input, both sides
+        // of the amplitude action. Tensor factors share the same budget.
+        const double spectral_budget = clock.rtol / (mixed ? 32 : 16);
+        if (!factors.empty()) {
+            auto out = rt.empty(state.rows, state.cols);
+            std::array<Array, 2> work;
+            for (std::size_t i = 0; i < std::min(factors.size() - 1, work.size()); ++i)
+                work[i] = rt.empty(state.rows, state.cols);
+            std::vector<Workspace> local;
+            local.reserve(factors.size());
+            for (auto& factor : factors)
+                local.emplace_back(*factor.flow, false, spectral_budget / factors.size());
+            OperatorAction::Scratch scratch;
+            const auto product = [&](Array& target, double duration, bool retain) {
+                const Array* input = &state;
+                for (std::size_t i = 0; i < factors.size(); ++i) {
+                    auto& factor = factors[i];
+                    auto& output = i + 1 == factors.size() ? target : work[i % work.size()];
+                    const auto& exponential = local[i].propagator({}, 0, duration, retain);
+                    const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
+                                              factor.gather, factor.restore);
+                    lift.apply(rt, output, *input, false, scratch);
+                    input = &output;
+                }
+            };
+            // One norm and one threshold on the whole ket; jumps are not factorized.
+            return exact_wait(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
+        }
+        if (std::isfinite(period) && fastest > 0 && std::abs(clock.start) > period) {
+            // Only the periodic drift clock is rebased. Generator still evaluates
+            // every collapse operator at the original absolute event time.
+            const double remainder = std::remainder(clock.start, period);
+            const auto anchor = phase(fastest, clock.start) * std::conj(phase(fastest, remainder));
+            const double start = remainder + std::arg(anchor) / fastest;
+            const auto same_phase = [&](double w) {
+                return std::abs(phase(w, start) - phase(w, clock.start)) <= 0.125 * clock.rtol;
+            };
+            if (std::all_of(diagonal_frequencies.begin(), diagonal_frequencies.end(), same_phase) &&
+                std::all_of(blocks.begin(), blocks.end(), [&](const Block& block) {
+                    const auto& frequencies = block.flow->angular_frequencies();
+                    return std::all_of(frequencies.begin(), frequencies.end(), same_phase);
+                }))
+                clock = Clock({start, clock.duration, clock.rtol, clock.atol, clock.max_step}, rt);
+        }
+        bool known_jump = false;
+        if (scalar_loss >= 0 && threshold >= 0) {
+            if (scalar_loss > 0 && threshold > 0) {
+                const double logarithm = threshold >= initial_weight * 0.5
+                    ? -std::log1p((threshold - initial_weight) / initial_weight)
+                    : std::log(initial_weight) - std::log(threshold);
+                const double delay = logarithm / scalar_loss;
+                if (delay <= clock.duration - elapsed) {
+                    clock.duration = elapsed + delay;
+                    if (!(clock.duration > elapsed))
+                        throw std::runtime_error("jump time could not be resolved at this precision");
+                    known_jump = true;
+                }
+            }
+            threshold = -1;
+        }
+        Workspace workspace(*this, mixed, spectral_budget);
+        auto out = rt.empty(state.rows, state.cols);
+        if (!compact_size) {
+            const auto exact = [&](Array& target, double duration, bool retain) {
+                workspace.apply(target, state, {}, clock.start + elapsed, duration, retain);
+            };
+            auto result = exact_wait(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
+            result.event = result.event || known_jump;
+            return result;
+        }
+
+        if (threshold >= 0) {
+            // Survival errors are converted to time errors, which can affect
+            // relative phases between fast exact blocks and driven blocks.
+            clock.rtol = std::max(8 * epsilon(rt), clock.rtol * 0.125);
+            clock.atol = std::max(std::numeric_limits<double>::min(), clock.atol * 0.125);
+        }
+
+        auto [prefix, advanced] = periodic_prefix(workspace, state, clock, elapsed, threshold, weight);
+        const double begin = elapsed + prefix;
+        const Array& input = advanced.storage ? advanced : state;
+        if (begin >= clock.duration)
+            return {input, clock.duration, known_jump};
+
+        struct Driven {
+            const Block& block;
+            HarmonicFlow::Action action;
+        };
+        std::vector<Driven> driven;
+        for (const auto& block : blocks) {
+            if (!block.exact)
+                driven.push_back({block, HarmonicFlow::Action(*block.flow)});
+        }
+        const auto rhs = [&](Array& slope, const Array& frames, double time) {
+            for (auto& active : driven) {
+                const auto n = active.block.id.rows, offset = active.block.offset;
+                auto target = slope.view(n, n, offset);
+                active.action(target, frames.view(n, n, offset), time);
+            }
+        };
+        const auto reconstruct = [&](const Array& frames, double time, bool retain) {
+            workspace.apply(out, input, frames, clock.start + begin, time - begin, retain);
+        };
+        auto local = clock;
+        local.max_step = std::min(clock.max_step, harmonic_step_phase / driven_fastest);
+        Integrator integrator(rt, compact_identity);
+        auto result = integrator.run(compact_identity, begin, local, rhs, [&](const Array& frames, double time) {
+            // Adaptive steps and root trials must not evict reusable endpoints.
+            reconstruct(frames, time, false);
+            return weight(out);
+        }, threshold);
+        reconstruct(result.state, result.time, begin == 0 && !result.event && !known_jump);
+        return {out, result.time, result.event || known_jump};
+    }
+};
+
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period)
+    : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
+
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
+                      std::vector<LocalDrift> factors)
+    : impl_(std::make_unique<Impl>(std::move(runtime), dimension, std::move(factors))) {}
+
+NoJumpFlow::~NoJumpFlow() = default;
+
+bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
+    constexpr std::size_t entry_limit = 512 * 1024;
+    return dimension && dimension <= 192 && modes <= entry_limit / (dimension * dimension);
+}
+
+bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const noexcept {
+    return impl_->runtime.get() == &runtime && (!impl_->dim || impl_->dim == dimension);
+}
+
+bool NoJumpFlow::useful(bool mixed) const noexcept { return impl_->useful && (!mixed || impl_->factors.empty()); }
+double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
+
+Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,
+                                   double initial_weight, double threshold,
+                                   const std::function<double(const Array&)>& weight) const {
+    return impl_->wait(state, mixed, elapsed, clock, initial_weight, threshold, weight);
+}
+
+} // namespace hb

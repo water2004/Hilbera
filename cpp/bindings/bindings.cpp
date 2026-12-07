@@ -1,4 +1,5 @@
 #include "dynamics/dynamics.hpp"
+#include "dynamics/no_jump.hpp"
 #include "operators/measurement.hpp"
 #include "propagation/exponential.hpp"
 #include "propagation/linear_flow.hpp"

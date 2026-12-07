@@ -1,0 +1,318 @@
+#include "harmonic_flow.hpp"
+#include "exponential.hpp"
+#include "integration.hpp"
+#include "periodic.hpp"
+
+#include <map>
+
+namespace hb {
+
+using runtime_ops::check_finite;
+using runtime_ops::copy_to;
+
+HarmonicFlow::HarmonicFlow(Runtime& rt, const std::vector<std::pair<double, Array>>& input, double p)
+    : runtime(rt), period(p) {
+    if (!(period > 0))
+        throw std::invalid_argument("linear flow requires a runtime and a positive period or infinity");
+    std::map<double, Array> merged;
+    for (const auto& [frequency, value] : input) {
+        if (!std::isfinite(frequency) || !value.storage || !value.rows || value.rows != value.cols ||
+            (dim && dim != value.rows))
+            throw std::invalid_argument("Fourier modes must have finite frequencies and matching square matrices");
+        dim = value.rows;
+        const auto existing = merged.find(frequency);
+        if (existing == merged.end())
+            merged.emplace(frequency, runtime.copy(value));
+        else
+            runtime.linear(existing->second, {existing->second, value}, {1, 1});
+    }
+    for (auto& [frequency, value] : merged) {
+        const double magnitude = runtime.max_abs(value);
+        if (!std::isfinite(magnitude))
+            throw std::invalid_argument("Fourier mode matrices must be finite");
+        if (magnitude == 0)
+            continue;
+        if (frequency == 0) {
+            base = std::move(value);
+        } else {
+            modes.push_back(std::move(value));
+            frequencies.push_back(frequency);
+            fastest = std::max(fastest, std::abs(frequency));
+        }
+    }
+    constexpr std::size_t byte_limit = 8 * 1024 * 1024;
+    if (dim && dim <= exponential_limit) {
+        auto drift = base.storage ? runtime.download(base) : std::vector<Complex>(dim * dim);
+        bool diagonal_base = true;
+        for (std::size_t col = 0; col < dim; ++col)
+            for (std::size_t row = 0; row < dim; ++row)
+                diagonal_base = diagonal_base && (row == col || drift[row + col * dim] == Complex{});
+        if (diagonal_base && base.storage) {
+            for (std::size_t i = 0; i < dim; ++i)
+                diagonal.push_back(drift[i + i * dim]);
+        }
+        if (!modes.empty() && modes.size() <= byte_limit / (dim * dim * sizeof(Complex))) {
+            prepare_feed(drift);
+            const std::size_t entry = dim * dim + source.size * target.size * feed_blocks.size();
+            cache_capacity = std::min(endpoint_limit, byte_limit / (entry * sizeof(Complex)));
+        }
+    }
+}
+
+HarmonicFlow::HarmonicFlow(Runtime& rt, Array drift, std::vector<std::tuple<double, double, Array>> feed,
+                           const std::vector<Index>& inputs, const std::vector<Index>& outputs)
+    : runtime(rt), dim(drift.rows), cache_capacity(1), period(std::numeric_limits<double>::infinity()),
+      base(std::move(drift)) {
+    if (!base.storage || !dim || dim != base.cols || inputs.empty() || outputs.empty() || feed.empty())
+        throw std::invalid_argument("feed-forward flow requires a square base and nonempty feed blocks");
+    std::vector<bool> used(dim);
+    for (const auto* set : {&inputs, &outputs}) {
+        for (auto i : *set) {
+            if (i < 0 || static_cast<std::size_t>(i) >= dim || used[i])
+                throw std::invalid_argument("feed coordinates must be disjoint and within the base");
+            used[i] = true;
+        }
+    }
+    const auto n = inputs.size() + outputs.size();
+    for (auto& [frequency, center, block] : feed) {
+        if (!std::isfinite(frequency) || !std::isfinite(center) || !block.storage ||
+            block.rows != n || block.cols != n)
+            throw std::invalid_argument("invalid augmented feed block");
+        frequencies.push_back(frequency);
+        carriers.push_back(center);
+        feed_blocks.push_back(std::move(block));
+    }
+    set_feed_indices(inputs, outputs);
+}
+
+void HarmonicFlow::prepare_feed(const std::vector<Complex>& drift) {
+    auto& rt = runtime;
+    std::vector<std::vector<Complex>> harmonic;
+    std::vector<bool> src(dim), dst(dim);
+    for (const auto& mode : modes) {
+        harmonic.push_back(rt.download(mode));
+        for (std::size_t col = 0; col < dim; ++col) {
+            for (std::size_t row = 0; row < dim; ++row) {
+                if (harmonic.back()[row + col * dim] != Complex{}) {
+                    dst[row] = true;
+                    src[col] = true;
+                }
+            }
+        }
+    }
+    // Harmonic outputs close forward under the base, inputs close backward.
+    // They must stay disjoint, otherwise a harmonic can feed another harmonic.
+    bool changed;
+    do {
+        changed = false;
+        for (std::size_t col = 0; col < dim; ++col) {
+            for (std::size_t row = 0; row < dim; ++row) {
+                if (drift[row + col * dim] == Complex{})
+                    continue;
+                if (dst[col] && !dst[row]) {
+                    dst[row] = true;
+                    changed = true;
+                }
+                if (src[row] && !src[col]) {
+                    src[col] = true;
+                    changed = true;
+                }
+            }
+        }
+    } while (changed);
+
+    std::vector<Index> inputs, outputs;
+    for (std::size_t i = 0; i < dim; ++i) {
+        if (src[i] && dst[i])
+            return;
+        if (src[i])
+            inputs.push_back(i);
+        if (dst[i])
+            outputs.push_back(i);
+    }
+    const std::size_t split = outputs.size(), n = split + inputs.size();
+    std::vector<Complex> block(n * n);
+    for (std::size_t j = 0; j < split; ++j)
+        for (std::size_t i = 0; i < split; ++i)
+            block[i + j * n] = drift[outputs[i] + outputs[j] * dim];
+    for (std::size_t j = split; j < n; ++j)
+        for (std::size_t i = split; i < n; ++i)
+            block[i + j * n] = drift[inputs[i - split] + inputs[j - split] * dim];
+    std::vector<Array> prepared;
+    std::vector<double> centers;
+    for (std::size_t k = 0; k < harmonic.size(); ++k) {
+        for (std::size_t j = split; j < n; ++j)
+            for (std::size_t i = 0; i < split; ++i)
+                block[i + j * n] = harmonic[k][outputs[i] + inputs[j - split] * dim];
+
+        // Remove a common imaginary scalar in double precision before
+        // casting the block. A resonant, fast carrier need not be squared.
+        std::vector<long double> imag(n);
+        for (std::size_t i = 0; i < n; ++i)
+            imag[i] = static_cast<long double>(block[i + i * n].imag()) + (i >= split ? frequencies[k] : 0);
+        const auto extrema = std::minmax_element(imag.begin(), imag.end());
+        const double center = static_cast<double>(*extrema.first / 2 + *extrema.second / 2);
+        auto centered = block;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double value = static_cast<double>(imag[i] - center);
+            if (!std::isfinite(value) || (rt.fp32 && std::abs(value) > std::numeric_limits<float>::max()))
+                return;
+            centered[i + i * n].imag(value);
+        }
+        prepared.push_back(rt.upload(n, n, centered.data()));
+        centers.push_back(center);
+    }
+    set_feed_indices(inputs, outputs);
+    feed_blocks = std::move(prepared);
+    carriers = std::move(centers);
+}
+
+void HarmonicFlow::set_feed_indices(const std::vector<Index>& inputs, const std::vector<Index>& outputs) {
+    auto& rt = runtime;
+    const auto n = inputs.size() + outputs.size();
+    std::vector<Index> transfer;
+    transfer.reserve(inputs.size() * outputs.size());
+    for (std::size_t j = outputs.size(); j < n; ++j)
+        for (std::size_t i = 0; i < outputs.size(); ++i)
+            transfer.push_back(static_cast<Index>(i + j * n));
+    source = rt.indices(inputs);
+    target = rt.indices(outputs);
+    transfer_index = rt.indices(transfer);
+}
+
+void HarmonicFlow::prepare_contractive_spectrum() {
+    if (!runtime.fp32 && modes.empty() && base.storage)
+        amplitude_spectrum.emplace(runtime, base);
+}
+
+HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, double spectral_budget) {
+    for (std::size_t i = 0; i < cache.size(); ++i) {
+        if (cache[i].duration == duration && cache[i].spectral_error <= spectral_budget) {
+            auto result = cache[i];
+            std::rotate(cache.begin() + i, cache.begin() + i + 1, cache.end());
+            return result;
+        }
+    }
+    auto& rt = runtime;
+    Endpoint result{duration, {}, {}};
+    if (!diagonal.empty()) {
+        std::vector<Complex> factors(dim * dim);
+        for (std::size_t i = 0; i < dim; ++i)
+            factors[i + i * dim] = std::exp(diagonal[i] * duration);
+        result.base = rt.upload(dim, dim, factors.data());
+        check_finite(rt, result.base);
+    } else if (base.storage) {
+        const double defect = amplitude_spectrum ? amplitude_spectrum->error_bound(duration)
+                                                  : std::numeric_limits<double>::infinity();
+        if (defect <= spectral_budget) {
+            result.base = amplitude_spectrum->matrix(rt, duration);
+            result.spectral_error = defect;
+        } else {
+            result.base = exponential(rt, base, duration);
+        }
+    }
+    if (!feed_blocks.empty()) {
+        // The off-diagonal block of this exponential is the convolution
+        // with the harmonic drive, including at shifted spectral coincidences.
+        for (std::size_t i = 0; i < feed_blocks.size(); ++i) {
+            auto transfer = rt.empty(target.size, source.size);
+            rt.gather(transfer, exponential(rt, feed_blocks[i], duration), transfer_index, false);
+            rt.linear(transfer, {transfer}, {phase(carriers[i], duration)});
+            result.transfer.push_back(std::move(transfer));
+        }
+    }
+    if (retain && cache_capacity) {
+        if (cache.size() == cache_capacity)
+            cache.erase(cache.begin());
+        cache.push_back(result);
+    }
+    return result;
+}
+
+Array HarmonicFlow::exact(const Array& state, double start, double duration, bool retain) {
+    auto& rt = runtime;
+    const auto propagator = endpoint(duration, retain, 0);
+    auto out = rt.empty(state.rows, state.cols);
+    if (propagator.base.storage)
+        rt.gemm(out, propagator.base, state, false, false, 1, 0);
+    else
+        copy_to(rt, out, state);
+    if (!propagator.transfer.empty()) {
+        auto inputs = rt.empty(source.size, state.cols);
+        auto correction = rt.empty(target.size, state.cols);
+        for (std::size_t col = 0; col < state.cols; ++col) {
+            auto column = inputs.view(source.size, 1, col * source.size);
+            rt.gather(column, state.view(dim, 1, col * dim), source, false);
+        }
+        for (std::size_t i = 0; i < propagator.transfer.size(); ++i) {
+            rt.gemm(correction, propagator.transfer[i], inputs, false, false,
+                    phase(frequencies[i], start), i ? 1 : 0);
+        }
+        for (std::size_t col = 0; col < state.cols; ++col) {
+            auto column = correction.view(target.size, 1, col * target.size);
+            auto output = out.view(dim, 1, col * dim);
+            rt.gather(column, output, target, true);
+            rt.scatter(output, column, target);
+        }
+    }
+    return out;
+}
+
+Array HarmonicFlow::exact_matrix(const Array& basis, double start, double duration, bool retain,
+                                double spectral_budget) {
+    if (has_feed())
+        return exact(basis, start, duration, retain);
+    auto propagator = endpoint(duration, retain, spectral_budget).base;
+    return propagator.storage ? propagator : basis;
+}
+
+HarmonicFlow::Action::Action(const HarmonicFlow& flow, const std::vector<Complex>& anchors)
+    : flow_(flow), matrix_(flow.runtime.empty(flow.dim, flow.dim)), terms_(flow.modes), anchors_(anchors),
+      previous_(std::numeric_limits<double>::quiet_NaN()) {
+    if (flow.base.storage)
+        terms_.push_back(flow.base);
+    weights_.resize(terms_.size(), 1);
+}
+
+void HarmonicFlow::Action::operator()(Array& out, const Array& in, double time) {
+    auto& rt = flow_.runtime;
+    if (time != previous_) {
+        for (std::size_t i = 0; i < flow_.frequencies.size(); ++i) {
+            weights_[i] = phase(flow_.frequencies[i], time);
+            if (!anchors_.empty())
+                weights_[i] *= anchors_[i];
+        }
+        rt.linear(matrix_, terms_, weights_);
+        previous_ = time;
+    }
+    rt.gemm(out, matrix_, in, false, false, 1, 0);
+}
+
+Array HarmonicFlow::adaptive(const Array& state, Clock clock, const std::vector<Complex>& anchors) {
+    auto& rt = runtime;
+    if (clock.duration == 0)
+        return rt.copy(state);
+    if (fastest)
+        clock.max_step = std::min(clock.max_step, harmonic_step_phase / fastest);
+    Action action(*this, anchors);
+    Integrator integrator(rt, state);
+    auto result = integrator.run(state, 0, clock, std::ref(action), [](const Array&) { return 0.0; }).state;
+    check_finite(rt, result);
+    return result;
+}
+
+Array HarmonicFlow::advance(const Array& state, const Clock& clock) {
+    if (has_feed() || (modes.empty() && dim <= exponential_limit))
+        return exact(state, clock.start, clock.duration);
+    if (modes.empty()) {
+        const auto apply = [&](Array& target, const Array& in, double scale) {
+            runtime.gemm(target, base, in, false, false, scale, 0);
+        };
+        auto result = taylor_action(runtime, state, dim * runtime.max_abs(base), clock.duration, apply);
+        return result.storage ? result : exact(state, clock.start, clock.duration);
+    }
+    auto result = periodic(state, clock);
+    return result.storage ? result : adaptive(state, clock);
+}
+
+} // namespace hb

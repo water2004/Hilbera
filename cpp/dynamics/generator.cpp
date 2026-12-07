@@ -1,6 +1,8 @@
 #include "dynamics.hpp"
+#include "no_jump.hpp"
 #include "operators/density_ops.hpp"
 #include "propagation/exponential.hpp"
+#include "propagation/periodic.hpp"
 #include "propagation/sparse_exponential.hpp"
 
 #include <algorithm>
@@ -18,7 +20,6 @@ namespace {
 constexpr Complex minus_i{0, -1};
 constexpr std::size_t cache_limit = 12;
 constexpr std::size_t attempt_limit = 1000000;
-constexpr double quarter_pi = 0.78539816339744830962;
 enum class Flow { coherent, no_jump, density };
 
 bool finite(Complex value) {
@@ -978,7 +979,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     if (structured && !impl.verified_hamiltonian)
         impl.prepare(false, clock.left); // A constant H still needs its usual check.
     if (!structured && prepared && prepared->fastest())
-        clock.max_step = std::min(clock.max_step, quarter_pi / prepared->fastest());
+        clock.max_step = std::min(clock.max_step, harmonic_step_phase / prepared->fastest());
 
     const std::vector<bool> no_recycle;
     Impl::Action action(impl, Flow::no_jump, mixed, no_recycle);

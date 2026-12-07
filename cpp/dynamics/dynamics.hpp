@@ -5,44 +5,13 @@
 
 #include <functional>
 #include <optional>
-#include <tuple>
-#include <utility>
 
 namespace hb {
 
 using ScalarCallback = std::function<Complex(double)>;
 using UniformCallback = std::function<double()>;
 
-class NoJumpFlow {
-public:
-    // Modes must equal the Generator's -i H - sum(L^dagger L)/2 on the same
-    // runtime and in the same basis. Supply a finite period only if proved.
-    NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> amplitude_modes,
-               double period = std::numeric_limits<double>::infinity());
-    // Constant drift as a proved sum of generators on distinct tensor axes.
-    // Each local matrix is supplied in host column order to prepare its blocks.
-    // The index pairs group and restore a whole joint ket for each factor.
-    using LocalDrift = std::tuple<std::size_t, std::vector<Complex>, Indices, Indices>;
-    NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
-               std::vector<LocalDrift> factors);
-    ~NoJumpFlow();
-
-    static bool fits(std::size_t dimension, std::size_t modes) noexcept;
-
-    NoJumpFlow(const NoJumpFlow&) = delete;
-    NoJumpFlow& operator=(const NoJumpFlow&) = delete;
-
-private:
-    friend class Generator;
-    bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
-    bool useful(bool mixed) const noexcept;
-    double fastest() const noexcept;
-    Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
-                            double initial_weight, double threshold,
-                            const std::function<double(const Array&)>& weight) const;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
+class NoJumpFlow;
 
 class Generator {
 public:

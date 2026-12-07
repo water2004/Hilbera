@@ -9,6 +9,7 @@
 namespace hb {
 
 struct Options;
+class HarmonicFlow;
 
 class LinearFlow {
 public:
@@ -31,9 +32,8 @@ public:
     std::optional<Array> matrix(const Options& options) const;
 
 private:
-    friend class NoJumpFlow;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Runtime> runtime_;
+    std::unique_ptr<HarmonicFlow> flow_;
 };
 
 class SparseFlow {
