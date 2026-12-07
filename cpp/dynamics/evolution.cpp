@@ -153,6 +153,31 @@ Array Generator::density(const Array& state, const Options& options, const std::
     return impl.deterministic(state, clock, GeneratorMode::density, recycle);
 }
 
+std::optional<Array> Generator::density_matrix(const Options& options, const std::vector<Index>& silent) const {
+    auto& kernel = evolution_->kernel;
+    auto& rt = kernel.rt();
+    const Clock clock(options, rt);
+    const auto recycle = recycle_mask(kernel.channel_count(), silent);
+    std::lock_guard lock(rt.mutex);
+    kernel.begin_operation();
+    LindbladKernel::Action action(kernel, GeneratorMode::density, true, recycle);
+    if (!kernel.dimension() || !action.constant())
+        return std::nullopt;
+    const auto d = kernel.dimension();
+    if (!clock.duration)
+        return runtime_ops::identity(rt, d * d);
+    const auto& g = action.prepare_matrix(clock.left);
+    Array result;
+    if (action.recycles()) {
+        result = exponential(rt, action.liouvillian(g), clock.duration);
+    } else {
+        const auto amplitude = exponential(rt, g, clock.duration);
+        result = runtime_ops::kron(rt, runtime_ops::transform(rt, amplitude, false, true), amplitude);
+    }
+    check_finite(rt, result);
+    return result;
+}
+
 Array Generator::density_projected(const Array& state, const Options& options,
                                    const std::vector<Index>& active, const std::vector<Index>& silent) const {
     auto& impl = *evolution_;

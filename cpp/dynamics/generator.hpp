@@ -36,6 +36,8 @@ public:
     // Silent channels contribute loss but no recycling. No normalization.
     Array density(const Array& state, const Options& options,
                   const std::vector<Index>& silent = {}) const;
+    // Explicit full-layout endpoint; timed generators retain their normal flow.
+    std::optional<Array> density_matrix(const Options& options, const std::vector<Index>& silent) const;
     // The input and output follow active order. Proves that the full density
     // generator does not leak from any active basis column at evaluation time.
     Array density_projected(const Array& state, const Options& options,

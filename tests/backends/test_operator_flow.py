@@ -265,7 +265,7 @@ def test_sparse_preparation_limit_does_not_skip_layout_validation(monkeypatch):
     # sectors couple to each other, so the declared layout is not invariant.
     transitions = unit(4, 0, 1) + unit(4, 2, 3)
     model = coherent(op(layout.space, transitions + transitions.T))
-    monkeypatch.setattr(lindblad_structure, "SPARSE_LIMIT", 1)
+    monkeypatch.setattr(lindblad_structure, "_DENSITY_PREPARATION_BYTES", 1)
     flow = HostFlow(model, layout, ())
     with pytest.raises(ValueError, match="not invariant.*leakage"):
         flow.apply(np.eye(layout.dim)[:, 0], 0, 0.4, **OPTIONS)
@@ -376,3 +376,28 @@ def test_cuda_compiles_symbolic_source_when_device_is_available():
     value = evolution_map(model, duration, space=space, backend=CUDA, start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
     expected = np.exp(0.3j * ((start + duration)**3 - start**3))
     assert_allclose(matrix(value), [[1, expected], [expected.conjugate(), 1]], atol=2e-10)
+
+
+def test_dense_recycling_uses_hilbert_action_and_explicit_matrix(monkeypatch):
+    from scipy.linalg import expm
+
+    dim = 7
+    space = space_of(dim)
+    rng = np.random.default_rng(5284)
+    c = 0.13 * (rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim)))
+    model = dissipator(op(space, c))
+    flow = HostFlow(model, OperatorSpace(space), ())
+    # Every recycling entry couples one packed coordinate to every other.
+    # A state action can apply the two small Hilbert matrices directly.
+    assert flow.flow.linear is None
+    vector = (rng.normal(size=dim**2) + 1j * rng.normal(size=dim**2))
+    dt = 0.42
+    g = -0.5 * c.conj().T @ c
+    reference = expm(dt * (np.kron(np.eye(dim), g) + np.kron(g.conj(), np.eye(dim)) + np.kron(c.conj(), c)))
+    assert_allclose(flow.apply(vector, 0, dt, **OPTIONS), reference @ vector, atol=1e-11)
+
+    def no_column_integration(*args, **kwargs):
+        pytest.fail("integrated identity columns for a static full endpoint")
+
+    monkeypatch.setattr(flow.flow, "apply", no_column_integration)
+    assert_allclose(flow.matrix(0, dt, **OPTIONS), reference, atol=1e-12)

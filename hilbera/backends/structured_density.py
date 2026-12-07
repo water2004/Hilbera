@@ -13,10 +13,6 @@ from ..numerics.sparse_coordinates import csr_entries, number_bytes
 from .native_generator import solver_options
 
 
-# These bounds govern preparation work, not admissible Hilbert spaces.
-_STRUCTURED_HILBERT_LIMIT = 256
-_DENSE_COORDINATE_LIMIT = 96
-_SMALL_FULL_COORDINATE_LIMIT = 64
 _SPECTRAL_WORK_THRESHOLD = 128
 
 # Explicit matrix users can retain feed preparations and constant endpoints.
@@ -124,7 +120,7 @@ def closed_unitary_blocks(kernel, layout):
     coordinates. Outgoing collapse columns and Hamiltonian couplings must
     be zero on the entire sector, not just on the current state.
     """
-    if not layout.blocks or layout.space.dim > _STRUCTURED_HILBERT_LIMIT:
+    if not layout.blocks:
         return None
     groups = kernel.structure.sparse_modes
     if groups is None:
@@ -234,7 +230,7 @@ def prepare_structured(kernel, layout, silent):
     """Pick a bounded dense, diagonal, or CSR representation of known modes."""
     from .._core import LinearFlow
 
-    if layout.space.dim > _STRUCTURED_HILBERT_LIMIT or not all(group is not None for group in kernel.structure.modes):
+    if any(group is None for group in kernel.structure.modes):
         return None
     modes = density_generator_modes(kernel.structure, layout, silent)
     if modes is None:
@@ -243,11 +239,14 @@ def prepare_structured(kernel, layout, silent):
     if all(row == col for entries in modes.values() for row, col in entries):
         return _DiagonalDensityFlow(exe, size, modes)
     r = exe.runtime
-    if size <= _DENSE_COORDINATE_LIMIT:
-        zero = 0j
-        matrices = [(float(w), _upload(exe, size**2, (entries.get((row, col), zero)
-                     for col in range(size) for row in range(size))).view(size, size))
-                    for w, entries in modes.items()]
+    item_bytes = 8 if exe.fp32 else 16
+    nnz = sum(map(len, modes.values()))
+    csr_bytes = (item_bytes + 8) * nnz + 8 * (size + 1) * len(modes)
+    dense_bytes = item_bytes * size**2 * len(modes)
+    # At one page or less, occupancy saves little and a small dense BLAS
+    # kernel avoids sparse indexing overhead. Otherwise compare actual payloads.
+    if dense_bytes <= max(4096, csr_bytes):
+        matrices = [(float(w), _dense(exe, size, entries)) for w, entries in modes.items()]
         return LinearFlow(r, matrices, period(modes))
 
     static_norm = None
@@ -263,12 +262,8 @@ def prepare_structured(kernel, layout, silent):
 class DensityFlow:
     def __init__(self, kernel, layout, silent):
         self.kernel, self.layout, self.silent = kernel, layout, silent
-        # Small static full layouts already have a native constant-generator path.
         structure = kernel.structure
-        timed_modes = any(modes and any(modes) for modes in structure.modes)
-        use_structure = layout.blocks or timed_modes or layout.dim > _SMALL_FULL_COORDINATE_LIMIT
-        self.linear = (prepare_structured(kernel, layout, silent)
-                       if use_structure and structure.verified_hamiltonian else None)
+        self.linear = prepare_structured(kernel, layout, silent) if structure.verified_hamiltonian else None
         # Only a completed coefficient pass has checked the entire layout,
         # not just the unitary sectors occupied by this input.
         self.closed = closed_unitary_blocks(kernel, layout) if self.linear is not None else None
@@ -294,6 +289,13 @@ class DensityFlow:
                 self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options))
             if materialized is not None:
                 return materialized
+        if self.linear is None and not self.layout.blocks and self.kernel.model.space.dim:
+            # The requested output already has d**4 entries. Form a static
+            # Liouvillian on its Runtime instead of integrating d**2 columns.
+            native = solver_options(self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options)
+            matrix = self.kernel.core.density_matrix(native, self.silent)
+            if matrix is not None:
+                return matrix
         return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
 
 

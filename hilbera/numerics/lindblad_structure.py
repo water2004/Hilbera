@@ -169,6 +169,14 @@ class LindbladStructure:
         return all(self._matches_dual(a, a) for a in coefficient_matrices(groups, lower).values())
 
 
+# Peak host workspace for explicit coefficient dictionaries, their CSR upload
+# lists and sort scratch. On 64-bit CPython a pair, two integer keys, a
+# complex number and a dict slot alone take about 180 bytes. Charge 256 to
+# include conversion scratch. No unmerged multiplication is charged as storage.
+_DENSITY_PREPARATION_BYTES = 128 * 2**20
+_COORDINATE_BYTES = 256
+
+
 def density_generator_modes(structure, layout, silent):
     """Assemble retained density columns, checking exact off-layout leakage."""
     dim = layout.space.dim
@@ -176,42 +184,74 @@ def density_generator_modes(structure, layout, silent):
     if groups is None:
         return None
     drift, _, *channels = groups
-    positions = layout._positions if layout.blocks else range(dim**2)
+    active_channels = [group for i, group in enumerate(channels) if i not in silent]
+    if not layout.blocks:
+        # Applying L rho L† as two Hilbert-space products costs about 2d*nnz(L)
+        # multiply-adds. A single mode's Kronecker action touches nnz(L)**2
+        # coordinates. Compare the largest such term against the *whole*
+        # factored RHS. This estimates work, never leakage or stored nnz.
+        factored_work = 2 * dim * (sum(map(len, drift.values())) +
+                                   sum(len(a) for group in active_channels for a in group.values()))
+        if any(len(a)**2 > factored_work for group in active_channels for a in group.values()):
+            return None
+
+    # Row pointers have to exist even for a zero row. A blocked layout also
+    # needs the full-to-packed index. Reject this preparation before allocating.
+    index_bytes = layout.dim * (96 if layout.blocks else 8)
+    capacity = (_DENSITY_PREPARATION_BYTES - index_bytes) // _COORDINATE_BYTES
+    if capacity < 0:
+        return None
+    positions = layout._positions
     compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
 
-    def columns(modes):
-        result = [[] for _ in range(dim)]
-        for w, entries in modes.items():
-            for (row, col), z in entries.items():
-                result[col].append((w, row, z))
+    def columns(entries, conjugate=False):
+        result = defaultdict(list)
+        for (row, col), z in entries.items():
+            result[col].append((row, z.conjugate() if conjugate else z))
         return result
 
-    drift = columns(drift)
-    recycling = [columns(group) for i, group in enumerate(channels) if i not in silent]
+    # Compute exact frequency sums and differences once per mode pair. Using
+    # Fraction arithmetic for every nonzero product dominated sparse assembly.
+    terms = defaultdict(lambda: ([], [], []))
+    for w, entries in drift.items():
+        terms[w][0].append(columns(entries))
+        terms[-w][1].append(columns(entries, conjugate=True))
+    for group in active_channels:
+        left = {w: columns(a) for w, a in group.items()}
+        right = {v: columns(a, conjugate=True) for v, a in group.items()}
+        for w, a in left.items():
+            for v, b in right.items():
+                terms[w-v][2].append((a, b))
+
     result, stored = {}, 0
-    # Accumulate all contributions to one retained input |i><j| before
-    # checking leakage or charging storage. Never expand discarded inputs.
-    for col, position in enumerate(positions):
-        i, j = position % dim, position // dim
-        column = defaultdict(complex)
-        for w, row, z in drift[i]:
-            column[w, row + j*dim] += z
-        for w, row, z in drift[j]:
-            column[-w, i + row*dim] += z.conjugate()
-        for group in recycling:
-            for w, row, c in group[i]:
-                for v, other, d in group[j]:
-                    column[w-v, row + other*dim] += c * d.conjugate()
-        for (w, row), value in column.items():
-            if value:
-                if compressed is not None:
-                    if row not in compressed:
-                        raise ValueError("density coordinate layout is not invariant: generator leakage")
-                    row = compressed[row]
-                result.setdefault(w, {})[row, col] = value
-                stored += 1
-        if stored > SPARSE_LIMIT:
-            return None
+    for w, (left, right, recycling) in terms.items():
+        entries = {}
+        for col, position in enumerate(positions):
+            j, i = divmod(position, dim)
+            column = defaultdict(complex)
+            for a in left:
+                for row, z in a.get(i, ()):
+                    column[row + j*dim] += z
+            for b in right:
+                for row, z in b.get(j, ()):
+                    column[i + row*dim] += z
+            for a, b in recycling:
+                targets = b.get(j, ())
+                for row, c in a.get(i, ()):
+                    for other, d in targets:
+                        column[row + other*dim] += c * d
+            for row, z in column.items():
+                if z:
+                    if compressed is not None:
+                        if row not in compressed:
+                            raise ValueError("density coordinate layout is not invariant: generator leakage")
+                        row = compressed[row]
+                    entries[row, col] = z
+            if stored + len(entries) > capacity:
+                return None
+        if entries:
+            result[w] = entries
+            stored += len(entries)
     return result
 
 
