@@ -231,9 +231,9 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
     psi = ((a0 & b0 & f0) + 1j * (a1 & b1 & f1)) / sqrt(2)
     expected = matrix(evolve(density(psi), coherent(h_a + h_f) + c, 0.4, backend=QUTIP))
 
-    from hilbera.backends import native
+    from hilbera.backends import structured_density
 
-    flow = native._DensityFlow
+    flow = structured_density.DensityFlow
     active_spaces = {a0.space, f0.space}
     prepared_spaces = []
 
@@ -242,7 +242,7 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
         prepared_spaces.append(kernel.model.space)
         return flow(kernel, *args, **kwargs)
 
-    monkeypatch.setattr(native, "_DensityFlow", only_active)
+    monkeypatch.setattr(structured_density, "DensityFlow", only_active)
     for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c):
         assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
         assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)

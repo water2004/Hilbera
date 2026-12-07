@@ -114,18 +114,21 @@ def mode_terms(terms, *, resolve=None):
     return by_frequency
 
 
+def coefficient_matrices(modes, lower):
+    """Assemble each matrix coefficient from its constant operator terms."""
+    return {frequency: lower.runtime.linear([lower(op) for _, op in terms], [c for c, _ in terms])
+            for frequency, terms in modes.items()}
+
+
 def operator_modes(expression, lower):
-    """Lower finite Fourier coefficients without selecting a matrix representation."""
+    """Lower the finite Fourier coefficients of an operator expression."""
     def coordinate_modes(expr):
         if not expression_timed(expr):
             return {Fraction(0): lower.scalar(expr)}
         return None
 
     modes = mode_terms(operator_terms(expression), resolve=coordinate_modes)
-    return None if modes is None else {
-        frequency: lower.runtime.linear([lower(op) for _, op in terms], [c for c, _ in terms])
-        for frequency, terms in modes.items()
-    }
+    return None if modes is None else coefficient_matrices(modes, lower)
 
 
 def period(frequencies):

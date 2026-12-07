@@ -1,63 +1,30 @@
-"""Prepare bounded sparse generators from provable Fourier structure."""
+"""Select and reuse native density propagators for full and blocked layouts."""
 
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from cmath import exp
 from functools import lru_cache
 from math import sin
 
 from ..numerics.fourier import period
+from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support
 from ..numerics.lowering import lowerer
-from ..numerics.sparse_coordinates import SPARSE_LIMIT, csr_entries, number_bytes
+from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
+from ..numerics.sparse_coordinates import csr_entries, number_bytes
+from .native_generator import solver_options
 
 
-_materialized_feed = OrderedDict()
-_constant_endpoints = OrderedDict()
+# These bounds govern preparation work, not admissible Hilbert spaces.
+_STRUCTURED_HILBERT_LIMIT = 256
+_DENSE_COORDINATE_LIMIT = 96
+_SMALL_FULL_COORDINATE_LIMIT = 64
+_SPECTRAL_WORK_THRESHOLD = 128
+
+# Explicit matrix users can retain feed preparations and constant endpoints.
+# Keep these independent of the smaller cache of spectral bases.
+_FEED_CACHE_SIZE = 2
 _CONSTANT_ENDPOINT_BYTES = 256 * 2**20
-
-
-def _coefficients(kernel, layout, silent):
-    dim = layout.space.dim
-    groups = kernel.sparse_modes
-    if groups is None:
-        return None
-    drift, _, *channels = groups
-    positions = layout._positions if layout.blocks else range(dim**2)
-    compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
-
-    def columns(modes):
-        result = [[] for _ in range(dim)]
-        for w, entries in modes.items():
-            for (row, col), z in entries.items():
-                result[col].append((w, row, z))
-        return result
-
-    drift = columns(drift)
-    recycling = [columns(group) for i, group in enumerate(channels) if i not in silent]
-    result, stored = {}, 0
-    # Accumulate all contributions to one retained input |i><j| before
-    # checking leakage or charging storage. Never expand discarded inputs.
-    for col, position in enumerate(positions):
-        i, j = position % dim, position // dim
-        column = defaultdict(complex)
-        for w, row, z in drift[i]:
-            column[w, row + j*dim] += z
-        for w, row, z in drift[j]:
-            column[-w, i + row*dim] += z.conjugate()
-        for group in recycling:
-            for w, row, c in group[i]:
-                for v, other, d in group[j]:
-                    column[w-v, row + other*dim] += c * d.conjugate()
-        for (w, row), value in column.items():
-            if value:
-                if compressed is not None:
-                    if row not in compressed:
-                        raise ValueError("density coordinate layout is not invariant: generator leakage")
-                    row = compressed[row]
-                result.setdefault(w, {})[row, col] = value
-                stored += 1
-        if stored > SPARSE_LIMIT:
-            return None
-    return result
+_feed_plans = OrderedDict()
+_constant_matrices = OrderedDict()
 
 
 def _upload(exe, size, values):
@@ -72,30 +39,16 @@ def _dense(exe, size, entries):
     return r.place([_upload(exe, len(entries), entries.values())], [positions], size * size, 1).view(size, size)
 
 
-def _closure(edges, seed):
-    reached = set(seed)
-    frontier = list(reached)
-    while frontier:
-        unseen = edges[frontier.pop()] - reached
-        reached.update(unseen)
-        frontier.extend(unseen)
-    return reached
-
-
 def _feed_forward(exe, size, modes):
     from .._core import LinearFlow
 
     base = modes.get(0, {})
-    forward, reverse = defaultdict(set), defaultdict(set)
-    for row, col in base:
-        forward[col].add(row)
-        reverse[row].add(col)
     harmonic = [(w, entries) for w, entries in modes.items() if w]
-    outputs = _closure(forward, (row for _, entries in harmonic for row, _ in entries))
-    inputs = _closure(reverse, (col for _, entries in harmonic for _, col in entries))
-    if not outputs or not inputs or outputs & inputs:
+    support = feed_forward_support(base, [entries for _, entries in harmonic])
+    if support is None:
         return None
-    targets, sources = sorted(outputs), sorted(inputs)
+    inputs, outputs = support
+    sources, targets = sorted(inputs), sorted(outputs)
     inner = len(targets) + len(sources)
     # The caller has requested a dense endpoint. Keep the extra augmented
     # matrices bounded by two endpoints, using their actual support sizes.
@@ -116,7 +69,7 @@ def _feed_forward(exe, size, modes):
     return LinearFlow(exe.runtime, _dense(exe, size, base), feed, sources, targets)
 
 
-class DiagonalFlow:
+class _DiagonalDensityFlow:
     def __init__(self, exe, size, modes):
         self.exe = exe
         self.modes = tuple((float(w), _upload(exe, size, (entries.get((i, i), 0j) for i in range(size))))
@@ -171,9 +124,9 @@ def closed_unitary_blocks(kernel, layout):
     coordinates. Outgoing collapse columns and Hamiltonian couplings must
     be zero on the entire sector, not just on the current state.
     """
-    if not layout.blocks or layout.space.dim > 256:
+    if not layout.blocks or layout.space.dim > _STRUCTURED_HILBERT_LIMIT:
         return None
-    groups = kernel.sparse_modes
+    groups = kernel.structure.sparse_modes
     if groups is None:
         return None
     _, h, *channels = groups
@@ -201,7 +154,7 @@ def closed_unitary_blocks(kernel, layout):
     return _ClosedUnitaryBlocks(kernel.exe, indices, blocks, layout.dim)
 
 
-class _SparsePlan:
+class _SparseDensityFlow:
     def __init__(self, exe, layout, operators, static_norm, modes):
         from .._core import SparseFlow
 
@@ -212,7 +165,7 @@ class _SparsePlan:
         self.modes = modes if any(modes) else None
 
     def apply(self, coords, options):
-        if (feed := _materialized_feed.get(self)) is not None:
+        if (feed := _feed_plans.get(self)) is not None:
             return feed.apply(coords, options)
         if (entry := self._constant_endpoint(options)) is not None:
             return self.exe.runtime.matmul(entry, coords)
@@ -221,10 +174,10 @@ class _SparsePlan:
         return self.flow.apply(coords, options)
 
     def _constant_endpoint(self, options):
-        if (entry := _constant_endpoints.get(self)) is not None:
+        if (entry := _constant_matrices.get(self)) is not None:
             duration, rtol, matrix, _ = entry
             if duration == options.duration and rtol <= options.rtol:
-                _constant_endpoints.move_to_end(self)
+                _constant_matrices.move_to_end(self)
                 return matrix
         return None
 
@@ -232,19 +185,19 @@ class _SparsePlan:
         if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
             return None
         duration = options.duration
-        if duration * self.static_norm < 128:
+        if duration * self.static_norm < _SPECTRAL_WORK_THRESHOLD:
             return None
-        return _spectrum(self).apply(coords, duration, options.rtol)
+        return _spectral_basis(self).apply(coords, duration, options.rtol)
 
     def matrix(self, options):
         if self.modes is not None:
-            if self not in _materialized_feed:
+            if self not in _feed_plans:
                 prepared = _feed_forward(self.exe, self.layout.dim, self.modes)
-                if len(_materialized_feed) >= 2:
-                    _materialized_feed.popitem(last=False)
-                _materialized_feed[self] = prepared
-            _materialized_feed.move_to_end(self)
-            feed = _materialized_feed.get(self)
+                if len(_feed_plans) >= _FEED_CACHE_SIZE:
+                    _feed_plans.popitem(last=False)
+                _feed_plans[self] = prepared
+            _feed_plans.move_to_end(self)
+            feed = _feed_plans.get(self)
             return None if feed is None else feed.matrix(options)
         if self.static is None:
             return None
@@ -262,16 +215,16 @@ class _SparsePlan:
         # A state-only application never pays to construct a dense matrix.
         size = self.layout.dim**2 * (8 if self.exe.fp32 else 16)
         if size <= _CONSTANT_ENDPOINT_BYTES:
-            _constant_endpoints.pop(self, None)
-            used = sum(entry[3] for entry in _constant_endpoints.values())
+            _constant_matrices.pop(self, None)
+            used = sum(entry[3] for entry in _constant_matrices.values())
             while used + size > _CONSTANT_ENDPOINT_BYTES:
-                used -= _constant_endpoints.popitem(last=False)[1][3]
-            _constant_endpoints[self] = duration, options.rtol, result, size
+                used -= _constant_matrices.popitem(last=False)[1][3]
+            _constant_matrices[self] = duration, options.rtol, result, size
         return result
 
 
 @lru_cache(maxsize=2)
-def _spectrum(plan):
+def _spectral_basis(plan):
     from .._core import SpectralDensity
 
     return SpectralDensity(plan.exe.runtime, plan.static, plan.layout.space.dim)
@@ -281,16 +234,16 @@ def prepare_structured(kernel, layout, silent):
     """Pick a bounded dense, diagonal, or CSR representation of known modes."""
     from .._core import LinearFlow
 
-    if layout.space.dim > 256 or not all(group is not None for group in kernel.modes):
+    if layout.space.dim > _STRUCTURED_HILBERT_LIMIT or not all(group is not None for group in kernel.structure.modes):
         return None
-    modes = _coefficients(kernel, layout, silent)
+    modes = density_generator_modes(kernel.structure, layout, silent)
     if modes is None:
         return None
     size, exe = layout.dim, kernel.exe
     if all(row == col for entries in modes.values() for row, col in entries):
-        return DiagonalFlow(exe, size, modes)
+        return _DiagonalDensityFlow(exe, size, modes)
     r = exe.runtime
-    if size <= 96:
+    if size <= _DENSE_COORDINATE_LIMIT:
         zero = 0j
         matrices = [(float(w), _upload(exe, size**2, (entries.get((row, col), zero)
                      for col in range(size) for row in range(size))).view(size, size))
@@ -304,4 +257,75 @@ def prepare_structured(kernel, layout, silent):
             column_norms[col] += abs(value)
         static_norm = max(column_norms)
     operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
-    return _SparsePlan(exe, layout, operators, static_norm, modes)
+    return _SparseDensityFlow(exe, layout, operators, static_norm, modes)
+
+
+class DensityFlow:
+    def __init__(self, kernel, layout, silent):
+        self.kernel, self.layout, self.silent = kernel, layout, silent
+        # Small static full layouts already have a native constant-generator path.
+        structure = kernel.structure
+        timed_modes = any(modes and any(modes) for modes in structure.modes)
+        use_structure = layout.blocks or timed_modes or layout.dim > _SMALL_FULL_COORDINATE_LIMIT
+        self.linear = (prepare_structured(kernel, layout, silent)
+                       if use_structure and structure.verified_hamiltonian else None)
+        # Only a completed coefficient pass has checked the entire layout,
+        # not just the unitary sectors occupied by this input.
+        self.closed = closed_unitary_blocks(kernel, layout) if self.linear is not None else None
+        if self.linear is None:
+            _ = kernel.core
+
+    def apply(self, coords, start, duration, *, rtol, atol, max_step):
+        kernel = self.kernel
+        structure = kernel.structure
+        options = solver_options(kernel.exe, start, duration, rtol, atol, max_step,
+                                 structure.max_frequency, timed=structure.timed)
+        if self.closed is not None and (result := self.closed.apply(coords, options)) is not None:
+            return result
+        if self.linear is not None:
+            return self.linear.apply(coords, options)
+        if self.layout.blocks:
+            return kernel.core.density_projected(coords, options, self.layout._positions, self.silent)
+        return kernel.core.density(coords, options, self.silent)
+
+    def matrix(self, start, duration, **options):
+        if hasattr(self.linear, "matrix"):
+            materialized = self.linear.matrix(solver_options(
+                self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options))
+            if materialized is not None:
+                return materialized
+        return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
+
+
+class LocalDensityFlow:
+    def __init__(self, layout, kernel, axes, silent):
+        self.layout, self.axes, self.exe = layout, axes, kernel.exe
+        self.local = DensityFlow(kernel, OperatorSpace(kernel.model.space), silent)
+
+    def apply(self, coords, start, duration, **options):
+        exe, space, axes = self.exe, self.layout.space, self.axes
+        grouped = grouped_density(exe, coords, space, axes)
+        result = self.local.apply(grouped, start, duration, **options)
+        return ungrouped_density(exe, result, space, axes, coords.cols)
+
+    def matrix(self, start, duration, **options):
+        return _materialize(self, self.exe, self.layout, start, duration, options)
+
+
+class ProductDensityFlow:
+    def __init__(self, flows):
+        self.flows = tuple(flows)
+
+    def apply(self, coords, start, duration, **options):
+        for flow in self.flows:
+            coords = flow.apply(coords, start, duration, **options)
+        return coords
+
+    def matrix(self, start, duration, **options):
+        first = self.flows[0]
+        return _materialize(self, first.exe, first.layout, start, duration, options)
+
+
+def _materialize(flow, exe, layout, start, duration, options):
+    batch = basis_batches(exe, layout.dim, layout.space.dim**2)
+    return exe.runtime.join_columns(layout.dim, [flow.apply(eye, start, duration, **options) for eye in batch])

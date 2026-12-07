@@ -258,14 +258,14 @@ def test_fourier_cross_terms_in_hamiltonian_and_loss(recycle):
 
 
 def test_sparse_preparation_limit_does_not_skip_layout_validation(monkeypatch):
-    from hilbera.backends import structured_density
+    from hilbera.numerics import lindblad_structure
 
     layout = blocks_of(2, 1, 1)
     # The input lives in a closed unitary block, but the two singleton
     # sectors couple to each other, so the declared layout is not invariant.
     transitions = unit(4, 0, 1) + unit(4, 2, 3)
     model = coherent(op(layout.space, transitions + transitions.T))
-    monkeypatch.setattr(structured_density, "SPARSE_LIMIT", 1)
+    monkeypatch.setattr(lindblad_structure, "SPARSE_LIMIT", 1)
     flow = HostFlow(model, layout, ())
     with pytest.raises(ValueError, match="not invariant.*leakage"):
         flow.apply(np.eye(layout.dim)[:, 0], 0, 0.4, **OPTIONS)

@@ -113,12 +113,12 @@ def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
 def test_materialization_reuses_shared_operands_without_persistent_cache(monkeypatch):
     from hilbera import coherent, evolution_map
     from hilbera.numerics import map_execution
-    from hilbera.backends.native import _DensityFlow
+    from hilbera.backends.structured_density import DensityFlow
 
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
     step = evolution_map(coherent(e @ dag(e)), .3, space=space)
-    original = _DensityFlow.matrix
+    original = DensityFlow.matrix
     calls = []
 
     def count(self, *args, **kwargs):
@@ -126,7 +126,7 @@ def test_materialization_reuses_shared_operands_without_persistent_cache(monkeyp
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(map_execution, "_MAX_MATRIX_BYTES", 0)
-    monkeypatch.setattr(_DensityFlow, "matrix", count)
+    monkeypatch.setattr(DensityFlow, "matrix", count)
     phase = np.exp(-.3j)
     expected = np.diag([2, phase**2 + phase, phase.conjugate()**2 + phase.conjugate(), 2])
     assert_allclose((step @ step + step).matrix(), expected)

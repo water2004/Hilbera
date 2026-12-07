@@ -194,13 +194,13 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     L = ((g0 @ hb.dag(e)) + hb.harmonic(omega) * (g1 @ hb.dag(e))) / math.sqrt(2)
     H = amplitude * hb.cos(beat * hb.t) * (up @ hb.dag(down) + down @ hb.dag(up))
     bounds = []
-    options = native._options
+    options = native.solver_options
 
     def record_bound(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
         bounds.append((max_step, max_frequency))
         return options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=timed)
 
-    monkeypatch.setattr(native, "_options", record_bound)
+    monkeypatch.setattr(native, "solver_options", record_bound)
 
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)

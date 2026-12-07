@@ -10,7 +10,9 @@ from .basis_order import ket_permutation, permuted_indices, shape
 from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader
 
 
+# Representation heuristics for individual Hilbert-space actions, not solver limits.
 DENSE_DIM = 96
+_DENSE_COORDINATE_DIM = 384
 
 
 def sparse_action(exe, rows, cols, entries, *, bound_norm=False):
@@ -102,7 +104,7 @@ def native_actions(lower, *, dense_below=DENSE_DIM):
 
         coordinates = read(expr)
         if coordinates is not None:
-            if dense_below and max(rows, cols) <= 384 and 4 * len(coordinates) > rows * cols:
+            if dense_below and max(rows, cols) <= _DENSE_COORDINATE_DIM and 4 * len(coordinates) > rows * cols:
                 return OperatorAction(lower(expr))
             return sparse_action(exe, rows, cols, coordinates)
 
