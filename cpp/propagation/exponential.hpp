@@ -12,6 +12,8 @@ namespace hb {
 
 // The caller holds the runtime mutex.
 Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
+// Number of GEMMs in the same scaled polynomial used by exponential().
+int dense_exponential_products(bool fp32, double log2_norm);
 // Guard speculative dense preparation. Explicit matrix requests own their output.
 constexpr std::size_t explicit_exponential_workspace = 256 * 1024 * 1024;
 bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0,

@@ -259,7 +259,8 @@ NB_MODULE(_core, module) {
         .def_prop_ro("constant_mode", &SparseFlow::constant_mode)
         .def("apply", &SparseFlow::apply, nogil())
         .def("matrix", &SparseFlow::matrix, nogil())
-        .def("action_work", &SparseFlow::action_work);
+        .def("action_work", &SparseFlow::action_work)
+        .def("matrix_work", &SparseFlow::matrix_work);
     nb::class_<SpectralDensity>(module, "SpectralDensity")
         .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&, std::size_t>(),
              "runtime"_a, "generator"_a, "hilbert_dimension"_a = 0, nogil())

@@ -99,6 +99,18 @@ struct SparseFlow::Impl {
         }
     }
 
+    double work_per_column(const ActionPolynomial& plan) const {
+        // One CSR product and one vector combination per recurrence degree.
+        // Arnoldi can finish earlier on an invariant subspace of the RHS.
+        return plan.steps ? double(plan.steps) * plan.degree * (entries + (plan.chebyshev_width ? 3 : 2) * dim)
+                          : std::numeric_limits<double>::infinity();
+    }
+
+    bool sparse_matrix_action(double column_work) const {
+        return !fits_dense_exponential(*runtime, dim, 1, explicit_exponential_workspace)
+            || column_work <= double(dim) * dim;
+    }
+
     void restore_phases(Array& result, double duration) const {
         if (component_phases.storage)
             runtime->diagonal_exp(result, component_phases, result, duration);
@@ -332,10 +344,20 @@ double SparseFlow::action_work(const Options& options) const {
         return 0;
     const auto plan = action_polynomial(impl.norm_bound, impl.field, clock.duration, clock.rtol,
                                         runtime_ops::storage_epsilon(*impl.runtime));
-    // A cost estimate for one RHS. The actual action may finish much sooner
-    // on an invariant Krylov subspace. The caller also sees previous calls.
-    return plan.steps ? double(plan.steps) * plan.degree * (impl.entries + 2 * impl.dim)
-                      : std::numeric_limits<double>::infinity();
+    return impl.work_per_column(plan);
+}
+
+std::pair<double, double> SparseFlow::matrix_work(const Options& options) const {
+    const auto& impl = *impl_;
+    const double work = action_work(options);
+    if (!work || impl.sparse_matrix_action(work))
+        return {impl.dim * work, 0};
+    // Materializing A costs one CSR product on the identity. The polynomial
+    // and squarings are dense BLAS products, separately priced by the caller.
+    const double log_norm = std::log2(impl.norm_bound) + std::log2(options.duration);
+    if (!std::isfinite(log_norm))
+        return {std::numeric_limits<double>::infinity(), 0};
+    return {impl.entries * impl.dim, double(dense_exponential_products(impl.runtime->fp32, log_norm))};
 }
 
 std::optional<Array> SparseFlow::matrix(const Options& options) const {
@@ -359,11 +381,9 @@ std::optional<Array> SparseFlow::matrix(const Options& options) const {
     // Sparse products for all basis columns versus a single dense GEMM.
     // This conservatively favors blocked dense BLAS, whose scaling/squaring
     // actually needs several GEMMs. Both routes have the same requested output.
-    const bool dense_fits = fits_dense_exponential(rt, n, 1, explicit_exponential_workspace);
-    if (!dense_fits && !plan.steps)
+    const bool use_actions = impl.sparse_matrix_action(impl.work_per_column(plan));
+    if (use_actions && !plan.steps)
         return std::nullopt;
-    const double action_work = double(plan.steps) * plan.degree * (impl.entries + 2 * n);
-    const bool use_actions = !dense_fits || (plan.steps && action_work <= double(n) * n);
     // Assemble either the endpoint or the dense generator in place. Never
     // keep a second whole identity or a list of all finished batches.
     constexpr std::size_t batch_workspace = 8 * 1024 * 1024;

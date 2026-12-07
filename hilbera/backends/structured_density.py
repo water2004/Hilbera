@@ -5,10 +5,12 @@ from cmath import exp
 from functools import cache
 from math import inf, isfinite, sin, tau
 from sys import float_info
+from threading import Lock
 from weakref import ref
 
 from ..algebra.expression import Expression
 from ..dynamics.model import Dynamics
+from ..numerics.execution import cpu_threads
 from ..numerics.fourier import period
 from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support, triangular_jordan_edge
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
@@ -21,6 +23,13 @@ from .native_generator import NativeGenerator, solver_options
 def _spectra(exe):
     # Two dense eigenvector matrices plus eigenvalues and residual norms.
     return ByteLRU(256 * 2**20, 128)
+
+
+@cache
+def _spectrum_setup_lock(exe):
+    # The eigensolver releases Python's GIL and holds this Runtime during
+    # preparation. Other callers on the same Runtime reuse its publication.
+    return Lock()
 
 
 @cache
@@ -262,7 +271,7 @@ class _SparseDensityFlow:
         self.prepare_feed = prepare_feed
         self.feed_work = feed_work
         self.key = key
-        self.accumulated_work = 0.
+        self.spectral_credit = 0.
         self.feed = None
 
     def apply(self, coords, options):
@@ -276,33 +285,55 @@ class _SparseDensityFlow:
             return self.feed.apply(coords, options)
         if (entry := _constant_endpoint(self.exe, self.key, options)) is not None:
             return self.exe.runtime.matmul(entry, coords)
-        if (result := self.spectral_action(coords, options)) is not None:
-            return result
+        basis = self._spectral_basis(options, coords.cols)
+        if basis is not None:
+            result = basis.apply(coords, options.duration, options.rtol)
+            if result is not None:
+                return result
         return self.flow.apply(coords, options)
 
-    def spectral_action(self, coords, options):
-        size = self.layout.dim
-        if self.spectral_mode is None:
+    def _spectral_basis(self, options, columns, *, matrix=False):
+        if self.spectral_mode is None or not options.duration or not columns:
             return None
         bases = _spectra(self.exe)
-        basis = bases.get(self.key)
-        if basis is None:
-            # Price the same degree and scaling used by the native action.
-            # Defer optional setup until a repeated use establishes reuse.
-            # Repeated RHSs can amortize cubic setup and two basis transforms.
-            saving = coords.cols * (self.flow.action_work(options) - 2 * size**2)
-            if saving <= 0:
-                return None
-            previous_work = self.accumulated_work
-            self.accumulated_work += saving
-            if previous_work == 0. or self.accumulated_work < size**3:
-                return None
-            from .._core import SpectralDensity
+        cached = bases.get(self.key)
+        if cached is not None:
+            # An unsuccessful decomposition is also cached. A valid basis
+            # can fail the certificate for one RHS/tolerance and pass another.
+            return cached
+        n = self.layout.dim
+        # Price streaming CSR work separately from square BLAS products. One
+        # dense complex multiply-add reuses its operands inside a tile; use a
+        # conservative eightfold throughput advantage for a blocked product.
+        # Only discount the blocked part for additional CPU BLAS workers.
+        workers = cpu_threads() if self.exe.device is None else 1
+        square_product = n**3 / (8 * workers)
+        # QR/eigenvectors are not a sequence of equally efficient GEMMs.
+        # Charge a cubic term for them, then inverse/validation dense passes.
+        setup = n**3 + 2 * square_product
+        if matrix:
+            streamed, products = self.flow.matrix_work(options)
+            direct = streamed + products * square_product
+            spectral = square_product + n**2  # V times the row-scaled inverse
+        else:
+            direct = columns * self.flow.action_work(options)
+            spectral = columns * (2 * n**2 + n)  # inverse, phases, reconstruction
+        if direct <= spectral:
+            return None
+        # Count this request in full. Repeated cheaper requests can also pay
+        # back preparation, without an exploratory integration of a stiff RHS.
+        self.spectral_credit += (direct - spectral) / setup
+        if self.spectral_credit < 1:
+            return None
+        from .._core import SpectralDensity
 
-            self.accumulated_work = 0.
-            basis = SpectralDensity(self.exe.runtime, self.spectral_mode, self.layout.space.dim)
-            _retain_for_model(bases, self.key, basis, basis.storage_bytes)
-        return basis.apply(coords, options.duration, options.rtol)
+        with _spectrum_setup_lock(self.exe):
+            self.spectral_credit = 0.
+            basis = bases.get(self.key)
+            if basis is None:
+                basis = SpectralDensity(self.exe.runtime, self.spectral_mode, self.layout.space.dim)
+                _retain_for_model(bases, self.key, basis, basis.storage_bytes)
+            return basis
 
     def matrix(self, options):
         if self.fastest:
@@ -313,7 +344,7 @@ class _SparseDensityFlow:
             return None if self.feed is None else self.feed.matrix(options)
         if (entry := _constant_endpoint(self.exe, self.key, options)) is not None:
             return entry
-        basis = _spectra(self.exe).get(self.key)
+        basis = self._spectral_basis(options, self.layout.dim, matrix=True)
         result = basis.matrix(options.duration, options.rtol) if basis is not None else None
         if result is None:
             result = self.flow.matrix(options)

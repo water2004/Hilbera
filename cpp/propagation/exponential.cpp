@@ -252,7 +252,34 @@ auto dense_polynomials(double epsilon) {
     return plans;
 }
 
+struct DensePlan {
+    Polynomial polynomial;
+    int squares, products;
+};
+
+DensePlan dense_plan(bool fp32, double log_norm) {
+    static const auto single = dense_polynomials(std::numeric_limits<float>::epsilon());
+    static const auto dbl = dense_polynomials(std::numeric_limits<double>::epsilon());
+    const auto& candidates = fp32 ? single : dbl;
+    auto best = candidates.back();
+    int squares = 0, cost = std::numeric_limits<int>::max();
+    for (const auto& p : candidates) {
+        const int s = std::max(0, int(std::ceil(log_norm - p.log_radius)));
+        const int products = p.stride - 1 + p.degree / p.stride - 1 + s;
+        if (products < cost || (products == cost && s < squares)) {
+            best = p;
+            squares = s;
+            cost = products;
+        }
+    }
+    return {best, squares, cost};
+}
+
 } // namespace
+
+int dense_exponential_products(bool fp32, double log_norm) {
+    return dense_plan(fp32, log_norm).products;
+}
 
 bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices,
                             std::size_t workspace) {
@@ -309,21 +336,7 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
             }
         }
     }
-    static const auto single = dense_polynomials(std::numeric_limits<float>::epsilon());
-    static const auto dbl = dense_polynomials(std::numeric_limits<double>::epsilon());
-    const auto& candidates = rt.fp32 ? single : dbl;
-    const double log_norm = std::log2(bound) + std::log2(std::abs(scale));
-    auto best = candidates.back();
-    int squares = 0, cost = std::numeric_limits<int>::max();
-    for (const auto& p : candidates) {
-        const int s = std::max(0, int(std::ceil(log_norm - p.log_radius)));
-        const int products = p.stride - 1 + p.degree / p.stride - 1 + s;
-        if (products < cost || (products == cost && s < squares)) {
-            best = p;
-            squares = s;
-            cost = products;
-        }
-    }
+    const auto [best, squares, products] = dense_plan(rt.fp32, std::log2(bound) + std::log2(std::abs(scale)));
 
     // Paterson–Stockmeyer: form I, X, ..., X^stride, then evaluate blocks
     // of coefficients in powers of X^stride. No LU solve or eigenbasis.

@@ -48,6 +48,7 @@ public:
     std::optional<SparseArray> constant_mode() const;
     ~SparseFlow();
     double action_work(const Options& options) const;
+    std::pair<double, double> matrix_work(const Options& options) const;
 
     SparseFlow(const SparseFlow&) = delete;
     SparseFlow& operator=(const SparseFlow&) = delete;

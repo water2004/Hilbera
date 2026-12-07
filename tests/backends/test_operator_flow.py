@@ -223,7 +223,7 @@ def test_prepared_constant_endpoint_is_reused_for_state_application(monkeypatch)
     def no_new_propagation(*args):
         pytest.fail("recomputed an explicitly materialized constant endpoint")
 
-    monkeypatch.setattr(flow.flow.linear, "spectral_action", no_new_propagation)
+    monkeypatch.setattr(flow.flow.linear, "_spectral_basis", no_new_propagation)
     initial = np.eye(11**2)[:, 0]
     assert_allclose(flow.apply(initial, 4, .375, **OPTIONS), endpoint @ initial)
 
@@ -499,6 +499,67 @@ def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(m
         assert populations[-1] == pytest.approx(np.exp(-duration), abs=2e-11)
         assert populations[-2] == pytest.approx(duration * np.exp(-duration), abs=2e-11)
     assert_allclose(flow.matrix(0., duration, **OPTIONS) @ coords, out, atol=2e-11)
+
+
+@pytest.mark.parametrize("duration,columns,materialize,expect_basis", [
+    (1e-6, 1, False, False), (.4, 1, False, True),
+    (.005, 1, False, False), (.005, 8, False, True),
+    (1e-6, 49, True, False), (.4, 49, True, True),
+])
+def test_first_spectrum_competes_with_the_requested_output(monkeypatch, duration, columns, materialize, expect_basis):
+    from scipy.linalg import expm
+    from scipy.sparse import csr_array
+    from hilbera.backends import structured_density
+
+    # Fix the pricing of the blocked BLAS stages, independently of machine
+    # affinity. Execute a new physical flow for each first-use comparison.
+    monkeypatch.setattr(structured_density, "cpu_threads", lambda: 1)
+    space = space_of(7)
+    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
+    c = np.diag(np.linspace(0, 1, 7))
+    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(c)))
+    flow = HostFlow(model, OperatorSpace(space), ())
+    drift = -1j*h - .5*c@c
+    generator = np.kron(np.eye(7), drift) + np.kron(drift.conj(), np.eye(7)) + np.kron(c, c)
+    reference = expm(duration * generator)
+    if materialize:
+        actual = flow.matrix(0, duration, **OPTIONS)
+    else:
+        x = np.random.default_rng(128).standard_normal((49, columns))
+        actual = flow.apply(x, 0, duration, **OPTIONS)
+        reference = reference @ x
+    assert_allclose(actual, reference, atol=1e-10, rtol=1e-10)
+    cached = structured_density._spectra(flow.exe).get(flow.flow.linear.key)
+    assert (cached is not None) == expect_basis
+
+
+def test_unavailable_eigenbasis_is_remembered_across_requests(monkeypatch):
+    from scipy.sparse import csr_array
+
+    space = space_of(7)
+    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
+    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
+    flow = HostFlow(model, OperatorSpace(space), ())
+    attempts = []
+
+    class UnavailableBasis:
+        storage_bytes = 0
+
+        def __init__(self, *args):
+            attempts.append(None)
+
+        def apply(self, *args):
+            return None
+
+        def matrix(self, *args):
+            return None
+
+    monkeypatch.setattr(core, "SpectralDensity", UnavailableBasis)
+    # Identity is stationary under a commutator and the identity jump.
+    stationary = np.eye(7).ravel(order="F")
+    assert_allclose(flow.apply(stationary, 0, .4, **OPTIONS), stationary, atol=1e-12)
+    assert_allclose(flow.matrix(0, .41, **OPTIONS) @ stationary, stationary, atol=2e-11)
+    assert len(attempts) == 1
 
 
 def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
