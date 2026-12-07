@@ -303,7 +303,12 @@ def factor(plan):
     cache = _factor_cache(plan.output)
     if (factorization := cache.get(plan)) is not None:
         return factorization
-    factorization = plan.output.runtime.factor(coordinates(plan))
+    # The LU owns its numerical storage. A solve can use an explicitly
+    # requested matrix, but does not need to keep a second square payload.
+    matrix = _matrix_cache(plan.output).get(plan)
+    if matrix is None:
+        matrix = _Materialization(plan).materialize(plan)
+    factorization = plan.output.runtime.factor(matrix)
     if not plan.has_callback:
         # Dense LU and at most two arrays of pivot indices (host or device).
         cache.put(plan, factorization, plan.coordinate_bytes + 16 * plan.bound.source.dim)

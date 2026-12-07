@@ -318,3 +318,28 @@ def test_explicit_map_retention_is_bounded_per_runtime(monkeypatch):
     b.matrix(precision="fp32")
     assert calls == ["fp64", "fp32", "fp64", "fp64"]
     assert sorted(p.bytes for p in pools.values()) == [128, 256]
+
+
+def test_solve_only_caches_lu_and_uses_an_existing_matrix(monkeypatch):
+    from hilbera._core import Runtime
+    from hilbera.numerics import map_execution
+
+    layout = OperatorSpace(HilbertSpace(Ket(), Ket()))
+    a, b = (OperatorMap(layout, layout, np.eye(4) * k) for k in (2, 3))
+    rhs = layout.decode([5, 0, 0, 2])
+    pool = map_execution.ByteLRU(1024, 8)
+    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
+    calls = []
+    factor = Runtime.factor
+
+    def record(runtime, value):
+        calls.append(value)
+        return factor(runtime, value)
+
+    monkeypatch.setattr(Runtime, "factor", record)
+    for _ in range(2):
+        assert_allclose(matrix(a.solve(rhs)), np.diag([2.5, 1]))
+    assert len(calls) == 1 and pool.bytes == 0
+    b.matrix()
+    assert_allclose(matrix(b.solve(rhs)), np.diag([5/3, 2/3]))
+    assert len(calls) == 2 and calls[-1] is next(iter(pool.entries.values()))[0]
