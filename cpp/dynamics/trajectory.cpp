@@ -63,9 +63,19 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const bool constant = kernel.dimension() && action.constant();
     const auto* rates = constant ? kernel.stationary_rates(true, clock.left) : nullptr;
     // A prepared drift can reuse its blocks even when a full exponential fits.
-    const bool exact = rates || (!structured && constant && evolution.wants_propagator(action, state.cols, clock));
-    const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
+    const auto* sparse_drift = constant && !rates && !structured && !mixed ? action.proven_drift() : nullptr;
     if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
+        sparse_drift = nullptr;
+    // Roundoff in a single-precision scaled-and-squared propagator can
+    // overwhelm the survival variation between nearby root trials. A time
+    // error then rotates all surviving amplitudes. Compare the usual
+    // normwise roundoff scale to the requested tolerance before pricing
+    // a dense endpoint for a sampled, constant drift.
+    const bool sensitive_crossing = rt.fp32 && sparse_drift && kernel.channel_count() &&
+        storage_epsilon(rt) * sparse_drift->norm_bound() * clock.duration > clock.rtol;
+    const bool exact = rates || (!structured && constant && !sensitive_crossing &&
+                                 evolution.wants_propagator(action, state.cols, clock));
+    if (exact)
         sparse_drift = nullptr;
     if (sparse_drift)
         kernel.require_h(clock.left);

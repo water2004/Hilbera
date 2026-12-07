@@ -729,6 +729,37 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
     assert_allclose(hb.matrix(end), hb.matrix(expected), rtol=0, atol=6e-5 if precision == "fp32" else 1e-9)
 
 
+def test_fast_phase_at_a_jump_from_a_proper_krylov_subspace(environment):
+    # Only the first eight levels rotate. Jumping to the eight sinks freezes
+    # the relative phases, making an event-time error visible in the endpoint.
+    n, dim, omega, delay = 8, 18, 1.2e5, .007
+    rng = np.random.default_rng(93)
+    active = np.diag(np.linspace(-omega, omega, n)).astype(complex)
+    active += .44j * omega * (np.eye(n, k=1) - np.eye(n, k=-1))
+    rates = np.linspace(40, 120, n)
+    h = np.zeros((dim, dim), complex)
+    jump = np.zeros_like(h)
+    h[:n, :n] = active
+    jump[n:2*n, :n] = np.diag(np.sqrt(rates))
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(dim)))
+    model = (hb.coherent(hb.operator(h, source=space, target=space)) +
+             hb.dissipator(hb.operator(jump, source=space, target=space)))
+    y = rng.normal(size=n) + 1j * rng.normal(size=n)
+    y /= np.linalg.norm(y)
+    before = expm(delay * (-1j * active - np.diag(rates) / 2)) @ y
+
+    class Draws:
+        random = staticmethod(iter([np.vdot(before, before).real, .25, .01]).__next__)
+
+    psi = hb.ket(space, np.pad(y, (0, dim-n)))
+    end = hb.matrix(hb.evolve_once(psi, model, .027, rng=Draws())).ravel()
+    expected = np.zeros(dim, complex)
+    expected[n:2*n] = np.sqrt(rates) * before
+    expected /= np.linalg.norm(expected)
+    aligned = expected * np.exp(1j * np.angle(np.vdot(expected, end)))
+    assert np.linalg.norm(end - aligned) < (7e-3 if environment[1] == "fp32" else 2e-8)
+
+
 def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinates(environment, monkeypatch):
     from hilbera.numerics.basis_order import shape
     from hilbera.numerics.lowering import DeviceLowerer

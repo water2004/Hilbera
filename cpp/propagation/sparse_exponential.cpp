@@ -115,6 +115,16 @@ std::pair<Array, std::size_t> sparse_exponential_action(
             }
             // Only the small projected matrix crosses the host boundary.
             Eigen::Map<Eigen::MatrixXcd> matrix(projected.data(), n, n);
+            // A full basis spans the state only if it retained numerical rank.
+            // A near breakdown can generate repeated directions: in that case
+            // the final orthogonalization still leaves a large residual even
+            // though the number of vectors equals the ambient dimension.
+            if (invariant && residual > 0 && std::isfinite(cycle_budget)) {
+                const double epsilon = rt.fp32 ? std::numeric_limits<float>::epsilon()
+                                               : std::numeric_limits<double>::epsilon();
+                if (residual > 8 * k * epsilon * matrix.col(k - 1).stableNorm())
+                    return {col ? output : Array{}, col};
+            }
             // For the corrected Arnoldi action, the remaining forcing is
             // A v_{k+1} times the integral of the last Hessenberg component.
             // Restrict its ODE to successive trailing principal blocks:
@@ -174,6 +184,13 @@ std::pair<Array, std::size_t> sparse_exponential_action(
                 }
                 if (carrier)
                     exp.col(0) *= std::exp(Complex(0, carrier * step));
+                // An invariant orthonormal basis preserves the norm of its
+                // projected coefficients. Reject impossible growth before
+                // casting them to state precision, including an overflow.
+                const double log_growth = std::min(step * log_norm, std::log(semigroup_cap));
+                if (invariant && std::isfinite(cycle_budget) && std::isfinite(log_growth) &&
+                    (!exp.col(0).allFinite() || std::log(exp.col(0).stableNorm()) > log_growth + std::log1p(rtol)))
+                    return {col ? output : Array{}, col};
                 if (!exp.col(0).allFinite()) {
                     step *= 0.25;
                     continue;
