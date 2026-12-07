@@ -2,7 +2,6 @@
 
 #include "runtime.hpp"
 #include <limits>
-#include <tuple>
 #include <utility>
 
 namespace hb {
@@ -31,9 +30,8 @@ private:
 
 class SparseFlow {
 public:
-    // Each mode is (angular frequency, immutable CSR matrix, bound on the
-    // maximum absolute column sum). No mode is materialized as a dense array.
-    SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::tuple<double, SparseArray, double>> modes);
+    // Each mode is an angular frequency and an immutable CSR matrix.
+    SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes);
     ~SparseFlow();
 
     SparseFlow(const SparseFlow&) = delete;

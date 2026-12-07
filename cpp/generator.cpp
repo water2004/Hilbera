@@ -785,39 +785,7 @@ Generator::Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> 
 
 Generator::~Generator() = default;
 
-bool Generator::is_static() const noexcept { return !impl_->timed; }
-std::size_t Generator::dimension() const noexcept { return impl_->dim; }
 std::size_t Generator::channel_count() const noexcept { return impl_->groups.size() - 1; }
-
-bool Generator::verify_hamiltonian(double time, double tolerance) const {
-    if (!std::isfinite(time) || !std::isfinite(tolerance) || tolerance < 0)
-        throw std::invalid_argument("Hamiltonian verification requires finite time and nonnegative tolerance");
-    auto& impl = *impl_;
-    std::lock_guard lock(impl.rt().mutex);
-    impl.begin_operation();
-    return impl.check_h(impl.vm_at(false, time), time, tolerance);
-}
-
-Array Generator::constant_generator(bool no_jump) const {
-    auto& impl = *impl_;
-    if (!impl.proven_drift(no_jump) && (no_jump ? impl.timed : impl.groups.front().timed))
-        throw std::invalid_argument("a time-dependent generator has no constant amplitude matrix");
-    std::lock_guard lock(impl.rt().mutex);
-    impl.begin_operation();
-    if (!impl.dim)
-        return impl.rt().empty(0, 0);
-    if (!impl.use_matrix()) {
-        const std::vector<bool> recycle;
-        Impl::Action action(impl, no_jump ? Flow::no_jump : Flow::coherent, false, recycle);
-        auto matrix = impl.rt().empty(impl.dim, impl.dim);
-        action(matrix, identity(impl.rt(), impl.dim), 0);
-        check_finite(impl.rt(), matrix);
-        return matrix;
-    }
-    const auto& g = impl.generator(no_jump, 0);
-    check_finite(impl.rt(), g);
-    return impl.rt().copy(g);
-}
 
 Array Generator::coherent(const Array& state, const Options& options) const {
     auto& impl = *impl_;
@@ -841,28 +809,6 @@ Array Generator::density(const Array& state, const Options& options, const std::
     impl.begin_operation();
     check_finite(impl.rt(), state);
     return impl.deterministic(state, clock, Flow::density, recycle);
-}
-
-Array Generator::density_action(const Array& state, double time, const std::vector<Index>& silent) const {
-    auto& impl = *impl_;
-    const auto d = square_dimension(state.rows);
-    if (!std::isfinite(time) || (impl.dim && d != impl.dim))
-        throw std::invalid_argument("density action requires finite time and d*d-by-columns input");
-    const auto recycle = recycle_mask(channel_count(), silent);
-    std::lock_guard lock(impl.rt().mutex);
-    impl.begin_operation();
-    check_finite(impl.rt(), state);
-    auto out = impl.rt().empty(state.rows, state.cols);
-    if (!state.cols)
-        return out;
-    if (!impl.dim) {
-        impl.rt().fill(out, 0);
-        return out;
-    }
-    Impl::Action action(impl, Flow::density, true, recycle);
-    action(out, state, time);
-    check_finite(impl.rt(), out);
-    return out;
 }
 
 Array Generator::density_projected(const Array& state, const Options& options,

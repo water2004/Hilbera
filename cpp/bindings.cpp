@@ -17,7 +17,6 @@
 #include <nanobind/stl/vector.h>
 
 #include <cstring>
-#include <tuple>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -217,11 +216,8 @@ NB_MODULE(_core, module) {
                       std::vector<std::vector<OperatorTerm>>, std::vector<ScalarCallback>, bool,
                       std::optional<OperatorAction>>(), "runtime"_a, "code"_a, "groups"_a,
              "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(), nogil())
-        .def_prop_ro("is_static", &Generator::is_static)
-        .def("verify_hamiltonian", &Generator::verify_hamiltonian, nogil())
         .def("coherent", &Generator::coherent, nogil())
         .def("density", &Generator::density, nogil())
-        .def("density_action", &Generator::density_action, nogil())
         .def("density_projected", &Generator::density_projected, nogil())
         .def("once", &Generator::once, "state"_a, "options"_a, "mixed"_a, "uniform"_a.none() = nb::none(),
              "waiting_flow"_a.none() = nb::none(), nogil());
@@ -229,7 +225,7 @@ NB_MODULE(_core, module) {
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
         .def("apply", &LinearFlow::apply, nogil());
     nb::class_<SparseFlow>(module, "SparseFlow")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::tuple<double, SparseArray, double>>>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, SparseArray>>>(), nogil())
         .def("apply", &SparseFlow::apply, nogil());
     nb::class_<SpectralDensity>(module, "SpectralDensity")
         .def(nb::init<std::shared_ptr<Runtime>, const SparseArray&, std::size_t>(),

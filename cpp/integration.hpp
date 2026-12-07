@@ -204,14 +204,14 @@ Integrator::Result exact_wait(Runtime& rt, Array& waiting, double elapsed, const
             break;
         apply(waiting, mid, false);
         const double w = weight(waiting);
+        if (std::abs(w - threshold) <= 2 * epsilon(rt) * threshold)
+            return {waiting, elapsed + mid, true};
         if (w > threshold) {
             lo = mid;
             wlo = w;
         } else {
             hi = mid;
             whi = w;
-            if (threshold - w <= 2 * epsilon(rt) * threshold)
-                break;
         }
     }
     apply(waiting, hi, false);

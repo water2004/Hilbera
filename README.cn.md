@@ -175,5 +175,6 @@ psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 
 运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`；CUDA 检查需要对应扩展和可用设备。
 空间推断、数值执行和缓存的职责见 [架构文档](docs/architecture.md)。
-CPU 与 CUDA 的实测时耗、误差和适用规模见 [性能报告](docs/performance.md)。
+原生演化和测量会利用模型已有的稀疏性及局域张量结构。
+大型量子轨迹的内存占用、刚性密度传播的首次准备与重复耗时，以及 CPU 和 CUDA 的误差对比见 [性能报告](docs/performance.md)。
 许可证：[MIT](LICENSE)。

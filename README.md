@@ -200,5 +200,8 @@ The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_op
 Run `python -m pip install -e ".[tests]"` and `python -m pytest` (CUDA checks
 run when the CUDA extension and device are available).
 See [the architecture](docs/architecture.md) for the placement rules and backend contract.
-See [native performance and accuracy](docs/performance.md) for measured CPU and CUDA timings.
+Native evolution and measurement preserve sparse entries and local tensor
+actions where the model supplies that structure. See [native performance and
+accuracy](docs/performance.md) for measured CPU and CUDA timings, including
+first-use costs for stiff sparse density flows.
 Hilbera is distributed under the [MIT License](LICENSE).

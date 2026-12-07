@@ -386,16 +386,16 @@ struct SparseFlow::Impl {
     double fastest = 0;
     std::vector<std::pair<double, SparseArray>> modes;
 
-    Impl(std::shared_ptr<Runtime> rt, std::vector<std::tuple<double, SparseArray, double>> input)
+    Impl(std::shared_ptr<Runtime> rt, std::vector<std::pair<double, SparseArray>> input)
         : runtime(std::move(rt)) {
         if (!runtime)
             throw std::invalid_argument("sparse flow requires a runtime");
         modes.reserve(input.size());
-        for (auto& [frequency, matrix, norm] : input) {
-            if (!std::isfinite(frequency) || !std::isfinite(norm) || norm < 0 ||
+        for (auto& [frequency, matrix] : input) {
+            if (!std::isfinite(frequency) ||
                 !(matrix.rows && matrix.rows == matrix.cols) || (dim && dim != matrix.rows) ||
                 (matrix.entries && !matrix.storage))
-                throw std::invalid_argument("sparse modes require finite frequencies, square CSR matrices and norm bounds");
+                throw std::invalid_argument("sparse modes require finite frequencies and square CSR matrices");
             dim = matrix.rows;
             if (!matrix.entries)
                 continue;
@@ -414,7 +414,7 @@ struct SparseFlow::Impl {
     }
 };
 
-SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::tuple<double, SparseArray, double>> modes)
+SparseFlow::SparseFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, SparseArray>> modes)
     : impl_(std::make_unique<Impl>(std::move(runtime), std::move(modes))) {}
 
 SparseFlow::~SparseFlow() = default;

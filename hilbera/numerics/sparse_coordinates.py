@@ -2,11 +2,13 @@
 
 from array import array
 from collections import defaultdict
-from functools import cache
 from math import prod
 
 from ..algebra.spaces import factors
 from .basis_order import permuted_indices, shape
+
+
+SPARSE_LIMIT = 350_000
 
 
 def number_bytes(values):
@@ -73,14 +75,29 @@ def csr_entries(rows, entries):
     return offsets, columns, values
 
 
-def sparse_reader(scalar, limit=350_000):
+def sparse_reader(scalar, limit=SPARSE_LIMIT):
     """Return a per-preparation reader; None means use an operator action.
 
     Only incoming host coordinates may be scanned. In particular, a value
     computed on an accelerator is never read back to discover zeros.
     """
-    @cache
+    saved = {}
+    remaining = min(limit, 32_768)
+
     def entries(expr):
+        nonlocal remaining
+        value = saved.get(expr)
+        if value is not None:
+            return value
+        value = visit(expr)
+        # Cache small reusable leaves, not ambient intermediate matrices.
+        cost = max(1, len(value))
+        if cost <= remaining and len(saved) < 1024:
+            saved[expr] = value
+            remaining -= cost
+        return value
+
+    def visit(expr):
         op, args = expr.operation, expr.args
         rows, cols = shape(expr)
         match op, args:
@@ -113,9 +130,15 @@ def sparse_reader(scalar, limit=350_000):
                 weight = scalar(c)
                 return {key: scaled for key, z in entries(a).items() if (scaled := weight * z)} if weight else {}
             case "add", (a, b):
+                # Accumulate a left-associated sum without copying every prefix.
+                terms = [b]
+                while a.operation == "add":
+                    a, b = a.args
+                    terms.append(b)
                 result = entries(a).copy()
-                accumulate(result, entries(b))
-                _fits(len(result), limit)
+                for term in reversed(terms):
+                    accumulate(result, entries(term))
+                    _fits(len(result), limit)
                 return result
             case "compose", (a, b):
                 return multiply(entries(a), entries(b), limit)

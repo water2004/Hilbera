@@ -1,4 +1,8 @@
 #include "exponential.hpp"
+#include "runtime_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
 
 namespace hb {
 using runtime_ops::check_finite;
@@ -40,6 +44,26 @@ void TaylorStep::apply(Array& out, const Array& in, double duration, int degree,
         std::swap(term_, work_);
         previous = &term_;
     }
+}
+
+Array taylor_action(Runtime& rt, const Array& state, double bound, double duration, const ScaledAction& apply) {
+    if (bound == 0)
+        return rt.copy(state);
+    // Keep the polynomial in a small norm ball; outside this work budget
+    // the adaptive integrator is cheaper than a long scaled Taylor product.
+    const double chunks = std::ceil(bound * duration / 0.75);
+    if (!std::isfinite(chunks) || chunks > 32)
+        return {};
+    const int count = std::max(1, static_cast<int>(chunks));
+    const double h = duration / count;
+    auto current = rt.copy(state), next = rt.empty(state.rows, state.cols);
+    TaylorStep polynomial(rt, state);
+    const int order = rt.fp32 ? 10 : 16;
+    for (int step = 0; step < count; ++step) {
+        polynomial.apply(next, current, h, order, apply);
+        std::swap(current, next);
+    }
+    return current;
 }
 
 Array exponential(Runtime& rt, const Array& generator, double scale) {

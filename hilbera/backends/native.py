@@ -15,7 +15,7 @@ from ..numerics.fourier import mode_terms, operator_terms, period
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import DENSE_DIM, native_actions, sparse_action
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
-from ..numerics.sparse_coordinates import accumulate, sparse_reader
+from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, sparse_reader
 from .structured_density import closed_unitary_blocks, prepare_structured
 
 
@@ -122,6 +122,8 @@ class _Kernel:
                 if values is None:
                     return None
                 accumulate(entries, values, weight)
+                if len(entries) > SPARSE_LIMIT:
+                    return None
         return result
 
     @cached_property
@@ -259,11 +261,11 @@ class _Kernel:
 class _DensityFlow:
     def __init__(self, kernel, layout, silent):
         self.kernel, self.layout, self.silent = kernel, layout, silent
-        self.closed = closed_unitary_blocks(kernel, layout)
         # Small static full layouts already have a native constant-generator path.
         timed_modes = any(modes and any(modes) for modes in kernel.modes)
-        self.linear = (prepare_structured(kernel, layout, silent)
-                       if layout.blocks or timed_modes or layout.dim > 64 else None)
+        structured = (layout.blocks or timed_modes or layout.dim > 64) and kernel.verified_hamiltonian
+        self.closed = closed_unitary_blocks(kernel, layout) if structured else None
+        self.linear = prepare_structured(kernel, layout, silent) if structured else None
         if self.linear is None:
             _ = kernel.core
 

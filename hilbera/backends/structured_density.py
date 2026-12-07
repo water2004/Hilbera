@@ -162,12 +162,13 @@ def closed_unitary_blocks(kernel, layout):
 
 
 class _SparsePlan:
-    def __init__(self, exe, layout, operators):
+    def __init__(self, exe, layout, operators, static_norm):
         from .._core import SparseFlow
 
         self.exe, self.layout = exe, layout
         self.flow = SparseFlow(exe.runtime, operators)
-        self.static = operators[0][1:] if len(operators) == 1 and operators[0][0] == 0 else None
+        self.static = operators[0][1] if static_norm is not None else None
+        self.static_norm = static_norm
 
     def apply(self, coords, options):
         if (result := self.spectral_action(coords, options)) is not None:
@@ -178,7 +179,7 @@ class _SparsePlan:
         if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
             return None
         duration = options.stop - options.start
-        if duration * self.static[1] < 128:
+        if duration * self.static_norm < 128:
             return None
         return _spectrum(self).apply(coords, duration, options.rtol)
 
@@ -191,7 +192,7 @@ class _SparsePlan:
         basis = lowerer(self.exe).identity(self.layout.dim)
         if (result := self.spectral_action(basis, options)) is not None:
             return result
-        generator = r.spmm(self.static[0], basis)
+        generator = r.spmm(self.static, basis)
         return r.expm(generator, options.stop - options.start)
 
 
@@ -199,7 +200,7 @@ class _SparsePlan:
 def _spectrum(plan):
     from .._core import SpectralDensity
 
-    return SpectralDensity(plan.exe.runtime, plan.static[0], plan.layout.space.dim)
+    return SpectralDensity(plan.exe.runtime, plan.static, plan.layout.space.dim)
 
 
 def prepare_structured(kernel, layout, silent):
@@ -222,10 +223,11 @@ def prepare_structured(kernel, layout, silent):
                     for w, entries in modes.items()]
         return LinearFlow(r, matrices, period(modes))
 
-    operators = []
-    for w, entries in modes.items():
+    static_norm = None
+    if modes.keys() == {0}:
         column_norms = [0.] * size
-        for (_, col), value in entries.items():
+        for (_, col), value in modes[0].items():
             column_norms[col] += abs(value)
-        operators.append((float(w), r.sparse(size, size, *csr_entries(size, entries)), max(column_norms)))
-    return _SparsePlan(exe, layout, operators)
+        static_norm = max(column_norms)
+    operators = [(float(w), r.sparse(size, size, *csr_entries(size, entries))) for w, entries in modes.items()]
+    return _SparsePlan(exe, layout, operators, static_norm)

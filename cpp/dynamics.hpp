@@ -50,15 +50,6 @@ public:
     Generator(const Generator&) = delete;
     Generator& operator=(const Generator&) = delete;
 
-    bool is_static() const noexcept;
-    std::size_t dimension() const noexcept; // zero if there are no terms
-    std::size_t channel_count() const noexcept;
-
-    // Checks the total H, not individual terms. The time is used as given.
-    bool verify_hamiltonian(double time, double tolerance = 1e-12) const;
-    // Returns -i H or -i H - sum(L^dagger L)/2, without exposing cached storage.
-    Array constant_generator(bool no_jump = false) const;
-
     // The members below lock the runtime. A callback must not restart the
     // same prepared generator while it is already executing.
     Array coherent(const Array& state, const Options& options) const;
@@ -66,9 +57,6 @@ public:
     // Silent channels contribute loss but no recycling. No normalization.
     Array density(const Array& state, const Options& options,
                   const std::vector<Index>& silent = {}) const;
-    // Instantaneous action of the same full density generator, at time as given.
-    Array density_action(const Array& state, double time,
-                         const std::vector<Index>& silent = {}) const;
     // The input and output follow active order. Proves that the full density
     // generator does not leak from any active basis column at evaluation time.
     Array density_projected(const Array& state, const Options& options,
@@ -80,6 +68,7 @@ public:
                UniformCallback uniform = {}, const NoJumpFlow* waiting_flow = nullptr) const;
 
 private:
+    std::size_t channel_count() const noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

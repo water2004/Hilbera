@@ -41,16 +41,19 @@ struct OperatorAction::Data {
     std::size_t input(bool dual) const { return dual ? rows : cols; }
     std::size_t output(bool dual) const { return dual ? cols : rows; }
 
-    void apply(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch) const {
+    void apply(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Complex alpha = 1) const {
         switch (kind) {
         case Kind::dense:
-            rt.gemm(out, matrix, in, dual, false, 1, 0);
+            rt.gemm(out, matrix, in, dual, false, alpha, 0);
             return;
         case Kind::sparse:
-            rt.spmm(out, dual ? adjoint : forward, in, 1, 0);
+            rt.spmm(out, dual ? adjoint : forward, in, alpha, 0);
             return;
         case Kind::identity:
-            runtime_ops::copy_to(rt, out, in);
+            if (alpha == Complex{1})
+                runtime_ops::copy_to(rt, out, in);
+            else
+                rt.linear(out, {in}, {alpha});
             return;
         case Kind::zero:
             rt.fill(out, 0);
@@ -63,16 +66,15 @@ struct OperatorAction::Data {
         auto& child = *scratch.child;
         switch (kind) {
         case Kind::dual:
-            first->apply(rt, out, in, !dual, child);
+            first->apply(rt, out, in, !dual, child, alpha);
             return;
         case Kind::scaled:
-            first->apply(rt, out, in, dual, child);
-            rt.linear(out, {out}, {dual ? std::conj(coefficient) : coefficient});
+            first->apply(rt, out, in, dual, child, alpha * (dual ? std::conj(coefficient) : coefficient));
             return;
         case Kind::add: {
-            first->apply(rt, out, in, dual, child);
+            first->apply(rt, out, in, dual, child, alpha);
             auto extra = scratch_view(rt, scratch.output, out.rows, out.cols);
-            second->apply(rt, extra, in, dual, child);
+            second->apply(rt, extra, in, dual, child, alpha);
             rt.linear(out, {out, extra}, {1, 1});
             return;
         }
@@ -81,7 +83,7 @@ struct OperatorAction::Data {
             const auto& after = dual ? second : first;
             auto middle = scratch_view(rt, scratch.output, before->output(dual), in.cols);
             before->apply(rt, middle, in, dual, child);
-            after->apply(rt, out, middle, dual, child);
+            after->apply(rt, out, middle, dual, child, alpha);
             return;
         }
         case Kind::blocks: {
@@ -92,23 +94,23 @@ struct OperatorAction::Data {
                 const auto x = in.view(leading_in, 1, j * in.rows);
                 const auto y = in.view(second->input(dual), 1, j * in.rows + (join_input ? leading_in : 0));
                 auto a = out.view(leading_out, 1, j * out.rows);
-                first->apply(rt, a, x, dual, child);
+                first->apply(rt, a, x, dual, child, alpha);
                 if (join_output) {
                     auto b = out.view(second->output(dual), 1, j * out.rows + leading_out);
-                    second->apply(rt, b, y, dual, child);
+                    second->apply(rt, b, y, dual, child, alpha);
                 } else {
                     auto b = scratch_view(rt, scratch.output, leading_out, 1);
-                    second->apply(rt, b, y, dual, child);
+                    second->apply(rt, b, y, dual, child, alpha);
                     rt.linear(a, {a, b}, {1, 1});
                 }
             }
             return;
         }
         case Kind::tensor:
-            apply_tensor(rt, out, in, dual, scratch, child);
+            apply_tensor(rt, out, in, dual, scratch, child, alpha);
             return;
         case Kind::lift:
-            apply_lift(rt, out, in, dual, scratch, child);
+            apply_lift(rt, out, in, dual, scratch, child, alpha);
             return;
         default:
             throw std::logic_error("invalid operator action");
@@ -120,7 +122,8 @@ struct OperatorAction::Data {
         return std::min({columns, std::size_t{32}, std::max(std::size_t{1}, capacity / entries)});
     }
 
-    void apply_tensor(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child) const {
+    void apply_tensor(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child,
+                      Complex alpha) const {
         const auto a = first->input(dual), b = second->input(dual);
         const auto p = first->output(dual), q = second->output(dual);
         const auto middle = product(a, q), largest = std::max(middle, out.rows);
@@ -138,7 +141,7 @@ struct OperatorAction::Data {
                 rt.transform(target, current.view(q, a, j * middle), true, false);
             }
             auto next = operated.view(p, q * count);
-            first->apply(rt, next, transposed.view(a, q * count), dual, child);
+            first->apply(rt, next, transposed.view(a, q * count), dual, child, alpha);
             for (std::size_t j = 0; j < count; ++j) {
                 auto target = out.view(q, p, (begin + j) * out.rows);
                 rt.transform(target, next.view(p, q, j * out.rows), true, false);
@@ -146,11 +149,12 @@ struct OperatorAction::Data {
         }
     }
 
-    void apply_lift(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child) const {
+    void apply_lift(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Scratch& child,
+                    Complex alpha) const {
         const auto local = first->rows;
         if (!gather.size) {
             auto grouped = out.view(local, spectators * in.cols);
-            first->apply(rt, grouped, in.view(local, spectators * in.cols), dual, child);
+            first->apply(rt, grouped, in.view(local, spectators * in.cols), dual, child, alpha);
             return;
         }
         const auto width = batch_width(rows, in.cols);
@@ -163,7 +167,7 @@ struct OperatorAction::Data {
                 rt.gather(column, in.view(rows, 1, (begin + j) * rows), gather, false);
             }
             auto batch = operated.view(local, spectators * count);
-            first->apply(rt, batch, gathered.view(local, spectators * count), dual, child);
+            first->apply(rt, batch, gathered.view(local, spectators * count), dual, child, alpha);
             for (std::size_t j = 0; j < count; ++j) {
                 auto column = out.view(rows, 1, (begin + j) * rows);
                 rt.gather(column, batch.view(local, spectators, j * rows), restore, false);
@@ -286,15 +290,8 @@ double OperatorAction::norm_bound() const noexcept {
 void OperatorAction::apply(Runtime& rt, Array& out, const Array& in, bool dual, Scratch& scratch, Complex alpha) const {
     if (!data_ || in.rows != data_->input(dual) || out.rows != data_->output(dual) || out.cols != in.cols)
         throw std::invalid_argument("operator action shape does not match its input columns");
-    if (!in.cols)
-        return;
-    if (data_->kind == Data::Kind::sparse) {
-        rt.spmm(out, dual ? data_->adjoint : data_->forward, in, alpha, 0);
-    } else {
-        data_->apply(rt, out, in, dual, scratch);
-        if (alpha != Complex{1})
-            rt.linear(out, {out}, {alpha});
-    }
+    if (in.cols)
+        data_->apply(rt, out, in, dual, scratch, alpha);
 }
 
 } // namespace hb

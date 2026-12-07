@@ -16,9 +16,10 @@ result. A new experiment should compose these parts using ordinary Python.
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
 | `numerics/execution.py` | Runtime selection, precision and continuing random stream | Lazy native runtime factories |
 | `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
+| `numerics/operator_action.py`, `sparse_coordinates.py` | Shared lowering to Hilbert-space actions and bounded symbolic sparse coordinates | Bound expressions, basis order and execution |
 | `numerics/fourier.py` | Separate scalar coefficients from constant terms; retain exact frequencies | Algebra |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
-| `numerics/operator_space.py` | Full and blocked coordinates, tensor permutation of operator columns | Spaces and execution |
+| `numerics/basis_order.py`, `operator_space.py` | Basis permutations; full and blocked density coordinates and grouping | Spaces and execution |
 | `maps.py` | Operator-map expressions, layout binding, preparation and explicit coordinate solves | Algebra, instruments, numerical coordinates, and prepared density flows |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
@@ -26,7 +27,7 @@ result. A new experiment should compose these parts using ordinary Python.
 | `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen or optional CUDA libraries |
 | `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
 | `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
-| `measurement/operations.py` | Completeness, probabilities, conditional states and sampling | Instrument and numerical states |
+| `measurement/channels.py`, `operations.py` | Kraus preparation and layout checks; probabilities, conditional states and sampling | Instrument, shared operator actions and numerical states |
 
 There is no runtime dependency from algebra to numerical code. Measurement
 does not import evolution. The root `__init__.py` collects the public names;
@@ -77,12 +78,13 @@ The Hilbert endpoints, numerical layouts, and executable preparations are
 separate. `source`, `target`, `source_layout`, and `target_layout` do not
 lower operators or construct solvers. An `OperatorSpace` may specify an
 ordered direct-sum partition; its numeric indices are generated only when
-needed. `compile(map, space=...)` attaches reusable actions. Kraus actions
-use their operators directly, and evolution actions use the backend's
-linear density flow. A declared blocked layout is validated on the entire
-selected operator space, including cancellations between Kraus terms. Local
-Kraus actions group spectator indices instead of constructing tensor products
-with spectator identities, including when the output loses a tensor factor.
+needed. `compile(map, space=...)` attaches reusable actions. Kraus maps,
+instruments, and ordinary operator application use the same rectangular
+Hilbert-space action as dynamics. Evolution maps use the backend's linear
+density flow. A blocked layout is checked on the entire selected operator
+space, including cancellations between Kraus terms. Local Kraus actions
+group spectator indices without expanding identity factors, even when a
+measurement removes a factor.
 
 `map.matrix()` explicitly constructs the coordinate matrix.
 `map.solve(rhs)` uses the right-hand side to infer the source when the
@@ -126,30 +128,56 @@ change their result at the same time, so cache only their preparation,
 never the endpoint or a factorization derived from it. A constant generator
 and an exactly separated feed-forward block can cache by duration alone.
 
-The C++ solver integrates matrices or vectors using adaptive
-Dormand–Prince steps. The scalar VM is native, with shared registers for
-common coefficient expressions. CPU can call a user-supplied opaque scalar
-function; CUDA rejects it. Known finite modes enable proved diagonal
-propagation, bounded dense propagators, sparse exponential actions, checked
-feed-forward blocks and periodic reuse. The no-jump amplitude flow can reuse
-closed-sector structure while sampling from the original channels. Sparse
-preparations inspect constant operator coefficients once and assemble only the
-supported density coordinates. Constant blocked dynamics can propagate
-occupied, closed Hamiltonian sectors without integrating the unused ones;
-this requires exactly zero weight in the other sectors. Eigen executes CPU
-linear algebra, optionally linked to BLAS/LAPACK; CUDA uses cuBLAS, cuSPARSE,
-cuSOLVER and custom kernels, sharing the integrator and trajectory algorithm
-with CPU. Larger or dense time-dependent generators use matrix-free
-commutator and Kraus products. Blocked dynamics checks for leakage before or
-during propagation; a small nonzero cross-block element does not make a
-layout invariant. QuTiP supports full layouts only.
+### Native execution
+
+`operator_action.cpp` applies dense or sparse matrices and structural
+products, direct sums, adjoints and tensor placements to columns. It can use
+CSR from symbolic coordinates, or retain independent action nodes when
+materialization would exceed the sparse budget. It never downloads a
+device array to look for zeros. The coordinate visitor caches bounded local
+subexpressions and does not retain each prefix of a large operator sum.
+`generator.cpp` consumes these actions and the ordered scalar-weighted
+collapse groups. It implements Lindblad and conditional dynamics, including
+survival and channel sampling. In a group, $L(t)$ acts before $L(t)^\dagger$;
+terms inside one channel are never passed as independent dissipators.
+`density_ops.cpp`, `runtime_ops.cpp` and `measurement.cpp` hold shared density
+products, numeric validation and Kraus mathematics. `bindings.cpp` only
+binds the native interface, including the named scalar instructions.
+
+`integration.hpp` implements adaptive Dormand–Prince steps for general time
+dependence. `exponential.cpp` and `sparse_exponential.cpp` implement matrix
+and matrix-exponential actions; `linear_flow.cpp` uses them for dense,
+blocked, and finite-harmonic propagation. Structurally constant sparse ket
+drift uses a scaled Taylor action when its norm and a contraction-based
+remainder bound give a tractable step count. A trajectory searches for a
+survival crossing within the enclosing polynomial step, with a tighter
+error budget for the event time. General constant sparse density propagation
+uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
+without assuming diagonalizability. Known finite modes can also enable
+diagonal action, bounded dense propagators, feed-forward blocks and periodic
+reuse. Arbitrary time dependence still uses matrix-free commutator and Kraus
+products. For a blocked layout, nonzero off-block coupling is not treated as
+zero to make the optimization applicable. A closed Hamiltonian sector can be
+propagated alone only if all other sectors have exactly zero input weight.
+QuTiP supports full layouts only.
+
+CPU storage, scalar execution and sampling live in `cpu_runtime.cpp`, with
+factorizations, CSR products, and eigenbasis preparation in `cpu_linalg.cpp`
+and `cpu_eigenbasis.cpp`. CUDA resources and kernel implementations are
+separated from runtime dispatch (`cuda_resources.cuh`, `cuda_kernels.cuh`,
+and `cuda_runtime.cu`). Eigen can use optional BLAS/LAPACK; CUDA uses cuBLAS,
+cuSPARSE, cuSOLVER and native kernels. Both runtimes share the trajectory and
+integration algorithms and execute the same scalar programs. CPU can call an
+opaque Python coefficient; CUDA rejects it without transferring the model.
 
 A stiff, constant FP64 sparse density generator can additionally prepare an
-eigenbasis, up to 2,048 active coordinates, with LAPACK or CUDA 13.2+.
+eigenbasis, up to 2,048 active coordinates, with Eigen, optional LAPACK, or
+CUDA 13.2+.
 The shortcut checks the eigenvector and inverse residuals against the original
-operator. For a few input columns it weights each mode's residual by its
-amplitude and decay; a poorly conditioned or insufficiently accurate candidate
-uses the general sparse flow on the same device. Two recent factorizations
+operator. For a few input columns it checks the actual reconstruction and
+weights each mode's trace-norm residual by its amplitude and decay. A poorly
+conditioned or insufficiently accurate candidate uses the Arnoldi action on
+the same device. Two recent factorizations
 are retained independently of the input state and elapsed time. No spectral
 cache is built at `compile` time. The FP32 path uses the sparse flow directly.
 

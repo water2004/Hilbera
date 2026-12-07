@@ -28,6 +28,13 @@
   only where their mathematical conditions are verified; leave room for
   direct, sparse, and bounded reusable factorizations. A performance comparison
   must include CUDA synchronization and an error check at the same endpoint.
+- Lower Hilbert-space actions once for use by algebra, dynamics and Kraus
+  operations. Do not materialize a dense joint operator to rediscover its
+  sparsity or inspect a device array for zeros. Keep bounded dense algorithms
+  where they are useful and report first-use preparation separately.
+- Keep generic integration and exponential algorithms separate from quantum
+  generators and instruments. Bind using native enum names and keep math out
+  of the nanobind wrappers.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

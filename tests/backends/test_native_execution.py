@@ -324,7 +324,7 @@ def test_sparse_exponential_action_on_stiff_defective_generator(environment):
     shift = -rate + 240j
     A = diags(([shift] * dim, [rate] * (dim - 1)), (0, -1), shape=(dim, dim), format="csr")
     flow = SparseFlow(exe.runtime, [(0., exe.runtime.sparse(dim, dim, A.indptr.tolist(), A.indices.tolist(),
-                                                          A.data.tolist()), abs(shift) + rate)])
+                                                          A.data.tolist()))])
     initial = upload_array(exe, [[1], *([[0]] * (dim - 1))])
     rtol, atol = exe.tolerances
     values = export_array(exe, flow.apply(initial, Options(0., duration, rtol, atol, math.inf))).ravel()

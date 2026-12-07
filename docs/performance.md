@@ -8,6 +8,7 @@ intervals, basis order and collapse decomposition were used for every
 backend. FP64 used `rtol=1e-9`, `atol=1e-11` for adaptive steps. FP32
 used its defaults and was checked against the FP64 reference.
 
+The small and dense cases below are the original `3280b44` measurements.
 Each warm number is the median of three repeated runs, in milliseconds per
 endpoint. The first endpoint includes preparation after selecting the
 runtime. Warm calls use the same symbolic model; the timed cases change
@@ -65,21 +66,88 @@ individual random-number sequences between libraries.
 The small models favor CPU because dispatch and scalar synchronization
 dominate CUDA time. The dense case favors parallel matrix products and
 shows the largest CUDA gain in FP32. Compare the endpoint errors alongside
-the timing when choosing between FP32 and FP64.
+the timing when choosing between FP32 and FP64. After the structured-action
+changes, CPU checks of driven density, one trajectory, constant decay,
+weighted maps and local density took about 0.19, 0.22, 0.011, 0.011, and
+0.082 ms per warm endpoint respectively. The largest deterministic FP64
+entry difference was still $1.1\times10^{-10}$.
+
+### Sparse trajectories and measurement
+
+The FP64 joint space was $36\times72\times3\times3=23{,}328$. It included a
+sparse Hamiltonian, two independent local losses, and a collective collapse
+operator with two coherent source terms. The field was measured destructively
+in an interference basis after each 0.55 µs trajectory. Each node's first
+three levels were populated or coupled to the initial state; the run retained
+the full declared joint space. A single dense joint operator would use 8.11
+GiB. The native runs checked that the joint operator was not lowered densely.
+
+| Runtime | Prepare (ms) | First trajectory + measure (ms) | Warm (ms) | Peak host working set / commit (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Python Native `f85d9bb` | 19.8 | 120.5 | 49.4 | 96 / 76 |
+| C++ CPU | 67.8 | 15.8 | 8.8 | 79 / 62 |
+| CUDA FP64 | 102.2 | 19.4 | 4.7 | 430 / 637 |
+
+The first trajectory includes preparing the measurement but follows model
+preparation. Warm timings are medians of three batches of 100 complete
+trajectories and measurements. CUDA was synchronized at the measurement boundaries. Windows
+reported 133 MiB dedicated and 78 MiB shared graphics memory at the sampled
+boundaries, including runtime overhead. These are not transient VRAM peak
+measurements. No Hilbert-space state was exported during the timed batches.
+The three measured counts were 135, 39 and 126 out of 300, against expected
+probabilities 0.4297, 0.1432 and 0.4270. The conditional interference
+probabilities were 0.75 and 0.25 at phase $\pi/3$; at zero phase the dark
+port had zero probability. An independent test fixes the jump time and
+checks the measured phase of a time-dependent collapse channel.
+
+The existing external two-node NV model provides a second check at the same
+Hilbert dimension. This used its calibrated operators and the first recorded
+4 ns ZPL detection window, with a constructed single-excitation superposition
+as input. It is a check of one stage, not of the full entanglement experiment.
+For seeds 3 and 17, propagating and measuring took 1.2/16.2 s in Python
+Native, 3.7/3.6 s on C++ CPU, and 0.94/0.93 s on CUDA. The CPU remains slower
+for the short no-jump realization. The largest phase-aligned amplitude
+difference from the old backend was $2.6\times10^{-13}$. Model preparation
+took 0.32, 1.34, and 1.47 s, respectively. Native peak working sets were
+164 MiB on CPU and 521 MiB on CUDA; sampled dedicated GPU memory was 133 MiB.
+Bounding temporary symbolic coordinate caching lowered the host working
+sets from 709 and 1,065 MiB without changing the endpoints.
 
 ### Stiff block regression
 
-An external 72-level model with 1,800 active density coordinates stress-tests
-long-time propagation. A closed ground sector can use Hamiltonian propagation
-when all other sectors are empty. This shortcut is unavailable if 18% of the
-initial density is excited and 2% is in a metastable sector. With this mixed
-input, durations of 0.40 and 0.41 µs, and requested `rtol=1e-8`, the baseline
-with four OpenBLAS threads took 3.74 s at the first endpoint after 0.21 s of
-model preparation, and 6.4 ms per warm endpoint. Native spectral preparation
-took 14.4 s with four OpenBLAS threads and 4.32 s on CUDA, after model
-preparation of 55 and 113 ms respectively. Reusing it cost 7.1 ms and 1.40 ms
-per endpoint, with entry differences within $2.2\times10^{-12}$ of the
-baseline. Default CPU without LAPACK took about 57 s per endpoint on the
-general sparse flow, with a $5.3\times10^{-8}$ entry difference at 0.40 µs.
-At `rtol=1e-9`, the optional CPU and CUDA spectral paths also reject their
-residual bound and use the general sparse flow. No populated sector is dropped.
+The 72-level model has 1,800 active operator coordinates and 33,078 nonzero
+generator entries. The input weights in ground, excited and lower singlet
+sectors were 0.80, 0.18 and 0.02. No populated sector was skipped. An
+independent full 5,184-coordinate SciPy exponential action supplied the
+reference at 0.40 and 0.41 µs. All entries below are FP64 with `atol=1e-11`.
+Warm times are for 0.40 µs after model and spectral preparation; the error
+column is the largest matrix-entry error over the tested endpoints.
+
+| Runtime | Model prepare (s) | First result incl. prepare (s) | Warm `rtol=1e-8` (ms) | Warm `rtol=1e-9` (ms) | Max entry error, `1e-8` / `1e-9` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python Native `f85d9bb`, OpenBLAS ×4 | 0.218 | 6.00 | 8.7 | 8.5 | $1.54\times10^{-12}$ / $1.54\times10^{-12}$ |
+| C++ CPU `3280b44`, default | 0.077 | 60.06 | 59,980 | 77,340 | $5.30\times10^{-8}$ / $2.04\times10^{-8}$ |
+| C++ CPU, default Eigen | 0.061 | 43.28 | 15.7 | 10.3 | $4.52\times10^{-13}$ / $4.52\times10^{-13}$ |
+| C++ CPU, OpenBLAS ×4 | 0.066 | 5.19 | 7.6 | 7.5 | $6.73\times10^{-13}$ / $6.73\times10^{-13}$ |
+| CUDA | 0.075 | 5.50 | 2.7 | 1.6 | $9.59\times10^{-13}$ / $9.59\times10^{-13}$ |
+
+The prior default C++ path rejected its scaled Taylor work budget and ran an
+explicit stepper even for this constant generator. Its large imaginary
+frequencies and decay scales forced many steps. The previous optional CPU
+and CUDA eigenbases accelerated the `1e-8` case but failed their acceptance
+bound at `1e-9`. The new check uses the actual projection residuals, their
+decay and final phase error. Eigen made the reusable path available in the
+default build. It is still expensive to prepare: 43.2 s here, versus 5.11 s
+with four OpenBLAS threads and 5.43 s on CUDA. The small warm timings do not
+include those costs.
+
+When the eigenbasis is rejected or not available, the constant sparse
+action no longer falls back to explicit RK. The restarted Arnoldi route
+was checked on an exactly defective generator and forced on the full
+1,800-coordinate problem at `rtol=1e-9`. It took 15.1 s on CPU and 21.1 s
+on CUDA, versus 77.3 s and about 63 s for their previous RK paths, with
+packed-coordinate maximum errors below $3\times10^{-13}$. For comparison,
+SciPy `expm_multiply` took 12.0 s on the same compressed CSR matrix. The
+Arnoldi route does not assume diagonalizability, but it is still slow for a
+wide spectral band. Reusing an accepted eigenbasis can be worthwhile for
+repeated endpoints; that speedup does not apply to the general case.
