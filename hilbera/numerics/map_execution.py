@@ -231,47 +231,49 @@ def _kraus_actions(exe):
     return prepare
 
 
-def coordinates(plan):
-    if (value := _matrix_cache(plan.output).get(plan)) is not None:
-        return value
-    # Count edges in the materialization DAG once. Shared immutable operands
-    # remain live until their last use even when every result exceeds the byte budget.
-    references = Counter()
-    pending = [plan]
-    while pending:
-        parent = pending.pop()
-        if parent.export or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
-            for child in parent.children:
-                if not child.has_callback:
-                    references[child] += 1
-                    if references[child] > 1:
-                        continue
-                pending.append(child)
-    shared = {}
+class _Materialization:
+    """Numerical operands shared by one explicit matrix evaluation."""
 
-    def operand(part):
+    def __init__(self, root):
+        self.references = Counter()
+        self.shared = {}
+        pending = [root]
+        while pending:
+            parent = pending.pop()
+            if parent.export or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
+                for child in parent.children:
+                    if not child.has_callback:
+                        self.references[child] += 1
+                        if self.references[child] > 1:
+                            continue
+                        hit = _matrix_cache(child.output).get(child)
+                        if hit is not None:
+                            # The cached matrix replaces its whole subtree.
+                            # Hold it until use even if a sibling evicts it.
+                            self.shared[child] = hit
+                            continue
+                    pending.append(child)
+
+    def operand(self, part):
         if part.has_callback:
-            return materialize(part)
-        cache = _matrix_cache(part.output)
-        value = shared.get(part)
+            return self.materialize(part)
+        value = self.shared.get(part)
         if value is None:
-            value = cache.get(part)
-        if value is None:
-            value = materialize(part)
-            cache.put(part, value, part.coordinate_bytes)
-        if references[part] > 1:
-            shared[part] = value
-            references[part] -= 1
+            value = self.materialize(part)
+            _matrix_cache(part.output).put(part, value, part.coordinate_bytes)
+        if self.references[part] > 1:
+            self.shared[part] = value
+            self.references[part] -= 1
         else:
-            shared.pop(part, None)
+            self.shared.pop(part, None)
         return value
 
-    def materialize(part):
+    def materialize(self, part):
         bound, exe = part.bound, part.output
         kind = bound.kind
         if part.export:
             (child,) = part.children
-            return exe.import_array(child.output, operand(child))
+            return exe.import_array(child.output, self.operand(child))
         if kind == "coordinates":
             return exe.runtime.upload(bound.target.dim, bound.source.dim, bound.terms[0])
         if kind == "identity":
@@ -282,7 +284,7 @@ def coordinates(plan):
             return lowerer(exe).identity(bound.source.dim) if flow is None else flow.matrix(
                 interval.start, interval.duration, **interval.options)
         if part.homogeneous and kind in ("compose", "add", "subtract"):
-            left, right = (operand(term) for term in part.children)
+            left, right = (self.operand(term) for term in part.children)
             if kind == "compose":
                 return exe.runtime.matmul(left, right)
             return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
@@ -290,7 +292,11 @@ def coordinates(plan):
         basis = basis_batches(part.first, bound.source.dim, workspace)
         return exe.runtime.join_columns(bound.target.dim, [part.apply(_resident(batch, part.first)) for batch in basis])
 
-    return operand(plan)
+
+def coordinates(plan):
+    if (value := _matrix_cache(plan.output).get(plan)) is not None:
+        return value
+    return _Materialization(plan).operand(plan)
 
 
 def factor(plan):

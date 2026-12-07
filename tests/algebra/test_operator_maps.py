@@ -134,6 +134,42 @@ def test_materialization_reuses_shared_operands_without_persistent_cache(monkeyp
     assert len(calls) == 1
 
 
+def test_cached_subtree_releases_an_oversize_operand_at_last_use(monkeypatch):
+    import gc
+    from weakref import ref
+    from hilbera.numerics import map_execution
+
+    small = OperatorSpace(HilbertSpace(Ket()))
+    wide = OperatorSpace(HilbertSpace(Ket(), Ket()))
+    column = OperatorMap(small, wide, [[1], [2], [3], [4]])
+    left = OperatorMap(wide, small, [[1, 0, 0, 0]])
+    right = OperatorMap(wide, small, [[0, 1, 0, 0]])
+
+    # The pool retains two scalar results. The shared four-entry input
+    # column is too large. Only one branch needs its value on the next call.
+    pool = map_execution.ByteLRU(32, 2)
+    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
+    cached = right @ column
+    assert_array_equal(cached.matrix(), [[2]])
+    refs = []
+    put = pool.put
+
+    def record(plan, value, nbytes):
+        if plan.bound.kind == "coordinates" and plan.bound.target == wide:
+            refs.append(ref(value))
+        return put(plan, value, nbytes)
+
+    monkeypatch.setattr(pool, "put", record)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert_array_equal((left @ column + cached).matrix(), [[3]])
+        assert len(refs) == 1 and refs[0]() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def test_map_compatibility_is_not_inferred_from_coordinate_dimension():
     a, b, c = (HilbertSpace(Ket()) for _ in range(3))
     space = a | b
