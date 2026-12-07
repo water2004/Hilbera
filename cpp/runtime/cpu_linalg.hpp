@@ -103,6 +103,14 @@ void csr_multiply_values(const Csr<Real>& csr, const Coeff* values, const Entry*
                 Eigen::Map<const Eigen::Array<Coeff, Eigen::Dynamic, 1>> a(values + first, length);
                 Eigen::Map<const Eigen::Array<Entry, Eigen::Dynamic, 1>> b(column + csr.columns[i], length);
                 sum = (a * b).sum();
+            } else if constexpr (std::is_same_v<Coeff, std::complex<Real>> &&
+                                 std::is_same_v<Entry, std::complex<Real>>) {
+                // Keep the real and imaginary components in adjacent SIMD lanes.
+                for (auto p = first; p < end; ++p) {
+                    const auto z = column[csr.columns[p]];
+                    sum += values[p].real() * z +
+                           values[p].imag() * std::complex<Real>(-z.imag(), z.real());
+                }
             } else {
                 for (auto p = first; p < end; ++p)
                     sum += values[p] * column[csr.columns[p]];
