@@ -30,13 +30,22 @@ LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, Array base,
 LinearFlow::~LinearFlow() = default;
 
 std::optional<Array> LinearFlow::matrix(const Options& options) const {
-    if (!flow_->has_feed())
+    if (!flow_->has_exact_action())
         return std::nullopt;
     auto& rt = *runtime_;
     const Clock clock(options, rt);
     std::lock_guard lock(rt.mutex);
-    auto basis = identity(rt, flow_->dimension());
-    return clock.duration ? flow_->exact_matrix(basis, clock.start, clock.duration, true) : basis;
+    const auto n = flow_->dimension();
+    if (!clock.duration || flow_->empty())
+        return identity(rt, n);
+    // A constant dense generator already has the representation required by
+    // the explicit request. Avoid propagating successive identity batches.
+    if (!flow_->has_feed()) {
+        if (!fits_dense_exponential(rt, n, 1, explicit_exponential_workspace))
+            return std::nullopt;
+        return flow_->exact_matrix({}, clock.start, clock.duration, true);
+    }
+    return flow_->exact_matrix(identity(rt, n), clock.start, clock.duration, true);
 }
 
 Array LinearFlow::apply(const Array& state, const Options& options) const {

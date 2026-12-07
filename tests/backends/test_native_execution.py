@@ -669,6 +669,24 @@ def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
     assert_allclose(hb.matrix(result).ravel(), psi, atol=3e-11, rtol=0)
 
 
+def test_dense_constant_flow_returns_the_requested_operator(environment):
+    from hilbera._core import LinearFlow, Options
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    exe = execution()
+    a = np.diag([-1+2j]*4) + np.diag([.3, .6, -.2], 1)
+    mode = upload_array(exe, a)
+    flow = LinearFlow(exe.runtime, [(0., mode)], math.inf)
+    for dt in (0., .31):
+        options = Options(.2, dt, *exe.tolerances, math.inf)
+        out = flow.matrix(options)
+        assert_allclose(export_array(exe, out), expm(dt * a),
+                        atol=2e-6 if exe.fp32 else 1e-13)
+    timed = LinearFlow(exe.runtime, [(1., mode)], math.inf)
+    assert timed.matrix(options) is None
+
+
 def test_sparse_endpoint_and_independent_weighted_columns(environment):
     from hilbera._core import Options, SparseFlow
     from hilbera.numerics.coordinates import export_array, upload_array
