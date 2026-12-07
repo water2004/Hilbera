@@ -1,5 +1,4 @@
 from functools import reduce
-from importlib.util import find_spec
 from operator import or_
 
 import numpy as np
@@ -323,15 +322,13 @@ def test_dense_full_generator_can_apply_without_kronecker_matrices():
 
 
 def test_cuda_compiles_symbolic_source_when_device_is_available():
-    if find_spec("hilbera._cuda") is None:
-        pytest.skip("Hilbera was built without the CUDA extension")
     try:
         execution("cuda")
     except RuntimeError as error:
-        if not any(reason in str(error).lower() for reason in
-                   ("no cuda-capable device", "driver version is insufficient", "could not load")):
-            raise
-        pytest.skip(str(error))
+        if any(reason in str(error) for reason in ("this Hilbera build has no CUDA backend",
+                "no CUDA-capable device", "driver version is insufficient", "NVIDIA driver supporting CUDA 13.2")):
+            pytest.skip(str(error))
+        raise
 
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)

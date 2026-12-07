@@ -15,9 +15,8 @@ def environment(request):
     try:
         hb.configure(backend=backend, precision=precision, seed=24)
     except RuntimeError as error:
-        if backend == "cuda" and "this Hilbera build has no CUDA backend" in str(error):
-            pytest.skip(str(error))
-        if backend == "cuda" and ("no CUDA-capable device" in str(error) or "insufficient" in str(error)):
+        if backend == "cuda" and any(reason in str(error) for reason in ("this Hilbera build has no CUDA backend",
+                "no CUDA-capable device", "driver version is insufficient", "NVIDIA driver supporting CUDA 13.2")):
             pytest.skip(str(error))
         raise
     yield backend, precision
