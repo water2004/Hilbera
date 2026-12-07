@@ -55,7 +55,8 @@ def test_csr_row_spans_and_general_indices(environment):
     layouts = [indices]
     if backend == "native":
         layouts.append([2, 1, 0, 0, 3, 4, 2])  # unsorted and repeated columns
-    x = np.arange(15).reshape(5, 3)
+    # One four-column tile and a partial tail on the indexed CPU path.
+    x = np.arange(35).reshape(5, 7)
     for columns in layouts:
         for entries in (np.arange(7.), np.arange(7.) + 0.7j):
             matrix = csr_array((entries, columns, offsets), shape=(4, 5))

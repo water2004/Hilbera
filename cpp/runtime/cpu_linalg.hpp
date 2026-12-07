@@ -5,6 +5,7 @@
 #include <Eigen/Core>
 
 #include <algorithm>
+#include <array>
 #include <type_traits>
 
 namespace hb::cpu_detail {
@@ -87,13 +88,48 @@ Csr<Real> make_csr(std::size_t rows, std::size_t cols, const std::vector<Index>&
     return csr;
 }
 
+template<class Real, class Coeff, class Entry>
+auto csr_product(Coeff coefficient, Entry x) {
+    if constexpr (std::is_same_v<Coeff, std::complex<Real>> &&
+                  std::is_same_v<Entry, std::complex<Real>>) {
+        // Keep the real and imaginary components in adjacent SIMD lanes.
+        return coefficient.real() * x + coefficient.imag() * std::complex<Real>(-x.imag(), x.real());
+    } else {
+        return coefficient * x;
+    }
+}
+
 template<class Real, class T, class Coeff, class Entry>
 void csr_multiply_values(const Csr<Real>& csr, const Coeff* values, const Entry* input,
                          std::size_t rhs_cols, T* dest, const T* previous,
                          std::complex<Real> product_scale, std::complex<Real> previous_scale) {
     const auto rows = csr.offsets.size() - 1;
     const bool accumulate = previous_scale != std::complex<Real>{};
-    for (std::size_t j = 0; j < rhs_cols; ++j) {
+    const auto store = [&](std::size_t index, T sum) {
+        auto value = scaled(product_scale, sum);
+        if (accumulate) value += scaled(previous_scale, previous[index]);
+        dest[index] = value;
+    };
+    std::size_t j = 0;
+    if (!csr.contiguous_rows) {
+        // Amortize the indexed load across four RHS without repacking them.
+        // Four independent accumulators fit in registers in the complex path.
+        constexpr std::size_t width = 4;
+        for (; rhs_cols - j >= width; j += width) {
+            const auto* block = input + j * csr.column_count;
+            for (std::size_t i = 0; i < rows; ++i) {
+                std::array<T, width> sums{};
+                for (auto p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p) {
+                    const auto* x = block + csr.columns[p];
+                    for (std::size_t k = 0; k < width; ++k)
+                        sums[k] += csr_product<Real>(values[p], x[k * csr.column_count]);
+                }
+                for (std::size_t k = 0; k < width; ++k)
+                    store((j + k) * rows + i, sums[k]);
+            }
+        }
+    }
+    for (; j < rhs_cols; ++j) {
         const auto* column = input + j * csr.column_count;
         for (std::size_t i = 0; i < rows; ++i) {
             T sum{};
@@ -103,22 +139,11 @@ void csr_multiply_values(const Csr<Real>& csr, const Coeff* values, const Entry*
                 Eigen::Map<const Eigen::Array<Coeff, Eigen::Dynamic, 1>> a(values + first, length);
                 Eigen::Map<const Eigen::Array<Entry, Eigen::Dynamic, 1>> b(column + csr.columns[i], length);
                 sum = (a * b).sum();
-            } else if constexpr (std::is_same_v<Coeff, std::complex<Real>> &&
-                                 std::is_same_v<Entry, std::complex<Real>>) {
-                // Keep the real and imaginary components in adjacent SIMD lanes.
-                for (auto p = first; p < end; ++p) {
-                    const auto z = column[csr.columns[p]];
-                    sum += values[p].real() * z +
-                           values[p].imag() * std::complex<Real>(-z.imag(), z.real());
-                }
             } else {
                 for (auto p = first; p < end; ++p)
-                    sum += values[p] * column[csr.columns[p]];
+                    sum += csr_product<Real>(values[p], column[csr.columns[p]]);
             }
-            const auto index = j * rows + i;
-            auto value = scaled(product_scale, sum);
-            if (accumulate) value += scaled(previous_scale, previous[index]);
-            dest[index] = value;
+            store(j * rows + i, sum);
         }
     }
 }
