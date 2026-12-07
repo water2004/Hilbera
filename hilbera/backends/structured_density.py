@@ -433,15 +433,18 @@ class DensityFlow:
         if self.linear is None and not self.layout.blocks and self.static_endpoint:
             exe = self.kernel.exe
             native = solver_options(exe, start, duration, **options)
-            cached = _constant_endpoint(exe, self.endpoint_key, native)
-            if cached is not None:
-                return cached
+            if not self.unrecycled:
+                cached = _constant_endpoint(exe, self.endpoint_key, native)
+                if cached is not None:
+                    return cached
             # Compare exponentiating the requested full matrix to advancing
             # batches with the factored Hilbert action. Only retain a direct
             # exponential for later arbitrary RHS (column-wise atol differs).
             matrix = self.kernel.core.density_matrix(native, self.silent)
             if matrix is not None:
-                return _retain_constant(exe, self.endpoint_key, native, matrix)
+                # The unrecycled state uses only the d-by-d amplitude. Its
+                # Kronecker matrix belongs to the explicit request that needs it.
+                return matrix if self.unrecycled else _retain_constant(exe, self.endpoint_key, native, matrix)
         return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
 
 

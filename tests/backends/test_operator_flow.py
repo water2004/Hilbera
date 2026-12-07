@@ -470,6 +470,9 @@ def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembl
     flow = HostFlow(model, OperatorSpace(space), (0,))
     assert_allclose(flow.apply(rho.ravel(order="F"), 0, .51, **OPTIONS), expected.ravel(order="F"), atol=1e-12)
     assert_allclose(flow.matrix(0, .51, **OPTIONS), np.kron(amplitude.conj(), amplitude), atol=2e-12)
+    # Ordinary density endpoints keep only the amplitude. The explicit
+    # map's own cache can retain its full matrix when the user requests it.
+    assert structured_density._endpoints(flow.exe).get(flow.flow.endpoint_key) is None
 
 
 def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
