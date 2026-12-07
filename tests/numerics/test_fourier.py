@@ -3,10 +3,11 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, operator, time_coefficient
-from hilbera.algebra.expression import Expression
+from hilbera.algebra.expression import Expression, evaluate_scalar
+from hilbera.algebra.linear import from_node
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.execution import _core_module, execution
-from hilbera.numerics.fourier import operator_modes, period
+from hilbera.numerics.fourier import operator_modes, operator_terms, period
 from hilbera.numerics.lowering import lowerer
 
 core = _core_module()
@@ -25,6 +26,33 @@ def modes(value):
 
 def evaluate_modes(coefficients, time):
     return sum(np.exp(1j * float(w) * time) * value for w, value in coefficients.items())
+
+
+def test_constant_prefactor_exposes_the_operator_and_keeps_shared_coefficients():
+    a = space_of(2)
+    x = operator([[0, 1j], [2, 0]], source=a, target=a)
+    phase = time_coefficient(lambda t: 1 + 1j*t)
+    weight = 0.7 - 0.2j
+    channel = weight*x + phase*x + phase*dag(x)
+    static, timed = operator_terms(channel.expression)
+    assert static[1] is x.expression
+    assert evaluate_scalar(static[0]) == weight
+    assert timed[0] is phase.expression
+    assert_array_equal(matrix(from_node(timed[1])), matrix(x) + matrix(dag(x)))
+
+    # An explicitly scaled constant composite is still a single operator.
+    composite = x @ dag(x) + dag(x) @ x
+    assert operator_terms((weight*composite).expression)[0][1] is composite.expression
+
+    # Local terms in a single channel remain coherent on the joint space.
+    joint = a & space_of(3)
+    lifted = Expression("lift", (dag(channel).expression, (0,)), joint, joint)
+    terms = operator_terms(lifted, separate_summands=True)
+    assert all(op.operation == "lift" and op.args[1] == (0,) for _, op in terms)
+    for t in (-0.4, 0.8):
+        actual = sum(evaluate_scalar(c, t) * matrix(from_node(op)) for c, op in terms)
+        expected = np.kron(matrix(channel, time=t).conj().T, np.eye(3))
+        assert_allclose(actual, expected, atol=1e-14)
 
 
 def test_direct_sum_keeps_rectangular_blocks_and_separate_frequencies():

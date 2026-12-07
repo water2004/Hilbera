@@ -26,7 +26,12 @@ def operator_terms(expression, *, separate_summands=False):
 
     @cache
     def visit(expr):
-        split = separate_summands and expr.operation in ("add", "scale", "dag", "lift")
+        # Keep an explicit scalar in the coefficient program. Even a constant
+        # weight would otherwise hide a dense matrix or a local action.
+        if expr.operation == "scale":
+            coefficient, term = expr.args
+            return tuple((product(coefficient, c), op) for c, op in visit(term))
+        split = separate_summands and expr.operation in ("add", "dag", "lift")
         if not split and not expression_timed(expr, memo=timed):
             return ((_ONE, expr),)
         match expr.operation, expr.args:
@@ -35,8 +40,6 @@ def operator_terms(expression, *, separate_summands=False):
                 # Distinct local supports in the same channel are separate
                 # linear actions, even when their scalar coefficients agree.
                 return terms if split else grouped(terms)
-            case "scale", (coefficient, term):
-                return tuple((product(coefficient, c), op) for c, op in visit(term))
             case "dag", (term,):
                 return tuple((dag(from_node(c)).expression, dag(from_node(op)).expression)
                              for c, op in visit(term))
