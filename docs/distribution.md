@@ -12,11 +12,14 @@ the limited-API extension and a separate, interpreter-specific runtime. The
 current matrix covers Windows and glibc Linux only, with no free-threaded or
 PyPy builds.
 
-- Windows: build with MSVC and link the release's x64 LP64 OpenBLAS import
-  library. [delvewheel](https://github.com/adang1345/delvewheel) vendors
-  and relocates its DLL. The OpenBLAS 0.3.34 x64 DLL's PE imports are
-  `KERNEL32.dll` and `msvcrt.dll`. The repair tool also bundles required
-  non-system MSVC redistributable DLLs, such as `msvcp140.dll`.
+- Windows: build the binding with MSVC and build the private LP64 OpenBLAS
+  from source with MinGW, its native Win32 pool, and the C translation of
+  LAPACK. The [pool patch](../packaging/openblas-win32-lazy-pool.patch)
+  moves startup to the first parallel BLAS call. `configure(cpu_threads=1)`
+  can therefore limit both execution and startup allocation without changing
+  the environment. [delvewheel](https://github.com/adang1345/delvewheel)
+  relocates the private DLL and bundles required non-system MSVC runtime
+  libraries, such as `msvcp140.dll`.
 - Linux: build OpenBLAS 0.3.34 within a digest-pinned
   [manylinux_2_28 image](https://github.com/pypa/manylinux).
   The build uses the bundled C translation of LAPACK, LP64, the native
@@ -25,8 +28,8 @@ PyPy builds.
   actual limit. This avoids a dynamic Fortran or OpenMP runtime.
   [auditwheel](https://github.com/pypa/auditwheel)
   checks the platform policy and vendors OpenBLAS.
-- Both OpenBLAS inputs are SHA-256-checked
-  [upstream artifacts](https://github.com/OpenMathLib/OpenBLAS/releases/tag/v0.3.34).
+- Both OpenBLAS builds use the SHA-256-checked
+  [upstream source release](https://github.com/OpenMathLib/OpenBLAS/releases/tag/v0.3.34).
   Wheel notices under `.dist-info/licenses/` include Hilbera, Eigen,
   nanobind, OpenBLAS and Reference LAPACK. The
   [license texts](../packaging/licenses/) also carry the Windows
@@ -39,9 +42,11 @@ virtual environments install the same wheel as a binary on CPython 3.11
 and 3.14, outside the checkout and without a build-time BLAS search path.
 The smoke test checks that the loaded OpenBLAS is the copy inside the wheel
 and exercises FP32/FP64 time-dependent evolution, trajectories, measurement,
-FP64 spectral decomposition, and the CPU thread setting and query. A source
-build still requires a compatible LP64 OpenBLAS with LAPACK and a supported
-compiler.
+FP64 spectral decomposition, and the CPU thread setting and query. The
+Windows smoke test also checks worker creation before and after a parallel
+matrix product. A source build still requires a compatible LP64 OpenBLAS
+with LAPACK and a supported compiler and inherits that OpenBLAS's startup
+behavior.
 
 Use manual dispatch once the workflow is on the default branch. For an
 explicit development-branch check, a maintainer can push a `wheel-check-*`

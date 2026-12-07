@@ -38,8 +38,9 @@
 - CPU builds require LP64 OpenBLAS with LAPACK. Fail on a missing or
   incompatible dependency rather than shipping a slower build variant.
 - Treat the OpenBLAS thread limit as process state. Let OpenBLAS schedule
-  its kernels; never change its thread count from a numerical operation.
-  Verify repaired CPU wheels without relying on an external BLAS or CUDA.
+  its kernels; never change its thread count from a numerical operation or
+  change the process environment to configure it. Keep the bundled Windows
+  pool lazy. Verify repaired CPU wheels without an external BLAS or CUDA.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

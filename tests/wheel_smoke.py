@@ -1,17 +1,59 @@
 """Run with a clean interpreter after installing a repaired CPU wheel."""
 
 import ctypes
+from ctypes import wintypes
 import math
+from os import getpid
 from pathlib import Path
 import struct
 import sys
 from zipfile import ZipFile
 
 import hilbera as hb
-from hilbera import _core
+
+
+def windows_threads():
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            (key, wintypes.DWORD) for key in ("size", "usage", "thread", "process")
+        ] + [("base_priority", wintypes.LONG), ("delta_priority", wintypes.LONG),
+             ("flags", wintypes.DWORD)]
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot = api.CreateToolhelp32Snapshot
+    snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    snapshot.restype = wintypes.HANDLE
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    for step in (api.Thread32First, api.Thread32Next):
+        step.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+        step.restype = wintypes.BOOL
+    pid = getpid()
+    handle = snapshot(4, 0)  # TH32CS_SNAPTHREAD
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ThreadEntry(size=ctypes.sizeof(ThreadEntry))
+        if not api.Thread32First(handle, ctypes.byref(entry)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        threads = set()
+        while True:
+            if entry.process == pid:
+                threads.add(entry.thread)
+            if not api.Thread32Next(handle, ctypes.byref(entry)):
+                return threads
+    finally:
+        api.CloseHandle(handle)
 
 
 def verify(wheel):
+    if sys.platform == "win32":
+        assert "hilbera._core" not in sys.modules
+        startup_threads = windows_threads()
+    hb.configure(cpu_threads=1)
+    if sys.platform == "win32":
+        assert windows_threads() <= startup_threads, "OpenBLAS started its pool before configure"
+    from hilbera import _core
+
     with ZipFile(wheel) as archive:
         files = archive.namelist()
     license_names = {Path(name).name for name in files if ".dist-info/licenses/" in name}
@@ -60,6 +102,16 @@ def verify(wheel):
     ground, _, excited, _ = struct.unpack("dddd", runtime.download(endpoint))
     assert abs(ground + excited - 1) < 1e-12
     assert abs(excited - math.exp(-0.4)) < 1e-12
+    if sys.platform == "win32":
+        assert windows_threads() <= startup_threads, "BLAS started workers with a one-thread limit"
+        hb.configure(cpu_threads=2)
+        before_gemm = windows_threads()
+        assert before_gemm <= startup_threads, "changing the limit started idle workers"
+        if hb.cpu_threads() == 2:
+            ones = runtime.full(512, 512, 1)
+            product = runtime.matmul(ones, ones)
+            assert struct.unpack_from("dd", runtime.download(product)) == (512., 0.)
+            assert len(windows_threads() - before_gemm) == 1, "parallel BLAS did not start its worker"
     print(sys.version.split()[0], config, lib)
 
 

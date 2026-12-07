@@ -48,10 +48,12 @@ numerical expression; the original keeps its storage and precision.
 `hb.configure(cpu_threads=2)` sets the process-wide thread limit for the
 OpenBLAS instance linked to Hilbera. `hb.cpu_threads()` reports the effective
 limit. By default Hilbera keeps OpenBLAS's startup choice, capped by the process
-CPU affinity where available. For parallel workers running independent
-trajectories, set `OPENBLAS_NUM_THREADS=1` before launching the processes.
-This also limits startup allocation by the bundled Windows OpenBLAS; lowering
-the limit from Python does not release buffers it has already allocated.
+CPU affinity where available. The Windows wheel starts its private BLAS pool
+on the first parallel BLAS call. To run independent trajectories in several
+processes, call `hb.configure(cpu_threads=1)` in each worker's initializer,
+before any numerical work. This leaves other BLAS libraries and the process
+environment unchanged. A source build linked to a system OpenBLAS uses that
+library's own pool startup policy.
 
 ## Electron–nuclear hyperfine Hamiltonian
 

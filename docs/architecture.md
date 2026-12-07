@@ -123,8 +123,10 @@ selects the workers for each call. A shared lock allows concurrent BLAS calls
 but excludes thread-limit changes during a call. Sparse actions and tiny
 products do not take that lock. Other BLAS instances are not configured by
 Hilbera; a source build that shares a system BLAS with another extension
-necessarily shares its setting. Use OpenBLAS's startup environment for worker
-processes that need to limit pool allocation as well as computation threads.
+necessarily shares its setting. On Windows the wheel's private OpenBLAS
+defers worker creation until the first parallel BLAS call, so an initial
+`configure(cpu_threads=...)` also controls pool allocation. The loader
+does not change the process environment.
 
 Ordinary calls bind and prepare automatically, caching by model, Hilbert
 space, execution and layout. Explicitly compiled dynamics pins its

@@ -1,0 +1,67 @@
+diff --git a/driver/others/memory.c b/driver/others/memory.c
+--- a/driver/others/memory.c
++++ b/driver/others/memory.c
+@@ -1551,6 +1551,6 @@ void CONSTRUCTOR gotoblas_init(void) {
+ #ifdef SMP
+   if (blas_cpu_number == 0) blas_get_cpu_number();
+-#ifdef SMP_SERVER
++#if defined(SMP_SERVER) && !defined(OS_WINDOWS)
+   if (blas_server_avail == 0) blas_thread_init();
+ #endif
+ #endif
+@@ -3440,6 +3440,6 @@ void CONSTRUCTOR gotoblas_init(void) {
+ #ifdef SMP
+   if (blas_cpu_number == 0) blas_get_cpu_number();
+-#ifdef SMP_SERVER
++#if defined(SMP_SERVER) && !defined(OS_WINDOWS)
+   if (blas_server_avail == 0) blas_thread_init();
+ #endif
+ #endif
+diff --git a/driver/others/blas_server_win32.c b/driver/others/blas_server_win32.c
+--- a/driver/others/blas_server_win32.c
++++ b/driver/others/blas_server_win32.c
+@@ -555,30 +555,15 @@ void goto_set_num_threads(int num_threads)
+-	if (num_threads > blas_num_threads) {
+-
+-		LOCK_COMMAND(&server_lock);
+-
+-		//increased_threads = 1;
+-	    if (!blas_server_avail){
+-
+-			InitializeCriticalSection(&pool.lock);
+-			pool.filled = CreateEvent(NULL, FALSE, FALSE, NULL);
+-			pool.killed = CreateEvent(NULL, TRUE,  FALSE, NULL);
+-
+-			pool.shutdown = 0;
+-			pool.queue    = NULL;
+-			blas_server_avail = 1;
+-		}
+-
+-		for(i = (blas_num_threads > 0) ? blas_num_threads - 1 : 0; i < num_threads - 1; i++){
+-
+-			blas_threads[i] = CreateThread(NULL, 0,
+-				     blas_thread_server, (void *)i,
+-				     0, &blas_threads_id[i]);
+-		}
+-
+-		blas_num_threads = num_threads;
+-
+-		UNLOCK_COMMAND(&server_lock);
+-	}
+-
+-	blas_cpu_number  = num_threads;
++	LOCK_COMMAND(&server_lock);
++	if (!blas_server_avail) {
++		/* The first parallel dispatch starts the pool at this limit. */
++		blas_num_threads = num_threads;
++	} else if (num_threads > blas_num_threads) {
++		for(i = blas_num_threads - 1; i < num_threads - 1; i++){
++			blas_threads[i] = CreateThread(NULL, 0,
++				     blas_thread_server, (void *)i,
++				     0, &blas_threads_id[i]);
++		}
++		blas_num_threads = num_threads;
++	}
++	blas_cpu_number = num_threads;
++	UNLOCK_COMMAND(&server_lock);
+ }

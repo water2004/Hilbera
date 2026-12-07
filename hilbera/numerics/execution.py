@@ -102,6 +102,8 @@ def configure(*, backend="native", device=None, precision="fp64", seed=None, cpu
     cpu_threads sets a process-wide limit for Hilbera's OpenBLAS instance.
     None leaves the current limit unchanged. Initially it follows OpenBLAS's
     startup default, capped at the number of available processors.
+    The Windows wheel starts workers at the first parallel BLAS call, so set
+    the limit before numerical work to control the initial pool size.
     """
     if backend not in ("native", "cuda", "qutip"):
         raise ValueError("backend must be 'native', 'cuda', or 'qutip'")

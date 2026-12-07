@@ -154,7 +154,7 @@ repeated endpoints; that speedup does not apply to the general case.
 
 ### OpenBLAS thread limits
 
-These runs use the repaired Windows CPU wheel (OpenBLAS 0.3.34) on the
+These runs use the Windows CPU wheel at `8102803` (OpenBLAS 0.3.34) on the
 same i7-12700K, with no startup thread environment override. The default
 limit was 20 logical CPUs. The other runs set the limit through
 `configure(cpu_threads=...)`. The four workloads above use the same physical
@@ -176,12 +176,27 @@ $1.25\times10^{-11}$ (dense), and $7.83\times10^{-13}$ (stiff). All three
 trajectory samples gave the same counts with the same seed (135, 39, 126).
 
 Threads helped the dense workload and eigenbasis preparation. They made
-little difference for the small system or sparse trajectories. In a clean
-CPython 3.12 process, loading OpenBLAS at its default limit committed about
-2.4 GiB of private memory while the working set stayed near 23 MiB. Changing
-the limit to one after initialization did not release the buffers. With
-`OPENBLAS_NUM_THREADS=1` set before process launch, the same process had about
-12 MiB of private commit after loading OpenBLAS and 141 MiB after its first
-LAPACK call. For parallel trajectory workers, set the startup limit before
-launching the workers. The [OpenBLAS runtime variables](https://www.openmathlib.org/OpenBLAS/docs/runtime_variables/)
-describe the available controls.
+little difference for the small system or sparse trajectories.
+
+### Windows BLAS startup
+
+In a clean CPython 3.12 process with no thread environment overrides,
+the first numerical call was `configure(cpu_threads=1)`. Counts are total
+process threads. Private commit and working set are distinct: working set
+just after configuration was about 23 MiB for both wheels.
+
+| Windows wheel | Threads before / after configuration | Private commit after configuration | Private commit after first LAPACK |
+| --- | ---: | ---: | ---: |
+| Upstream eager pool (`8102803`) | 4 / 23 | 2451.4 MiB | 2579.6 MiB |
+| Bundled lazy pool | 4 / 4 | 13.9 MiB | 142.1 MiB |
+
+The eager build created 19 workers with about 128 MiB of committed scratch
+per worker before the thread limit could be set. The lazy build still uses
+scratch on the calling thread when it runs LAPACK. Increasing the limit to
+two started one worker at the first parallel matrix product. NumPy's and
+SciPy's separate OpenBLAS pools kept their original settings.
+
+The 1,800-coordinate stiff reference also passed with the lazy-pool build:
+FP64, four threads, `rtol=1e-9`, 4.00 s for spectral preparation and 5.78 ms
+for the 0.40 us endpoint, with a maximum coordinate error of
+$6.33\times10^{-13}$.
