@@ -51,8 +51,9 @@ std::pair<Array, std::size_t> sparse_exponential_action(
         rt.linear(current, {state.view(state.rows, 1, col * state.rows)}, {1});
         double remaining = duration, step = duration;
         std::size_t trials = 0;
+        const double input_magnitude = rt.max_abs(current);
         while (remaining > 0) {
-            const double magnitude = rt.max_abs(current);
+            const double magnitude = remaining == duration ? input_magnitude : rt.max_abs(current);
             if (!std::isfinite(magnitude))
                 throw std::runtime_error("nonfinite sparse exponential state");
             if (magnitude == 0)
@@ -159,7 +160,11 @@ std::pair<Array, std::size_t> sparse_exponential_action(
                 rt.gemm(work, basis.view(state.rows, columns), coefficients, false, false, beta, 0);
                 const double candidate = rt.max_abs(work);
                 // Allocate the requested tolerance in proportion to elapsed time.
-                const double budget = 0.5 * (atol / scale + rtol * candidate)
+                // A tiny input column can represent a rare branch. Price its
+                // absolute error relative to its initial coordinate scale, not to a unit
+                // input; retain that reference through every restart.
+                const double absolute = atol * (std::min(1., input_magnitude) / scale);
+                const double budget = 0.5 * (absolute + rtol * candidate)
                     * (step / duration) / beta;
                 const double growth = error == 0 ? 4.0
                     : std::clamp(0.8 * std::pow(budget / error, 1.0 / k), 0.1, 4.0);

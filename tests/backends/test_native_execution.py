@@ -877,3 +877,33 @@ def test_arnoldi_resolves_finite_residual_with_underflowing_square(environment):
     flow = SparseFlow(exe.runtime, [(0., csr)])
     result = flow.apply(upload_array(exe, [[1], [0]]), Options(0., duration, *exe.tolerances, math.inf))
     assert_allclose(export_array(exe, result)[:, 0], [1, 1], atol=2e-6 if precision == "fp32" else 1e-13)
+
+
+def test_arnoldi_preserves_small_input_column_weights(environment):
+    from hilbera._core import Options, SparseFlow
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    n, duration = 256, 4.
+    real = np.float32 if precision == "fp32" else np.float64
+    rates = np.repeat(np.geomspace(.03, 12, n//2).astype(real), 2)
+    feed = .9 * rates[:-1]
+    feed[1::2] = 0
+    a = diags([-rates, feed], [0, 1], format="csr")
+    csr = exe.runtime.sparse(n, n, a.indptr.tolist(), a.indices.tolist(), a.data.tolist())
+    flow = SparseFlow(exe.runtime, [(0., csr)], float(abs(a).sum(axis=0).max()))
+    column = np.exp(1j * np.arange(n) / 9)
+    # A small first column exercises its own Arnoldi acceptance before a
+    # more expensive column can switch the whole remaining batch to Taylor.
+    weights = np.array([1e-19, 1., 0.])
+    value = upload_array(exe, column[:, None] * weights)
+    rtol, atol = exe.tolerances
+    result = export_array(exe, flow.apply(value, Options(0, duration, rtol, atol, np.inf)))
+    reference = column.copy()
+    reference[::2] += duration * feed[::2].astype(float) * column[1::2]
+    reference *= np.exp(-duration * rates.astype(float))
+    for index in (0, 1):
+        assert_allclose(result[:, index] / weights[index], reference, atol=3*rtol)
+    assert_array_equal(result[:, 2], 0)
