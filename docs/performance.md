@@ -1,5 +1,7 @@
 # Native performance
 
+The [second-stage solver study](solver-study.cn.md) compares stiff, nonnormal actions, trajectory events and memory lifetimes against the first-stage branch at `642c9f0`. It includes first-use costs, SciPy results and measured endpoint errors.
+
 ## Linux CPU solver strategy
 
 The baseline is main at `e1836c4`. Both checkouts used local Release builds on

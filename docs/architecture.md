@@ -218,7 +218,7 @@ The selected silent channels $S$ still contribute to $G$.
 **Structure and representation.** The adapter resolves tensor support,
 Hermiticity, constant or finite Fourier modes, and the declared layout.
 A product waiting drift requires a proof about the full sum of losses.
-Its local propagators act on every amplitude of the joint ket. Spectator
+Its local propagators act on every amplitude of the joint ket, or on both axes of the complete mixed state. Spectator
 pairs form separate columns for density evolution. An invariant block proof
 sums all contributions to each retained input coordinate at each frequency
 and checks outgoing coefficients. The closed-unitary shortcut checks input
@@ -241,11 +241,11 @@ available.
 | --- | --- | --- |
 | Diagonal drift or diagonal Fourier density modes | Integrate the diagonal entries and multiply each row by its exponential. A constant no-recycling density uses the two-sided amplitude action $U\rho U^\dagger$. | Diagonality is proved on the generator. Each nonzero Fourier mode uses its integrated phase over the requested absolute interval. |
 | Constant dense exponential | Choose a polynomial degree and scaling that minimize matrix products including squarings. Evaluate polynomial blocks using precomputed powers. A repeated constant amplitude interval can amortize the matrix over subsequent calls. | The induced one-norm and storage precision determine scaling. A dominant common imaginary shift can be removed analytically before squaring. The radius limits the Taylor truncation defect in exact arithmetic. Roundoff and conditioning still affect forward error. |
-| Constant linear action on one or more columns | A scaled Taylor polynomial advances the columns together. Restarted Arnoldi uses a basis per column. The cost comparison prices generator applications, basis orthogonalization and the projected exponential. The first accepted Krylov step can revise the estimated restart count. A scaled norm reduction distinguishes underflow of a squared residual from a true invariant subspace. An opaque constant action with no norm bound can still use Arnoldi. | Taylor degree and step count use the norm-span and tolerance. Arnoldi reorthogonalizes twice and estimates the local defect from the extended Hessenberg exponential. Each accepted step gets its fraction of the interval's error budget. Neither method needs a complete eigenbasis. |
-| Repeated constant contractive density flow | Estimate the direct action work saved by two dense basis transforms, accumulate across calls and compare against cubic eigensystem preparation. A prepared basis can serve different durations and input columns. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
+| Constant linear action on one or more columns | Scaled Taylor and, for a known CSR numerical range, Chebyshev polynomials share each matrix action across columns. Restarted Arnoldi builds a basis per column. The measured first cycle can switch the remaining columns to a common polynomial. | Polynomial plans bound truncation in exact arithmetic. Arnoldi reorthogonalizes twice, scales its absolute budget by the initial column magnitude and checks a projected error estimate together with an upper bound on the transported defect when growth data are available. |
+| Repeated constant contractive density flow | Skip a triangular generator with a proved Jordan coupling. Otherwise estimate the direct action work saved by two dense basis transforms, accumulate across calls and compare against cubic eigensystem preparation. A prepared basis can serve different durations and input columns. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
 | Finite harmonics and genuine periodicity | Proved one-way transfer uses the off-diagonal block of an augmented exponential. Dense and CSR modes can use the same period-power algorithm. Price integration of two full one-period bases and powering against propagating the actual columns for all cycles. | Check the phase of each mode over the skipped cycles and compare coarse/fine powered endpoints on the input, including the tail. Retain absolute phase at jumps. Unproved or rejected timed shortcuts use adaptive Dormand–Prince with frequency and user step limits. |
 | Explicit matrix or linear solve | With no recycling the full endpoint is $\overline U\otimes U$. For a recycling flow compare full dense exponentiation with batched factored or sparse actions. The sparse builder writes batches directly into the output. A solve factors the resulting matrix and reuses LU for further right-hand sides. | A common polynomial bounds the truncation defect in an induced norm across the entire sparse matrix in exact arithmetic. Independent column integrations only establish their own endpoint checks. State application continues to use the solver's whole-space or input-specific checks. |
-| Stochastic waiting | Use the proven waiting generator's actual frequency band, including cancellation of collapse phases. Diagonal, independent-factor, invariant-block and constant sparse actions all use the same joint survival threshold. Locate a crossing by safeguarded survival interpolation with bisection available. | Use the norm squared of the joint ket or the trace of the unnormalized mixed state. Evaluate every original collapse channel at the absolute event time and sample from its weight. A prepared basis or period consumes no random draw. |
+| Stochastic waiting | Use the proven waiting generator's actual frequency band, including cancellation of collapse phases. Diagonal, independent-factor, invariant-block and constant sparse actions all use the same joint survival threshold. For diagonal drift, reduce bright population or loss directly in double precision. A declined sparse Krylov trial can localize the crossing within a Taylor step. Other crossings use safeguarded survival interpolation and bisection. | Use the norm squared of the joint ket or the trace of the unnormalized mixed state. Evaluate every original collapse channel at the absolute event time and sample from its weight. A prepared basis or period consumes no random draw. |
 
 A scalar imaginary identity shift cancels from $G\rho+\rho G^\dagger$.
 Full no-recycling densities can subtract this shift from a static Hamiltonian
@@ -255,7 +255,10 @@ distinct energies in FP32, preparation can use a bounded coordinate
 generator that forms the differences on the host. If both representations
 reach their precision or resource limits, the ordinary FP32 Hilbert action
 has the level resolution of its stored inputs. The original ket evolution
-and jump operators retain their phases.
+and jump operators retain their phases. A static FP32 coordinate generator can
+subtract a common imaginary origin on each connected component of its exact
+nonzero graph before upload. The final diagonal phase uses double-precision
+frequencies, including for a full matrix request.
 
 The exponential kernels, their cost estimates and the checked period algorithm
 live in `cpp/propagation/`. Dynamics supplies the actual action, its proof of
@@ -276,8 +279,11 @@ remainder. Dense full exponentiation instead prices blocked polynomial
 matrix products and squarings at degrees 2, 4, 8, 12 and 18, using a
 precision-scaled backward-error target. Restarted Arnoldi compares candidate
 basis sizes 12, 20, 32, 48 and 64, capped at the state dimension. Its
-extended Hessenberg estimate controls local steps. Difficult nonnormal
-matrices can still require many restarts.
+extended Hessenberg estimate guides trial steps. A logarithmic norm or
+physical semigroup bound controls the effect of errors outside the projected
+space. Difficult nonnormal matrices can require many restarts or a return
+to the bounded polynomial. Derivations, cross-checks and measured limits are
+in the [second-stage solver study](solver-study.cn.md).
 
 Related analyses include [Al-Mohy and Higham on the exponential action](https://doi.org/10.1137/100788860)
 and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285868).
@@ -289,12 +295,12 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 | Model and layout preparation | Each execution retains up to 32 prepared generators. Each prepared model retains eight layout/channel flows. Symbolic coefficients and native operators are reusable across intervals. Host coordinate and mode-pair budgets limit optional proof construction. |
 | Native propagation | Integration stages, Arnoldi bases, polynomial terms and matrix batches are operation workspace. Speculative square exponentials have an 8 MiB working estimate that counts simultaneous matrices and element width. Explicit full requests separately own the output. Both sparse and factored recycling flows budget 256 MiB for dense exponential scratch on an explicit request. |
 | Waiting and harmonic flows | Fixed endpoints are kept within their flow's entry and byte limits. A contracting amplitude basis is prepared on demand when another uncached duration can use it. Root-search probes and random event delays have temporary endpoints. Coarse/fine period matrices are keyed by phase, cycle budget and solver options. Every new input still gets the endpoint check. |
-| Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, layout and silent channels across flow recreation. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |
-| Operator maps | Per execution, matrix payloads share up to 192 MiB and LU payload estimates up to 256 MiB. A byte admission failure still returns the computed result. A materialization retains repeated subexpressions through their last use in that evaluation even when they exceed a persistent budget. Heterogeneous applications retain stage ordering and rounding. |
+| Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, layout and silent channels across flow recreation without owning expired model operands. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |
+| Operator maps | Per execution, matrix payloads share up to 192 MiB and LU payload estimates up to 256 MiB. Bindings and plans follow the lifetime of the expression. A solve-only request retains its LU. A byte admission failure still returns the computed result. A materialization retains repeated subexpressions through their last use in that evaluation even when they exceed a persistent budget. Heterogeneous applications retain stage ordering and rounding. |
 | Opaque Python coefficients | Cache mathematical binding and compiled evaluation machinery. Evaluate mutable coefficients on each new operation. Exclude callback-dependent endpoints and derived LU factors from persistent and single-evaluation result reuse. |
 
 Byte figures describe individual pools or workspace estimates. They exclude
-Python object headers, numerical leaves held by map keys, allocator reserves,
+Python object headers, model data held by live expressions, allocator reserves,
 external references and the Runtime's linear-algebra workspace.
 A Runtime may also impose method-specific capability limits. The FP64 general eigensolver currently accepts up to
 2,048 coordinates on the CPU and on supported CUDA builds. Other precisions
