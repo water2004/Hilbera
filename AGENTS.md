@@ -37,9 +37,10 @@
 - Factor a no-jump propagator only from the proved drift structure. Keep
   one joint survival threshold and the original ordered collapse channels;
   local waiting factors do not justify independent jump sampling.
-- Keep generic integration and exponential algorithms separate from quantum
-  generators and instruments. Bind using native enum names and keep math out
-  of the nanobind wrappers.
+- Keep generic integration, exponential and harmonic algorithms in
+  `cpp/propagation/`; quantum dynamics uses them on both CPU and CUDA.
+  Keep solver policy out of the Runtime and numerical algorithms out of the
+  nanobind wrappers. Bind using native enum names.
 - CPU builds require LP64 OpenBLAS with LAPACK. Fail on a missing or
   incompatible dependency rather than shipping a slower build variant.
 - Treat the OpenBLAS thread limit as process state. Let OpenBLAS schedule

@@ -18,13 +18,16 @@ result. A new experiment should compose these parts using ordinary Python.
 | `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
 | `numerics/operator_action.py`, `sparse_coordinates.py` | Shared lowering to Hilbert-space actions and bounded symbolic sparse coordinates | Bound expressions, basis order and execution |
 | `numerics/fourier.py` | Separate scalar coefficients from constant terms; retain exact frequencies | Algebra |
+| `numerics/lindblad_structure.py`, `tensor_drift.py` | Analyze Fourier drift, Hamiltonian Hermiticity, layout leakage and exact tensor support | Placed operators and bounded coordinates |
 | `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
 | `numerics/basis_order.py`, `operator_space.py` | Basis permutations; full and blocked density coordinates and grouping | Spaces and execution |
 | `maps.py` | Operator-map expressions, layout binding, application and solve interfaces | Algebra, instruments and numerical map execution |
 | `numerics/map_execution.py` | Stage environments, streamable actions, explicit endpoint matrices and factorizations | Bound map terms, prepared density flows and Kraus actions |
 | `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
 | `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
-| `backends/` | Native solver preparation, structure-based representations and the QuTiP adapter | Backend contract, bound model and numerical analysis |
+| `backends/native.py`, `native_generator.py` | Implement the native adapter contract, assemble scalar programs and prepare numerical actions | Bound model and common numerical structure |
+| `backends/structured_density.py` | Choose, prepare and reuse native density flows | Common layout analysis and the native propagation API |
+| `backends/qutip.py` | Optional deterministic and sampled adapter | Backend contract and QuTiP |
 | `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen, OpenBLAS/LAPACK and optional CUDA libraries |
 | `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
 | `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
@@ -180,103 +183,124 @@ applications, with a byte-limited cache; application alone does not populate it.
 
 ### Native execution
 
-`operator_action.cpp` applies dense or sparse matrices and structural
-products, direct sums, adjoints and tensor placements to columns. It can use
-CSR from symbolic coordinates, or retain independent action nodes when
-materialization would exceed the sparse budget. It never downloads a
-device array to look for zeros. The coordinate visitor caches bounded local
-subexpressions and does not retain each prefix of a large operator sum.
-`generator.cpp` consumes these actions and the ordered scalar-weighted
-collapse groups. It implements Lindblad and conditional dynamics, including
-survival and channel sampling. In a group, $L(t)$ acts before $L(t)^\dagger$;
-terms inside one channel are never passed as independent dissipators.
-Jump localization brackets the survival threshold and bisects whenever
-interpolation stalls; reaching an iteration count does not establish a jump.
-Constant dense Hilbert-space trajectories can reuse an exponential based on
-its working storage, independently of the operator-lowering threshold.
-`density_ops.cpp`, `runtime_ops.cpp` and `measurement.cpp` hold shared density
-products, numeric validation and Kraus mathematics. `bindings.cpp` only
-binds the native interface, including the named scalar instructions.
-For a mixed input, validate a measured density at the conditional scale
-before trusting it, since normalization of a rare branch can amplify
-roundoff. A coarse result computed as a Gram matrix from a ket does not
-need this positivity check.
+CPU and CUDA run the same algorithms in `_core`; the selected Runtime supplies
+storage, scalar evaluation, linear algebra, reductions and random draws.
+The dependency proceeds from the adapter through prepared actions and quantum
+dynamics to generic propagation and the Runtime, never from the Runtime
+back to a solver.
 
-`integration.hpp` implements adaptive Dormand–Prince steps for general time
-dependence. `exponential.cpp` and `sparse_exponential.cpp` implement matrix
-and matrix-exponential actions; `linear_flow.cpp` uses them for dense,
-blocked, and finite-harmonic propagation. Structurally constant sparse ket
-drift uses a scaled Taylor action when its norm and a contraction-based
-remainder bound give a tractable step count. A trajectory searches for a
-survival crossing within the enclosing polynomial step, with a tighter
-error budget for the event time. A bounded FP64 no-jump model with exactly
-disconnected drift blocks can also use block exponentials for constant
-generators. Each constant block can reuse an eigenbasis across different
-jump-time probes. A bound using the inverse defect, eigenvector residuals,
-mode lifetimes, and phase roundoff controls when to use the spectral action;
-the general block exponential remains valid for defective or poorly
-conditioned blocks. This happens before a stiff constant trajectory can take
-the restarted Arnoldi path. Channel selection still uses the original collapse
-operators and the norm of the joint state. Constant FP64 drift also admits
-a tensor product of local exponentials when `tensor_drift.py` proves that
-its sum of Hamiltonian and loss terms acts on disjoint axes. The proof uses
-only local coordinates: cross terms inside one collapse group must either
-be included or have disjoint output support, and summed diagonal selectors
-must have exactly uniform coverage. No nonzero term is dropped by tolerance.
-All local exponentials act on the joint ket before the same survival test
-and channel selection; this is not independent sampling on reduced states.
-General constant sparse density
-propagation uses restarted Arnoldi with the [EXPOKIT local error estimator](https://doi.org/10.1145/285861.285868),
-without assuming diagonalizability. Known finite modes can also enable
-diagonal action, bounded dense propagators, feed-forward blocks and periodic
-reuse. Sparse density modes are accumulated per retained input coordinate,
-including cancellations before the storage limit and invariance check.
-When a dense endpoint is requested, disjoint harmonic source and sink
-closures under the constant mode can use the same augmented-block
-exponential as small dense flows. The extra matrices are bounded relative
-to the requested endpoint, and phases use the absolute start time.
-Arbitrary time dependence still uses matrix-free commutator and Kraus
-products. For a blocked layout, nonzero off-block coupling is not treated as
-zero to make the optimization applicable. A closed Hamiltonian sector can
-be propagated alone only if the entire layout has been checked and all
-other sectors have exactly zero input weight.
-QuTiP supports full layouts only.
+| Native module | Role |
+| --- | --- |
+| `cpp/bindings/` | Bind the native objects and compare the CPU/CUDA Runtime ABI |
+| `cpp/runtime/` | Storage, CPU/CUDA kernels and libraries, scalar bytecode execution, random draws |
+| `cpp/operators/` | Structured Hilbert-space actions, density products, numerical state checks and Kraus outcomes |
+| `cpp/dynamics/scalar_program.cpp`, `lindblad.cpp` | Prune unused registers, resolve CPU callbacks, check and evaluate the Hamiltonian and ordered collapse groups |
+| `cpp/dynamics/evolution.cpp`, `trajectory.cpp` | Select propagation for coherent and density endpoints; use one survival threshold and sample the original collapse channels |
+| `cpp/dynamics/no_jump.cpp` | Prepare disconnected and tensor-local drifts, compose their actions on the joint state and locate threshold crossings |
+| `cpp/propagation/` | Adaptive Dormand–Prince integration, dense and sparse exponential actions, spectrum checks, harmonic feed-forward and period powers |
 
-CPU storage, scalar execution and sampling live in `cpu_runtime.cpp`, with
-factorizations, CSR products, and eigenbasis preparation in `cpu_linalg.cpp`
-and `cpu_eigenbasis.cpp`. CUDA resources and kernel implementations are
-separated from runtime dispatch (`cuda_resources.cuh`, `cuda_kernels.cuh`,
-and `cuda_runtime.cu`). CPU builds require LP64 OpenBLAS with LAPACK enabled.
-Eigen uses its BLAS for matrix products; general CPU eigensolves use its
-LAPACK directly. CUDA uses cuBLAS, cuSPARSE, cuSOLVER and native kernels.
-On Windows the optional `hilbera-cuda` wheel supplies only `_cuda` and its
-DLL loader. The loader runs only when CUDA is selected; `_core` still owns
-the shared algorithms. Both extensions use nanobind split mode and identify
-their private C++ Runtime ABI separately from the Python Stable ABI. See
-[binary distribution](distribution.md#cuda-wheel) for toolkit, driver, and
-packaging requirements.
+Operator lowering preserves CSR, direct sums, products, adjoints and tensor
+placement. It does not download device arrays to discover sparsity. The
+native scalar program retains one register per used expression; CPU callback
+instructions are replaced upstream of the Runtime. The CUDA adapter rejects
+opaque Python coefficients. In a collapse group, $L(t)$ is summed before
+applying $L(t)^\dagger$, so intra-channel cross terms are retained.
 
-Both runtimes share the trajectory and
-integration algorithms and execute the same scalar programs. CPU can call an
-opaque Python coefficient; CUDA rejects it without transferring the model.
+### Selection and fallback
 
-A stiff, constant FP64 sparse density generator can additionally prepare an
-eigenbasis, up to 2,048 active coordinates, with LAPACK on CPU or cuSOLVER
-with CUDA 13.2+.
-The shortcut checks the eigenvector and inverse residuals against the original
-operator. For a few input columns it checks the actual reconstruction and
-weights each mode's trace-norm residual by its amplitude and decay. A poorly
-conditioned or insufficiently accurate candidate uses the Arnoldi action on
-the same device. Two recent factorizations
-are retained independently of the input state and elapsed time. They are
-built when an eligible propagation first needs them. The FP32 path uses
-the sparse flow directly.
+**Deterministic endpoints.** The adapter first uses independent factors or
+common spectator axes where the placed generator proves this is legal.
+Each density spectator pair is kept as a column, including coherences.
+For bounded full or invariant blocked layouts the common analysis accumulates
+each retained input column before checking off-layout leakage. A closed
+unitary block is used on its own only after the whole layout is checked and
+all other coordinates of the actual input have zero weight.
 
-On independent tensor factors the deterministic propagators commute at all
-times, so they can act consecutively on the joint state. Common spectator
-indices are batched as columns, including all pairs of spectator indices
-for density evolution. No reduced-state factorization is used. Sampled
-evolution keeps one joint trajectory and the declared channel order.
+- A diagonal Fourier generator integrates its coefficients exactly. Other
+  small finite-mode generators use a dense harmonic flow. A proved
+  one-way feed uses an augmented-block exponential, including at spectral
+  coincidences. A general periodic dense flow can try checked period
+  powers; otherwise the adaptive integrator limits its steps by the band.
+- A constant sparse flow can use a residual-checked FP64 eigenbasis when
+  the runtime supports it, the layout has at most 2,048 active coordinates,
+  and the expected work is large enough. The spectral check accounts for
+  the inverse defect, residuals, decay and
+  phase roundoff. Rejected or unavailable spectra fall back to the
+  restarted Arnoldi action, which does not require diagonalizability.
+  Timed sparse flows use adaptive integration unless a requested endpoint
+  has prepared a bounded exact feed with disjoint source and sink closures.
+- With no usable finite structured plan, the same Lindblad evaluator
+  applies the full or projected equation. The constant path tries diagonal
+  action, a bounded exponential, a proved sparse amplitude action when
+  applicable, and a matrix-action Taylor path for materialized groups.
+  The adaptive path uses the same action on timed operators. A projected
+  fallback checks the full declared layout, including when sparse
+  preparation stopped at its storage budget. QuTiP supports full layouts.
+
+**Trajectories.** Use exact diagonal waiting where available. Otherwise use
+a proved block or tensor drift, a bounded constant exponential, a proved
+constant sparse amplitude action, or adaptive waiting, in that order.
+Sparse constant waiting uses scaled Taylor when the contraction error
+budget permits it, and otherwise restarted Arnoldi. Exact-block and
+periodic waiting reuse the harmonic action, matrix exponential, spectrum
+and period-power routines in `propagation/`. A coarse/fine period check
+must pass before skipping whole periods above the survival threshold;
+event probes do not evict accepted endpoints. Jump localization brackets
+the crossing and bisects when interpolation stalls.
+
+A proved product of local drifts acts on the full ket. Cross terms within
+one collapse group must be included or have disjoint output support;
+summed diagonal selectors must have exactly uniform coverage. Periodic
+rebasing changes only the waiting clock and is checked against the original
+phases. Collapse operators are still evaluated at the original absolute
+event time. Neither factorization nor periodic reuse changes the channel
+list or consumes additional random draws.
+
+**Limits.** Mathematical conditions such as disjoint support, phase
+agreement and invariant layouts are independent of storage choices.
+The 96-dimensional dense Hilbert-action preference is distinct from the
+96-coordinate dense density-plan preference. Structured density assembly
+retains the existing 256-level and 350,000-entry preparation bounds.
+Timed group materialization and the simplest dense exponential each have
+their own 64-coordinate cutoff; larger already-dense no-recycling
+amplitude problems can use a separate 8 MiB working estimate. No-jump
+block preparation checks both the dimension (192) and total mode entries
+(512 Ki entries). For an unstructured dense periodic flow, the period
+shortcut is tried at up to 32 coordinates and at least four full periods;
+phase and endpoint error still decide acceptance. The waiting-preparation
+threshold of 24 radians and the spectral-work cutoff
+`duration * generator_norm >= 128` are heuristics. The choice between dense
+and CSR density plans uses fixed dimensions and entry budgets, so two
+representations with equivalent structure need not select the same
+acceleration. No implicit dense expansion is added to overcome those
+limits.
+
+### Cache ownership
+
+| Owner | Lifetime and key |
+| --- | --- |
+| `dynamics/preparation.py` | Bounded generator cache per runtime, by model, space and adapter; flows by layout and silent-channel indices within each generator |
+| Lowering and generator evaluation | Bounded reusable coordinates/actions in the lowerer; group matrices and registers in the prepared Lindblad kernel; per-call integrator and application scratch. Opaque callbacks invalidate timed values at each operation |
+| Native constant and harmonic flows | Duration-keyed endpoints within a prepared flow, including recycling or spectral-budget checks where applicable. Feed matrices store the phase-free action; the absolute phase is applied at use |
+| Native periodic waiting | Up to four recent period preparations per waiting flow, keyed by phase/start, cycle budget and solver options |
+| Structure-based density execution | Separate bounded caches for explicitly requested feed plans, dense constant endpoints (256 MiB estimate), closed-sector endpoints and two recent sparse spectral bases. Applying a state does not construct a dense superoperator as a cache side effect |
+| `numerics/map_execution.py` | Explicit operator-map matrices and LU factors have their own size and entry limits. Numerical stage settings are part of the key; callback-derived endpoints and factors are not retained |
+
+The spectral and dense density caches span runtimes, so alternating many
+models can evict useful entries. Native duration/period caches and Python
+operator-map solve caches own different objects; their limits are not a
+single process memory budget.
+
+### Runtime and ABI
+
+CPU uses LP64 OpenBLAS with LAPACK and Eigen; CUDA supplies cuBLAS,
+cuSPARSE, cuSOLVER and native kernels through `cpp/runtime/`.
+CMake watches and hashes the normalized contents of
+`cpp/runtime/runtime.hpp`. Relocating that header does not change the hash.
+The Windows optional `hilbera-cuda` wheel still supplies only `_cuda` and
+its DLL loader; `_core` owns the shared solver. Both extensions use
+nanobind split mode and separately identify the private C++ Runtime ABI.
+See [binary distribution](distribution.md#cuda-wheel) for distribution details.
 
 The evolution layer splits at caller-supplied absolute breakpoints and checks
 the returned state on every segment. Its trace/norm and Hermiticity correction

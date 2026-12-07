@@ -1,5 +1,24 @@
 # Native performance
 
+### Backend organization check
+
+Compared with `c8b766d` using Windows Release builds, CPython 3.12, one
+OpenBLAS thread, and the RTX 2000 Ada. Each case uses FP64, `rtol=1e-9`
+and `atol=1e-11`. The two trajectory cases use the same explicit draws
+before and after. Times are medians of five warm batches, synchronized
+around each batch. Setup and export are outside the warm timing.
+Within each backend, the old and new endpoint coordinates are bitwise
+equal for all three cases.
+
+| Case | CPU warm, before -> after (ms) | CUDA warm, before -> after (ms) |
+| --- | ---: | ---: |
+| Two weighted decay maps | 0.0100 -> 0.0102 | 0.266 -> 0.262 |
+| Periodically driven four-level trajectory | 0.784 -> 0.781 | 143.4 -> 139.9 |
+| 792-dimensional joint trajectory with a collective jump | 0.174 -> 0.164 | 1.542 -> 1.616 |
+
+These are checks of the affected paths, not estimates of hardware speedup.
+First-use timings include library initialization and vary between processes.
+
 ### Automatic preparation and environment selection
 
 Compared with explicit preparation on `048c3ce`, using matched Windows
