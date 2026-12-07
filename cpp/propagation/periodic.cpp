@@ -53,7 +53,7 @@ Array HarmonicFlow::periodic(const Array& state, const Clock& clock) {
         auto repeated = apply_period_power(rt, std::move(cycle), static_cast<std::uint64_t>(count), state);
         return adaptive(repeated, period_step(rt, clock, tail, count, tightness), anchors);
     };
-    if (clock.rtol * coarse_period_factor / count < 8 * epsilon(rt))
+    if (clock.rtol * coarse_period_factor / count < 8 * runtime_ops::storage_epsilon(rt))
         return {};
     // Check the applied endpoint, including the amplification from powering
     // a nonnormal period matrix and propagating the remaining tail.

@@ -170,7 +170,7 @@ std::optional<Array> SpectralDensity::apply(const Array& state, double duration,
         return std::nullopt;
     auto& r = *runtime_;
     // Variation of constants with a trace-norm contractive generator.
-    const double eps = r.fp32 ? std::numeric_limits<float>::epsilon() : std::numeric_limits<double>::epsilon();
+    const double eps = runtime_ops::storage_epsilon(r);
     const double phase_eps = 4 * std::numeric_limits<double>::epsilon() * duration;
     const double growth = std::exp(growth_ * duration);
     const double error_bound = growth * (rate_defect_ * duration + basis_norm_ * (8 * eps + phase_eps * fastest_));

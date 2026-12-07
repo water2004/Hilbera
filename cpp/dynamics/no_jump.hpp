@@ -8,6 +8,18 @@
 
 namespace hb {
 
+class OperatorAction;
+using SurvivalWeight = std::function<double(const Array&)>;
+using WaitingAction = std::function<void(Array&, double, bool)>;
+
+// Use an existing linear action to locate a survival crossing.
+Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
+                                      double initial_weight, double threshold, const WaitingAction& apply,
+                                      const SurvivalWeight& weight);
+Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& drift, const Array& state,
+                                          double elapsed, const Clock& clock, double initial_weight,
+                                          double threshold, const SurvivalWeight& weight = {});
+
 class NoJumpFlow {
 public:
     // Modes must equal -i H - sum(L^dagger L)/2 on the same runtime and in
@@ -29,7 +41,7 @@ public:
     // The caller holds the runtime mutex and supplies one joint survival weight.
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold,
-                            const std::function<double(const Array&)>& weight) const;
+                            const SurvivalWeight& weight) const;
 
 private:
     struct Impl;

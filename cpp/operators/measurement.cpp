@@ -1,4 +1,5 @@
 #include "measurement.hpp"
+#include "density_ops.hpp"
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
@@ -196,7 +197,7 @@ void Measurement::validate_mixed(const Array& state, double tolerance) const {
         throw std::invalid_argument("invalid conditional density validation");
     auto& r = *runtime_;
     std::lock_guard lock(r.mutex);
-    runtime_ops::validate(r, state, false, false, tolerance);
+    validate_state(r, state, false, false, tolerance);
     if (state.rows == 1)
         return;
 
@@ -208,7 +209,7 @@ void Measurement::validate_mixed(const Array& state, double tolerance) const {
         // For Hermitian H, lambda_min(H) >= 1 - ||I - H||_1.
         // Allow for rounding the shift and accumulating its columns in double.
         constexpr double eps = std::numeric_limits<double>::epsilon();
-        const double storage_eps = r.fp32 ? std::numeric_limits<float>::epsilon() : eps;
+        const double storage_eps = runtime_ops::storage_epsilon(r);
         const double roundoff = 2 * storage_eps + (double(state.rows) + 4) * eps;
         if (r.one_norm(shifted) <= (1 + tolerance) * (1 - roundoff))
             return;

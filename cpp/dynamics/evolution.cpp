@@ -1,0 +1,269 @@
+#include "evolution.hpp"
+#include "generator.hpp"
+#include "no_jump.hpp"
+#include "operators/density_ops.hpp"
+#include "propagation/exponential.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace hb {
+
+using runtime_ops::check_finite;
+
+namespace {
+
+std::vector<bool> recycle_mask(std::size_t count, const std::vector<Index>& silent) {
+    std::vector<bool> recycle(count, true);
+    for (const auto index : silent) {
+        if (index < 0 || static_cast<std::size_t>(index) >= count || !recycle[index])
+            throw std::invalid_argument("silent indices must identify distinct collapse channels");
+        recycle[index] = false;
+    }
+    return recycle;
+}
+
+} // namespace
+
+bool LindbladEvolution::fits_exponential(const Action& action) const {
+    const auto dim = kernel.dimension();
+    if (action.recycles())
+        return dim <= exponential_limit / dim;
+    if (dim <= exponential_limit)
+        return true;
+    // Above the small dense cutoff, only amortize a Hilbert-space exponential
+    // when the terms are already dense and the working storage fits.
+    if (!kernel.all_terms_dense())
+        return false;
+    constexpr std::size_t workspace_bytes = 8 * 1024 * 1024;
+    const auto bytes_per_number = kernel.rt().fp32 ? sizeof(std::complex<float>) : sizeof(Complex);
+    const auto entries = workspace_bytes / bytes_per_number / (2 * (kernel.channel_count() + 1) + endpoint_limit + 8);
+    return dim <= entries / dim;
+}
+
+Array LindbladEvolution::propagator(Action& action, double duration, bool remember) {
+    for (std::size_t i = 0; i < endpoints.size(); ++i) {
+        const auto& entry = endpoints[i];
+        if (entry.duration == duration && entry.mode == action.mode && entry.recycle == action.recycle) {
+            auto result = entry.exponential;
+            std::rotate(endpoints.begin() + i, endpoints.begin() + i + 1, endpoints.end());
+            return result;
+        }
+    }
+    const auto& g = action.prepare_matrix(0);
+    auto result = exponential(kernel.rt(), action.recycles() ? action.liouvillian(g) : g, duration);
+    if (remember) {
+        if (endpoints.size() == endpoint_limit)
+            endpoints.erase(endpoints.begin());
+        endpoints.push_back({action.mode, duration, action.recycle, result});
+    }
+    return result;
+}
+
+void LindbladEvolution::apply_exponential(Array& out, const Array& in, Action& action, double duration, bool remember) {
+    auto p = propagator(action, duration, remember);
+    if (action.recycles())
+        kernel.rt().gemm(out, p, in, false, false, 1, 0);
+    else
+        action.sandwich(out, in, p);
+}
+
+Array LindbladEvolution::constant_action(const Array& state, Action& action, const Clock& clock) {
+    auto& rt = kernel.rt();
+    const double duration = clock.duration;
+    if (!action.density) {
+        if (const auto* rates = kernel.stationary_rates(action.mode != GeneratorMode::coherent, 0)) {
+            auto out = rt.empty(state.rows, state.cols);
+            rt.diagonal_exp(out, *rates, state, duration);
+            return out;
+        }
+    }
+    if (fits_exponential(action)) {
+        auto out = rt.empty(state.rows, state.cols);
+        apply_exponential(out, state, action, duration, true);
+        return out;
+    }
+    if (!action.density) {
+        if (const auto* drift = action.proven_drift(); drift && std::isfinite(drift->norm_bound())) {
+            kernel.require_h(clock.left);
+            return propagate_sparse_drift(rt, *drift, state, 0, clock, 0, -1).state;
+        }
+    }
+    if (!kernel.materializes_groups())
+        return {};
+    // Medium-sized density actions still avoid building a Liouvillian.
+    const auto& g = action.prepare_matrix(0);
+    const double bound = action.dense_bound(g);
+    return taylor_action(rt, state, bound, duration, [&](Array& out, const Array& in, double scale) {
+        action.with_matrix(out, in, g);
+        rt.linear(out, {out}, {scale});
+    });
+}
+
+Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
+                                      const std::vector<bool>& recycle) {
+    auto& rt = kernel.rt();
+    if (!state.size() || clock.duration == 0 || !kernel.dimension() ||
+        (mode == GeneratorMode::coherent && kernel.empty_hamiltonian()))
+        return rt.copy(state);
+    Action action(kernel, mode, mode == GeneratorMode::density, recycle);
+    Array result;
+    if (action.constant())
+        result = constant_action(state, action, clock);
+    if (!result.storage) {
+        Integrator integrator(rt, state);
+        result = integrator.run(state, 0, clock, std::ref(action), [](const Array&) { return 0.0; }).state;
+    }
+    check_finite(rt, result);
+    return result;
+}
+
+Generator::Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
+                     std::vector<std::vector<OperatorTerm>> groups, std::vector<ScalarCallback> callbacks,
+                     bool verified_hamiltonian, std::optional<OperatorAction> static_drift)
+    : evolution_(std::make_unique<LindbladEvolution>(LindbladKernel(
+          std::move(runtime), std::move(code), std::move(groups), std::move(callbacks),
+          verified_hamiltonian, std::move(static_drift)))) {}
+
+Generator::~Generator() = default;
+
+Array Generator::coherent(const Array& state, const Options& options) const {
+    auto& impl = *evolution_;
+    auto& kernel = impl.kernel;
+    const Clock clock(options, kernel.rt());
+    if (!state.rows || (kernel.dimension() && state.rows != kernel.dimension()))
+        throw std::invalid_argument("coherent propagation requires d-by-columns input");
+    std::lock_guard lock(kernel.rt().mutex);
+    kernel.begin_operation();
+    check_finite(kernel.rt(), state);
+    return impl.deterministic(state, clock, GeneratorMode::coherent, {});
+}
+
+Array Generator::density(const Array& state, const Options& options, const std::vector<Index>& silent) const {
+    auto& impl = *evolution_;
+    auto& kernel = impl.kernel;
+    const Clock clock(options, kernel.rt());
+    const auto d = square_dimension(state.rows);
+    if (kernel.dimension() && d != kernel.dimension())
+        throw std::invalid_argument("density propagation requires d*d-by-columns input");
+    const auto recycle = recycle_mask(kernel.channel_count(), silent);
+    std::lock_guard lock(kernel.rt().mutex);
+    kernel.begin_operation();
+    check_finite(kernel.rt(), state);
+    return impl.deterministic(state, clock, GeneratorMode::density, recycle);
+}
+
+Array Generator::density_projected(const Array& state, const Options& options,
+                                   const std::vector<Index>& active, const std::vector<Index>& silent) const {
+    auto& impl = *evolution_;
+    auto& kernel = impl.kernel;
+    auto& rt = kernel.rt();
+    const Clock clock(options, rt);
+    const auto recycle = recycle_mask(kernel.channel_count(), silent);
+    const std::size_t size = active.size(), full_size = kernel.dimension() * kernel.dimension();
+    if (!size || state.rows != size)
+        throw std::invalid_argument("projected density requires one row per active coordinate");
+    auto ordered = active;
+    std::sort(ordered.begin(), ordered.end());
+    if (ordered.front() < 0 || (full_size && static_cast<std::size_t>(ordered.back()) >= full_size) ||
+        std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end())
+        throw std::invalid_argument("active indices must be distinct full density coordinates");
+
+    std::lock_guard lock(rt.mutex);
+    kernel.begin_operation();
+    check_finite(rt, state);
+    if (!state.cols || clock.duration == 0 || !kernel.dimension())
+        return rt.copy(state);
+    if (size == full_size && active == ordered)
+        return impl.deterministic(state, clock, GeneratorMode::density, recycle);
+
+    constexpr std::size_t column_limit = 8;
+    const bool restricted = size < full_size;
+    const std::size_t width = std::min(column_limit, std::max(state.cols, size));
+    auto index = rt.indices(active);
+    auto lifted = rt.empty(full_size, width), image = rt.empty(full_size, width);
+    LindbladKernel::Action action(kernel, GeneratorMode::density, true, recycle);
+    const bool constant = action.constant();
+    const bool small_constant = constant && size <= exponential_limit;
+
+    std::vector<Indices> basis;
+    Array ones, zeros;
+    if (restricted || small_constant) {
+        if (full_size > static_cast<std::size_t>(std::numeric_limits<Index>::max()) / width)
+            throw std::invalid_argument("projected density basis exceeds runtime index range");
+        ones = rt.empty(width, 1);
+        rt.fill(ones, 1);
+        if (restricted)
+            zeros = rt.zeros(size, 1);
+        for (std::size_t first = 0; first < size; first += width) {
+            std::vector<Index> columns;
+            for (std::size_t j = 0; j < std::min(width, size - first); ++j)
+                columns.push_back(static_cast<Index>(j * full_size) + active[first + j]);
+            basis.push_back(rt.indices(columns));
+        }
+    }
+
+    const auto prove = [&](double time, Array* compressed) {
+        std::size_t first = 0;
+        for (const auto& columns : basis) {
+            const auto count = columns.size;
+            auto input = lifted.view(full_size, count), output = image.view(full_size, count);
+            rt.fill(input, 0);
+            rt.scatter(input, ones.view(count, 1), columns);
+            action(output, input, time);
+            const double magnitude = rt.max_abs(output);
+            if (!std::isfinite(magnitude))
+                throw std::runtime_error("nonfinite projected density generator");
+            for (std::size_t j = 0; j < count; ++j) {
+                auto column = output.view(full_size, 1, j * full_size);
+                if (compressed) {
+                    auto target = compressed->view(size, 1, (first + j) * size);
+                    rt.gather(target, column, index, false);
+                }
+                if (restricted)
+                    rt.scatter(column, zeros, index);
+            }
+            if (restricted && rt.max_abs(output) != 0)
+                throw std::invalid_argument("density coordinate layout is not invariant: generator leakage");
+            first += count;
+        }
+    };
+
+    if (small_constant) {
+        auto compressed = rt.empty(size, size);
+        prove(clock.left, &compressed);
+        auto propagator = exponential(rt, compressed, clock.duration);
+        auto out = rt.empty(size, state.cols);
+        rt.gemm(out, propagator, state, false, false, 1, 0);
+        check_finite(rt, out);
+        return out;
+    }
+
+    double checked_time = std::numeric_limits<double>::quiet_NaN();
+    const auto restricted_action = [&](Array& out, const Array& in, double time) {
+        if (restricted && (!std::isfinite(checked_time) || (!constant && time != checked_time))) {
+            prove(time, nullptr);
+            checked_time = time;
+        }
+        for (std::size_t first = 0; first < in.cols; first += width) {
+            const auto count = std::min(width, in.cols - first);
+            auto input = lifted.view(full_size, count), output = image.view(full_size, count);
+            rt.fill(input, 0);
+            for (std::size_t j = 0; j < count; ++j) {
+                auto column = input.view(full_size, 1, j * full_size);
+                rt.scatter(column, in.view(size, 1, (first + j) * size), index);
+            }
+            action(output, input, time);
+            for (std::size_t j = 0; j < count; ++j) {
+                auto column = out.view(size, 1, (first + j) * size);
+                rt.gather(column, output.view(full_size, 1, j * full_size), index, false);
+            }
+        }
+    };
+    Integrator integrator(rt, state);
+    auto result = integrator.run(state, 0, clock, restricted_action, [](const Array&) { return 0.0; }).state;
+    check_finite(rt, result);
+    return result;
+}
+
+} // namespace hb

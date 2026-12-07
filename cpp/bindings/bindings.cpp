@@ -1,5 +1,6 @@
-#include "dynamics/dynamics.hpp"
+#include "dynamics/generator.hpp"
 #include "dynamics/no_jump.hpp"
+#include "operators/density_ops.hpp"
 #include "operators/measurement.hpp"
 #include "propagation/exponential.hpp"
 #include "propagation/linear_flow.hpp"
@@ -199,10 +200,10 @@ NB_MODULE(_core, module) {
             std::lock_guard lock(r.mutex); return kraus_columns(r, ops, rho);
         }, nogil())
         .def("normalized", [](Runtime& r, const Array& a, bool pure, double budget) {
-            std::lock_guard lock(r.mutex); return runtime_ops::normalized(r, a, pure, budget);
+            std::lock_guard lock(r.mutex); return normalized_state(r, a, pure, budget);
         }, nogil())
         .def("validate", [](Runtime& r, const Array& a, bool pure, bool positivity, double tol) {
-            std::lock_guard lock(r.mutex); runtime_ops::validate(r, a, pure, positivity, tol);
+            std::lock_guard lock(r.mutex); validate_state(r, a, pure, positivity, tol);
         }, nogil())
         .def("seed", [](Runtime& r, std::uint64_t seed) {
             std::lock_guard lock(r.mutex); r.seed(seed);

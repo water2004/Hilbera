@@ -1,0 +1,37 @@
+#pragma once
+
+#include "lindblad.hpp"
+
+namespace hb {
+
+struct Clock;
+
+// Prepared generator execution. Endpoints only are cached here; operator
+// groups and scalar registers belong to LindbladKernel.
+class LindbladEvolution {
+public:
+    using Action = LindbladKernel::Action;
+
+    explicit LindbladEvolution(LindbladKernel generator) : kernel(std::move(generator)) {}
+
+    LindbladKernel kernel;
+    Array deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
+                        const std::vector<bool>& recycle);
+    bool fits_exponential(const Action& action) const;
+    void apply_exponential(Array& out, const Array& in, Action& action, double duration, bool remember);
+
+private:
+    struct Endpoint {
+        GeneratorMode mode;
+        double duration;
+        std::vector<bool> recycle;
+        Array exponential;
+    };
+    static constexpr std::size_t endpoint_limit = 12;
+    std::vector<Endpoint> endpoints;
+
+    Array propagator(Action& action, double duration, bool remember);
+    Array constant_action(const Array& state, Action& action, const Clock& clock);
+};
+
+} // namespace hb

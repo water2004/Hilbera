@@ -1,0 +1,152 @@
+#include "generator.hpp"
+#include "evolution.hpp"
+#include "no_jump.hpp"
+#include "propagation/periodic.hpp"
+
+namespace hb {
+
+using runtime_ops::check_finite;
+using runtime_ops::storage_epsilon;
+
+namespace {
+constexpr std::size_t max_trajectory_jumps = 1000000;
+} // namespace
+
+Array Generator::once(const Array& state, const Options& options, bool mixed, UniformCallback uniform,
+                      const NoJumpFlow* waiting_flow) const {
+    auto& evolution = *evolution_;
+    auto& kernel = evolution.kernel;
+    auto& rt = kernel.rt();
+    Clock clock(options, rt);
+    const auto d = state.rows;
+    if (!d || !state.cols || (kernel.dimension() && d != kernel.dimension()) || (mixed && state.cols != d))
+        throw std::invalid_argument("trajectory propagation requires ket columns or a square density matrix");
+    std::lock_guard lock(rt.mutex);
+    kernel.begin_operation();
+    check_finite(rt, state);
+    if (clock.duration == 0)
+        return rt.copy(state);
+
+    const auto flat = mixed ? state.view(d * d, 1) : state;
+    const SurvivalWeight weight = [&](const Array& x) {
+        const Complex w = mixed ? rt.trace(x.view(d, d)) : rt.dot(x, x);
+        if (!std::isfinite(w.real()) || !std::isfinite(w.imag()))
+            throw std::runtime_error("nonfinite trajectory weight");
+        return w.real();
+    };
+    const auto normalize = [&](Array& out, const Array& x, double w) {
+        if (!(w > 0))
+            throw std::runtime_error("nonpositive trajectory weight");
+        rt.linear(out, {x}, {1 / (mixed ? w : std::sqrt(w))});
+        check_finite(rt, out);
+    };
+    const auto draw = [&]() {
+        const double u = uniform ? uniform() : rt.uniform();
+        if (!std::isfinite(u) || !(u >= 0 && u < 1))
+            throw std::invalid_argument("trajectory random values must be in [0, 1)");
+        return u;
+    };
+
+    const auto* prepared = waiting_flow;
+    if (prepared && !prepared->matches(rt, d))
+        throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
+    const bool structured = prepared && prepared->useful(mixed) && kernel.supports_prepared_wait();
+    if (structured)
+        kernel.check_waiting_hamiltonian(clock.left);
+    if (!structured && prepared && prepared->fastest())
+        clock.max_step = std::min(clock.max_step, harmonic_step_phase / prepared->fastest());
+
+    const std::vector<bool> no_recycle;
+    LindbladKernel::Action action(kernel, GeneratorMode::no_jump, mixed, no_recycle);
+    const bool constant = kernel.dimension() && action.constant();
+    const auto* rates = constant && !mixed ? kernel.stationary_rates(true, clock.left) : nullptr;
+    // A prepared drift can reuse its blocks even when a full exponential fits.
+    const bool exact = rates || (!structured && constant && evolution.fits_exponential(action));
+    const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
+    if (sparse_drift && !std::isfinite(sparse_drift->norm_bound()))
+        sparse_drift = nullptr;
+    if (sparse_drift)
+        kernel.require_h(clock.left);
+    auto coords = rt.empty(flat.rows, flat.cols);
+    const auto shaped = [&](const Array& value) { return mixed ? value.view(d, d) : value; };
+    if (!kernel.dimension()) {
+        normalize(coords, flat, weight(flat));
+        return shaped(coords);
+    }
+
+    auto waiting = exact ? rt.empty(flat.rows, flat.cols) : Array{};
+    std::unique_ptr<Integrator> integrator;
+    if (!exact && !structured && !sparse_drift)
+        integrator = std::make_unique<Integrator>(rt, flat);
+    Array candidate;
+    const auto channels = kernel.channel_count();
+    std::vector<double> probabilities(channels);
+    Array initial = flat;
+    double elapsed = 0;
+    for (std::size_t jump = 0; jump < max_trajectory_jumps; ++jump) {
+        const double initial_weight = weight(initial);
+        if (!(initial_weight > 0))
+            throw std::runtime_error("nonpositive initial trajectory weight");
+        const double threshold = channels
+            ? std::min(std::max(draw(), std::numeric_limits<double>::min()) * initial_weight,
+                       std::nextafter(initial_weight, 0.0))
+            : -1;
+        Integrator::Result end;
+        if (sparse_drift) {
+            end = propagate_sparse_drift(rt, *sparse_drift, initial, elapsed, clock, initial_weight, threshold, weight);
+        } else if (structured && !exact) {
+            end = prepared->wait(initial, mixed, elapsed, clock, initial_weight, threshold, weight);
+        } else if (exact) {
+            const auto apply = [&](Array& out, double duration, bool remember) {
+                if (rates)
+                    rt.diagonal_exp(out, *rates, initial, duration);
+                else
+                    evolution.apply_exponential(out, initial, action, duration, remember);
+            };
+            end = wait_on_propagator(rt, waiting, elapsed, clock, initial_weight, threshold, apply, weight);
+        } else {
+            end = integrator->run(initial, elapsed, clock, std::ref(action), weight, threshold);
+        }
+        if (!end.event) {
+            normalize(coords, end.state, weight(end.state));
+            return shaped(coords);
+        }
+        if (!(end.time > elapsed))
+            throw std::runtime_error("jump time could not be resolved at this precision");
+
+        const double jump_time = clock.at(end.time);
+        if (!candidate.storage)
+            candidate = rt.empty(flat.rows, flat.cols);
+        double total = 0;
+        std::size_t chosen = 0;
+        for (std::size_t i = 0; i < channels; ++i) {
+            action.jump(candidate, end.state, i, jump_time);
+            const double p = weight(candidate);
+            if (p < -std::max(1e-12, 16 * storage_epsilon(rt)))
+                throw std::runtime_error("negative collapse probability");
+            probabilities[i] = std::max(0.0, p);
+            if (p > 0)
+                chosen = i;
+            total += probabilities[i];
+        }
+        if (!(total > 0) || !std::isfinite(total))
+            throw std::runtime_error("jump located at zero or invalid total rate");
+        double target = draw() * total;
+        for (std::size_t i = 0; i < probabilities.size(); ++i) {
+            if (target < probabilities[i]) {
+                chosen = i;
+                break;
+            }
+            target -= probabilities[i];
+        }
+        action.jump(candidate, end.state, chosen, jump_time);
+        normalize(coords, candidate, probabilities[chosen]);
+        if (end.time >= clock.duration)
+            return shaped(coords);
+        initial = coords;
+        elapsed = end.time;
+    }
+    throw std::runtime_error("propagation exceeded the trajectory jump limit");
+}
+
+} // namespace hb

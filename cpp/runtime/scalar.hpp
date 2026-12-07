@@ -4,15 +4,12 @@
 
 #include <cmath>
 #include <cstddef>
-#include <functional>
 
 namespace hb {
 
-using ScalarLookup = std::function<Complex(std::size_t, double)>;
-
 // Instructions are in dependency order; register i holds instruction i's value.
 inline void evaluate_scalar(const Instruction* code, std::size_t size, double time,
-                            Complex* registers, const ScalarLookup& callback = {}) {
+                            Complex* registers) {
     for (std::size_t i = 0; i < size; ++i) {
         const auto& instr = code[i];
         const auto operand = [&](std::int32_t index) -> const Complex& {
@@ -25,10 +22,7 @@ inline void evaluate_scalar(const Instruction* code, std::size_t size, double ti
         case Op::constant: out = Complex(instr.re, instr.im); break;
         case Op::time: out = time; break;
         case Op::callback:
-            if (instr.a < 0 || !callback)
-                throw std::invalid_argument("scalar instruction requires a callback");
-            out = callback(static_cast<std::size_t>(instr.a), time);
-            break;
+            throw std::invalid_argument("scalar instruction requires a callback");
         case Op::add: out = operand(instr.a) + operand(instr.b); break;
         case Op::multiply: out = operand(instr.a) * operand(instr.b); break;
         case Op::divide: out = operand(instr.a) / operand(instr.b); break;

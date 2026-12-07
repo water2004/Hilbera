@@ -1,17 +1,18 @@
 #pragma once
 
+#include "scalar_program.hpp"
 #include "operators/operator_action.hpp"
-#include "propagation/integration.hpp"
 
 #include <functional>
 #include <optional>
 
 namespace hb {
 
-using ScalarCallback = std::function<Complex(double)>;
 using UniformCallback = std::function<double()>;
 
+struct Options;
 class NoJumpFlow;
+class LindbladEvolution;
 
 class Generator {
 public:
@@ -46,9 +47,7 @@ public:
                UniformCallback uniform = {}, const NoJumpFlow* waiting_flow = nullptr) const;
 
 private:
-    std::size_t channel_count() const noexcept;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<LindbladEvolution> evolution_;
 };
 
 } // namespace hb

@@ -58,49 +58,6 @@ Array placed(Runtime& runtime, const std::vector<Array>& arrays, const std::vect
     return out;
 }
 
-namespace {
-
-Array adjoint(Runtime& r, const Array& a) {
-    auto out = r.empty(a.cols, a.rows);
-    r.transform(out, a, true, true);
-    return out;
-}
-
-} // namespace
-
-Array normalized(Runtime& r, const Array& a, bool pure, double budget) {
-    if (pure) {
-        const double weight = r.dot(a, a).real();
-        if (!std::isfinite(weight) || weight <= 0 || std::abs(weight - 1) > budget)
-            throw std::runtime_error("integration lost ket normalization; tighten solver tolerances");
-        return combination(r, {a}, {1 / std::sqrt(weight)});
-    }
-    const auto mass = r.trace(a);
-    const auto dual = adjoint(r, a);
-    if (!std::isfinite(std::abs(mass)) || mass.real() <= 0 || std::abs(mass - 1.0) > budget ||
-        r.max_abs(combination(r, {a, dual}, {1, -1})) > budget)
-        throw std::runtime_error("integration lost density normalization or Hermiticity; tighten solver tolerances");
-    const double s = 0.5 / mass.real();
-    return combination(r, {a, dual}, {s, s});
-}
-
-void validate(Runtime& r, const Array& a, bool pure, bool positivity, double tol) {
-    if (pure) {
-        const double weight = r.dot(a, a).real();
-        if (!std::isfinite(weight) || std::abs(weight - 1) > tol)
-            throw std::invalid_argument("state ket must have unit norm");
-    } else {
-        const auto dual = adjoint(r, a);
-        if (r.max_abs(combination(r, {a, dual}, {1, -1})) > tol)
-            throw std::invalid_argument("density must be Hermitian");
-        const auto mass = r.trace(a);
-        if (!std::isfinite(std::abs(mass)) || std::abs(mass - 1.0) > tol)
-            throw std::invalid_argument("density must have trace one");
-        if (positivity && r.lowest_eigenvalue(combination(r, {a, dual}, {0.5, 0.5})) < -tol)
-            throw std::invalid_argument("density must be positive semidefinite");
-    }
-}
-
 Array full(Runtime& r, std::size_t rows, std::size_t cols, Complex value) {
     auto out = r.empty(rows, cols);
     r.fill(out, value);

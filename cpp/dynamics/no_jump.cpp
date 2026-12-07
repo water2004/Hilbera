@@ -4,6 +4,7 @@
 #include "propagation/exponential.hpp"
 #include "propagation/harmonic_flow.hpp"
 #include "propagation/periodic.hpp"
+#include "propagation/sparse_exponential.hpp"
 
 #include <map>
 #include <numeric>
@@ -12,6 +13,105 @@ namespace hb {
 
 using runtime_ops::copy_to;
 using runtime_ops::identity;
+using runtime_ops::storage_epsilon;
+
+Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
+                                      double initial_weight, double threshold, const WaitingAction& apply,
+                                      const SurvivalWeight& weight) {
+    const double remaining = clock.duration - elapsed;
+    apply(waiting, remaining, elapsed == 0);
+    const double survival = weight(waiting);
+    if (survival > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
+        throw std::runtime_error("non-physical no-jump survival probability");
+    if (threshold < 0 || survival > threshold)
+        return {waiting, clock.duration, false};
+
+    double lo = 0, hi = remaining, wlo = initial_weight, whi = survival;
+    double previous_span = std::numeric_limits<double>::infinity();
+    while (hi - lo > 8 * std::numeric_limits<double>::epsilon() * hi) {
+        const double span = hi - lo;
+        // Interpolate in log-survival (exact for a single decay rate).
+        const double fraction = whi > 0 && wlo > whi && threshold > 0
+            ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
+            : (wlo - threshold) / (wlo - whi);
+        const double trial = lo + span * fraction;
+        // A stalled interpolation must be followed by bisection. At least
+        // every two trials halve the bracket, even on a dark-state plateau.
+        const double mid = span <= previous_span * 0.5 && lo < trial && trial < hi
+            ? trial : lo + span * 0.5;
+        if (mid == lo || mid == hi)
+            break;
+        previous_span = span;
+        apply(waiting, mid, false);
+        const double w = weight(waiting);
+        if (std::abs(w - threshold) <= 2 * storage_epsilon(rt) * threshold)
+            return {waiting, elapsed + mid, true};
+        if (w > threshold) {
+            lo = mid;
+            wlo = w;
+        } else {
+            hi = mid;
+            whi = w;
+        }
+    }
+    apply(waiting, hi, false);
+    return {waiting, elapsed + hi, true};
+}
+
+Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& drift, const Array& state,
+                                          double elapsed, const Clock& clock, double initial_weight,
+                                          double threshold, const SurvivalWeight& weight) {
+    const double remaining = clock.duration - elapsed;
+    // An error in survival moves the event in time, which can amplify the
+    // phase error at the jump when the coherent motion is much faster than decay.
+    const double rtol = threshold < 0 ? clock.rtol : std::max(8 * storage_epsilon(rt), clock.rtol / 16);
+    const auto scale = contractive_scale(remaining * drift.norm_bound(), rtol, rt.fp32);
+    OperatorAction::Scratch scratch;
+    const auto apply = [&](Array& out, const Array& in, double alpha) {
+        drift.apply(rt, out, in, false, scratch, alpha);
+    };
+    auto next = rt.empty(state.rows, state.cols);
+    if (!scale.steps) {
+        const auto propagate = [&](Array& out, double duration, bool) {
+            out = detail::sparse_exponential_action(rt, state, duration, rtol, clock.atol,
+                [&](Array& target, const Array& in) { apply(target, in, 1); });
+        };
+        if (threshold < 0) {
+            propagate(next, remaining, false);
+            return {next, clock.duration, false};
+        }
+        return wait_on_propagator(rt, next, elapsed, clock, initial_weight, threshold, propagate, weight);
+    }
+
+    auto current = rt.copy(state);
+    double left = elapsed, left_weight = initial_weight;
+    TaylorStep polynomial(rt, state);
+    for (std::size_t j = 1; j <= scale.steps; ++j) {
+        const double right = (j == scale.steps) ? clock.duration : elapsed + remaining * (double(j) / scale.steps);
+        const double step = right - left;
+        polynomial.apply(next, current, step, scale.degree, apply);
+        if (threshold >= 0) {
+            const double survival = weight(next);
+            if (survival <= threshold) {
+                // Locate the jump from this left endpoint, not by repeatedly
+                // propagating the whole no-jump interval from its initial state.
+                Clock segment = clock;
+                segment.duration = step;
+                auto result = wait_on_propagator(rt, next, 0, segment, left_weight, threshold,
+                    [&](Array& out, double h, bool) { polynomial.apply(out, current, h, scale.degree, apply); },
+                    weight);
+                result.time += left;
+                return result;
+            }
+            left_weight = survival;
+        }
+        std::swap(current, next);
+        left = right;
+    }
+    if (threshold >= 0 && left_weight > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
+        throw std::runtime_error("non-physical no-jump survival probability");
+    return {current, clock.duration, false};
+}
 
 struct NoJumpFlow::Impl {
     struct Factor {
@@ -307,9 +407,8 @@ struct NoJumpFlow::Impl {
         return period_cache.back();
     }
 
-    template<class Weight>
     std::pair<double, Array> periodic_prefix(Workspace& work, const Array& state, const Clock& clock,
-                                            double elapsed, double threshold, Weight weight) {
+                                            double elapsed, double threshold, const SurvivalWeight& weight) {
         // Reuse the same monodromy for repeated preparations at the initial phase.
         // After a jump the phase is generally different, so let the localizer run.
         const double whole = std::floor(clock.duration / period);
@@ -319,7 +418,7 @@ struct NoJumpFlow::Impl {
         std::uint64_t budget = 1;
         while (budget < count)
             budget *= 2;
-        if (clock.rtol * coarse_period_factor / budget < 8 * epsilon(*runtime))
+        if (clock.rtol * coarse_period_factor / budget < 8 * storage_epsilon(*runtime))
             return {};
         for (const auto& block : blocks) {
             if (!block.exact) {
@@ -350,11 +449,11 @@ struct NoJumpFlow::Impl {
             };
             std::uint64_t lo = 0;
             Array last;
-            const double margin = 64 * epsilon(rt) * weight(state);
+            const double margin = 64 * storage_epsilon(rt) * weight(state);
             // Only skip whole periods with both an endpoint error check and
             // survival above threshold. Refine the reusable period rather than
             // abandoning it when a superposition exposes a larger error.
-            while (clock.rtol * coarse_period_factor / budget > 8 * epsilon(rt)) {
+            while (clock.rtol * coarse_period_factor / budget > 8 * storage_epsilon(rt)) {
                 const auto& memo = period_map(clock.start, clock, budget);
                 std::uint64_t hi = count + 1, n = count;
                 while (n > lo && n < hi) {
@@ -386,9 +485,8 @@ struct NoJumpFlow::Impl {
         }
     }
 
-    template<class Weight>
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
-                            double initial_weight, double threshold, Weight weight) {
+                            double initial_weight, double threshold, const SurvivalWeight& weight) {
         auto& rt = *runtime;
         // Leave room for norm evaluation and, for density input, both sides
         // of the amplitude action. Tensor factors share the same budget.
@@ -416,7 +514,7 @@ struct NoJumpFlow::Impl {
                 }
             };
             // One norm and one threshold on the whole ket; jumps are not factorized.
-            return exact_wait(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
+            return wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, product, weight);
         }
         if (std::isfinite(period) && fastest > 0 && std::abs(clock.start) > period) {
             // Only the periodic drift clock is rebased. Generator still evaluates
@@ -456,7 +554,7 @@ struct NoJumpFlow::Impl {
             const auto exact = [&](Array& target, double duration, bool retain) {
                 workspace.apply(target, state, {}, clock.start + elapsed, duration, retain);
             };
-            auto result = exact_wait(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
+            auto result = wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
             result.event = result.event || known_jump;
             return result;
         }
@@ -464,7 +562,7 @@ struct NoJumpFlow::Impl {
         if (threshold >= 0) {
             // Survival errors are converted to time errors, which can affect
             // relative phases between fast exact blocks and driven blocks.
-            clock.rtol = std::max(8 * epsilon(rt), clock.rtol * 0.125);
+            clock.rtol = std::max(8 * storage_epsilon(rt), clock.rtol * 0.125);
             clock.atol = std::max(std::numeric_limits<double>::min(), clock.atol * 0.125);
         }
 
@@ -529,7 +627,7 @@ double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,
                                    double initial_weight, double threshold,
-                                   const std::function<double(const Array&)>& weight) const {
+                                   const SurvivalWeight& weight) const {
     return impl_->wait(state, mixed, elapsed, clock, initial_weight, threshold, weight);
 }
 

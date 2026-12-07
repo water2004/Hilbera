@@ -5,6 +5,9 @@
 namespace hb {
 
 std::size_t square_dimension(std::size_t rows);
+Array normalized_state(Runtime& r, const Array& a, bool pure, double budget);
+void validate_state(Runtime& r, const Array& a, bool pure, bool positivity, double tol);
+
 void apply_sandwich(Runtime& rt, Array& out, const Array& in, const Array& left,
                     const Array& right, bool adjoint, Array& scratch, Complex beta);
 

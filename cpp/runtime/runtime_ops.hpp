@@ -2,7 +2,13 @@
 
 #include "runtime.hpp"
 
+#include <limits>
+
 namespace hb::runtime_ops {
+
+inline double storage_epsilon(const Runtime& rt) {
+    return rt.fp32 ? std::numeric_limits<float>::epsilon() : std::numeric_limits<double>::epsilon();
+}
 
 // The caller holds the runtime mutex.
 void check_finite(Runtime& runtime, const Array& value);
@@ -14,8 +20,6 @@ Array product(Runtime& runtime, const Array& a, const Array& b, bool ad, bool bd
 Array combination(Runtime& runtime, const std::vector<Array>& values, const std::vector<Complex>& weights);
 Array placed(Runtime& runtime, const std::vector<Array>& arrays, const std::vector<Indices>& indices,
              std::size_t rows, std::size_t cols);
-Array normalized(Runtime& r, const Array& a, bool pure, double budget);
-void validate(Runtime& r, const Array& a, bool pure, bool positivity, double tol);
 Array full(Runtime& r, std::size_t rows, std::size_t cols, Complex value);
 Array transform(Runtime& r, const Array& a, bool transpose, bool conjugate);
 Array kron(Runtime& r, const Array& a, const Array& b);

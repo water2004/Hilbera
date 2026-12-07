@@ -43,7 +43,8 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/runtime/host_blas.cpp cpp/runtime/cpu_runtime.cpp cpp/runtime/cpu_linalg.cpp
         cpp/runtime/cpu_eigenbasis.cpp cpp/runtime/runtime_ops.cpp
         cpp/operators/operator_action.cpp cpp/operators/density_ops.cpp cpp/operators/measurement.cpp
-        cpp/dynamics/generator.cpp cpp/dynamics/no_jump.cpp
+        cpp/dynamics/scalar_program.cpp cpp/dynamics/lindblad.cpp cpp/dynamics/evolution.cpp
+        cpp/dynamics/no_jump.cpp cpp/dynamics/trajectory.cpp
         cpp/propagation/linear_flow.cpp cpp/propagation/harmonic_flow.cpp cpp/propagation/periodic.cpp
         cpp/propagation/exponential.cpp
         cpp/propagation/sparse_exponential.cpp cpp/propagation/spectral.cpp)
