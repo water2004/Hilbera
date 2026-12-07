@@ -69,7 +69,7 @@ jobs:
           $env:CIBW_REPAIR_WHEEL_COMMAND_WINDOWS = "delvewheel repair --add-path `"$dlls;$($crt.FullName)`" -w {dest_dir} {wheel}"
           python -m pip install delvewheel==1.13.4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m cibuildwheel --output-dir wheelhouse
+          python -m cibuildwheel --output-dir dist/wheels
       - name: Build and repair the manylinux wheel
         if: runner.os == 'Linux'
         env:
@@ -101,7 +101,7 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
             LD_LIBRARY_PATH=/opt/hilbera-openblas/lib
             auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_dir} {wheel}
-        run: python -m cibuildwheel --output-dir wheelhouse
+        run: python -m cibuildwheel --output-dir dist/wheels
       - name: Audit and install the same wheel under CPython 3.11 and 3.14
         shell: bash
         env:
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          wheels=("$PWD"/wheelhouse/*.whl)
+          wheels=("$PWD"/dist/wheels/*.whl)
           test "${#wheels[@]}" = 1
           wheel="${wheels[0]}"
           [[ "$(basename "$wheel")" == hilbera-*-cp311-abi3-*.whl ]]
@@ -144,15 +144,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python -m pip install 'build>=1.2'
-          python -m build --sdist --outdir source-dist
+          python -m build --sdist --outdir dist/source
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: hilbera-cpu-${{ matrix.platform }}
-          path: wheelhouse/*.whl
+          path: dist/wheels/*.whl
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: runner.os == 'Linux'
         with:
           name: hilbera-source
-          path: source-dist/*.tar.gz
+          path: dist/source/*.tar.gz
           if-no-files-found: error
