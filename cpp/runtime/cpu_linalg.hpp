@@ -35,9 +35,6 @@ struct Csr {
     std::vector<Real> real;
     std::vector<C> complex;
 
-    Values<Real> values() const {
-        return {real.data(), complex.data(), !complex.empty()};
-    }
 };
 
 template<class Real, class T>
@@ -79,21 +76,32 @@ template<class Real, class T>
 void csr_multiply(const Csr<Real>& csr, Values<Real> rhs, std::size_t rhs_cols,
                   T* dest, const T* previous, std::complex<Real> product_scale,
                   std::complex<Real> previous_scale) {
-    const auto values = csr.values();
     const auto rows = csr.offsets.size() - 1;
     const bool accumulate = previous_scale != std::complex<Real>{};
-    // Each pass writes one contiguous dense column in CSR row order.
-    for (std::size_t j = 0; j < rhs_cols; ++j) {
-        const auto rhs_offset = j * csr.column_count, out_offset = j * rows;
-        for (std::size_t i = 0; i < rows; ++i) {
-            T sum{};
-            for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
-                sum += values.template get<T>(p) * rhs.template get<T>(rhs_offset + csr.columns[p]);
-            const auto index = out_offset + i;
-            auto value = scaled(product_scale, sum);
-            if (accumulate) value += scaled(previous_scale, previous[index]);
-            dest[index] = value;
+    // Resolve real/complex storage once. Each column then uses contiguous
+    // CSR values, including the real-by-complex products common in loss terms.
+    const auto multiply = [&](const auto* values, const auto* input) {
+        for (std::size_t j = 0; j < rhs_cols; ++j) {
+            const auto* column = input + j * csr.column_count;
+            for (std::size_t i = 0; i < rows; ++i) {
+                T sum{};
+                for (std::size_t p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p)
+                    sum += values[p] * column[csr.columns[p]];
+                const auto index = j * rows + i;
+                auto value = scaled(product_scale, sum);
+                if (accumulate) value += scaled(previous_scale, previous[index]);
+                dest[index] = value;
+            }
         }
+    };
+    if constexpr (std::is_same_v<T, Real>) {
+        multiply(csr.real.data(), rhs.real);
+    } else if (csr.complex.empty()) {
+        if (rhs.is_complex) multiply(csr.real.data(), rhs.complex);
+        else multiply(csr.real.data(), rhs.real);
+    } else {
+        if (rhs.is_complex) multiply(csr.complex.data(), rhs.complex);
+        else multiply(csr.complex.data(), rhs.real);
     }
 }
 

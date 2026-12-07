@@ -170,6 +170,12 @@ class CpuRuntime final : public Runtime {
                     for (std::size_t i = 0; i < out.size(); ++i)
                         result[i] = scaled(term.weight, term.input.template get<T>(i));
                 }
+            } else if (weighted_.size() == 2 && weighted_[0].weight == C{1} && weighted_[1].weight == C{1}) {
+                // Taylor and Krylov repeatedly accumulate a full state. Hoist
+                // coefficient handling out of the element loop for this sum.
+                const auto left = weighted_[0].input, right = weighted_[1].input;
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    result[i] = left.template get<T>(i) + right.template get<T>(i);
             } else {
                 for (std::size_t i = 0; i < out.size(); ++i) {
                     T sum{};
