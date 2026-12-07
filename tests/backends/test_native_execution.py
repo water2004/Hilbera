@@ -184,6 +184,23 @@ def test_diagonal_wait_resolves_probability_and_fast_relative_phase(environment,
                         rtol=0, atol=tol)
 
 
+def test_diagonal_jump_preserves_tiny_survival_with_a_weak_channel(environment):
+    g, e = hb.HilbertSpace(hb.Ket(), hb.Ket()).basis
+    rate = 1e-20
+    model = hb.dissipator(math.sqrt(rate) * (g @ hb.dag(e)))
+    dtype = np.float32 if environment[1] == "fp32" else np.float64
+    threshold = float(np.finfo(dtype).tiny)
+    # The event is within the interval, but rate * threshold is below the
+    # storage range. Conditioning on the jump must still leave only |g>.
+    duration = (1 - math.log(threshold)) / rate
+    for source, expected in ((e, g), (hb.density(e), hb.density(g))):
+        class Draws:
+            random = staticmethod(iter((threshold, .3, .1)).__next__)
+
+        actual = hb.evolve_once(source, model, duration, rng=Draws())
+        assert_allclose(hb.matrix(actual), hb.matrix(expected), rtol=0, atol=4 * np.finfo(dtype).eps)
+
+
 def test_relative_duration_survives_the_absolute_clock(environment):
     _, precision = environment
     g, e = hb.Ket(), hb.Ket()

@@ -28,13 +28,16 @@ Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapse
     if (threshold < 0 || survival > threshold)
         return {waiting, clock.duration, false};
 
+    // State storage limits the survival accuracy, but an early exit at
+    // several FP32 ulps can move a fast coherent phase at the jump.
+    const double probability_tolerance = (rt.fp32 ? 0.5 : 2) * storage_epsilon(rt) * threshold;
     double last = remaining;
     const double event = survival_crossing(0, remaining, initial_weight, survival, threshold,
         [&](double probe) {
             apply(waiting, probe, false);
             last = probe;
             return weight(waiting);
-        }, 2 * storage_epsilon(rt) * threshold, 8 * std::numeric_limits<double>::epsilon());
+        }, probability_tolerance, 8 * std::numeric_limits<double>::epsilon());
     if (last != event)
         apply(waiting, event, false);
     return {waiting, elapsed + event, true};
@@ -87,9 +90,11 @@ Integrator::Result diagonal_wait(Runtime& rt, Array& out, Array& scratch, const 
 
     unsigned pieces = 1;
     double factor = 1;
-    if (survival > 0 && survival < min_normal) {
-        // Timing and relative channel weights are fixed under a common scalar.
-        // Distribute it over the interval so a rare branch remains representable.
+    if (survival > 0 && survival < std::sqrt(min_normal)) {
+        // Even a representable survival can underflow after multiplication
+        // by a small jump rate. Rescale the state by a common factor after
+        // locating the event; it cancels from all conditional probabilities.
+        // Distribute it over the interval to avoid underflow before scaling.
         const double log_weight = std::log(survival / initial_weight);
         pieces = static_cast<unsigned>(std::ceil(2 * log_weight / std::log(min_normal)));
         factor = std::exp(-log_weight / pieces / (mixed ? 1 : 2));
