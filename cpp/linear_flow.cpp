@@ -231,9 +231,9 @@ struct LinearFlow::Impl {
         return result;
     }
 
-    Array exact(const Array& state, double start, double duration) {
+    Array exact(const Array& state, double start, double duration, bool retain = true) {
         auto& rt = *runtime;
-        const auto propagator = endpoint(duration);
+        const auto propagator = endpoint(duration, retain);
         auto out = rt.empty(state.rows, state.cols);
         if (propagator.base.storage)
             rt.gemm(out, propagator.base, state, false, false, 1, 0);
@@ -752,7 +752,7 @@ struct NoJumpFlow::Impl {
                     if (base.storage)
                         transition = std::move(base);
                 } else {
-                    transition = block.flow->exact(block.id, start, duration);
+                    transition = block.flow->exact(block.id, start, duration, retain);
                 }
                 if (block.carrier != 0) {
                     auto shifted = rt.empty(n, n);
@@ -764,9 +764,9 @@ struct NoJumpFlow::Impl {
             return amplitude;
         }
 
-        void apply(Array& out, const Array& in, const Array& compact, double start, double duration) {
+        void apply(Array& out, const Array& in, const Array& compact, double start, double duration, bool retain) {
             auto& rt = *owner.runtime;
-            propagator(compact, start, duration, true);
+            propagator(compact, start, duration, retain);
             if (mixed)
                 apply_sandwich(rt, out, in, amplitude, amplitude, true, sandwich, 0);
             else
@@ -839,7 +839,7 @@ struct NoJumpFlow::Impl {
                     auto into = frames.view(block.id.rows, block.id.cols, block.offset);
                     copy_to(rt, into, matrix);
                 }
-                work.apply(out, state, frames, clock.start, double(n) * period);
+                work.apply(out, state, frames, clock.start, double(n) * period, true);
             };
             std::uint64_t lo = 0;
             Array last;
@@ -943,8 +943,8 @@ struct NoJumpFlow::Impl {
         Workspace workspace(*this, mixed);
         auto out = rt.empty(state.rows, state.cols);
         if (!compact_size) {
-            const auto exact = [&](Array& target, double duration, bool) {
-                workspace.apply(target, state, {}, clock.start + elapsed, duration);
+            const auto exact = [&](Array& target, double duration, bool retain) {
+                workspace.apply(target, state, {}, clock.start + elapsed, duration, retain);
             };
             auto result = exact_wait(rt, out, elapsed, clock, initial_weight, threshold, exact, weight);
             result.event = result.event || known_jump;
@@ -995,17 +995,18 @@ struct NoJumpFlow::Impl {
             }
             previous = time;
         };
-        const auto reconstruct = [&](const Array& frames, double time) {
-            workspace.apply(out, input, frames, clock.start + begin, time - begin);
+        const auto reconstruct = [&](const Array& frames, double time, bool retain) {
+            workspace.apply(out, input, frames, clock.start + begin, time - begin, retain);
         };
         auto local = clock;
         local.max_step = std::min(clock.max_step, quarter_pi / driven_fastest);
         Integrator integrator(rt, compact_identity);
         auto result = integrator.run(compact_identity, begin, local, rhs, [&](const Array& frames, double time) {
-            reconstruct(frames, time);
+            // Adaptive steps and root trials must not evict reusable endpoints.
+            reconstruct(frames, time, false);
             return weight(out);
         }, threshold);
-        reconstruct(result.state, result.time);
+        reconstruct(result.state, result.time, begin == 0 && !result.event && !known_jump);
         return {out, result.time, result.event || known_jump};
     }
 };
