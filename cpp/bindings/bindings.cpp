@@ -87,7 +87,8 @@ NB_MODULE(_core, module) {
         }, "runtime"_a, "columns"_a, "adjoint"_a = false, nogil())
         .def_prop_ro("rows", &OperatorAction::rows)
         .def_prop_ro("cols", &OperatorAction::cols)
-        .def_prop_ro("dimension", &OperatorAction::dimension);
+        .def_prop_ro("dimension", &OperatorAction::dimension)
+        .def_prop_ro("diagonal", [](const OperatorAction& op) { return op.diagonal_rates() != nullptr; });
     nb::class_<OperatorTerm>(module, "OperatorTerm")
         .def(nb::init<OperatorAction, Index, Index>(), "action"_a, "coefficient"_a, "conjugate_coefficient"_a);
     nb::class_<Options>(module, "Options")

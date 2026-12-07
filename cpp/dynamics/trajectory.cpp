@@ -3,6 +3,7 @@
 #include "no_jump.hpp"
 #include "propagation/periodic.hpp"
 #include "propagation/exponential.hpp"
+#include "operators/density_ops.hpp"
 
 namespace hb {
 
@@ -60,7 +61,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const std::vector<bool> no_recycle;
     LindbladKernel::Action action(kernel, GeneratorMode::no_jump, mixed, no_recycle);
     const bool constant = kernel.dimension() && action.constant();
-    const auto* rates = constant && !mixed ? kernel.stationary_rates(true, clock.left) : nullptr;
+    const auto* rates = constant ? kernel.stationary_rates(true, clock.left) : nullptr;
     // A prepared drift can reuse its blocks even when a full exponential fits.
     const bool exact = rates || (!structured && constant && evolution.wants_propagator(action, state.cols, clock));
     const auto* sparse_drift = constant && !exact && !structured && !mixed ? action.proven_drift() : nullptr;
@@ -79,7 +80,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     std::unique_ptr<Integrator> integrator;
     if (!constant && !structured)
         integrator = std::make_unique<Integrator>(rt, flat);
-    Array candidate;
+    Array candidate, diagonal_scratch;
     const auto channels = kernel.channel_count();
     std::vector<double> probabilities(channels);
     Array initial = flat;
@@ -99,7 +100,9 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
             end = prepared->wait(initial, mixed, elapsed, clock, initial_weight, threshold, weight);
         } else if (exact) {
             const auto apply = [&](Array& out, double duration, bool remember) {
-                if (rates)
+                if (rates && mixed)
+                    apply_diagonal_sandwich(rt, out, initial, *rates, duration, diagonal_scratch);
+                else if (rates)
                     rt.diagonal_exp(out, *rates, initial, duration);
                 else
                     evolution.apply_exponential(out, initial, action, duration, remember);

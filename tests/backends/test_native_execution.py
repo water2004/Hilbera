@@ -632,3 +632,25 @@ def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
             psi = psi[::-1]
         t += h
     assert_allclose(hb.matrix(result).ravel(), psi, atol=3e-11, rtol=0)
+
+
+def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environment, monkeypatch):
+    from hilbera.backends.native_generator import NativeGenerator
+
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(4)))
+    g0, g1, e0, e1 = space.basis
+    omega, delay = 9., .37
+    model = hb.coherent(omega * (e1 @ hb.dag(e1))) + hb.dissipator(g0 @ hb.dag(e0) + g1 @ hb.dag(e1))
+    rho = np.zeros((4, 4), complex)
+    rho[2:, 2:] = [[.4, .2], [.2, .6]]
+    initial = hb.density(hb.operator(rho, source=space, target=space))
+    monkeypatch.setattr(NativeGenerator, "waiting_flow", property(lambda self: pytest.fail("redundant block plan")))
+
+    class Draws:
+        random = staticmethod(iter([math.exp(-delay), .25, .1]).__next__)
+
+    final = hb.evolve_once(initial, model, .6, rng=Draws())
+    expected = np.zeros_like(rho)
+    phase = np.diag([1., np.exp(-1j * omega * delay)])
+    expected[:2, :2] = phase @ rho[2:, 2:] @ phase.conj().T
+    assert_allclose(hb.matrix(final), expected, rtol=0, atol=3e-6 if environment[1] == "fp32" else 2e-12)

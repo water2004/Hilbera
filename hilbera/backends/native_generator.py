@@ -129,6 +129,10 @@ class NativeGenerator:
         return 0
 
     def waiting(self, duration, *, mixed=False):
+        # The core already applies these rates directly to ket columns or
+        # to both indices of a mixed state, including survival probes.
+        if self.static_drift is not None and self.static_drift.diagonal:
+            return None
         if not mixed and self.drift_factors:
             return self.product_waiting
         if "waiting_flow" in self.__dict__:

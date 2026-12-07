@@ -364,7 +364,8 @@ struct NoJumpFlow::Impl {
         }
     };
 
-    const PeriodMap& period_map(double start, const Clock& clock, std::uint64_t count) {
+    const PeriodMap& period_map(double start, const Clock& clock, std::uint64_t count,
+                                PeriodMap* temporary) {
         for (const auto& memo : period_cache) {
             if (memo.start == start && memo.count == count && memo.rtol == clock.rtol && memo.atol == clock.atol &&
                 memo.max_step == clock.max_step)
@@ -381,6 +382,10 @@ struct NoJumpFlow::Impl {
                 return block.flow->adaptive(block.id, period_step(*runtime, clock, period, count, factor), anchors);
             };
             maps.blocks.emplace_back(solve(coarse_period_factor), solve(fine_period_factor));
+        }
+        if (temporary) {
+            *temporary = std::move(maps);
+            return *temporary;
         }
         if (period_cache.size() == 4)
             period_cache.erase(period_cache.begin());
@@ -435,7 +440,8 @@ struct NoJumpFlow::Impl {
             // survival above threshold. Refine the reusable period rather than
             // abandoning it when a superposition exposes a larger error.
             while (clock.rtol * coarse_period_factor / budget > 8 * storage_epsilon(rt)) {
-                const auto& memo = period_map(clock.start, clock, budget);
+                PeriodMap temporary;
+                const auto& memo = period_map(clock.start, clock, budget, retain_endpoint ? nullptr : &temporary);
                 std::uint64_t hi = count + 1, n = count;
                 while (n > lo && n < hi) {
                     if (double(n) * period > clock.duration)

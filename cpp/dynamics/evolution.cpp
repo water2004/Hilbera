@@ -94,10 +94,15 @@ void LindbladEvolution::apply_exponential(Array& out, const Array& in, Action& a
 Array LindbladEvolution::constant_action(const Array& state, Action& action, const Clock& clock) {
     auto& rt = kernel.rt();
     const double duration = clock.duration;
-    if (!action.density) {
+    if (!action.recycles()) {
         if (const auto* rates = kernel.stationary_rates(action.mode != GeneratorMode::coherent, 0)) {
             auto out = rt.empty(state.rows, state.cols);
-            rt.diagonal_exp(out, *rates, state, duration);
+            if (action.density) {
+                Array scratch;
+                apply_diagonal_sandwich(rt, out, state, *rates, duration, scratch);
+            } else {
+                rt.diagonal_exp(out, *rates, state, duration);
+            }
             return out;
         }
     }

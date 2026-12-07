@@ -87,6 +87,10 @@ HarmonicFlow::HarmonicFlow(Runtime& rt, Array drift, std::vector<std::tuple<doub
         feed_blocks.push_back(std::move(block));
     }
     set_feed_indices(inputs, outputs);
+    constexpr std::size_t byte_limit = 8 * 1024 * 1024;
+    const auto entries = dim * dim + source.size * target.size * feed_blocks.size();
+    const auto numbers = byte_limit / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
+    cache_capacity = entries <= numbers ? 1 : 0;
 }
 
 void HarmonicFlow::prepare_feed(const std::vector<Complex>& drift) {

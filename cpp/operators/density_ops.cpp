@@ -13,6 +13,19 @@ std::size_t square_dimension(std::size_t rows) {
     return d;
 }
 
+void apply_diagonal_sandwich(Runtime& rt, Array& out, const Array& in, const Array& rates,
+                            double duration, Array& scratch) {
+    const auto d = rates.rows;
+    auto adjoint = runtime_ops::scratch_view(rt, scratch, d, d);
+    for (std::size_t j = 0; j < in.cols; ++j) {
+        auto column = out.view(d, d, j * d * d);
+        rt.diagonal_exp(column, rates, in.view(d, d, j * d * d), duration);
+        rt.transform(adjoint, column, true, true);
+        rt.diagonal_exp(adjoint, rates, adjoint, duration);
+        rt.transform(column, adjoint, true, true);
+    }
+}
+
 void apply_sandwich(Runtime& rt, Array& out, const Array& in, const Array& left,
                     const Array& right, bool adjoint, Array& scratch, Complex beta) {
     if (!in.cols)
