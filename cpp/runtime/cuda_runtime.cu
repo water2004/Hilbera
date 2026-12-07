@@ -704,6 +704,24 @@ public:
         });
     }
 
+    double diagonal_decay_sum(const Array& rates, const Array& state, bool trace,
+                              double duration, DecayPart part) override {
+        Call call(*this);
+        require(rates.cols == 1 && rates.rows == state.rows && (!trace || state.rows == state.cols),
+                "CUDA diagonal decay sum dimension mismatch");
+        return precision([&](auto z) {
+            using Z = decltype(z);
+            const auto sum = [&](auto rate_type) {
+                using Rate = decltype(rate_type);
+                const ReadDiagonalDecay<Z, Rate> read{ptr<Rate>(rates), ptr<Z>(state), state.rows,
+                                                     duration, part, trace};
+                return reduce<double>(trace ? state.rows : state.size(), read, RealSum{});
+            };
+            return allocation(rates.storage).kind == Kind::complex64
+                ? sum(cuDoubleComplex{}) : sum(cuFloatComplex{});
+        });
+    }
+
     Complex dot(const Array& a, const Array& b) override {
         Call call(*this);
         const auto result = precision([&](auto z) {

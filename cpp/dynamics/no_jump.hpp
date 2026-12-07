@@ -16,6 +16,9 @@ using WaitingAction = std::function<void(Array&, double, bool)>;
 Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapsed, const Clock& clock,
                                       double initial_weight, double threshold, const WaitingAction& apply,
                                       const SurvivalWeight& weight);
+Integrator::Result diagonal_wait(Runtime& rt, Array& out, Array& scratch, const Array& rates,
+                                 const Array& state, bool mixed, double elapsed, const Clock& clock,
+                                 double initial_weight, double threshold);
 Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& drift, const Array& state,
                                           double elapsed, const Clock& clock, double initial_weight,
                                           double threshold, const SurvivalWeight& weight = {});

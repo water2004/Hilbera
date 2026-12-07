@@ -64,6 +64,8 @@ struct Eigenbasis {
     Array values, vectors;
 };
 
+enum class DecayPart { stationary, remaining, lost };
+
 class Runtime {
 public:
     const bool fp32;
@@ -114,6 +116,11 @@ public:
                       Complex alpha, Complex beta) = 0;
     virtual void diagonal_exp(Array& out, const Array& rates, const Array& state,
                               double duration) = 0;
+
+    // Weight each row by its real exponential decay, using either the diagonal
+    // of a square operator or the squared row norms of a column batch.
+    virtual double diagonal_decay_sum(const Array& rates, const Array& state, bool trace,
+                                      double duration, DecayPart part) = 0;
 
     virtual Complex dot(const Array& a, const Array& b) = 0; // conjugate-linear in a
     virtual Complex trace(const Array& a) = 0;

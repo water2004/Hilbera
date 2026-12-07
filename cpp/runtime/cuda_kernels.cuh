@@ -189,6 +189,31 @@ template<class Z> struct ReadDot {
     }
 };
 
+struct RealSum {
+    __device__ double operator()(double a, double b) const { return a + b; }
+};
+
+template<class Z, class Rate> struct ReadDiagonalDecay {
+    const Rate* rates;
+    const Z* state;
+    std::size_t rows;
+    double duration;
+    DecayPart part;
+    bool trace;
+    __device__ double operator()(std::size_t i) const {
+        const double rate = rates[i % rows].x;
+        if ((rate == 0) != (part == DecayPart::stationary))
+            return 0;
+        const auto z = state[trace ? i * (rows + 1) : i];
+        const double re = z.x, im = z.y;
+        const double population = trace ? re : re * re + im * im;
+        const double x = 2 * (rate * duration);
+        const double factor = part == DecayPart::stationary ? 1 :
+                              part == DecayPart::lost ? -expm1(x) : exp(x);
+        return population * factor;
+    }
+};
+
 template<class Z> struct ReadTrace {
     const Z* a;
     std::size_t stride;

@@ -37,6 +37,73 @@ Integrator::Result wait_on_propagator(Runtime& rt, Array& waiting, double elapse
     return {waiting, elapsed + event, true};
 }
 
+Integrator::Result diagonal_wait(Runtime& rt, Array& out, Array& scratch, const Array& rates,
+                                 const Array& state, bool mixed, double elapsed, const Clock& clock,
+                                 double initial_weight, double threshold) {
+    const auto input = mixed ? state.view(rates.rows, rates.rows) : state;
+    const auto mass = [&](DecayPart part, double t) {
+        return rt.diagonal_decay_sum(rates, input, mixed, t, part);
+    };
+    const double remaining = clock.duration - elapsed;
+    const double min_normal = rt.fp32 ? std::numeric_limits<float>::min() : std::numeric_limits<double>::min();
+    double delay = remaining, survival = initial_weight;
+    bool event = false;
+    if (threshold >= 0) {
+        // S(h) = dark + sum_j p_j exp(2 Re(g_j) h) over decaying rows.
+        // Near the plateau, subtract dark from the target before summing.
+        // Near the start, compare the lost probability using expm1.
+        const double dark = mass(DecayPart::stationary, 0);
+        const double target = threshold - dark, loss = initial_weight - threshold;
+        survival = dark;
+        if (target > 0) {
+            const bool early = loss < target;
+            const auto probe = [&](double t) {
+                return early ? -mass(DecayPart::lost, t) : mass(DecayPart::remaining, t);
+            };
+            const double goal = early ? -loss : target;
+            const double end = probe(remaining);
+            if (!std::isfinite(end))
+                throw std::runtime_error("nonfinite diagonal survival probability");
+            if (end <= goal) {
+                const auto eps = std::numeric_limits<double>::epsilon();
+                delay = survival_crossing(0, remaining, early ? 0 : initial_weight - dark,
+                                          end, goal, probe, 2 * eps * std::abs(goal), 4 * eps);
+                event = true;
+                survival = threshold;
+            } else {
+                survival = early ? initial_weight + end : dark + end;
+                if (survival > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
+                    throw std::runtime_error("non-physical no-jump survival probability");
+            }
+        }
+        // A floor already above the threshold excludes a jump. Only a tiny
+        // floor needs the actual endpoint mass for the scaling below.
+        if (target <= 0 && dark < min_normal)
+            survival += mass(DecayPart::remaining, remaining);
+    }
+
+    unsigned pieces = 1;
+    double factor = 1;
+    if (survival > 0 && survival < min_normal) {
+        // Timing and relative channel weights are fixed under a common scalar.
+        // Distribute it over the interval so a rare branch remains representable.
+        const double log_weight = std::log(survival / initial_weight);
+        pieces = static_cast<unsigned>(std::ceil(2 * log_weight / std::log(min_normal)));
+        factor = std::exp(-log_weight / pieces / (mixed ? 1 : 2));
+    }
+    auto in = state;
+    for (unsigned j = 0; j < pieces; ++j) {
+        if (mixed)
+            apply_diagonal_sandwich(rt, out, in, rates, delay / pieces, scratch);
+        else
+            rt.diagonal_exp(out, rates, in, delay / pieces);
+        if (factor != 1)
+            rt.linear(out, {out}, {factor});
+        in = out;
+    }
+    return {out, event ? elapsed + delay : clock.duration, event};
+}
+
 Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& drift, const Array& state,
                                           double elapsed, const Clock& clock, double initial_weight,
                                           double threshold, const SurvivalWeight& weight) {

@@ -487,6 +487,31 @@ public:
         });
     }
 
+    double diagonal_decay_sum(const Array& rates, const Array& state, bool trace,
+                              double duration, DecayPart part) override {
+        require(rates.cols == 1 && rates.rows == state.rows && (!trace || state.rows == state.cols),
+                "diagonal decay sum dimension mismatch");
+        const auto* regs = std::holds_alternative<Registers>(storage(rates)) ? register_data(rates) : nullptr;
+        const auto src = input(state), diagonal = regs ? Input{} : input(rates);
+        double sum = 0;
+        for (std::size_t i = 0; i < state.rows; ++i) {
+            const double rate = (regs ? regs[i] : diagonal.template get<Complex>(i)).real();
+            if ((rate == 0) != (part == DecayPart::stationary))
+                continue;
+            double population = 0;
+            if (trace)
+                population = src.template get<Complex>(i * (state.rows + 1)).real();
+            else
+                for (std::size_t col = 0; col < state.cols; ++col)
+                    population += std::norm(src.template get<Complex>(i + col * state.rows));
+            const double x = 2 * (rate * duration);
+            const double factor = part == DecayPart::stationary ? 1 :
+                                  part == DecayPart::lost ? -std::expm1(x) : std::exp(x);
+            sum += population * factor;
+        }
+        return sum;
+    }
+
     Complex dot(const Array& a, const Array& b) override {
         require(a.size() == b.size(), "dot product size mismatch");
         const auto left = input(a), right = input(b);

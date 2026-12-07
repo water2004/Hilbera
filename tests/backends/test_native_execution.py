@@ -145,6 +145,45 @@ def test_jump_time_on_a_long_dark_state_plateau(environment):
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=3e-5 if precision == "fp32" else 2e-11)
 
 
+@pytest.mark.parametrize("dark,threshold", [
+    (0.5, math.nextafter(0.5, 1.0)),
+    (0.5, math.nextafter(1.0, 0.0)),
+    (0.5, 0.5),
+    (0.0, 1e-250),
+], ids=["above-dark-plateau", "immediate", "on-dark-plateau", "rare-survival"])
+def test_diagonal_wait_resolves_probability_and_fast_relative_phase(environment, dark, threshold):
+    space = hb.HilbertSpace(*(hb.Ket() for _ in range(5)))
+    _, e0, e1, g0, g1 = space.basis
+    omega = 1024.
+    channel = (g0 @ hb.dag(e0)) + (g1 @ hb.dag(e1))
+    model = hb.coherent(omega * (e1 @ hb.dag(e1))) + hb.dissipator(channel)
+    rho = np.zeros((5, 5), complex)
+    rho[0, 0] = dark
+    rho[1:3, 1:3] = (1 - dark) / 2
+    state = hb.density(hb.operator(rho, source=space, target=space))
+
+    class Draws:
+        random = staticmethod(iter([threshold, .3, .1]).__next__)
+
+    actual = hb.matrix(hb.evolve_once(state, model, 1024., rng=Draws()))
+    expected = np.zeros_like(rho)
+    if threshold == dark:
+        expected[0, 0] = 1
+    else:
+        delay = -math.log((threshold - dark) / (1 - dark))
+        ket = np.array([1, np.exp(-1j * omega * delay)])
+        expected[3:, 3:] = np.outer(ket, ket.conj()) / 2
+    tol = 2e-6 if environment[1] == "fp32" else 3e-10
+    assert_allclose(actual, expected, rtol=0, atol=tol)
+    if dark == 0:
+        class KetDraws:
+            random = staticmethod(iter([threshold, .3, .1]).__next__)
+
+        ket = hb.evolve_once((e0 + e1) / math.sqrt(2), model, 1024., rng=KetDraws())
+        assert_allclose(hb.matrix(ket)[3:, 0], [1 / math.sqrt(2), np.exp(-1j * omega * delay) / math.sqrt(2)],
+                        rtol=0, atol=tol)
+
+
 def test_relative_duration_survives_the_absolute_clock(environment):
     _, precision = environment
     g, e = hb.Ket(), hb.Ket()

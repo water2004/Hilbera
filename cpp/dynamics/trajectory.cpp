@@ -98,14 +98,12 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
             end = propagate_sparse_drift(rt, *sparse_drift, initial, elapsed, clock, initial_weight, threshold, weight);
         } else if (structured && !exact) {
             end = prepared->wait(initial, mixed, elapsed, clock, initial_weight, threshold, weight);
+        } else if (rates) {
+            end = diagonal_wait(rt, waiting, diagonal_scratch, *rates, initial, mixed, elapsed,
+                                clock, initial_weight, threshold);
         } else if (exact) {
             const auto apply = [&](Array& out, double duration, bool remember) {
-                if (rates && mixed)
-                    apply_diagonal_sandwich(rt, out, initial, *rates, duration, diagonal_scratch);
-                else if (rates)
-                    rt.diagonal_exp(out, *rates, initial, duration);
-                else
-                    evolution.apply_exponential(out, initial, action, duration, remember);
+                evolution.apply_exponential(out, initial, action, duration, remember);
             };
             end = wait_on_propagator(rt, waiting, elapsed, clock, initial_weight, threshold, apply, weight);
         } else if (constant) {
