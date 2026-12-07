@@ -6,13 +6,15 @@ Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下
 
 ## 安装与配置
 
-Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK。它使用 CPython 3.11 起的稳定 ABI，支持带 GIL 的常规 CPython。构建产物及独立的 CUDA 构建见[二进制分发说明](docs/distribution.md)。
+Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK，适用于 CPython 3.11 起带 GIL 的常规版本。正式发布后用 `pip install hilbera` 安装，不会下载任何 CUDA 依赖。
+
+**CUDA wheel 暂只支持 Windows x86-64。** 用 `pip install "hilbera[cuda]"` 安装匹配的 CUDA 伴随包及 NVIDIA 运行库，再用 `hb.configure(backend="cuda", precision="fp64")` 选择后端。需要 Turing 或更新架构的 NVIDIA 显卡，以及支持 CUDA 13.2 或更新版本的驱动；无需 CUDA Toolkit、编译器或手动配置 DLL 路径。PyPI 发布前可[安装本地构建产物](docs/distribution.md#cuda-wheel)。
 
 用 `python -m pip install ".[arrays]"` 从源码构建。需要 CPython 3.11 或更新版本、C++17 编译器、CMake 3.26 或更新版本，以及启用 LAPACK 的 LP64 OpenBLAS。若 OpenBLAS 不在默认搜索路径，可用 CMake 的 `CMAKE_PREFIX_PATH` 指定安装位置。Windows 源码构建可通过 `HILBERA_BLAS_DLL_DIR` 指定运行时 DLL 目录。
 
 `arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
 
-有兼容的 NVIDIA 驱动和 CUDA 工具链时，可同时构建 CUDA 后端：
+也可以在 Windows 或 Linux 上从源码构建 CUDA 后端，需要兼容的 NVIDIA 驱动和 CUDA Toolkit：
 
 ```sh
 python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON --config-settings cmake.define.CMAKE_CUDA_ARCHITECTURES=native

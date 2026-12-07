@@ -1,10 +1,16 @@
-name: CPU wheel artifacts
+name: Wheel artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      cuda:
+        description: Build and validate the Windows CPU and CUDA pair only
+        type: boolean
+        default: false
   push:
     tags:
       - 'wheel-check-*'
+      - 'cuda-wheel-check-*'
 
 permissions:
   contents: read
@@ -14,17 +20,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2022
-            build: cp311-win_amd64
-            platform: win_amd64
-          - runner: ubuntu-24.04
-            build: cp311-manylinux_x86_64
-            platform: manylinux_2_28_x86_64
+        runner: ${{ fromJSON((inputs.cuda || startsWith(github.ref_name, 'cuda-wheel-check-')) && '["windows-2022"]' || '["windows-2022", "ubuntu-24.04"]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
-      CIBW_BUILD: ${{ matrix.build }}
+      PLATFORM_TAG: ${{ matrix.runner == 'windows-2022' && 'win_amd64' || 'manylinux_2_28_x86_64' }}
+      CIBW_BUILD: ${{ matrix.runner == 'windows-2022' && 'cp311-win_amd64' || 'cp311-manylinux_x86_64' }}
       CIBW_ARCHS_WINDOWS: AMD64
       CIBW_ARCHS_LINUX: x86_64
       CMAKE_BUILD_PARALLEL_LEVEL: 3
@@ -46,6 +47,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          python -m pip install cmake==4.5.1 delvewheel==1.13.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PIP_BUILD_CONSTRAINT = Join-Path $PWD 'packaging/wheel-build-constraints.txt'
           $tar = Join-Path $env:RUNNER_TEMP OpenBLAS-0.3.34.tar.gz
           $source = Join-Path $env:RUNNER_TEMP OpenBLAS-0.3.34
           $build = Join-Path $env:RUNNER_TEMP hilbera-openblas-build
@@ -94,9 +98,7 @@ jobs:
               Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'msvcp140.dll') } |
               Select-Object -First 1
           if (-not $crt) { throw 'Missing x64 Visual C++ redistributable' }
-          $env:CIBW_REPAIR_WHEEL_COMMAND_WINDOWS = "delvewheel repair --add-path `"$dlls;$($crt.FullName)`" -w {dest_dir} {wheel}"
-          python -m pip install delvewheel==1.13.4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CIBW_REPAIR_WHEEL_COMMAND_WINDOWS = "delvewheel repair --no-mangle msvcp140.dll --add-path `"$dlls;$($crt.FullName)`" -w {dest_dir} {wheel}"
           python -m cibuildwheel --output-dir dist/wheels
       - name: Build and repair the manylinux wheel
         if: runner.os == 'Linux'
@@ -133,7 +135,6 @@ jobs:
       - name: Audit and install the same wheel under CPython 3.11 and 3.14
         shell: bash
         env:
-          PLATFORM_TAG: ${{ matrix.platform }}
           PY311: ${{ steps.python311.outputs.python-path }}
           PY314: ${{ steps.python314.outputs.python-path }}
         run: |
@@ -176,7 +177,7 @@ jobs:
           python -m build --sdist --outdir dist/source
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: hilbera-cpu-${{ matrix.platform }}
+          name: hilbera-cpu-${{ env.PLATFORM_TAG }}
           path: dist/wheels/*.whl
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -185,3 +186,65 @@ jobs:
           name: hilbera-source
           path: dist/source/*.tar.gz
           if-no-files-found: error
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        if: runner.os == 'Windows' && (inputs.cuda || startsWith(github.ref_name, 'cuda-wheel-check-'))
+        with:
+          cuda: '13.2.0'
+          method: network
+          sub-packages: '["nvcc", "nvvm", "crt", "cudart", "thrust", "cublas_dev", "cusolver_dev", "cusparse_dev", "curand_dev", "visual_studio_integration"]'
+          use-github-cache: 'false'
+      - name: Build and audit the Windows CUDA companion
+        if: runner.os == 'Windows' && (inputs.cuda || startsWith(github.ref_name, 'cuda-wheel-check-'))
+        shell: pwsh
+        run: |
+          $env:PIP_BUILD_CONSTRAINT = Join-Path $PWD 'packaging/wheel-build-constraints.txt'
+          python -m cibuildwheel --output-dir dist/cuda packaging/cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheel = @(Get-ChildItem -Path 'dist/cuda/hilbera_cuda-*-cp311-abi3-win_amd64.whl' -File)
+          if ($wheel.Count -ne 1) { throw 'Expected one Windows CUDA ABI3 wheel' }
+          abi3audit --strict $wheel[0].FullName
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os == 'Windows' && (inputs.cuda || startsWith(github.ref_name, 'cuda-wheel-check-'))
+        with:
+          name: hilbera-cuda-win_amd64
+          path: dist/cuda/*.whl
+          if-no-files-found: error
+
+  cuda-install:
+    if: inputs.cuda || startsWith(github.ref_name, 'cuda-wheel-check-')
+    needs: cpu-wheel
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hilbera-cpu-win_amd64
+          path: wheels
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hilbera-cuda-win_amd64
+          path: wheels
+      - name: Install and load both wheels without a CUDA Toolkit or device
+        shell: pwsh
+        run: |
+          if ((Get-Command nvcc.exe -ErrorAction SilentlyContinue) -or $env:CUDA_PATH) {
+              throw 'CUDA installation check requires a runner without the Toolkit'
+          }
+          $base = Get-Item 'wheels/hilbera-*-cp311-abi3-win_amd64.whl'
+          $smoke = Join-Path $PWD 'tests/cuda_wheel_smoke.py'
+          $venv = Join-Path $env:RUNNER_TEMP 'hilbera-cuda-check'
+          python -I -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $py = Join-Path $venv 'Scripts/python.exe'
+          Set-Location $env:RUNNER_TEMP
+          & $py -I -m pip install --only-binary=:all: "--find-links=$($base.DirectoryName)" "$($base.FullName)[cuda]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -I -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -I $smoke --no-device

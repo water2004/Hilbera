@@ -41,6 +41,10 @@
   its kernels; never change its thread count from a numerical operation or
   change the process environment to configure it. Keep the bundled Windows
   pool lazy. Verify repaired CPU wheels without an external BLAS or CUDA.
+- Build the Windows CUDA companion from the same revision and MSVC toolchain
+  as the CPU wheel. Keep it optional and load NVIDIA DLLs from the installed
+  runtime wheels only when CUDA is selected. Audit both wheels for ABI3 and
+  test an installed pair; Python ABI3 does not verify the private C++ ABI.
 - Keep the public entry point in `hilbera/__init__.py`. Internal modules
   import from the owning module, not from the public entry point. Do not add
   compatibility modules for internal layout changes.

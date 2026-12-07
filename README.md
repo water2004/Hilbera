@@ -7,9 +7,16 @@ Hilbera is a finite-dimensional quantum mechanics library. The examples below pu
 ## Install and configure
 
 The CPU wheels for Windows and manylinux x86-64 include LP64 OpenBLAS and
-LAPACK. They use CPython's stable ABI starting at 3.11 on regular (GIL-enabled)
-builds. See [binary distribution](docs/distribution.md) for the wheel artifacts
-and the separate CUDA build requirements.
+LAPACK. Install with `pip install hilbera` once the release is on PyPI. No
+CUDA components are installed for CPU use. The wheels use CPython's stable
+ABI starting at 3.11 on regular (GIL-enabled) builds.
+
+**CUDA wheels are Windows x86-64 only.** Install `pip install "hilbera[cuda]"`
+and select `hb.configure(backend="cuda", precision="fp64")`. The extra pulls
+in the matching CUDA companion and NVIDIA's runtime wheels. You need a
+compatible NVIDIA GPU (Turing or newer) and a driver supporting CUDA 13.2
+or later, but no CUDA Toolkit, compiler, or DLL search path setup. For
+unpublished wheels, see the [artifact installation instructions](docs/distribution.md#cuda-wheel).
 
 Build from source with `python -m pip install ".[arrays]"` (CPython 3.11+, a
 C++17 compiler, CMake 3.26+, and LP64 OpenBLAS with LAPACK enabled).
@@ -19,8 +26,8 @@ OpenBLAS runtime DLL directory. The `arrays` extra enables NumPy array
 inspection via `matrix`; it is optional for execution. Install `.[qutip]`
 to use the optional FP64 QuTiP reference backend.
 
-With a compatible NVIDIA driver and CUDA toolkit, build the additional CUDA
-extension from a fresh build:
+To build CUDA from source instead (including on Linux), use a compatible
+NVIDIA driver and CUDA Toolkit:
 
 ~~~sh
 python -m pip install ".[arrays]" --config-settings cmake.define.HILBERA_CUDA=ON --config-settings cmake.define.CMAKE_CUDA_ARCHITECTURES=native

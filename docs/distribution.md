@@ -2,7 +2,7 @@
 
 ## CPU wheel artifacts
 
-[CPU wheel artifacts](../.github/workflows/cpu-wheel-artifacts.yml) builds one
+[Wheel artifacts](../.github/workflows/cpu-wheel-artifacts.yml) builds one
 CPU-only `cp311-abi3` wheel for each platform: Windows x86-64 and
 `manylinux_2_28_x86_64` (glibc 2.28+). The same Hilbera wheel supports regular
 CPython 3.11 and later on that platform, subject to availability of a
@@ -60,61 +60,95 @@ check of an artifact can use:
 python -m pip install --only-binary=:all: ./hilbera-0.1.0-cp311-abi3-PLATFORM.whl
 ```
 
-For a formal release, update the version in `pyproject.toml` before building.
-Use one validated commit for the wheels, source archive, and `v<version>`
-release tag. An authorized publish job should consume the verified artifacts
-unchanged and use the exact workflow filename and GitHub Environment
-already configured in PyPI Trusted Publishing.
+## CUDA wheel
 
-## CUDA Packaging
+The CUDA companion is a Windows x86-64 `cp311-abi3` wheel for regular
+CPython 3.11 and later, subject to `nanobind-backend` availability. Linux
+CUDA remains a source build; there is no Linux CUDA wheel. The CPU wheels
+are independent of both the companion and the NVIDIA driver.
 
-CPU artifacts omit the CUDA extension and all NVIDIA dependencies. They
-load on machines without an NVIDIA driver or toolkit. The optional CUDA
-extension can be built from the same source. The following describes a
-separate future binary artifact; installing the CPU wheel with runtime
-packages alone cannot enable CUDA.
+Once the packages are on PyPI, use `pip install "hilbera[cuda]"`. Before
+publication, put the matching Windows CPU and CUDA wheels in `wheelhouse`:
 
-Use one tested toolkit family per binary. NVIDIA supplies runtime wheels
-for CUDA 12 under `nvidia-cuda-runtime-cu12`, `nvidia-cublas-cu12`,
-`nvidia-curand-cu12`, `nvidia-cusolver-cu12`, and `nvidia-cusparse-cu12`.
-CUDA 13 uses the same names without `-cu12`; do not use `-cu13`
-placeholders. Component major versions differ within a toolkit. Constrain
-each package to a tested range that supplies the SONAME or DLL used by
-the extension, including transitive components such as `nvidia-nvjitlink`
-or `nvidia-cuda-nvrtc` when required. Check wheel availability per platform:
-for example, `nvidia-cublas-cu12` 12.9.2.10 has a Windows wheel, whereas
-12.9.3.13 has no Windows wheel.
-[NVIDIA Linux pip packages](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/#packages)
-and [Windows pip packages](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/#packages)
-describe both families.
+```powershell
+python -m pip install --only-binary=:all: --find-links .\wheelhouse "hilbera[cuda]==0.1.0"
+```
 
-- **Windows:** add the installed NVIDIA component directories with
-  [`os.add_dll_directory`](https://docs.python.org/3/library/os.html#os.add_dll_directory)
-  before importing the CUDA extension. Plain pip
-  dependencies do not register sibling-package DLL directories. Inspect
-  direct and transitive DLL imports and preserve the search handles while
-  needed.
-- **Linux:** check the NVIDIA wheel's ELF SONAMEs and use a relative
-  `$ORIGIN` RUNPATH or load the required libraries by absolute path within
-  their installed distributions, in dependency order. A RUNPATH is not
-  inherited by transitive dependents. Plain runtime requirements do not by
-  themselves make a wheel compliant with the
-  [manylinux external-library policy](https://peps.python.org/pep-0600/).
-  Keep direct NVIDIA ELF dependencies out of the CUDA extension with
-  explicit runtime symbol loading if distributing a manylinux wheel that
-  relies on NVIDIA pip packages. Otherwise use a platform-specific Linux
-  artifact with documented system requirements, or vendor only NVIDIA
-  libraries allowed under [Attachment A of the CUDA EULA](https://docs.nvidia.com/cuda/eula/).
+```python
+import hilbera as hb
 
-A compact CUDA companion wheel can install only the CUDA extension and
-its loader, declare the matching Hilbera version and NVIDIA runtime
-requirements, and leave the CPU artifact unchanged. It needs a distinct
-distribution name and its own publication setup if published. Python
-ABI3 does not stabilize Hilbera's C++ Runtime contract, CUDA library ABI,
-GPU code architecture, or driver support. Pin the companion to the CPU
-build it was tested with, use the same nanobind split-mode ABI, and verify
-the C++ platform ABI. Validate on a clean driver-only machine with no Toolkit
-or CUDA library search paths. A compatible NVIDIA driver remains a system
-requirement; check
-[CUDA driver compatibility and PTX limitations](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
-against the chosen toolkit and GPU code targets.
+hb.configure(backend="cuda", precision="fp64")
+```
+
+The driver must report CUDA 13.2 or later (the corresponding NVIDIA branch
+is [R595](https://developer.nvidia.com/blog/cuda-13-2-introduces-enhanced-cuda-tile-support-and-new-python-features/));
+`nvidia-smi` shows the driver's CUDA version. Local tests used an RTX 2000
+Ada with driver 596.36. The wheel contains SASS for `sm_75`, `80`, `86`,
+`89`, `90`, `100`, and `120`, and `compute_120` PTX for compatible newer
+devices. This targets Turing and newer, with native code on the listed
+architectures and binary-compatible minor revisions; PTX JIT requires a
+compatible driver. Only `sm_89` has been tested on hardware for this pair.
+Both precisions are in the same wheel.
+
+The build pins [CUDA 13.2.51](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-components)
+so the cuSOLVER spectral path stays enabled. The NVIDIA wheels below provide
+the DLLs; no NVIDIA DLL is copied into either Hilbera wheel.
+
+| pip dependency | DLLs |
+| --- | --- |
+| `nvidia-cublas==13.3.0.5` | `cublas64_13.dll`, `cublasLt64_13.dll` |
+| `nvidia-cusolver==12.1.0.51` | `cusolver64_12.dll` |
+| `nvidia-cusparse==12.7.9.17` | `cusparse64_12.dll` |
+| `nvidia-nvjitlink==13.2.51` | `nvJitLink_130_0.dll` (cuSOLVER/cuSPARSE dependency) |
+
+The [Windows hybrid CUDA runtime](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-compiler-driver-nvcc/index.html#cudart-none-shared-static-hybrid-cudart)
+loads `nvcudart_hybrid64.dll` from the NVIDIA display driver. Device-side
+Philox needs no host cuRAND DLL. The NVIDIA runtime wheels are redistributed
+by NVIDIA on PyPI under their own terms. The companion includes the
+[notices for compiled CUDA device code](../packaging/cuda/LICENSE-CUDA.txt)
+and the nanobind license. The local CPU/CUDA wheels are about 15.46/1.58 MiB;
+the NVIDIA wheels total about 733 MiB to download and 943 MiB installed.
+With both Hilbera wheels and `nanobind-backend`, the installed files occupy
+about 996 MiB on CPython 3.12, not including Python or the driver.
+
+`hilbera` owns the Python API and `_core`; `hilbera-cuda` owns only
+`hilbera_cuda`, including its loader and `_cuda`. Selecting CUDA loads the
+DLLs from the installed distributions without relying on `CUDA_PATH` or
+changing `PATH`. If a conflicting DLL is already loaded, use a fresh process
+with compatible NVIDIA packages. Missing dependencies, an incompatible
+driver, or an unavailable device produce an error. None of these conditions
+falls back to CPU. For a source build without the companion installed,
+`HILBERA_CUDA=ON` still builds the CUDA extension in the base package.
+
+### Building and releasing the pair
+
+Use the `cuda` input of [Wheel artifacts](../.github/workflows/cpu-wheel-artifacts.yml),
+or push a `cuda-wheel-check-*` tag to check a development commit explicitly.
+This builds only the Windows pair. It uses the same MSVC toolchain and audits
+both with `abi3audit`. A separate Windows job installs the artifacts without
+the Toolkit and checks DLL loading and the no-device error. On a GPU machine,
+run `python -I tests/cuda_wheel_smoke.py` in the wheel-only environment.
+
+For a manual wheel build, use the same x64 MSVC toolchain and nanobind build
+inputs for both packages. Build and repair the CPU wheel as in the workflow
+(`delvewheel --no-mangle msvcp140.dll` keeps the C++ runtime shared), then
+build the companion from the same checkout with CUDA Toolkit 13.2.51:
+
+```powershell
+$env:PIP_BUILD_CONSTRAINT = (Resolve-Path packaging/wheel-build-constraints.txt).Path
+python -m build --wheel --outdir wheelhouse packaging/cuda
+```
+
+The companion is a binary-only distribution, built from the base repository.
+It depends on the exact base version. The two extensions must also agree on
+the private Runtime C++ ABI: the binding checks the Runtime header fingerprint
+and compiler/CRT ABI identifier before accepting a CUDA runtime capsule.
+Python Stable ABI alone does not make independently built binaries compatible.
+
+For an authorized release, update both versions and their reciprocal dependency
+pins in the two `pyproject.toml` files. Use one verified commit for the
+artifacts and release tag; do not rebuild during publication. The companion
+needs its own PyPI project and Trusted Publisher. Upload the companion first,
+then the matching base release so its CUDA extra can resolve immediately.
+Use the configured workflow filename and GitHub Environment for each project.
+The artifact workflow does not publish either package.

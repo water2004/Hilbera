@@ -152,6 +152,33 @@ Arnoldi route does not assume diagonalizability, but it is still slow for a
 wide spectral band. Reusing an accepted eigenbasis can be worthwhile for
 repeated endpoints; that speedup does not apply to the general case.
 
+### Windows CUDA wheel check
+
+The CUDA 13.2.51 Toolkit build and the installed Windows companion ran on
+the same RTX 2000 Ada (driver 596.36), in separate CPython 3.12 processes.
+For the wheel, the Toolkit search variables and PATH entries were removed;
+the loaded NVIDIA math DLLs were verified against the installed pip wheels.
+Measurements include CUDA synchronization and use FP64 in both builds.
+
+| Operation | Toolkit build | Installed wheel |
+| --- | ---: | ---: |
+| Initialize CUDA | 173 ms | 224 ms |
+| Prepare 23,328-dimensional sparse trajectory | 119 ms | 107 ms |
+| First trajectory and destructive measure | 18.6 ms | 18.5 ms |
+| Repeat trajectory and measure, 3 batches of 100 (median per shot) | 5.24 ms | 5.31 ms |
+| Prepare stiff 1,800-coordinate eigenbasis | 6.00 s | 5.87 s |
+| Warm spectral action, `rtol=1e-8` | 1.11 ms | 1.12 ms |
+| Arnoldi action, `rtol=1e-9` | 20.68 s | 21.59 s |
+
+The trajectories gave the same seeded counts and ideal conditional path
+probabilities of 0.75 and 0.25, without allocating a full joint matrix.
+Sampled dedicated GPU memory was 133 MiB in both processes. On the saved
+CSR stiff input at 0.40 µs, both runs agreed with the independent reference
+to $9.46\times10^{-13}$ at `rtol=1e-8`. At `1e-9` neither eigenbasis passed
+the residual bound on this input; Arnoldi reduced the maximum packed-entry
+error to $2.19\times10^{-13}$ in both cases. The runtime library choice did
+not change the propagation algorithms or the acceptance criterion.
+
 ### OpenBLAS thread limits
 
 These runs use the Windows CPU wheel at `8102803` (OpenBLAS 0.3.34) on the

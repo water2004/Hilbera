@@ -181,6 +181,13 @@ separated from runtime dispatch (`cuda_resources.cuh`, `cuda_kernels.cuh`,
 and `cuda_runtime.cu`). CPU builds require LP64 OpenBLAS with LAPACK enabled.
 Eigen uses its BLAS for matrix products; general CPU eigensolves use its
 LAPACK directly. CUDA uses cuBLAS, cuSPARSE, cuSOLVER and native kernels.
+On Windows the optional `hilbera-cuda` wheel supplies only `_cuda` and its
+DLL loader. The loader runs only when CUDA is selected; `_core` still owns
+the shared algorithms. Both extensions use nanobind split mode and identify
+their private C++ Runtime ABI separately from the Python Stable ABI. See
+[binary distribution](distribution.md#cuda-wheel) for toolkit, driver, and
+packaging requirements.
+
 Both runtimes share the trajectory and
 integration algorithms and execute the same scalar programs. CPU can call an
 opaque Python coefficient; CUDA rejects it without transferring the model.
