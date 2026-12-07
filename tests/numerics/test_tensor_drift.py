@@ -73,6 +73,20 @@ def test_collective_local_collapse_retains_cross_terms():
     assert _drift(space, zero(space), _lift(la, space, 0) + 2**-50 * _lift(lb, space, 1)) is None
 
 
+def test_full_support_channels_can_have_a_spectator_in_the_drift():
+    matter, record = _space(2), _space(2)
+    g, e = matter.basis
+    zero_record, hit_record = record.basis
+    release = g @ dag(e)
+    write = release & (hit_record @ dag(zero_record))
+    keep = release & (hit_record @ dag(hit_record))
+    space = matter & record
+
+    assert _drift(space, zero(space), write, keep) == ((0, {(1, 1): -0.5}),)
+    assert _drift(space, zero(space), write) is None
+    assert _drift(space, zero(space), write + keep) is None
+
+
 @pytest.mark.parametrize("defect", ["overlap", "missing", "unequal"])
 def test_path_factorization_declines_unproven_cross_terms_or_selectors(defect):
     space, _, _, _, _, _, channels = _path_model(overlap=2**-50 if defect == "overlap" else 0)

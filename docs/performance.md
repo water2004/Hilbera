@@ -154,6 +154,15 @@ different physical models or of independent herald statistics.
 Bounding temporary symbolic coordinate caching lowered the host working
 sets from 709 and 1,065 MiB without changing the endpoints.
 
+The same product action now detects when the loss of full-support collapse
+channels sums to an identity on a record factor. Reusing the disconnected
+blocks within each constant local drift avoids turning it into a single dense
+exponential. In another paired run of the same two attempts versus `3757442`,
+14 PSB gates took 12.93 s before and 4.69 s after, including first use; the
+first gate on A took 5.08 s and 0.50 s, and the first gate on B took 2.04 s
+and 1.22 s. Total runtime was 20.23 s versus 11.70 s. All 22 measurements
+agreed; the maximum phase-aligned ket distance was $4.44\times10^{-7}$.
+
 ### Stiff block regression
 
 The 72-level model has 1,800 active operator coordinates and 33,078 nonzero

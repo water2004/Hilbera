@@ -85,6 +85,7 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
     dims = tuple(factor.dim for factor in factors(space))
     if len(dims) < 2 or not groups:
         return None
+    all_axes = tuple(range(len(dims)))
     timed = {}
 
     @cache
@@ -101,15 +102,19 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
     read = sparse_reader(constant)
 
     @cache
-    def local(expr):
+    def local(expr, *, single_axis=False):
         if expr.source != space or expr.target != space or expression_timed(expr, memo=timed):
             raise _Unproven
         if expr.operation == "zero":
             return (), {}
         resolved = local_terms(space, (expr,), ())
         if resolved is None:
+            # A full-support collapse can still have a local contribution to L^dagger L.
+            axes, term = all_axes, expr
+        else:
+            axes, _, (term,), _ = resolved
+        if single_axis and len(axes) != 1:
             raise _Unproven
-        axes, _, (term,), _ = resolved
         entries = read(term)
         if entries is None or not all(map(_finite, entries.values())):
             raise _Unproven
@@ -122,10 +127,8 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
         for coefficient, expr in h:
             weight = constant(coefficient)
             if weight:
-                axes, entries = local(expr)
+                axes, entries = local(expr, single_axis=True)
                 if entries:
-                    if len(axes) != 1:
-                        return None
                     accumulate(drifts[axes[0]], entries, -1j * weight)
 
         for channel in channels:

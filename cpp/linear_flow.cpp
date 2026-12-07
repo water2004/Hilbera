@@ -504,7 +504,7 @@ Array SparseFlow::apply(const Array& state, const Options& options) const {
 
 struct NoJumpFlow::Impl {
     struct Factor {
-        std::unique_ptr<LinearFlow::Impl> flow;
+        std::unique_ptr<Impl> flow;
         Indices gather, restore;
     };
 
@@ -537,19 +537,25 @@ struct NoJumpFlow::Impl {
     std::vector<PeriodMap> period_cache;
 
     Impl(std::shared_ptr<Runtime> rt, std::size_t dimension,
-         const std::vector<std::tuple<Array, Indices, Indices>>& local)
+         std::vector<NoJumpFlow::LocalDrift> local)
         : runtime(std::move(rt)), dim(dimension), period(std::numeric_limits<double>::infinity()) {
         if (!runtime || !dim || local.empty())
             throw std::invalid_argument("a product no-jump flow needs a runtime and local generators");
         std::lock_guard lock(runtime->mutex);
-        for (const auto& [generator, gather, restore] : local) {
-            if (!generator.rows || generator.rows != generator.cols || dim % generator.rows ||
+        for (auto& [n, values, gather, restore] : local) {
+            if (!NoJumpFlow::fits(n, 1) || values.size() != n * n || dim % n ||
                 gather.size != dim || restore.size != dim)
                 throw std::invalid_argument("local no-jump generator and tensor axes disagree");
-            const std::vector<std::pair<double, Array>> modes{{0, generator}};
-            factors.push_back({std::make_unique<LinearFlow::Impl>(runtime, modes, period), gather, restore});
+            factors.push_back({std::make_unique<Impl>(runtime, n, std::move(values)), gather, restore});
         }
         useful = true;
+    }
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t n, std::vector<Complex> constant)
+        : runtime(std::move(rt)), dim(n), period(std::numeric_limits<double>::infinity()) {
+        std::map<double, std::vector<Complex>> host;
+        host.emplace(0, std::move(constant));
+        prepare_blocks(host, dim);
     }
 
     Impl(std::shared_ptr<Runtime> rt, const std::vector<std::pair<double, Array>>& modes, double p)
@@ -576,7 +582,11 @@ struct NoJumpFlow::Impl {
                     it->second[i] += entries[i];
             }
         }
+        prepare_blocks(host, exponential_limit);
+    }
 
+    void prepare_blocks(const std::map<double, std::vector<Complex>>& host, std::size_t block_limit) {
+        auto& r = *runtime;
         // If A + A^dagger is one constant scalar, the original global
         // threshold already determines the waiting time without a root solve.
         const auto base = host.find(0);
@@ -627,7 +637,7 @@ struct NoJumpFlow::Impl {
                 diagonal.push_back(rows.front());
                 continue;
             }
-            if (n > exponential_limit)
+            if (n > block_limit)
                 return;
 
             Block block;
@@ -711,7 +721,7 @@ struct NoJumpFlow::Impl {
             }
         }
 
-        void apply(Array& out, const Array& in, const Array& compact, double start, double duration) {
+        const Array& propagator(const Array& compact, double start, double duration, bool retain) {
             auto& rt = *owner.runtime;
             rt.fill(amplitude, 0);
             const auto& frequencies = owner.diagonal_frequencies;
@@ -734,8 +744,16 @@ struct NoJumpFlow::Impl {
             }
             for (auto& block : owner.blocks) {
                 const auto n = block.id.rows;
-                auto transition = block.exact ? block.flow->exact(block.id, start, duration)
-                                              : compact.view(n, n, block.offset);
+                auto transition = block.id;
+                if (!block.exact) {
+                    transition = compact.view(n, n, block.offset);
+                } else if (block.flow->modes.empty()) {
+                    auto base = block.flow->endpoint(duration, retain).base;
+                    if (base.storage)
+                        transition = std::move(base);
+                } else {
+                    transition = block.flow->exact(block.id, start, duration);
+                }
                 if (block.carrier != 0) {
                     auto shifted = rt.empty(n, n);
                     rt.linear(shifted, {transition}, {phase(block.carrier, duration)});
@@ -743,6 +761,12 @@ struct NoJumpFlow::Impl {
                 }
                 rt.scatter(amplitude, transition, block.positions);
             }
+            return amplitude;
+        }
+
+        void apply(Array& out, const Array& in, const Array& compact, double start, double duration) {
+            auto& rt = *owner.runtime;
+            propagator(compact, start, duration, true);
             if (mixed)
                 apply_sandwich(rt, out, in, amplitude, amplitude, true, sandwich, 0);
             else
@@ -859,20 +883,20 @@ struct NoJumpFlow::Impl {
             std::array<Array, 2> work;
             for (std::size_t i = 0; i < std::min(factors.size() - 1, work.size()); ++i)
                 work[i] = rt.empty(state.rows, state.cols);
+            std::vector<Workspace> local;
+            local.reserve(factors.size());
+            for (auto& factor : factors)
+                local.emplace_back(*factor.flow, false);
             OperatorAction::Scratch scratch;
             const auto product = [&](Array& target, double duration, bool retain) {
                 const Array* input = &state;
                 for (std::size_t i = 0; i < factors.size(); ++i) {
                     auto& factor = factors[i];
                     auto& output = i + 1 == factors.size() ? target : work[i % work.size()];
-                    auto exponential = factor.flow->endpoint(duration, retain).base;
-                    if (exponential.storage) {
-                        const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
-                                                  factor.gather, factor.restore);
-                        lift.apply(rt, output, *input, false, scratch);
-                    } else {
-                        copy_to(rt, output, *input);
-                    }
+                    const auto& exponential = local[i].propagator({}, 0, duration, retain);
+                    const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
+                                              factor.gather, factor.restore);
+                    lift.apply(rt, output, *input, false, scratch);
                     input = &output;
                 }
             };
@@ -969,8 +993,8 @@ NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<d
     : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
 
 NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
-                       std::vector<std::tuple<Array, Indices, Indices>> factors)
-    : impl_(std::make_unique<Impl>(std::move(runtime), dimension, factors)) {}
+                      std::vector<LocalDrift> factors)
+    : impl_(std::make_unique<Impl>(std::move(runtime), dimension, std::move(factors))) {}
 
 NoJumpFlow::~NoJumpFlow() = default;
 
@@ -984,6 +1008,7 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
 }
 
 bool NoJumpFlow::useful(bool mixed) const noexcept { return impl_->useful && (!mixed || impl_->factors.empty()); }
+bool NoJumpFlow::factorized() const noexcept { return !impl_->factors.empty(); }
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,

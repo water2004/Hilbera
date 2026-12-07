@@ -20,9 +20,11 @@ public:
     NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> amplitude_modes,
                double period = std::numeric_limits<double>::infinity());
     // Constant drift as a proved sum of generators on distinct tensor axes.
+    // Each local matrix is supplied in host column order to prepare its blocks.
     // The index pairs group and restore a whole joint ket for each factor.
+    using LocalDrift = std::tuple<std::size_t, std::vector<Complex>, Indices, Indices>;
     NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
-               std::vector<std::tuple<Array, Indices, Indices>> factors);
+               std::vector<LocalDrift> factors);
     ~NoJumpFlow();
 
     static bool fits(std::size_t dimension, std::size_t modes) noexcept;
@@ -34,6 +36,7 @@ private:
     friend class Generator;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     bool useful(bool mixed) const noexcept;
+    bool factorized() const noexcept;
     double fastest() const noexcept;
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold,

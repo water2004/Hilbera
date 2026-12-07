@@ -17,7 +17,7 @@ from ..numerics.fourier import mode_terms, operator_terms, period
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import DENSE_DIM, native_actions, sparse_action
 from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
-from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, number_bytes, sparse_reader
+from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, sparse_reader
 from ..numerics.tensor_drift import factorized_drift
 from .structured_density import closed_unitary_blocks, prepare_structured
 
@@ -191,11 +191,9 @@ class _Kernel:
 
     @cached_property
     def product_waiting(self):
-        runtime = self.exe.runtime
-        local = [(runtime.upload(n, n, number_bytes(entries.get((i, j), 0j)
-                                                   for j in range(n) for i in range(n))), gather, restore)
+        local = [(n, [entries.get((i, j), 0j) for j in range(n) for i in range(n)], gather, restore)
                  for entries, gather, restore, n, _ in self.drift_factors]
-        return NoJumpFlow(runtime, self.model.space.dim, local)
+        return NoJumpFlow(self.exe.runtime, self.model.space.dim, local)
 
     @cached_property
     def amplitude_scale(self):
