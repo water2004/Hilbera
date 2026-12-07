@@ -78,10 +78,10 @@ class _Prepared:
 
         return qt.QobjEvo(at, args={"interval": None}, function_style="pythonic")
 
-    def _arguments(self, start, stop):
-        if not self._timed:
+    def _arguments(self, start, duration):
+        if not self._timed or not duration:
             return None
-        return {"interval": (start, *interior_bounds(start, stop))}
+        return {"interval": (start, *interior_bounds(start, start + duration))}
 
     @cached_property
     def _coherent_liouvillian(self):
@@ -106,19 +106,19 @@ class _Prepared:
         self._solvers[mode] = key, solver
         return solver
 
-    def coherent(self, state, start, stop, *, rtol, atol, max_step):
+    def coherent(self, state, start, duration, *, rtol, atol, max_step):
         values = export_array(self.exe, state)[:, 0]
-        return upload_array(self.exe, self._run("se", values, start, stop, rtol, atol, max_step)[:, None])
+        return upload_array(self.exe, self._run("se", values, start, duration, rtol, atol, max_step)[:, None])
 
-    def once(self, state, start, stop, *, rtol, atol, max_step, rng, mixed):
+    def once(self, state, start, duration, *, rtol, atol, max_step, rng, mixed):
         values = export_array(self.exe, state)
         if not isinstance(rng, np.random.Generator):
             draw = self.exe.runtime.uniform() if rng is None else uniform(rng)
             rng = np.random.default_rng(int(draw * (1 << 53)))
         if mixed:
-            result = self._run("mc_density", values, start, stop, rtol, atol, max_step, rng)
+            result = self._run("mc_density", values, start, duration, rtol, atol, max_step, rng)
         else:
-            result = self._run("mc_ket", values[:, 0], start, stop, rtol, atol, max_step, rng)[:, None]
+            result = self._run("mc_ket", values[:, 0], start, duration, rtol, atol, max_step, rng)[:, None]
         return upload_array(self.exe, result)
 
     def operator_flow(self, layout, silent):
@@ -126,8 +126,8 @@ class _Prepared:
             raise NotImplementedError("the QuTiP adapter evaluates full density maps; use Native for block layouts")
         return _OperatorFlow(self, silent)
 
-    def _run(self, mode, state, start, stop, rtol, atol, max_step, rng=None, *, solver=None):
-        if start == stop:
+    def _run(self, mode, state, start, duration, rtol, atol, max_step, rng=None, *, solver=None):
+        if not duration:
             return state.copy()
         is_ket = state.ndim == 1
         columns = 1 if is_ket else self._size
@@ -135,8 +135,8 @@ class _Prepared:
         if self._dim != self._size:
             coords = np.pad(coords, ((0, 1), (0, int(not is_ket))))
         initial = qt.Qobj(coords, dims=[[self._size], [columns]], dtype="dense")
-        times = (0.0, stop - start)
-        args = self._arguments(start, stop)
+        times = (0.0, duration)
+        args = self._arguments(start, duration)
         with self._lock:
             self._terms.clear()
             if solver is None:
@@ -165,7 +165,7 @@ class _OperatorFlow:
     def matrix(self, start, duration, *, rtol, atol, max_step):
         prepared = self._prepared
         rtol, atol = _tolerances(prepared, rtol, atol)
-        args = prepared._arguments(start, start + duration)
+        args = prepared._arguments(start, duration)
         options = dict(_options(rtol, atol, max_step), normalize_output=False, store_states=True)
         with prepared._lock:
             prepared._terms.clear()
@@ -186,7 +186,7 @@ class _OperatorFlow:
             solver = self._solver[1]
         n = prepared._dim
         result = np.column_stack([prepared._run(None, column.reshape((n, n), order="F"),
-                                                start, start + duration, *key, solver=solver).ravel(order="F")
+                                                start, duration, *key, solver=solver).ravel(order="F")
                                   for column in values.T])
         return upload_array(prepared.exe, result)
 

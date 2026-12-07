@@ -29,9 +29,9 @@ class DensityFlow(Protocol):
 
 
 class Prepared(Protocol):
-    def coherent(self, ket: Array, start: float, stop: float, *,
+    def coherent(self, ket: Array, start: float, duration: float, *,
                  rtol: float, atol: float, max_step: float | None) -> Array: ...
-    def once(self, state: Array, start: float, stop: float, *, rng, mixed: bool,
+    def once(self, state: Array, start: float, duration: float, *, rng, mixed: bool,
              rtol: float, atol: float, max_step: float | None) -> Array: ...
     def operator_flow(self, layout: OperatorSpace, silent: tuple[int, ...]) -> DensityFlow:
         """Prepare density propagation, omitting recycling for selected channel indices.
@@ -63,5 +63,7 @@ class CompiledDynamics:
 
 def interior_bounds(start, stop):
     """Evaluate a discontinuous coefficient from within the current interval."""
-    right = nextafter(stop, start)
-    return min(nextafter(start, stop), right), right
+    left, right = nextafter(start, stop), nextafter(stop, start)
+    if not start < left <= right < stop:
+        raise ValueError("no representable interior time for time-dependent evolution")
+    return left, right

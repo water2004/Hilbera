@@ -8,6 +8,7 @@ from .._core import Generator, Instruction, NoJumpFlow, OperatorTerm, Options, S
 from ..algebra.expression import expression_timed, scalar_is_real, scalar_programs
 from ..algebra.linear import dag, from_node
 from ..algebra.placement import independent_terms, local_terms
+from ..dynamics.backend import interior_bounds
 from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution as select, uniform
@@ -19,7 +20,9 @@ from ..numerics.sparse_coordinates import SPARSE_LIMIT, accumulate, sparse_reade
 from .structured_density import closed_unitary_blocks, prepare_structured
 
 
-def _options(exe, start, stop, rtol, atol, max_step, max_frequency=0):
+def _options(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
+    if timed and duration:
+        interior_bounds(start, start + duration)
     default_rtol, default_atol = exe.tolerances
     rtol = default_rtol if rtol is None else rtol
     atol = default_atol if atol is None else atol
@@ -28,7 +31,7 @@ def _options(exe, start, stop, rtol, atol, max_step, max_frequency=0):
     step = inf if max_step is None else max_step
     if max_frequency:
         step = min(step, (tau / 8) / float(max_frequency))
-    return Options(start, stop, rtol, atol, step)
+    return Options(start, duration, rtol, atol, step)
 
 
 def _lower_terms(model):
@@ -41,6 +44,7 @@ class _Kernel:
     def __init__(self, model, exe):
         self.model, self.exe = model, exe
         self.groups = _lower_terms(model)
+        self.timed = any(expression_timed(coeff) for group in self.groups for coeff, _ in group)
 
     @cached_property
     def core(self):
@@ -268,14 +272,16 @@ class _DensityFlow:
         # Small static full layouts already have a native constant-generator path.
         timed_modes = any(modes and any(modes) for modes in kernel.modes)
         structured = (layout.blocks or timed_modes or layout.dim > 64) and kernel.verified_hamiltonian
-        self.closed = closed_unitary_blocks(kernel, layout) if structured else None
         self.linear = prepare_structured(kernel, layout, silent) if structured else None
+        # Only a completed coefficient pass has checked the entire layout,
+        # not just the unitary sectors occupied by this input.
+        self.closed = closed_unitary_blocks(kernel, layout) if self.linear is not None else None
         if self.linear is None:
             _ = kernel.core
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):
         kernel = self.kernel
-        options = _options(kernel.exe, start, start + duration, rtol, atol, max_step, kernel.max_frequency)
+        options = _options(kernel.exe, start, duration, rtol, atol, max_step, kernel.max_frequency, timed=kernel.timed)
         if self.closed is not None and (result := self.closed.apply(coords, options)) is not None:
             return result
         if self.linear is not None:
@@ -286,7 +292,8 @@ class _DensityFlow:
 
     def matrix(self, start, duration, **options):
         if hasattr(self.linear, "matrix"):
-            materialized = self.linear.matrix(_options(self.kernel.exe, start, start + duration, **options))
+            materialized = self.linear.matrix(_options(self.kernel.exe, start, duration,
+                                                       timed=self.kernel.timed, **options))
             if materialized is not None:
                 return materialized
         return _materialize(self, self.kernel.exe, self.layout, start, duration, options)
@@ -357,10 +364,10 @@ class _Prepared:
     def full(self):
         return _Kernel(self.model, self.exe)
 
-    def coherent(self, state, start, stop, *, rtol, atol, max_step):
+    def coherent(self, state, start, duration, *, rtol, atol, max_step):
         exe, space = self.exe, self.model.space
         for axes, kernel, _ in self.components or ((self.axes, self._kernel, ()),):
-            options = _options(exe, start, stop, rtol, atol, max_step, kernel.max_frequency)
+            options = _options(exe, start, duration, rtol, atol, max_step, kernel.max_frequency, timed=kernel.timed)
             if not axes:
                 state = kernel.core.coherent(state, options)
             else:
@@ -369,13 +376,13 @@ class _Prepared:
                 state = exe.runtime.gather(kernel.core.coherent(grouped, options), last, state.rows, 1)
         return state
 
-    def once(self, state, start, stop, *, rng, mixed, rtol, atol, max_step):
+    def once(self, state, start, duration, *, rng, mixed, rtol, atol, max_step):
         # One trajectory uses the declared channel list, never independent
         # stochastic trajectories of entangled factors.
         kernel, exe = (self.full if mixed else self._kernel), self.exe
-        options = _options(exe, start, stop, rtol, atol, max_step, kernel.max_frequency)
+        options = _options(exe, start, duration, rtol, atol, max_step, kernel.max_frequency, timed=kernel.timed)
         draw = None if rng is None else lambda: uniform(rng)
-        waiting = kernel.waiting(stop - start)
+        waiting = kernel.waiting(duration)
         if mixed or not self.axes:
             return kernel.core.once(state, options, mixed, draw, waiting)
         first, last, d, rest = ket_permutation(exe, self.model.space, self.axes)

@@ -35,9 +35,8 @@ def compile(model: Dynamics | OperatorMap, *, backend: Backend | None = None, sp
 
 def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     duration, start = real(duration, "duration"), real(start, "start")
-    stop = start + duration
-    if duration < 0 or not isfinite(stop) or (duration and stop <= start):
-        raise ValueError("duration must be nonnegative and representable at the start time")
+    if duration < 0 or not isfinite(start + duration):
+        raise ValueError("duration must be nonnegative with a finite end time")
     if rtol is not None:
         rtol = real(rtol, "rtol")
     if atol is not None:
@@ -47,11 +46,10 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     if any(value is not None and value <= 0 for value in (rtol, atol, max_step)):
         raise ValueError("solver tolerances and max_step must be positive")
     breaks = tuple(sorted({real(t, "breakpoint") for t in breakpoints}))
-    if any(not start < t < stop for t in breaks):
+    if any(not 0 < t - start < duration for t in breaks):
         raise ValueError("breakpoints must be absolute times strictly inside the interval")
 
-    times = (start, *breaks, stop) if duration else (start,)
-    return times, dict(rtol=rtol, atol=atol, max_step=max_step)
+    return start, duration, breaks, dict(rtol=rtol, atol=atol, max_step=max_step)
 
 
 def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start: float = 0,
@@ -63,9 +61,9 @@ def evolution_map(model: Dynamics | CompiledDynamics, duration: float, *, start:
     With no_jump, omit recycling in the selected collapse terms and keep their
     loss. Specify a space or layout to bind the input, or supply it at use.
     """
-    times, options = _time_options(duration, start, (), max_step, rtol, atol)
+    start, duration, _, options = _time_options(duration, start, (), max_step, rtol, atol)
     space, layout = dynamics_context(model, backend, space, layout)
-    interval = EvolutionInterval(model, times[0], float(duration), tuple(no_jump), backend, **options)
+    interval = EvolutionInterval(model, start, duration, tuple(no_jump), backend, **options)
     source = layout or (OperatorSpace(space) if space is not None else None)
     return OperatorMap._from_terms("evolution", (interval,), source=source)
 
@@ -74,7 +72,11 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
            sample, rng, layout=None):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
-    times, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
+    start, duration, boundaries, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
+    starts = (start, *boundaries)
+    segments = [(left, right - left) for left, right in zip(starts, boundaries)]
+    if duration:
+        segments.append((starts[-1], duration - (starts[-1] - start)))
     compiled = prepare_dynamics(model, backend, state.space, layout)
     exe, space = compiled.execution, state.space
     r = exe.runtime
@@ -99,21 +101,20 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
         return r.normalized(end, pure, budget)
 
     if sampled:
-        for left, right in zip(times, times[1:]):
-            coords = normalize(compiled._prepared.once(coords, left, right, rng=rng, mixed=not pure, **options))
+        for left, interval in segments:
+            coords = normalize(compiled._prepared.once(coords, left, interval, rng=rng, mixed=not pure, **options))
     elif density_evolution:
         layout = layout or OperatorSpace(space)
         packed = pack(layout, coords, exe)
-        if len(times) > 1:
+        if segments:
             flow = operator_flow(compiled, layout, ())
-            for left, right in zip(times, times[1:]):
-                interval = float(duration) if len(times) == 2 else right - left
+            for left, interval in segments:
                 end = unpack(layout, flow.apply(packed, left, interval, **options), exe)
                 coords = normalize(end)
                 packed = pack(layout, coords, exe, check=False)
     else:
-        for left, right in zip(times, times[1:]):
-            coords = normalize(compiled._prepared.coherent(coords, left, right, **options))
+        for left, interval in segments:
+            coords = normalize(compiled._prepared.coherent(coords, left, interval, **options))
     return numeric_value(coords, exe, None if pure else space, space, positive=not pure, normalized=True)
 
 

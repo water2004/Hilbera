@@ -135,6 +135,6 @@ def test_periodic_flow_does_not_invert_a_numerically_decayed_frame(duration):
                            period(generator))
     start = 5.0
     initial = upload_array(exe, [[1.0, 2j]])
-    actual = export_array(exe, flow.apply(initial, core.Options(start, start + duration, 1e-10, 1e-12, np.inf)))
+    actual = export_array(exe, flow.apply(initial, core.Options(start, duration, 1e-10, 1e-12, np.inf)))
     expected = np.exp(-50 * duration + np.sin(start + duration) - np.sin(start)) * np.array([[1.0, 2j]])
     assert_allclose(actual, expected, rtol=3e-10, atol=2e-12)

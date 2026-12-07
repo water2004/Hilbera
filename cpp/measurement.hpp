@@ -16,6 +16,7 @@ public:
                 double tolerance, std::size_t spectators = 1, bool verified_complete = false);
     std::vector<std::tuple<double, Array, bool>> outcomes(const Array& state, bool pure);
     std::tuple<std::size_t, Array, bool> sample(const Array& state, bool pure, double draw);
+    void validate_mixed(const Array& state, double tolerance) const;
 
 private:
     struct Branch {

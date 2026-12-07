@@ -101,6 +101,43 @@ def test_trajectory_and_measurement_share_a_continuing_stream(environment):
     assert {b for _, b in first} == {0, 1}
 
 
+def test_jump_time_on_a_long_dark_state_plateau(environment):
+    _, precision = environment
+    dark, e0, e1, f0, f1 = (hb.Ket() for _ in range(5))
+    hb.HilbertSpace(dark, e0, e1, f0, f1)
+    rate = 1e8
+    omega = rate / 3
+    L = math.sqrt(rate) * (f0 @ hb.dag(e0) + f1 @ hb.dag(e1))
+    dynamics = hb.coherent(omega * (e1 @ hb.dag(e1))) + hb.dissipator(L)
+    initial = dark / math.sqrt(2) + (e0 + e1) / 2
+    threshold = .51
+
+    class Draws:
+        random = staticmethod(iter((threshold, .3, .2)).__next__)
+
+    jump = -math.log(2 * threshold - 1) / rate
+    expected = (f0 + np.exp(-1j * omega * jump) * f1) / math.sqrt(2)
+    state = hb.evolve_once(initial, dynamics, 1, rng=Draws())
+    assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=3e-5 if precision == "fp32" else 2e-11)
+
+
+def test_relative_duration_survives_the_absolute_clock(environment):
+    _, precision = environment
+    g, e = hb.Ket(), hb.Ket()
+    hb.HilbertSpace(g, e)
+    excited = e @ hb.dag(e)
+    state = (g + e) / math.sqrt(2)
+    duration, start = 1e-7, 1e9
+    model = hb.coherent(1e7 * excited)
+    expected = (g + np.exp(-1j) * e) / math.sqrt(2)
+    tol = 2e-6 if precision == "fp32" else 2e-12
+    assert_allclose(hb.matrix(hb.evolve(state, model, duration, start=start)), hb.matrix(expected), atol=tol)
+    rho = hb.evolution_map(model, duration, start=start) @ hb.density(state)
+    assert_allclose(hb.matrix(rho), hb.matrix(hb.density(expected)), atol=tol)
+    with pytest.raises(ValueError, match="no representable interior time"):
+        hb.evolve(state, hb.coherent(hb.sin(hb.t) * excited), duration, start=start)
+
+
 def test_constant_trajectory_with_medium_dense_operators(environment):
     _, precision = environment
     space = hb.HilbertSpace(*(hb.Ket() for _ in range(72)))

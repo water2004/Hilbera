@@ -94,7 +94,7 @@ void solve_lu(const Factorization& factorization, Values<Real> rhs,
         if (rows != expected) throw std::invalid_argument("solve dimension mismatch");
     };
     const auto& factor = get_lu<Real>(factorization);
-    const auto solve_real = [&](const auto& lu, bool checked) {
+    const auto solve_real = [&](const auto& lu) {
         check_rows(lu.rows());
         if (!cols) return;
         if (rhs.is_complex) {
@@ -102,14 +102,14 @@ void solve_lu(const Factorization& factorization, Values<Real> rhs,
             auto dest = matrix(complex, rows, cols);
             dest.real() = lu.solve(src.real());
             dest.imag() = lu.solve(src.imag());
-            if (checked && !dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
+            if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
         } else {
             auto dest = matrix(real, rows, cols);
             dest = lu.solve(matrix(rhs.real, rows, cols));
-            if (checked && !dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
+            if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
         }
     };
-    const auto solve_complex = [&](const auto& lu, bool checked) {
+    const auto solve_complex = [&](const auto& lu) {
         check_rows(lu.rows());
         if (!cols) return;
         auto dest = matrix(complex, rows, cols);
@@ -118,13 +118,13 @@ void solve_lu(const Factorization& factorization, Values<Real> rhs,
             const Matrix<C> src = matrix(rhs.real, rows, cols).template cast<C>();
             dest = lu.solve(src);
         }
-        if (checked && !dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
+        if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
     };
-    if (const auto* lu = std::get_if<FullLU<Real>>(&factor)) return solve_real(*lu, false);
-    if (const auto* lu = std::get_if<FullLU<C>>(&factor)) return solve_complex(*lu, false);
+    if (const auto* lu = std::get_if<FullLU<Real>>(&factor)) return solve_real(*lu);
+    if (const auto* lu = std::get_if<FullLU<C>>(&factor)) return solve_complex(*lu);
     if constexpr (std::is_same_v<Real, double>) {
-        if (const auto* lu = std::get_if<PartialLU<Real>>(&factor)) return solve_real(*lu, true);
-        if (const auto* lu = std::get_if<PartialLU<C>>(&factor)) return solve_complex(*lu, true);
+        if (const auto* lu = std::get_if<PartialLU<Real>>(&factor)) return solve_real(*lu);
+        if (const auto* lu = std::get_if<PartialLU<C>>(&factor)) return solve_complex(*lu);
     }
     check_rows(0);
 }

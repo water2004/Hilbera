@@ -421,6 +421,8 @@ Array LinearFlow::apply(const Array& state, const Options& options) const {
             rt.gemm(target, impl.base, in, false, false, scale, 0);
         };
         out = taylor_action(rt, state, impl.dim * rt.max_abs(impl.base), clock.duration, apply);
+        if (!out.storage)
+            out = impl.exact(state, clock.start, clock.duration);
     } else {
         out = impl.periodic(state, clock);
     }

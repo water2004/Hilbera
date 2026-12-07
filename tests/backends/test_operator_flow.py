@@ -62,7 +62,7 @@ def test_native_instruction_requires_scalar_op():
 
 
 def native_options(start, duration):
-    return core.Options(start, start + duration, OPTIONS["rtol"], OPTIONS["atol"], np.inf)
+    return core.Options(start, duration, OPTIONS["rtol"], OPTIONS["atol"], np.inf)
 
 
 def unit(dim, row, column):
@@ -256,6 +256,22 @@ def test_fourier_cross_terms_in_hamiltonian_and_loss(recycle):
     channels = [(lambda t: c0 * np.exp(-4j * t) + c1 * np.exp(3j * t), recycle)]
     expected = direct_ivp(initial, start, duration, hamiltonian, channels, indices)
     assert_allclose(flow.apply(initial, start, duration, **OPTIONS), expected, atol=3e-11)
+
+
+def test_sparse_preparation_limit_does_not_skip_layout_validation(monkeypatch):
+    from hilbera.backends import structured_density
+
+    layout = blocks_of(2, 1, 1)
+    # The input lives in a closed unitary block, but the two singleton
+    # sectors couple to each other, so the declared layout is not invariant.
+    transitions = unit(4, 0, 1) + unit(4, 2, 3)
+    model = coherent(op(layout.space, transitions + transitions.T))
+    monkeypatch.setattr(structured_density, "SPARSE_LIMIT", 1)
+    flow = HostFlow(model, layout, ())
+    with pytest.raises(ValueError, match="not invariant.*leakage"):
+        flow.apply(np.eye(layout.dim)[:, 0], 0, 0.4, **OPTIONS)
+    with pytest.raises(ValueError, match="not invariant.*leakage"):
+        flow.matrix(0, 0.4, **OPTIONS)
 
 
 def test_callable_endpoint_with_timed_loss_and_one_sided_clock():

@@ -120,6 +120,25 @@ BLAS thread, the same experiment completed polarization (ten iterations)
 and the first attempt in 42.7 s, without changing its model or timing. The
 attempt did not herald. These are an observed stall and an end-to-end smoke
 test, not a controlled speedup ratio or a comparison of herald statistics.
+
+With identical initial preparation, timing and seed, two CPU attempts took
+61.1 s before safeguarded jump localization and 54.9 s after it. All 22
+measurement labels agreed, and the maximum phase-aligned ket difference
+over 288 recorded operations was $4.7\times10^{-7}$ in 2-norm. Neither
+attempt heralded. A separate marked-emission check compared both
+conditional branches of the same 12 ns optical window; the maximum
+pre-readout population difference was $7.9\times10^{-12}$.
+
+The six joint counting intervals still cost 35.1 s. For one 6 ns
+no-jump interval from the same experimental input, the 23,328-dimensional
+amplitude generator had 235,872 nonzero entries. CPU took 4.95 s and an
+independent SciPy sparse exponential action took 1.87 s, with normalized
+ket distance $2.4\times10^{-14}$. A reference using the two commuting local
+no-jump generators took 2.2 ms on this input and agreed with the full
+sparse action to $2.3\times10^{-14}$. It applied the local propagators to
+all amplitudes of the full joint ket. That reference is not the current
+production trajectory algorithm, and the comparison does not split the
+joint collapse channels.
 Bounding temporary symbolic coordinate caching lowered the host working
 sets from 709 and 1,065 MiB without changing the endpoints.
 

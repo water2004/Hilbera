@@ -48,6 +48,14 @@ struct LU {
     std::shared_ptr<void> pivots;
 };
 
+template<class Z> struct ReadNonfinite {
+    const Z* values;
+    __device__ double operator()(std::size_t i) const {
+        const auto z = values[i];
+        return !isfinite(z.x) || !isfinite(z.y);
+    }
+};
+
 struct Csr {
     const int device;
     const std::size_t rows, cols, entries;
@@ -865,6 +873,11 @@ public:
                              matrix, n, static_cast<const std::int64_t*>(lu.pivots.get()), type,
                              result.storage.get(), n, info_ptr()), "cuSOLVER LU solve");
         check_info("cuSOLVER LU solve", "CUDA LU solve failed");
+        const auto nonfinite = precision([&](auto z) {
+            using Z = decltype(z);
+            return reduce<double>(result.size(), ReadNonfinite<Z>{ptr<Z>(result)}, Maximum{});
+        });
+        if (nonfinite != 0) throw std::runtime_error("nonfinite CUDA LU solution");
         return result;
     }
 

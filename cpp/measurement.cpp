@@ -1,4 +1,5 @@
 #include "measurement.hpp"
+#include "runtime_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -188,6 +189,32 @@ std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, boo
     auto& branch = branches.at(index);
     normalize(branch, pure);
     return {index, std::move(branch.value), branch.pure};
+}
+
+void Measurement::validate_mixed(const Array& state, double tolerance) const {
+    if (!state.rows || state.rows != state.cols || !std::isfinite(tolerance) || tolerance < 0)
+        throw std::invalid_argument("invalid conditional density validation");
+    auto& r = *runtime_;
+    std::lock_guard lock(r.mutex);
+    runtime_ops::validate(r, state, false, false, tolerance);
+    if (state.rows == 1)
+        return;
+
+    auto hermitian = runtime_ops::transform(r, state, true, true);
+    r.linear(hermitian, {state, hermitian}, {0.5, 0.5});
+    {
+        auto shifted = runtime_ops::identity(r, state.rows);
+        r.linear(shifted, {shifted, hermitian}, {1, -1});
+        // For Hermitian H, lambda_min(H) >= 1 - ||I - H||_1.
+        // Allow for rounding the shift and accumulating its columns in double.
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        const double storage_eps = r.fp32 ? std::numeric_limits<float>::epsilon() : eps;
+        const double roundoff = 2 * storage_eps + (double(state.rows) + 4) * eps;
+        if (r.one_norm(shifted) <= (1 + tolerance) * (1 - roundoff))
+            return;
+    }
+    if (!(r.lowest_eigenvalue(hermitian) >= -tolerance))
+        throw std::invalid_argument("conditional density must be positive semidefinite");
 }
 
 Complex Measurement::mixed_trace(const Array& value, std::size_t d) {

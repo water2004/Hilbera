@@ -123,7 +123,7 @@ class DiagonalFlow:
                            for w, entries in modes.items())
 
     def apply(self, coords, options):
-        start, duration = options.start, options.stop - options.start
+        start, duration = options.start, options.duration
         if not self.modes or not duration:
             return coords
         r = self.exe.runtime
@@ -156,7 +156,7 @@ class _ClosedUnitaryBlocks:
             if r.max_abs(r.gather(coords, ix, count, 1)) != 0:
                 return None
         blocks, positions = [], []
-        operators = self._endpoints(options.stop - options.start)
+        operators = self._endpoints(options.duration)
         for (first, direction), op in zip(self.blocks, operators, strict=True):
             n = direction.rows
             blocks.append(r.kraus([op], coords.view(n, n, first)))
@@ -223,7 +223,7 @@ class _SparsePlan:
     def _constant_endpoint(self, options):
         if (entry := _constant_endpoints.get(self)) is not None:
             duration, rtol, matrix, _ = entry
-            if duration == options.stop - options.start and rtol <= options.rtol:
+            if duration == options.duration and rtol <= options.rtol:
                 _constant_endpoints.move_to_end(self)
                 return matrix
         return None
@@ -231,7 +231,7 @@ class _SparsePlan:
     def spectral_action(self, coords, options):
         if self.static is None or self.layout.dim > self.exe.runtime.eigenbasis_limit:
             return None
-        duration = options.stop - options.start
+        duration = options.duration
         if duration * self.static_norm < 128:
             return None
         return _spectrum(self).apply(coords, duration, options.rtol)
@@ -254,7 +254,7 @@ class _SparsePlan:
         # A *requested* full superoperator gets a dense exponential instead
         # of integrating thousands of basis columns with a sparse stepper.
         basis = lowerer(self.exe).identity(self.layout.dim)
-        duration = options.stop - options.start
+        duration = options.duration
         result = self.spectral_action(basis, options)
         if result is None:
             result = r.expm(r.spmm(self.static, basis), duration)

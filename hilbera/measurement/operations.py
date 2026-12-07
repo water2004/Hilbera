@@ -59,7 +59,7 @@ def _prepared(state, instrument):
     return coords, placed, exe, _compile(instrument, exe, spectators), output_axes
 
 
-def _conditional(values, pure, target, exe, axes, input_pure):
+def _conditional(values, pure, target, exe, axes, input_pure, prepared):
     if target is None:
         return None
     if axes is not None:
@@ -73,6 +73,10 @@ def _conditional(values, pure, target, exe, axes, input_pure):
             values = r.gather(values, grouped_projector_index(exe, target, axes), d, d)
         else:
             values = ungrouped_density(exe, values, target, axes, 1).view(d, d)
+    # A ket's coarse result is a Gram matrix. A mixed input is only
+    # numerically positive, and conditioning can amplify its small defects.
+    if not input_pure:
+        prepared.validate_mixed(values, exe.state_tolerance(target.dim))
     return numeric_value(values, exe, None if pure else target, target, normalized=True, positive=not pure)
 
 
@@ -81,8 +85,10 @@ def measurement_outcomes(state: State, instrument: Instrument) -> tuple[Measurem
     coords, instrument, exe, prepared, axes = _prepared(state, instrument)
     input_pure = isinstance(state, Ket)
     numerical = prepared.outcomes(coords, input_pure)
-    return tuple(MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe, axes, input_pure) if p else None)
-                 for key, (p, a, pure) in zip(instrument.outcomes, numerical, strict=True))
+    return tuple(
+        MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe, axes, input_pure, prepared) if p else None)
+        for key, (p, a, pure) in zip(instrument.outcomes, numerical, strict=True)
+    )
 
 
 def measure(state: State, instrument: Instrument, *, rng=None) -> tuple[Hashable, State | None]:
@@ -93,4 +99,4 @@ def measure(state: State, instrument: Instrument, *, rng=None) -> tuple[Hashable
     draw = -1 if rng is None else uniform(rng)
     input_pure = isinstance(state, Ket)
     index, value, pure = prepared.sample(coords, input_pure, draw)
-    return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe, axes, input_pure)
+    return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe, axes, input_pure, prepared)

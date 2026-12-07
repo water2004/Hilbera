@@ -14,7 +14,7 @@ OPTIONS = dict(rtol=1e-10, atol=1e-12, max_step=0.1)
 
 def coherent_endpoint(backend, state, start, stop):
     coords = upload_array(backend.exe, state[:, None])
-    endpoint = backend.coherent(coords, start, stop, **OPTIONS)
+    endpoint = backend.coherent(coords, start, stop - start, **OPTIONS)
     assert (endpoint.rows, endpoint.cols) == (len(state), 1)
     return export_array(backend.exe, endpoint)[:, 0]
 
@@ -23,7 +23,7 @@ def sampled_endpoint(backend, state, start, stop, seed):
     mixed = state.ndim == 2
     host = state if mixed else state[:, None]
     coords = upload_array(backend.exe, host)
-    endpoint = backend.once(coords, start, stop, rng=np.random.default_rng(seed), mixed=mixed, **OPTIONS)
+    endpoint = backend.once(coords, start, stop - start, rng=np.random.default_rng(seed), mixed=mixed, **OPTIONS)
     assert (endpoint.rows, endpoint.cols) == host.shape
     result = export_array(backend.exe, endpoint)
     return result if mixed else result[:, 0]

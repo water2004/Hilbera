@@ -90,11 +90,11 @@ NB_MODULE(_core, module) {
     nb::class_<OperatorTerm>(module, "OperatorTerm")
         .def(nb::init<OperatorAction, Index, Index>(), "action"_a, "coefficient"_a, "conjugate_coefficient"_a);
     nb::class_<Options>(module, "Options")
-        .def(nb::new_([](double start, double stop, double rtol, double atol, double max_step) {
-            return Options{start, stop, rtol, atol, max_step};
+        .def(nb::new_([](double start, double duration, double rtol, double atol, double max_step) {
+            return Options{start, duration, rtol, atol, max_step};
         }))
         .def_ro("start", &Options::start)
-        .def_ro("stop", &Options::stop)
+        .def_ro("duration", &Options::duration)
         .def_ro("rtol", &Options::rtol);
     nb::class_<Runtime>(module, "Runtime")
         .def_ro("fp32", &Runtime::fp32)
@@ -214,7 +214,8 @@ NB_MODULE(_core, module) {
                       double, std::size_t, bool>(),
              "runtime"_a, "groups"_a, "tolerance"_a, "spectators"_a = 1, "verified_complete"_a = false, nogil())
         .def("outcomes", &Measurement::outcomes, nogil())
-        .def("sample", &Measurement::sample, nogil());
+        .def("sample", &Measurement::sample, nogil())
+        .def("validate_mixed", &Measurement::validate_mixed, nogil());
     nb::class_<NoJumpFlow>(module, "NoJumpFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
         .def_static("fits", &NoJumpFlow::fits);

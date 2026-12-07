@@ -95,8 +95,11 @@ factorizations on the selected device. A full local map can act on joint operato
 by spectator pairs, preserving their coherences; a reduced block layout
 does not define an action on discarded coordinates.
 
-The symbolic time `t` is absolute and in microseconds. Scalar arithmetic
-and elementary functions share one register program. `harmonic(omega)`
+The symbolic time `t` is absolute and in microseconds. Solvers carry the
+interval length separately from the absolute start, so rounding the end
+time does not change a constant propagator. Time-dependent intervals must
+have a representable interior time. Scalar arithmetic and elementary
+functions share one register program. `harmonic(omega)`
 lowers to `exp(1j * omega * t)`. Fourier analysis recognizes declared affine
 phases, then combines modes through supported algebra, including direct sums
 and integer operator powers. It never samples a Python callback to infer a
@@ -157,11 +160,17 @@ subexpressions and does not retain each prefix of a large operator sum.
 collapse groups. It implements Lindblad and conditional dynamics, including
 survival and channel sampling. In a group, $L(t)$ acts before $L(t)^\dagger$;
 terms inside one channel are never passed as independent dissipators.
+Jump localization brackets the survival threshold and bisects whenever
+interpolation stalls; reaching an iteration count does not establish a jump.
 Constant dense Hilbert-space trajectories can reuse an exponential based on
 its working storage, independently of the operator-lowering threshold.
 `density_ops.cpp`, `runtime_ops.cpp` and `measurement.cpp` hold shared density
 products, numeric validation and Kraus mathematics. `bindings.cpp` only
 binds the native interface, including the named scalar instructions.
+For a mixed input, validate a measured density at the conditional scale
+before trusting it, since normalization of a rare branch can amplify
+roundoff. A coarse result computed as a Gram matrix from a ket does not
+need this positivity check.
 
 `integration.hpp` implements adaptive Dormand–Prince steps for general time
 dependence. `exponential.cpp` and `sparse_exponential.cpp` implement matrix
@@ -186,8 +195,9 @@ exponential as small dense flows. The extra matrices are bounded relative
 to the requested endpoint, and phases use the absolute start time.
 Arbitrary time dependence still uses matrix-free commutator and Kraus
 products. For a blocked layout, nonzero off-block coupling is not treated as
-zero to make the optimization applicable. A closed Hamiltonian sector can be
-propagated alone only if all other sectors have exactly zero input weight.
+zero to make the optimization applicable. A closed Hamiltonian sector can
+be propagated alone only if the entire layout has been checked and all
+other sectors have exactly zero input weight.
 QuTiP supports full layouts only.
 
 CPU storage, scalar execution and sampling live in `cpu_runtime.cpp`, with

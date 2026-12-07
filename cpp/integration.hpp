@@ -12,7 +12,7 @@ namespace hb {
 
 struct Options {
     double start = 0;
-    double stop = 0;
+    double duration = 0;
     double rtol = 1e-9;
     double atol = 1e-11;
     double max_step = std::numeric_limits<double>::infinity();
@@ -27,10 +27,10 @@ struct Clock {
     double start, duration, left, right, rtol, atol, max_step;
 
     Clock(const Options& options, const Runtime& rt)
-        : start(options.start), duration(options.stop - options.start),
-          left(std::nextafter(start, options.stop)), right(std::nextafter(options.stop, start)),
+        : start(options.start), duration(options.duration),
+          left(std::nextafter(start, start + duration)), right(std::nextafter(start + duration, start)),
           rtol(std::max(options.rtol, 8 * epsilon(rt))), atol(options.atol), max_step(options.max_step) {
-        if (!std::isfinite(start) || !std::isfinite(duration) || duration < 0)
+        if (!std::isfinite(start) || !std::isfinite(duration) || !std::isfinite(start + duration) || duration < 0)
             throw std::invalid_argument("propagation requires a finite forward interval");
         if (!std::isfinite(options.rtol) || !(options.rtol > 0) || !std::isfinite(atol) ||
             !(atol > 0) || !(max_step > 0))
@@ -150,7 +150,7 @@ public:
             if (accept) {
                 if (threshold >= 0 && measure(next_, end) <= threshold) {
                     double low = elapsed, high = end;
-                    for (int i = 0; i < 64; ++i) {
+                    for (;;) {
                         const double mid = low + (high - low) * 0.5;
                         if (mid == low || mid == high)
                             break;
@@ -191,17 +191,21 @@ Integrator::Result exact_wait(Runtime& rt, Array& waiting, double elapsed, const
         return {waiting, clock.duration, false};
 
     double lo = 0, hi = remaining, wlo = initial_weight, whi = survival;
-    for (int i = 0; i < 96; ++i) {
-        if (hi - lo <= 8 * std::numeric_limits<double>::epsilon() * hi)
-            break;
+    double previous_span = std::numeric_limits<double>::infinity();
+    while (hi - lo > 8 * std::numeric_limits<double>::epsilon() * hi) {
+        const double span = hi - lo;
         // Interpolate in log-survival (exact for a single decay rate).
         const double fraction = whi > 0 && wlo > whi && threshold > 0
             ? (std::log(wlo) - std::log(threshold)) / (std::log(wlo) - std::log(whi))
             : (wlo - threshold) / (wlo - whi);
-        const double mid = lo + (hi - lo) * (std::isfinite(fraction)
-            ? std::clamp(fraction, 0.1, 0.9) : 0.5);
+        const double trial = lo + span * fraction;
+        // A stalled interpolation must be followed by bisection. At least
+        // every two trials halve the bracket, even on a dark-state plateau.
+        const double mid = span <= previous_span * 0.5 && lo < trial && trial < hi
+            ? trial : lo + span * 0.5;
         if (mid == lo || mid == hi)
             break;
+        previous_span = span;
         apply(waiting, mid, false);
         const double w = weight(waiting);
         if (std::abs(w - threshold) <= 2 * epsilon(rt) * threshold)
