@@ -569,3 +569,19 @@ def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinat
     mapped = hb.instrument_map(instrument, 1) @ hb.density(state)
     target = 0.5 * hb.matrix(hb.density(T.basis[7]))
     assert_allclose(hb.matrix(mapped), target, atol=2e-7 if precision == "fp32" else 2e-12)
+
+
+def test_dense_exponential_on_a_complex_jordan_block(environment):
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
+    _, precision = environment
+    exe = execution()
+    shift = -0.25 + 5j
+    generator = np.diag(np.full(9, shift)) + np.diag(np.ones(8), 1)
+    matrix = upload_array(exe, generator)
+    tolerance = 3e-5 if precision == "fp32" else 3e-13
+    for t in (-0.1, 1e-6, 0.01, 0.3, 4.0):
+        expected = sum(np.diag(np.full(9 - k, t**k / math.factorial(k)), k) for k in range(9))
+        actual = export_array(exe, exe.runtime.expm(matrix, t))
+        assert_allclose(actual, np.exp(t * shift) * expected, rtol=tolerance, atol=tolerance)

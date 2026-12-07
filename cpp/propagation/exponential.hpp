@@ -8,6 +8,8 @@ namespace hb {
 
 // The caller holds the runtime mutex.
 Array exponential(Runtime& runtime, const Array& matrix, double scale = 1);
+// Guard speculative dense preparation. Explicit matrix requests own their output.
+bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices = 0);
 inline constexpr std::size_t exponential_limit = 64;
 
 struct TaylorScale {

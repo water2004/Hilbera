@@ -2,6 +2,8 @@
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <cmath>
 
 namespace hb {
@@ -66,6 +68,48 @@ Array taylor_action(Runtime& rt, const Array& state, double bound, double durati
     return current;
 }
 
+namespace {
+
+// T_m(X) is the Taylor polynomial at zero. For x = ||X||_1,
+// ||exp(-X)T_m(X) - I|| <= exp(2x) x^(m+1)/(m+1)!.
+// Below this radius, log(exp(-X)T_m(X)) exists and has norm <= eps*x.
+// Scaling back therefore preserves a normwise backward error O(eps),
+// without requiring a normal matrix or an eigenbasis.
+double taylor_radius(int degree, double epsilon) {
+    const double target = std::log(epsilon / 4) + std::lgamma(degree + 2);
+    double lo = 0, hi = degree;
+    for (int j = 0; j < 64; ++j) {
+        const double x = (hi + lo) * 0.5;
+        if (2 * x + degree * std::log(x) <= target)
+            lo = x;
+        else
+            hi = x;
+    }
+    return lo;
+}
+
+struct Polynomial {
+    int degree, stride;
+    double log_radius;
+};
+
+auto dense_polynomials(double epsilon) {
+    std::array<Polynomial, 5> plans{{{2, 1, 0}, {4, 2, 0}, {8, 2, 0}, {12, 3, 0}, {18, 3, 0}}};
+    for (auto& p : plans)
+        p.log_radius = std::log2(taylor_radius(p.degree, epsilon));
+    return plans;
+}
+
+} // namespace
+
+bool fits_dense_exponential(const Runtime& rt, std::size_t order, std::size_t extra_matrices) {
+    constexpr std::size_t workspace = 8 * 1024 * 1024;
+    const auto entries = workspace / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
+    // Up to four powers (including I), polynomial result and GEMM destination;
+    // allow one extra square for Runtime staging.
+    return order && extra_matrices <= entries && order <= entries / (7 + extra_matrices) / order;
+}
+
 Array exponential(Runtime& rt, const Array& generator, double scale) {
     if (generator.rows != generator.cols || !std::isfinite(scale))
         throw std::invalid_argument("matrix exponential requires a square matrix and finite scale");
@@ -79,16 +123,44 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     if (scale == 0 || bound == 0)
         return id;
 
-    // Use the actual matrix one-norm to avoid overscaling sparse generators.
+    static const auto single = dense_polynomials(std::numeric_limits<float>::epsilon());
+    static const auto dbl = dense_polynomials(std::numeric_limits<double>::epsilon());
+    const auto& candidates = rt.fp32 ? single : dbl;
     const double log_norm = std::log2(bound) + std::log2(std::abs(scale));
-    const int squares = std::max(0, static_cast<int>(std::ceil(log_norm)));
-    auto scaled = rt.empty(n, n);
-    rt.linear(scaled, {generator}, {std::ldexp(scale, -squares)});
-    auto result = rt.copy(id), work = rt.empty(n, n);
-    const int order = rt.fp32 ? 12 : 18;
-    for (int k = order; k > 0; --k) {
-        copy_to(rt, work, id);
-        rt.gemm(work, scaled, result, false, false, 1.0 / k, 1);
+    auto best = candidates.back();
+    int squares = 0, cost = std::numeric_limits<int>::max();
+    for (const auto& p : candidates) {
+        const int s = std::max(0, int(std::ceil(log_norm - p.log_radius)));
+        const int products = p.stride - 1 + p.degree / p.stride - 1 + s;
+        if (products < cost || (products == cost && s < squares)) {
+            best = p;
+            squares = s;
+            cost = products;
+        }
+    }
+
+    // Paterson–Stockmeyer: form I, X, ..., X^stride, then evaluate blocks
+    // of coefficients in powers of X^stride. No LU solve or eigenbasis.
+    std::vector<Array> powers{std::move(id), rt.empty(n, n)};
+    rt.linear(powers[1], {generator}, {std::ldexp(scale, -squares)});
+    for (int k = 2; k <= best.stride; ++k) {
+        powers.push_back(rt.empty(n, n));
+        rt.gemm(powers[k], powers[1], powers[k - 1], false, false, 1, 0);
+    }
+    std::array<double, 19> coefficients{1};
+    for (int k = 1; k <= best.degree; ++k)
+        coefficients[k] = coefficients[k - 1] / k;
+
+    int offset = best.degree - best.stride;
+    std::vector<Complex> weights(coefficients.begin() + offset, coefficients.begin() + best.degree + 1);
+    auto result = rt.empty(n, n), work = rt.empty(n, n);
+    rt.linear(result, powers, weights);
+    auto block_power = powers.back();
+    powers.pop_back();
+    for (offset -= best.stride; offset >= 0; offset -= best.stride) {
+        weights.assign(coefficients.begin() + offset, coefficients.begin() + offset + best.stride);
+        rt.linear(work, powers, weights);
+        rt.gemm(work, block_power, result, false, false, 1, 1);
         std::swap(result, work);
     }
     for (int k = 0; k < squares; ++k) {
