@@ -5,6 +5,7 @@
 #include "host_blas.hpp"
 #include "linear_flow.hpp"
 #include "measurement.hpp"
+#include "runtime_abi.hpp"
 #include "runtime_ops.hpp"
 #include "spectral.hpp"
 
@@ -26,6 +27,7 @@ NB_MODULE(_core, module) {
     using namespace hb;
     using nogil = nb::call_guard<nb::gil_scoped_release>;
     host_blas::initialize();
+    module.attr("runtime_abi") = runtime_abi;
     module.def("cpu_threads", &host_blas::threads, nogil());
     module.def("set_cpu_threads", &host_blas::set_threads, "requested"_a, nogil());
     static_assert(sizeof(Complex) == 2 * sizeof(double));
@@ -237,6 +239,6 @@ NB_MODULE(_core, module) {
         .def("apply", &SpectralDensity::apply, nogil());
     module.def("cpu_runtime", &cpu_runtime, nogil());
     module.def("device_runtime", [](nb::capsule capsule) {
-        return *static_cast<std::shared_ptr<Runtime>*>(capsule.data("hilbera.Runtime"));
+        return *static_cast<std::shared_ptr<Runtime>*>(capsule.data(runtime_abi));
     });
 }

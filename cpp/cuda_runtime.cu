@@ -974,6 +974,11 @@ public:
 } // namespace
 
 std::shared_ptr<Runtime> cuda_runtime(bool fp32, int device, std::uint64_t seed) {
+#ifdef HILBERA_CUDA_WHEEL
+    int driver = 0;
+    if (cudaDriverGetVersion(&driver) != cudaSuccess || driver < CUDART_VERSION)
+        throw std::runtime_error("Hilbera CUDA requires an NVIDIA driver supporting CUDA 13.2 or later");
+#endif
     return std::make_shared<CudaRuntime>(fp32, device, seed);
 }
 

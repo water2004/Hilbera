@@ -1,0 +1,30 @@
+[build-system]
+requires = ["scikit-build-core>=0.11", "nanobind>=3,<4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "Hilbera-CUDA"
+version = "0.1.0"
+description = "CUDA runtime for the Hilbera quantum mechanics library"
+license = "MIT AND BSD-3-Clause AND LicenseRef-NVIDIA-CUDA"
+license-files = ["LICENSE*"]
+requires-python = ">=3.11"
+dependencies = [
+    "hilbera==0.1.0",
+    "nvidia-cublas==13.3.0.5",
+    "nvidia-cusolver==12.1.0.51",
+    "nvidia-cusparse==12.7.9.17",
+    "nvidia-nvjitlink==13.2.51",
+]
+
+[project.urls]
+Repository = "https://github.com/water2004/Hilbera"
+
+[tool.scikit-build]
+cmake.version = ">=3.26"
+cmake.source-dir = "../.."
+wheel.py-api = "cp311"
+wheel.packages = ["hilbera_cuda"]
+
+[tool.scikit-build.cmake.define]
+HILBERA_CUDA_WHEEL = true

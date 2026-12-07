@@ -14,6 +14,7 @@ dependencies = ["nanobind-backend>=1.0"]
 
 [project.optional-dependencies]
 arrays = ["numpy>=1.26"]
+cuda = ["hilbera-cuda==0.1.0"]
 qutip = ["qutip>=5.2,<6"]
 tests = ["pytest>=8", "numpy>=1.26", "scipy>=1.12", "qutip>=5.2,<6"]
 

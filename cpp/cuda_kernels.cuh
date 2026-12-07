@@ -6,7 +6,7 @@
 #include <cuComplex.h>
 #include <cub/block/block_reduce.cuh>
 #include <cuda/std/complex>
-#include <curand_kernel.h>
+#include <curand_kernel.h> // NVIDIA device code; see packaging/cuda/LICENSE-CUDA.txt.
 #include <math_constants.h>
 
 namespace hb::cuda_detail {

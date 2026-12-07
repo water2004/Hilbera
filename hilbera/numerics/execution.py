@@ -62,18 +62,31 @@ def _core_module():
 
 @lru_cache(maxsize=1)
 def _cuda_module():
-    if name == "nt" and (toolkit := environ.get("CUDA_PATH")):
-        from os import add_dll_directory
-
-        for directory in (Path(toolkit, "bin"), Path(toolkit, "bin", "x64")):
-            if directory.is_dir():
-                _dll_directories.append(add_dll_directory(str(directory)))
     try:
-        return import_module("hilbera._cuda")
-    except ImportError as error:
-        if getattr(error, "name", None) == "hilbera._cuda":
-            raise RuntimeError("this Hilbera build has no CUDA backend; rebuild with HILBERA_CUDA=ON") from error
-        raise RuntimeError("the Hilbera CUDA module could not load its toolkit libraries") from error
+        companion = import_module("hilbera_cuda")
+    except ModuleNotFoundError as error:
+        if error.name != "hilbera_cuda":
+            raise
+        if name == "nt" and (toolkit := environ.get("CUDA_PATH")):
+            from os import add_dll_directory
+
+            for directory in (Path(toolkit, "bin"), Path(toolkit, "bin", "x64")):
+                if directory.is_dir():
+                    _dll_directories.append(add_dll_directory(str(directory)))
+        try:
+            cuda = import_module("hilbera._cuda")
+        except ModuleNotFoundError as error:
+            if error.name != "hilbera._cuda":
+                raise
+            install = 'install "hilbera[cuda]"' if name == "nt" else "rebuild with HILBERA_CUDA=ON"
+            raise RuntimeError(f"this Hilbera build has no CUDA backend; {install}") from error
+        except ImportError as error:
+            raise RuntimeError("the Hilbera CUDA module could not load its toolkit libraries") from error
+    else:
+        cuda = companion._load()
+    if getattr(cuda, "runtime_abi", None) != _core_module().runtime_abi:
+        raise RuntimeError("Hilbera and its CUDA extension have different Runtime ABIs; install matching builds")
+    return cuda
 
 
 @lru_cache(maxsize=4)
