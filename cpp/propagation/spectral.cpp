@@ -198,42 +198,58 @@ std::optional<Array> SpectralDensity::apply(const Array& state, double duration,
     const bool whole_space = error_bound <= rtol;
     std::lock_guard lock(r.mutex);
     if (!whole_space && state.cols > 1) {
-        // Relative acceptance is per right-hand side. A large column must
-        // never hide a projection error on a much smaller independent one.
-        auto result = r.empty(state.rows, state.cols);
-        for (std::size_t j = 0; j < state.cols; ++j) {
-            const auto offset = j * state.rows;
-            auto column = apply(state.view(state.rows, 1, offset), duration, rtol);
-            if (!column)
-                return std::nullopt;
-            auto destination = result.view(state.rows, 1, offset);
-            runtime_ops::copy_to(r, destination, *column);
+        // The projected amplitudes, phases and reconstruction error each need
+        // one temporary per RHS. Bound these just as for other batched actions.
+        const auto width = runtime_ops::batch_width(r, 3 * vectors_.rows, state.cols);
+        if (width < state.cols) {
+            auto result = r.empty(state.rows, state.cols);
+            for (std::size_t j = 0; j < state.cols; j += width) {
+                const auto count = std::min(width, state.cols - j);
+                auto chunk = apply(state.view(state.rows, count, j * state.rows), duration, rtol);
+                if (!chunk)
+                    return std::nullopt;
+                auto destination = result.view(state.rows, count, j * state.rows);
+                runtime_ops::copy_to(r, destination, *chunk);
+            }
+            return result;
         }
-        return result;
     }
     auto projected = r.empty(state.rows, state.cols);
     r.gemm(projected, inverse_, state, false, false, 1, 0);
     auto phased = r.empty(state.rows, state.cols);
     r.diagonal_exp(phased, values_, projected, duration);
     if (!whole_space) {
-        const double limit = rtol * r.one_norm(state);
-        const double defect = r.spectral_residual(residuals_, values_, projected, duration);
-        if (!(defect <= limit))
-            return std::nullopt;
-        // Roundoff in a mode's phase scales with that mode's frequency and
-        // its amplitude at the endpoint. The fastest mode need not survive.
-        auto derivative = r.empty(state.rows, state.cols);
-        const auto rate = values_.view(1, 1);
+        // V and its inverse act on the entire batch. Only the certificate is
+        // per column: a large RHS must not hide an error in a smaller one.
+        struct Certificate { double defect, limit; };
+        std::vector<Certificate> certificates;
+        certificates.reserve(state.cols);
         for (std::size_t j = 0; j < state.cols; ++j) {
-            auto out = derivative.view(1, 1, j * state.rows);
-            const auto in = phased.view(1, 1, j * state.rows);
-            r.gemm_batch(out, rate, in, false, false, 1, 0, state.rows, 1, 1, 1);
+            const auto offset = j * state.rows;
+            const auto input = state.view(state.rows, 1, offset);
+            const auto modes = projected.view(state.rows, 1, offset);
+            const double defect = r.spectral_residual(residuals_, values_, modes, duration);
+            const double limit = rtol * r.one_norm(input);
+            if (!(defect <= limit))
+                return std::nullopt;
+            certificates.push_back({defect, limit});
         }
-        const double rounding = basis_trace_bound_ * (8 * eps * r.one_norm(phased) + phase_eps * r.one_norm(derivative));
         auto initial_residual = r.copy(state);
         r.gemm(initial_residual, vectors_, projected, false, false, 1, -1);
-        if (!(defect + rounding + r.one_norm(initial_residual) <= limit))
-            return std::nullopt;
+        auto derivative = r.empty(state.rows, 1);
+        const auto rate = values_.view(1, 1);
+        for (std::size_t j = 0; j < state.cols; ++j) {
+            const auto offset = j * state.rows;
+            const auto endpoint = phased.view(state.rows, 1, offset);
+            auto out = derivative.view(1, 1);
+            r.gemm_batch(out, rate, endpoint.view(1, 1), false, false, 1, 0,
+                         state.rows, 1, 1, 1);
+            const double rounding = basis_trace_bound_ * (8 * eps * r.one_norm(endpoint) +
+                                                          phase_eps * r.one_norm(derivative));
+            const auto residual = initial_residual.view(state.rows, 1, offset);
+            if (!(certificates[j].defect + rounding + r.one_norm(residual) <= certificates[j].limit))
+                return std::nullopt;
+        }
     }
     auto result = r.empty(state.rows, state.cols);
     r.gemm(result, vectors_, phased, false, false, 1, 0);

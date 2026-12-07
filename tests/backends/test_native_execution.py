@@ -510,6 +510,21 @@ def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(e
         expected = U @ np.array([[1-p, coherence], [coherence.conjugate(), p]]) @ U.T
         assert_allclose(actual, expected.ravel(order="F"), atol=tol)
 
+    # A slow mode passes while phase rounding excludes the fast mode. The
+    # latter must fail even as a tiny RHS batched beside a much larger one.
+    separated = prepare(np.diag([0, 1e9j]))
+
+    def columns(data):
+        entries = np.asarray(data, dtype=np.complex128)
+        return runtime.upload(*entries.shape, entries.tobytes(order="F"))
+
+    stable = columns([[1, 1e-12], [0, 0]])
+    accepted = separated.apply(stable, 1., tol)
+    assert accepted is not None
+    assert_allclose(np.frombuffer(runtime.download(accepted), dtype=np.complex128),
+                    [1, 0, 1e-12, 0], rtol=tol, atol=0)
+    assert separated.apply(columns([[1, 0], [0, 1e-12]]), 1., tol) is None
+
     # A trace-preserving three-state cascade with repeated decay rates
     # has a Jordan block. Its evolution is valid, but not via eigenvectors.
     defective = prepare([[0, 1, 0], [0, -1, 1], [0, 0, -1]])
