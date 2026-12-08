@@ -12,7 +12,8 @@ result. A new experiment should compose these parts using ordinary Python.
 | `algebra/expression.py` | Typed symbolic nodes, scalar programs, exact scalar modes | Space types for annotation only |
 | `algebra/linear.py` | Kets, bras, maps, scalar expressions and algebra | Expressions and contextual placement for mismatched endpoints |
 | `algebra/spaces.py` | Primitive spaces, composites, bases, tensor traversal and explicit space maps | Linear maps |
-| `algebra/placement.py` | Space placement, active support and disjoint tensor components | Spaces and expressions |
+| `algebra/occurrences.py`, `algebra/placement.py` | Occurrences in ordered space trees, common spectators, endpoint constraints and structural binding | Spaces and expressions |
+| `numerics/tensor_support.py` | Active axes and independent Hamiltonian contributions, preserving each collapse amplitude | Concrete, bound operators |
 | `algebra/states.py` | Density designation and structural positivity | Linear maps |
 | `numerics/execution.py` | Default settings, input-based environment selection, migration and continuing random streams | Built-in adapter names and lazy native runtime factories |
 | `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
@@ -42,63 +43,64 @@ adapter. The scalar program format, array handles and solver objects are private
 
 ## Space Context
 
-A primitive basis belongs to one Hilbert space. Composite spaces record the
-ordered sum or tensor tree of those identities. Only spaces and state vectors
-(kets with kets, bras with bras) have public `&` and `|` operations. Operators
-use addition, ordered composition, scalar multiplication, powers and adjoints.
-Their endpoints are part of their type, including for imported numerical data.
+A primitive basis belongs to one Hilbert space. A composite records the ordered
+sum or tensor tree of those identities. A position is a path in that tree. The
+same primitive may occupy several positions. Only spaces and vectors have
+public `&` and `|` operations. Linear maps carry their domain and codomain,
+including maps imported from sparse coordinates or resident arrays.
 
-With matching endpoints, addition and composition have their usual meanings.
-In particular, composing two rectangular maps with a shared intermediate space
-gives a map between their outer endpoints. Otherwise an operator expression
-retains its operands until a calculation supplies its space. A state, an
-explicit binding with `on`, or the space passed to an evaluation supplies
-that context. Containment of one term's endpoints inside another term's
-endpoints alone cannot determine the intended total space. Looking up an
-unresolved matrix without enough information raises a space error. Inspection
-can use a scope supplied by an earlier `on`. In a sandwich such as
-`K @ rho @ dag(K)`, the density supplies the intermediate space even when K
-changes the system. An explicit input to a later calculation binds the
-original expression on that input. It preserves the endpoints of every
-previously bound operand.
+For a map $A:H_s\to H_t$ on declared endpoints $K_s,K_t$, binding selects
+an ordered occurrence of each local endpoint and a common spectator space $R$.
+The selected coordinates define isometries $J_s:H_s\otimes R\to K_s$ and
+$J_t:H_t\otimes R\to K_t$. The resulting map is
 
-On a tensor product a local endomorphism gets identity spectators in the
-declared order. On a direct sum it gets zero outside its sector. Thus
-`X + Y` binds on either kind of space, while `X @ Y` gives independent
-product action on separate tensor factors and zero on disjoint diagonal
-sectors. Composition on a shared factor retains its order. A concrete
-subexpression binds as a unit: the zeroth power of a local operator therefore
-extends as the projector onto its sector. Taking the zeroth power after
-binding to the whole sum gives the identity on the whole sum.
+$$
+\widetilde A=J_t(A\otimes I_R)J_s^\dagger
+$$
 
-For a sector transition from E to G, the square action is
-`Jg @ D @ dag(Je)`, where the two inclusions follow the declared sum tree.
-Applied to E directly, D has output G. On a tensor input a rectangular map
-can replace its input subtree with its output. A destructive bra contracts
-its selected tensor factors and preserves the original grouping of the
-surviving factors. Its adjoint inserts the selected ket. For example,
-`dag(on(dag(zero_spin), spin & nuclei))` inserts the fixed electronic state
-with identity action on the original nuclei. A product of local maps acts
-from right to left on the successive spaces. If both outer endpoints are
-supplied, both constrain the intermediate. Independent changes on tensor
-factors retain their spectators from those endpoints. Each term in a sum
-must reach the same result space. Basis order follows the tree throughout.
+An occurrence has one path per local tensor factor. A sum selects a sector,
+and a tensor node partitions the ordered factors between its children. An
+untouched tensor subtree contributes all its coordinates to the spectator.
+Source and target keep the same ordered spectator identities. Changed runs of
+local factors lie in the same gaps between spectators. Their lengths may
+differ. An explicit permutation or inclusion specifies a different wiring.
+In a common ambient space, an endomorphism uses the same site twice. A
+rectangular map can cross a sum boundary. Distinct paths count separately
+even for a zero matrix or equal output spaces.
 
-Binding requires a unique occurrence. In `G | (orbital & G)`, a square
-operator on G has two occurrences. The sum inclusions select a sector,
-e.g. `nv.left @ H_g @ dag(nv.left)`. For repeated tensor factors,
-`on(op, space, axes=(0, 2))` selects ordered leaves. A rectangular action
-can also specify `target=` to distinguish a change of system from a square
-transition. If alternative positions give the same output space, the axes
-or sector inclusions still have to distinguish them. Independent electrons
-use independent primitive bases. Shared nuclei can be a common tensor factor or the same
-spectator on both ends of a sector transition.
+For example, a dipole $D:E\to G$ sends a ket on $E$ to $G$. In $E\oplus G$
+it fills the off-diagonal block, and on $E\otimes R$ it can produce
+$G\otimes R$. Exact input endpoints give the ordinary map when acting on a
+state. `on(D, source, target=output)` fixes both ends. Pure tensor replacement
+preserves the input grouping when replacing a subtree or replacing the same
+number of ordered factors. A destructive bra removes its selected factors.
+The adjoint of that bound map reinserts them in the same positions. For a
+repeated tensor factor, `on(op, pair, axes=(0,))` specifies the input
+occurrence. For repeated sectors use their inclusions, e.g.
+`joint.left @ op @ dag(joint.left)`.
 
-The binder retains local actions, ordered axes and block structure for
-lowering and caches placements by expression and space. Operators inside a
-single collapse amplitude stay coherent. Channel order, density layouts,
-Kraus weights and the joint waiting threshold are properties of the model
-and its calculation.
+Addition on matching endpoints and composition on a shared endpoint produce
+concrete maps. A combination of different local actions can instead carry
+open endpoints. A state, `on`, or the input passed to an evaluation supplies
+the enclosing system. Every summand must share the final endpoints. Products
+act from right to left, passing the output of one action to the next.
+Declared outer endpoints also constrain which intermediate is possible.
+A locally composable sequence may use its own known intermediate. If an
+enclosing intermediate requires a new declaration, bind the adjacent
+stages explicitly. Each bound operand retains its own endpoints on subsequent
+extensions. In a direct sum, lifting a local zeroth power gives a sector
+projector. Taking the zeroth power of the lifted map gives the full identity.
+
+`matrix(expr, space=...)` uses the scope for that evaluation. `on` returns
+a map with concrete endpoints. A density operand also supplies its declared
+space for inspection, including the middle of `K @ rho @ dag(K)`. A scope
+on one operand can supply the enclosing space only when all operands fit.
+Memoization reuses the binding of a shared node at the same endpoints. Lowering keeps ordered tensor lifts, sum blocks, or the required
+structural inclusions. Recovery of numerical support consumes the resulting
+concrete maps.
+
+The implementation review and independent reference cases are recorded in
+the [space binding study](operator-binding.cn.md).
 
 ## Linear Density Maps
 
@@ -112,7 +114,14 @@ Arithmetic branches must agree on the Hilbert endpoints. Composition may
 embed a blocked output into a wider input layout and arithmetic can use a
 shared wider output layout. No implicit narrowing drops coordinates. A
 difference of maps need not be positive. A no-jump selection keeps loss
-and omits only the selected recycling terms.
+and omits only the selected recycling terms. A declaration's zero-based slot
+in the ordered collapse list identifies the physical channel. An operator
+selector must match one slot by amplitude identity and occurrence after
+binding. Use slots for duplicate declarations, e.g. `no_jump=(1,)` for the
+second occurrence of a reused amplitude. Explicit placement and storage
+transfer preserve the identifying information. Freezing a genuinely
+time-dependent amplitude produces another amplitude. Jointly serializing a
+symbolic model and its selectors preserves their relationship.
 
 The Hilbert endpoints, numerical layouts, and executable preparations are
 separate. `source`, `target`, `source_layout`, and `target_layout` do not
@@ -144,9 +153,14 @@ same input and resolve a common destination; explicit settings on
 where they are not pinned. Explicit matrices of heterogeneous maps apply
 the stages to batches of basis operators and are not substituted for
 ordinary application. Their error includes any intermediate FP32 rounding.
-A full local map can act on joint operator blocks indexed
-by spectator pairs, preserving their coherences; a reduced block layout
-does not define an action on discarded coordinates.
+For a full local map $F$, the compressed input is $J_s^\dagger X J_s$.
+Apply $F$ to each block indexed by a pair of spectator coordinates. The
+result $Y$ enters the selected output as $J_tYJ_t^\dagger$. This applies also to
+imported coordinate maps without a Kraus decomposition. A reduced block layout
+defines the action only on its retained coordinates. Binding a local
+Hamiltonian and then evolving the entire sum includes free evolution of the
+other sectors. Extending an already bound local density map to one sector
+projects the input onto that sector.
 
 The symbolic time `t` is absolute and in microseconds. Solvers carry the
 interval length separately from the absolute start, so rounding the end

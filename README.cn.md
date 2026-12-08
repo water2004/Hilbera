@@ -74,7 +74,7 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 `Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到因子顺序后，`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
-没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。两个独立电子分别声明自己的基矢和空间。如果模型有意在张量积中重复使用同一空间，可以用 `on(Sz, pair, axes=(0,))` 选中第一次出现的位置。
+没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。两个独立电子分别声明自己的基矢和空间。如果模型有意在张量积中重复使用同一空间，可以用 `on(Sz, pair, axes=(0,))` 选中第一次出现的位置。对于矩形映射，可用 `on(K, source, target=output)` 同时指定输入与输出。将绑定结果用于更大的系统时，原先选中的作用范围会保留。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -127,6 +127,8 @@ psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500),
 原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
 
 模型首次计算时自动准备，后续同一空间与执行环境上的调用复用准备结果。需要指定不变分块时，直接向 `evolve` 或 `evolution_map` 传入 `layout=`。
+
+在 `evolution_map` 中，`no_jump=(L_e,)` 选择该振幅唯一对应的衰减通道。同一振幅若被声明为两个独立通道，可用从零开始的序号分别选择。例如，`no_jump=(1,)` 仅去掉第二个通道的跃迁回收项，两个通道的损失项均保留。
 
 ## 光场测量：读出光子，留下物质态
 

@@ -31,6 +31,52 @@ drift. With the same draws fixing emission at 0.13 µs, both final kets had
 2-norm error `2.78e-16` against the analytic interfering amplitudes. These
 figures apply to this CPU model. CUDA was outside the scope of this run.
 
+## Second-stage space binding
+
+The baseline is `65279f1`, the implementation is `b7493c2`. Both used the
+same local Release CPU extension, CPython 3.12, FP64, LP64 OpenBLAS 0.3.29,
+one BLAS thread and the same pinned logical CPU on an AMD EPYC 9V74.
+
+| Independent rectangular factors | Baseline binding | Revised binding | Maximum entry error, both |
+| ---: | ---: | ---: | ---: |
+| 3 | 2.48 ms | 0.66 ms | 0 |
+| 6 | 120.72 ms | 2.99 ms | 0 |
+| 9 | 2,890.39 ms | 9.96 ms | 0 |
+
+For each factor, the input is $A_i\oplus B_i$, the output is $B_i\oplus C_i$,
+and each local map sends its input basis ket to $\mathrm{i}$ times the output basis ket.
+All three sectors have dimension one and distinct identities. The measured
+operation was `on(product, source, target=output)`, median of five fresh
+space declarations at each size. Matrix inspection outside the timed region
+checked the sole nonzero entry of the product and every zero. Independent
+supports constrain the intermediate directly even though a local change can
+also stay inside its original sum.
+
+The trajectory used the same 36 × 72 × 3 × 3 construction described above.
+The ordered list had three jump channels, the waiting propagator used tensor
+factors, and random draws fixed the jump at 0.13 µs. The analytic ket error
+was $2.78\times10^{-16}$ in both revisions. Each column below is the median of
+five interleaved fresh processes. Each process ran one first trajectory and
+30 warm trajectories. RSS is the process high-water mark.
+
+| Operation | Baseline | Revised |
+| --- | ---: | ---: |
+| Prepare generator | 10.88 ms | 10.61 ms |
+| First trajectory after preparation | 11.16 ms | 10.96 ms |
+| Warm trajectory | 3.63 ms | 3.89 ms |
+| Peak RSS | 38.32 MiB | 37.64 MiB |
+
+The warm median increased by 7.1% in that run. A second five-process comparison
+with 300 warm trajectories per process measured 3.56 and 3.87 ms. To locate
+the difference, separate timed runs compared active axes, bound Hamiltonian
+and collapse trees, and the native generator's coefficient and operator
+groups. They matched. Preparation-cache lookup took about 0.002 ms in both
+versions. In two further processes per version, timing the prepared native
+action on the same grouped input gave medians of 3.24–3.30 ms and
+3.26–3.35 ms respectively. These measurements establish that structural
+factorization survives. The cause of the complete warm-call timing
+difference remains unresolved.
+
 ## Linux CPU solver strategy
 
 The baseline is main at `e1836c4`. Both checkouts used local Release builds on

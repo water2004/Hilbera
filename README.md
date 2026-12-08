@@ -111,7 +111,7 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 The input state $|e_1\rangle\otimes|n_0\rangle$ establishes the factor order. In that space, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
-Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Each independently declared electron has its own basis and operators. If a model deliberately repeats a space in a tensor product, `on(Sz, pair, axes=(0,))` selects its first occurrence.
+Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Each independently declared electron has its own basis and operators. If a model deliberately repeats a space in a tensor product, `on(Sz, pair, axes=(0,))` selects its first occurrence. For a rectangular map, `on(K, source, target=output)` fixes both endpoints. A bound map keeps that scope when used inside a larger system.
 
 ## Independent decay channels
 
@@ -136,7 +136,7 @@ Iz_mean = expectation(rho, Iz)
 psi_shot = evolve_once(psi0, dynamics, ns(100))
 ~~~
 
-Each `dissipator(...)` adds its own channel. `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
+Each `dissipator(...)` adds its own channel. In a conditional `evolution_map`, `no_jump=(L_e,)` selects the electronic decay if the amplitude names a unique channel. If an amplitude occurs twice, `no_jump=(1,)` selects declaration index 1 (the second channel). `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
 
 With CUDA installed, the same model can run successive intervals in different environments:
 
