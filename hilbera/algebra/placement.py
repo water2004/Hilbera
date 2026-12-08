@@ -627,6 +627,67 @@ def _bindings(expr, space, target, memo):
         i += 1
 
 
+def _tensor_intermediates(left, right, source, target):
+    """Candidate intermediate layouts induced by the two declared tensor endpoints."""
+    if source == target or not isinstance(source, TensorSpace) or not isinstance(target, TensorSpace):
+        return
+
+    def changes(before, after, path):
+        if before == after:
+            return
+        if path:
+            # The right map can change this subtree first, or the left can
+            # change it last. The two full-map bindings must still prove it.
+            yield _replace_tensor_subtree(source, path, after)
+            yield _replace_tensor_subtree(target, path, before)
+        if isinstance(before, TensorSpace) and isinstance(after, TensorSpace):
+            yield from changes(before.left, after.left, (*path, 0))
+            yield from changes(before.right, after.right, (*path, 1))
+
+    yield from changes(source, target, ())
+    if len(factors(source)) != len(factors(target)):
+        return
+    # A map on several ordered, noncontiguous factors need not be a subtree.
+    # Its concrete endpoint identities restrict which axes it can change.
+    for local, before, after in ((right.source, source, target), (left.target, target, source)):
+        if local in (OPEN, None) or len(factors(local)) < 2:
+            continue
+        support = factors(local)
+        paths, replacements = _tensor_leaf_paths(before), factors(after)
+        for section in _sections(support, before):
+            if len(section.axes) != len(support):
+                continue
+            middle = before
+            for path, replacement in zip(paths, replacements, strict=True):
+                if any(position[:len(path)] == path for position in section.axes):
+                    middle = _replace_tensor_subtree(middle, path, replacement)
+            yield middle
+
+
+def _composition_bindings(left, right, source, target, memo):
+    forward = _bindings(right, source, _INFER, memo)
+    if target is _INFER or target is None:
+        for b in forward:
+            for a in _bindings(left, b.target, target, memo):
+                yield _bound_binary("compose", a, b)
+        return
+
+    # Either boundary can fix the intermediate. When both transitions act
+    # inside sectors of different tensor factors, only both boundaries together
+    # specify the intermediate. Deduplicate layouts, never operator occurrences.
+    reverse = _bindings(_adjoint(left), target, _INFER, memo)
+    middles = chain((b.target for b in forward), (a.target for a in reverse),
+                    _tensor_intermediates(left, right, source, target))
+    seen = set()
+    for middle in middles:
+        if middle in seen or middle is None:
+            continue
+        seen.add(middle)
+        for b in _bindings(right, source, middle, memo):
+            for a in _bindings(left, middle, target, memo):
+                yield _bound_binary("compose", a, b)
+
+
 def _candidates(expr, space, target, memo):
     """Enumerate maps compatible with the input and optional output endpoint."""
     square = target is _INFER or target == space
@@ -639,9 +700,7 @@ def _candidates(expr, space, target, memo):
             return
         match expr.operation, expr.args:
             case "compose", (left, right):
-                for b in _bindings(right, space, _INFER, memo):
-                    for a in _bindings(left, b.target, target, memo):
-                        yield _bound_binary("compose", a, b)
+                yield from _composition_bindings(left, right, space, target, memo)
             case "add", (left, right):
                 if left is right:
                     for a in _bindings(left, space, target, memo):

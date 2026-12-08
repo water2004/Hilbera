@@ -130,3 +130,22 @@ def test_rectangular_subtree_and_noncontiguous_occurrence_can_have_the_same_outp
         selected = on(transition, source, target=target, axes=axes)
         assert selected.source == source and selected.target == target
         assert_allclose(matrix(selected), reference)
+
+
+@pytest.mark.parametrize("second_has_sectors", [False, True])
+def test_explicit_rectangular_product_endpoints_fix_the_same_action_in_either_order(second_has_sectors):
+    a, b, c0, c1, d, r, u, v, w = (Ket() for _ in range(9))
+    A, B, C, D = HilbertSpace(a), HilbertSpace(b), HilbertSpace(c0, c1), HilbertSpace(d)
+    R, U, V, W = (HilbertSpace(x) for x in (r, u, v, w))
+    source = (A | R) & ((C | V) if second_has_sectors else C)
+    target = (B | U) & ((D | W) if second_has_sectors else D)
+    first = (2j * b) @ dag(a)
+    second = d @ dag(c0 + 0.5j * c1)
+    second_block = np.array([[1, -0.5j]])
+    if second_has_sectors:
+        second_block = np.pad(second_block, ((0, 1), (0, 1)))
+    expected = np.kron(np.diag([2j, 0]), second_block)
+    for product in (first @ second, second @ first):
+        result = on(product, source, target=target)
+        assert result.source == source and result.target == target
+        assert_allclose(matrix(result), expected)
