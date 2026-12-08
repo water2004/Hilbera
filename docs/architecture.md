@@ -74,12 +74,15 @@ binding to the whole sum gives the identity on the whole sum.
 For a sector transition from E to G, the square action is
 `Jg @ D @ dag(Je)`, where the two inclusions follow the declared sum tree.
 Applied to E directly, D has output G. On a tensor input a rectangular map
-can replace its input subtree with its output. A destructive bra removes that
-subtree and its adjoint inserts the selected ket. For example,
+can replace its input subtree with its output. A destructive bra contracts
+its selected tensor factors and preserves the original grouping of the
+surviving factors. Its adjoint inserts the selected ket. For example,
 `dag(on(dag(zero_spin), spin & nuclei))` inserts the fixed electronic state
 with identity action on the original nuclei. A product of local maps acts
-from right to left on the successive spaces. Each term in a sum must reach
-the same result space. Basis order follows the tree throughout.
+from right to left on the successive spaces. If both outer endpoints are
+supplied, both constrain the intermediate. Independent changes on tensor
+factors retain their spectators from those endpoints. Each term in a sum
+must reach the same result space. Basis order follows the tree throughout.
 
 Binding requires a unique occurrence. In `G | (orbital & G)`, a square
 operator on G has two occurrences. The sum inclusions select a sector,
@@ -87,8 +90,8 @@ e.g. `nv.left @ H_g @ dag(nv.left)`. For repeated tensor factors,
 `on(op, space, axes=(0, 2))` selects ordered leaves. A rectangular action
 can also specify `target=` to distinguish a change of system from a square
 transition. If alternative positions give the same output space, the axes
-or sector inclusions still have to distinguish them. Independent electrons use independent
-primitive bases. Shared nuclei can be a common tensor factor or the same
+or sector inclusions still have to distinguish them. Independent electrons
+use independent primitive bases. Shared nuclei can be a common tensor factor or the same
 spectator on both ends of a sector transition.
 
 The binder retains local actions, ordered axes and block structure for
@@ -116,7 +119,11 @@ separate. `source`, `target`, `source_layout`, and `target_layout` do not
 lower operators or construct solvers. An `OperatorSpace` may specify an
 ordered direct-sum partition; its numeric indices are generated only when
 needed. `map.on(space=..., layout=...)` binds the source without preparing
-numerics. Kraus maps,
+numerics. For a map with known local endpoints, `map.on(joint, axes=(0, 2))`
+fixes its input occurrence. For equal input and output tensor ranks, selected
+nonadjacent axes receive the ordered output factors. For an arity change,
+group the local input into a subtree or qualify the original Kraus maps with
+their output space. Kraus maps,
 instruments, and ordinary operator application use the same rectangular
 Hilbert-space action as dynamics. Evolution maps use the backend's linear
 density flow. A blocked layout is checked on the entire selected operator

@@ -121,11 +121,8 @@ def _unique_path(local, ambient):
     return match
 
 
-def tensor_axes(local, ambient, *, exact=False):
-    """Ordered input axes for an endomorphism, or for an exact rectangular subtree."""
-    if exact:
-        _, offset = _unique_path(local, ambient)
-        return tuple(range(offset, offset + len(factors(local))))
+def tensor_axes(local, ambient):
+    """Unique ordered occurrence of the declared tensor factors."""
     matches = _ordered_matches(local, ambient)
     if matches is None:
         raise _Absent("local space is not an ordered tensor subsystem of the input space")
@@ -135,16 +132,81 @@ def tensor_axes(local, ambient, *, exact=False):
     return earliest
 
 
+def _replace_tensor_leaves(space, replacements):
+    """Rebuild the declared tree, pruning deleted leaves and empty branches."""
+    if not isinstance(space, TensorSpace):
+        return next(replacements)
+    left = _replace_tensor_leaves(space.left, replacements)
+    right = _replace_tensor_leaves(space.right, replacements)
+    if left is None or right is None:
+        return right if left is None else left
+    return space if left is space.left and right is space.right else left & right
+
+
+def _tensor_occurrences(local, joint, start=0):
+    if not local:
+        yield ()
+    else:
+        for i in range(start, len(joint) - len(local) + 1):
+            if joint[i] == local[0]:
+                for tail in _tensor_occurrences(local[1:], joint, i + 1):
+                    yield (i, *tail)
+
+
 @lru_cache(maxsize=512)
-def tensor_map_geometry(source, target, joint):
-    """Tensor-local input/output axes and surviving space for a linear map."""
-    if source == target:
+def tensor_map_geometry(source, target, joint, axes=None):
+    """Input/output axes and surviving tensor tree; restrictions fix the input occurrence."""
+    leaves = factors(joint)
+    explicit = axes is not None
+    if not explicit:
         axes = tensor_axes(source, joint)
+    elif (not isinstance(axes, tuple) or any(type(i) is not int or i < 0 or i >= len(leaves) for i in axes)
+          or axes != tuple(sorted(set(axes))) or tuple(leaves[i] for i in axes) != factors(source)):
+        raise SpaceError("selected axes must match the ordered tensor factors of the map source")
+    if source == target:
         return axes, axes, joint
-    path, start = _unique_path(source, joint)
-    inputs = tuple(range(start, start + len(factors(source))))
-    outputs = () if target is None else tuple(range(start, start + len(factors(target))))
-    return inputs, outputs, _replace_tensor_subtree(joint, path, target)
+    if target is None:
+        surviving = _replace_tensor_leaves(joint, (None if i in axes else leaf for i, leaf in enumerate(leaves)))
+        return axes, (), surviving
+    for path, subtree, start in _tensor_nodes(joint):
+        if subtree == source and start == axes[0] and axes == tuple(range(start, start + len(factors(source)))):
+            outputs = tuple(range(start, start + len(factors(target))))
+            return axes, outputs, _replace_tensor_subtree(joint, path, target)
+    if not explicit or len(axes) != len(factors(target)):
+        raise SpaceError("supply the rectangular map's output space or reorder its source into a tensor subtree")
+    replacements = dict(zip(axes, factors(target), strict=True))
+    surviving = _replace_tensor_leaves(joint, (replacements.get(i, leaf) for i, leaf in enumerate(leaves)))
+    return axes, axes, surviving
+
+
+def _bra_placements(expr, space, target, axes=None):
+    leaves = factors(space)
+    if axes is not None:
+        choices = (axes,)
+    else:
+        matches = _ordered_matches(expr.source, space)
+        if matches is None or target == space:
+            return
+        first, last = matches
+        if first == last:
+            choices = (first,)
+        elif target is _INFER:
+            raise SpaceError("ambiguous destructive placement; select the tensor axes explicitly")
+        else:
+            choices = _tensor_occurrences(factors(expr.source), leaves)
+    for selected in choices:
+        _, _, surviving = tensor_map_geometry(expr.source, None, space, selected)
+        if target is not _INFER and surviving != target:
+            continue
+        for path, subtree, start in _tensor_nodes(space):
+            if subtree == expr.source and selected == tuple(range(start, start + len(factors(subtree)))):
+                yield _embed(expr, space, path)
+                break
+        else:
+            remaining = tuple(i for i in range(len(leaves)) if i not in selected)
+            grouped = expr if surviving is None else _tensor(expr, identity(surviving).expression)
+            change = reorder(space, grouped.source, order=selected + remaining)
+            yield Expression("compose", (grouped, change.expression), space, surviving)
 
 
 def _embed(expr, space, path):
@@ -319,6 +381,7 @@ def independent_terms(space, coherent, collapse):
     return tuple(result)
 
 
+@lru_cache(maxsize=256)
 def _branches(space):
     return ((space.left, space.left_space), (space.right, space.right_space))
 
@@ -343,9 +406,21 @@ class _Section:
     include: Operator
 
 
+@lru_cache(maxsize=1024)
+def _contains(space, local):
+    """Reject impossible section prefixes before constructing any inclusions."""
+    if space == local:
+        return True
+    if isinstance(space, TensorSpace):
+        return _contains(space.left, local) or _contains(space.right, local)
+    if isinstance(space, SumSpace):
+        return _contains(space.left_space, local) or _contains(space.right_space, local)
+    return False
+
+
 def _sections(support, space, path=()):
     """Inclusions of nonempty ordered prefixes, across alternating sums/products."""
-    if not support:
+    if not support or not _contains(space, support[0]):
         return
     if support[0] == space:
         yield _Section((path,), (), (0,), (), identity(space))
@@ -728,7 +803,10 @@ def _candidates(expr, space, target, memo):
         return
     if expr.source is None:
         return
-    if square and expr.target is not None:
+    if expr.target is None:
+        yield from _bra_placements(expr, space, target)
+        return
+    if square:
         yield from _square_placements(expr, space)
     if target not in (_INFER, None, space) and expr.target is not None:
         yield from _between(expr, space, target)
@@ -741,9 +819,7 @@ def _candidates(expr, space, target, memo):
                 output = _replace_tensor_subtree(space, path, expr.target)
                 if target is not _INFER and target != output:
                     continue
-                if expr.target is None:
-                    yield _embed(expr, space, path)
-                elif output not in seen:
+                if output not in seen:
                     seen.add(output)
                     yield from _bindings(expr, space, output, memo)
 
@@ -842,6 +918,9 @@ def _place_axes(expr, space, axes, target):
 
     def choices():
         for term in _bindings(expr, local, local if target == space else _INFER, memo):
+            if term.target is None:
+                yield from _bra_placements(term, space, target, axes)
+                continue
             if term.target == local:
                 candidate = tensor_lift(term, space, axes)
             elif target not in (_INFER, None, space) and term.target is not None:
@@ -850,6 +929,8 @@ def _place_axes(expr, space, axes, target):
             elif path is not None:
                 candidate = _embed(term, space, path)
             else:
+                _, _, output = tensor_map_geometry(term.source, term.target, space, axes)
+                yield from _between(term, space, output, axes)
                 continue
             if target is _INFER or target == candidate.target:
                 yield candidate

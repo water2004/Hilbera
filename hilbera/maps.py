@@ -231,9 +231,17 @@ class OperatorMap:
             right = _with_target(right, target)
         return _BoundMap(kind, (left, right), source, target)
 
-    def on(self, space: Space | None = None, *, layout: OperatorSpace | None = None) -> OperatorMap:
-        """Bind the source space and optional block layout without numerical preparation."""
-        bound = self._bind(self._input_layout(space, layout))
+    def on(self, space: Space | None = None, *, layout: OperatorSpace | None = None,
+           axes: tuple[int, ...] | None = None) -> OperatorMap:
+        """Bind a layout; axes select an occurrence of a map with known local endpoints."""
+        source = self._input_layout(space, layout)
+        if axes is None:
+            bound = self._bind(source)
+        else:
+            if not isinstance(axes, tuple):
+                raise SpaceError("axes must be a tuple of tensor axis indices")
+            inner = self._bind(self._input_layout())
+            bound = _bind_local_map(inner, source, axes)
         if self._bound is bound:
             return self
         return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound,
@@ -391,11 +399,13 @@ def _with_target(bound, layout):
     return _BoundMap("compose", (bridge, bound), bound.source, layout)
 
 
-def _bind_local_map(inner, source):
+def _bind_local_map(inner, source, axes=None):
     if inner.source.blocks or inner.target.blocks or source.blocks:
         raise SpaceError("a block-restricted map cannot determine its action on a joint operator")
     a, b = inner.source.space, inner.target.space
-    axes, output_axes, surviving = tensor_map_geometry(a, b, source.space)
+    axes, output_axes, surviving = tensor_map_geometry(a, b, source.space, axes)
+    if inner.source == source and inner.target.space == surviving:
+        return inner
     target = source if surviving == source.space else OperatorSpace(surviving)
     return _BoundMap("local", (inner, axes, output_axes), source, target)
 

@@ -13,7 +13,7 @@ extension, FP64, one pinned CPU and one OpenBLAS thread. The joint space
 has 36 and 72 matter levels and two three-level field or spectator factors.
 One collective jump records the coherent sum of emissions, and two separate
 channels act when the record is occupied. The old model used explicit
-operator products for the record. The migrated model uses `@` and takes its
+operator tensor products for the record. The migrated model uses `@` and takes its
 space from the input ket.
 
 | Operation | Solver baseline | Ordinary operator algebra |

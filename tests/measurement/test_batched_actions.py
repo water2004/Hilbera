@@ -120,3 +120,41 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
     assert output.source == output.target == target
     assert_allclose(hb.matrix(output), expected @ x @ expected.conj().T)
     assert_allclose(weighted.matrix(), np.kron(expected.conj(), expected))
+
+
+def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypatch):
+    from hilbera.measurement import operations
+
+    a, m, k, s, n = (hb.HilbertSpace(hb.Ket(), hb.Ket()) for _ in range(5))
+    amplitude = np.arange(1, 33).reshape(2, 2, 2, 2, 2) + 0.25j
+    amplitude /= np.linalg.norm(amplitude)
+    joint = a & ((m & k) & (s & n))
+    record = a.basis[0] & k.basis[1]
+    bra = hb.dag(record)
+    psi = hb.ket(joint, amplitude.ravel())
+    surviving = m & (s & n)
+    result = hb.kraus_map([bra]) @ hb.density(psi)
+    column = amplitude[0, :, 1, :].ravel()
+    assert result.source == result.target == surviving
+    assert_allclose(hb.matrix(result), np.outer(column, column.conj()))
+    compile_measurement = operations._compile
+    def check_local(instrument, exe, spectators=1):
+        assert instrument.source == a & k and spectators == surviving.dim
+        return compile_measurement(instrument, exe, spectators)
+
+    monkeypatch.setattr(operations, "_compile", check_local)
+    instrument = hb.Instrument({(i, j): hb.dag(x & y) for i, x in enumerate(a.basis) for j, y in enumerate(k.basis)})
+    branch = hb.measurement_outcomes(psi, instrument)[1]
+    assert branch.outcome == (0, 1) and branch.state.space == surviving
+    assert branch.probability == pytest.approx(np.vdot(column, column).real)
+    assert_allclose(hb.matrix(branch.state).ravel(), column / np.linalg.norm(column))
+
+    repeated = (a & k) & k
+    with pytest.raises(hb.SpaceError, match="ambiguous"):
+        hb.on(bra, repeated)
+    x = amplitude.reshape(8, 4)[:, 0]
+    for axes, expected in (((0, 1), x.reshape(2, 2, 2)[0, 1, :]),
+                           ((0, 2), x.reshape(2, 2, 2)[0, :, 1])):
+        actual = hb.on(bra, repeated, axes=axes) @ hb.ket(repeated, x)
+        assert actual.space is k
+        assert_allclose(hb.matrix(actual).ravel(), expected)

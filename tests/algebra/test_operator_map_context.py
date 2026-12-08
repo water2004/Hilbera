@@ -180,3 +180,30 @@ def test_block_layouts_are_propagated_but_not_inferred_from_values():
         (identity_map(blocked) @ f) @ x
     with pytest.raises(SpaceError, match="intermediate"):
         _ = (identity_map(blocked) @ f).target_layout
+
+
+def test_bound_rectangular_map_selects_an_ordered_occurrence():
+    import numpy as np
+    from hilbera import OperatorMap
+
+    a, k, b = (HilbertSpace(Ket(), Ket()) for _ in range(3))
+    local_in, local_out = a & k, b & k
+    joint, output = (a & k) & k, (b & k) & k
+    rng = np.random.default_rng(721)
+    # A general linear map on operators preserves every off-diagonal spectator block.
+    coefficients = rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16))
+    channel = OperatorMap(OperatorSpace(local_in), OperatorSpace(local_out), coefficients)
+    x = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
+    with pytest.raises(SpaceError, match="ambiguous"):
+        channel.on(joint)
+    for axes in ((0, 1), (0, 2)):
+        remaining = next(i for i in range(3) if i not in axes)
+        permutation = np.arange(8).reshape(2, 2, 2).transpose(*axes, remaining).reshape(4, 2)
+        expected = np.empty_like(x)
+        for p in permutation.T:
+            for q in permutation.T:
+                block = x[np.ix_(p, q)]
+                expected[np.ix_(p, q)] = (coefficients @ block.ravel(order="F")).reshape(4, 4, order="F")
+        actual = channel.on(joint, axes=axes) @ operator(x, source=joint, target=joint)
+        assert actual.source == actual.target == output
+        assert_allclose(matrix(actual), expected)
