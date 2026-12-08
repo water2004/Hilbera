@@ -280,3 +280,54 @@ def test_duplicate_declarations_can_be_selected_by_slot():
     for selectors in ((decay,), (True,), (-1,), (2,), (0, 0)):
         with pytest.raises(ValueError, match="distinct collapse"):
             evolution_map(model, 0, no_jump=selectors).on(spin)
+
+
+def test_channel_occurrences_survive_regrouping_and_serialization():
+    import pickle
+
+    spin, g, e = _qubit()
+    spectator, b, _ = _qubit()
+    pair = spin & spectator
+    system = pair & spin
+    decay = g @ dag(e)
+    first = on(on(decay, pair), system)
+    last = on(decay, system, axes=(2,))
+    model = dissipator(first) + dissipator(last)
+    initial = density(e & b & e)
+    duration = .4
+    survival = exp(-duration)
+    reference = np.zeros(8)
+    reference[4:6] = survival * (1 - survival), survival**2
+    # The direct selector and the two-stage declaration share one physical site.
+    selector = on(decay, system, axes=(0,))
+    model, selector, initial = pickle.loads(pickle.dumps((model, selector, initial)))
+    quiet = evolution_map(model, duration, no_jump=(selector,)) @ initial
+    assert_allclose(matrix(quiet), np.diag(reference), atol=1e-12)
+
+
+def test_channel_scope_freezing_and_resident_transfer():
+    from hilbera import Dynamics, at_time, identity, t, transfer
+
+    A, a, _ = _qubit()
+    B, b, _ = _qubit()
+    C, _, _ = _qubit()
+    joint = A | B
+    extended = joint | C
+    # The two zeroth powers acquire different identities on the extra sector.
+    amplitude = ((a @ dag(a)) + (b @ dag(b)))**0
+    local = on(amplitude, joint)
+    full = on(amplitude, extended)
+    model = dissipator(local)
+    with pytest.raises(ValueError, match="distinct collapse"):
+        evolution_map(model, 0, no_jump=(full,)).on(extended)
+    evolution_map(model, 0, no_jump=(on(local, extended),)).on(extended)
+
+    resident = evolve(density(a), coherent(identity(A)), 0)
+    moved = transfer(resident, precision="fp32")
+    timed = (1 + t) * resident
+    fixed = at_time(timed, 0)
+    for declared in (dissipator(resident), Dynamics(A, (), (resident.expression,))):
+        evolution_map(declared, 0, no_jump=(moved,)).on(A)
+    with pytest.raises(ValueError, match="distinct collapse"):
+        evolution_map(dissipator(timed), 0, no_jump=(fixed,)).on(A)
+    evolution_map(dissipator(timed), 0, no_jump=(on(timed, A),)).on(A)

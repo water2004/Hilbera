@@ -586,18 +586,17 @@ def _rebase_paths(space, inner, outer):
                  for leaf, placed in zip(leaves, outer, strict=True) if path[:len(leaf)] == leaf)
 
 
-def _operator_occurrence(value, source, target, axes=None):
+def _operator_occurrence(expr, source, target, axes=None):
     """A symbol's input/output positions, independent of binding stages and caches."""
-    expr = value.expression
     if expr.source is OPEN:
         # A polynomial in different local maps acquires its first complete
         # endpoints here. Its scope matters (e.g. the identity of a zeroth power).
         if axes == tuple(range(len(factors(source)))):
             axes = None
         return (source, target, axes), _tensor_leaf_paths(source), _tensor_leaf_paths(target)
-    previous = getattr(value, "_occurrence", None)
+    previous = expr.operand.occurrence
     if (expr.source, expr.target) == (source, target):
-        return previous or (None, _tensor_leaf_paths(source), _tensor_leaf_paths(target))
+        return previous
     pairs = occurrence_pairs(expr.source, expr.target, source, target, axes)
     occurrence = next(pairs, None)
     if occurrence is None or next(pairs, None) is not None:
@@ -609,10 +608,17 @@ def _operator_occurrence(value, source, target, axes=None):
             _rebase_paths(expr.target, outputs, occurrence[1]))
 
 
-def _inherit_occurrence(result, value, axes):
-    occurrence = _operator_occurrence(value, result.source, result.target, axes)
-    object.__setattr__(result, "_symbol", value._symbol)
-    object.__setattr__(result, "_occurrence", occurrence)
+@lru_cache(maxsize=512)
+def _named_binding(original, bound, axes=None):
+    """A fresh scoped node shares its symbol with precisely this input amplitude."""
+    occurrence = _operator_occurrence(original, bound.source, bound.target, axes)
+    return bound.as_placement(original, occurrence)
+
+
+def place_amplitude(expr, space):
+    """Bind one declared collapse amplitude, retaining its location for selectors."""
+    bound = place_square(expr, space)
+    return expr if bound is expr else _named_binding(expr, bound)
 
 
 def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | Bra:
@@ -633,10 +639,9 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
 
         if expr.scoped or isinstance(value, DensityOperator):
             return value
-    result = from_node(expr.with_scope())
-    if isinstance(value, Operator) and isinstance(result, Operator):
-        _inherit_occurrence(result, value, axes)
-    return result
+    if isinstance(value, Operator) and expr.target is not None:
+        return from_node(_named_binding(value.expression, expr, axes))
+    return from_node(expr.with_scope())
 
 
 @lru_cache(maxsize=256)

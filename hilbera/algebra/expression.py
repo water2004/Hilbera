@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import cmath
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 from functools import cache
@@ -12,6 +12,7 @@ from math import isfinite
 from numbers import Number, Real
 from operator import add, mul, neg, pow, truediv
 from struct import pack
+from threading import Lock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,6 +24,14 @@ class _Ambient(Enum):
 
 
 OPEN = _Ambient.REQUIRED
+_symbol_lock = Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _Operand:
+    # Declarations use this token without retaining previous numerical storage.
+    symbol: object = field(default_factory=object)
+    occurrence: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
@@ -36,6 +45,20 @@ class Expression:
     # A concrete map can supply its own endpoints for context-free inspection.
     # Open expressions never acquire an endpoint from an unfinished subtree.
     scoped: bool = False
+    _operand: _Operand | None = field(default=None, repr=False, kw_only=True)
+
+    @property
+    def operand(self):
+        """Stable symbol for this amplitude, allocated only for binding or selection."""
+        if self._operand is None:
+            with _symbol_lock:
+                if self._operand is None:
+                    object.__setattr__(self, "_operand", _Operand())
+        return self._operand
+
+    def as_placement(self, original, occurrence):
+        alias = _Operand(original.operand.symbol, occurrence)
+        return replace(self, scoped=True, _operand=alias)
 
     def with_scope(self):
         if self.source is OPEN:
@@ -47,7 +70,8 @@ class Expression:
         # an inherited flag, whose operand scopes are still in the graph.
         operation, args, source, target, *hint = state
         for name, value in (("operation", operation), ("args", args), ("source", source),
-                            ("target", target), ("scoped", source is not OPEN and bool(hint and hint[0]))):
+                            ("target", target), ("scoped", source is not OPEN and bool(hint and hint[0])),
+                            ("_operand", hint[1] if len(hint) > 1 else None)):
             object.__setattr__(self, name, value)
 
 

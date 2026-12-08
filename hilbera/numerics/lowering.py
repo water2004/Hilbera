@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import replace
 from functools import cache, lru_cache
 from threading import RLock
 from weakref import WeakKeyDictionary
@@ -96,16 +97,12 @@ def move_value(value, exe):
     expr = migrate(value.expression)
     if expr is value.expression:
         return value
+    if isinstance(value, Operator):
+        expr = replace(expr, _operand=value.expression.operand)
     if isinstance(value, DensityOperator):
         positive = value.positive_by_construction and not changed_precision(value.expression, exe)
-        result = density_expression(expr, positive_by_construction=positive)
-    else:
-        result = from_node(expr)
-    if isinstance(value, Operator):
-        object.__setattr__(result, "_symbol", value._symbol)
-        if hasattr(value, "_occurrence"):
-            object.__setattr__(result, "_occurrence", value._occurrence)
-    return result
+        return density_expression(expr, positive_by_construction=positive)
+    return from_node(expr)
 
 
 @cache

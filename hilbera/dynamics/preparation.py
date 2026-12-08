@@ -5,7 +5,7 @@ from functools import cache, lru_cache
 from numbers import Integral
 
 from ..algebra.linear import Operator, SpaceError
-from ..algebra.placement import _operator_occurrence, common_space, place_square
+from ..algebra.placement import common_space, place_amplitude
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
 from ..numerics.lowering import storage_owners
@@ -75,18 +75,6 @@ def operator_flow(prepared, layout, silent):
     return prepared.flow(layout, silent)
 
 
-def _same_channel(selector, declared, space):
-    if selector.expression is declared.expression:
-        return True
-    if selector._symbol is not declared._symbol:
-        return False
-    try:
-        place_square(selector.expression, space)
-        return _operator_occurrence(selector, space, space) == _operator_occurrence(declared, space, space)
-    except SpaceError:
-        return False
-
-
 def silent_channels(model, no_jump):
     selected = []
     for collapse in no_jump:
@@ -95,8 +83,12 @@ def silent_channels(model, no_jump):
             if 0 <= collapse < len(model.collapse_terms):
                 matches = [int(collapse)]
         elif isinstance(collapse, Operator):
-            matches = [i for i, declared in enumerate(model._collapse_origins)
-                       if _same_channel(collapse, declared, model.space)]
+            try:
+                operand = place_amplitude(collapse.expression, model.space).operand
+            except SpaceError:
+                pass
+            else:
+                matches = [i for i, term in enumerate(model.collapse_terms) if term.operand == operand]
         if len(matches) != 1 or matches[0] in selected:
             raise ValueError("each no-jump selector must identify one distinct collapse term in the model")
         selected.append(matches[0])

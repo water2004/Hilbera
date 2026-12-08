@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import pi
 
 from ..algebra.expression import OPEN, Expression, is_endomorphism
-from ..algebra.linear import Operator, SpaceError, from_node, real
-from ..algebra.placement import place_square
+from ..algebra.linear import Operator, SpaceError, real
+from ..algebra.placement import _named_binding, place_amplitude, place_square
 from ..algebra.spaces import Space, require_space
 
 
@@ -18,7 +18,6 @@ class Dynamics:
     space: Space | None
     coherent_terms: tuple[Expression, ...]
     collapse_terms: tuple[Expression, ...]
-    _collapse_origins: tuple[Operator, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.space is not None:
@@ -28,19 +27,29 @@ class Dynamics:
             if any(not isinstance(expr, Expression) or expr.source is None or expr.target is None
                    for expr in terms):
                 raise SpaceError("every evolution term must be an operator")
-            if name == "collapse_terms" and not self._collapse_origins:
-                object.__setattr__(self, "_collapse_origins", tuple(from_node(term) for term in terms))
             if self.space is not None:
-                terms = tuple(place_square(expr, self.space) for expr in terms)
+                bind = place_amplitude if name == "collapse_terms" else place_square
+                terms = tuple(bind(expr, self.space) for expr in terms)
             object.__setattr__(self, name, terms)
         if not (self.coherent_terms or self.collapse_terms):
             raise TypeError("dynamics needs at least one term")
 
+    def __setstate__(self, state):
+        space, coherent, collapse, *legacy = state
+        if legacy:
+            # Previous symbolic pickles stored separate, unbound origins.
+            origins, = legacy
+            originals = (item.expression if isinstance(item, Operator) else item for item in origins)
+            collapse = tuple(term if term is original else _named_binding(original, term)
+                             for original, term in zip(originals, collapse, strict=True))
+        object.__setattr__(self, "space", space)
+        object.__setattr__(self, "coherent_terms", coherent)
+        object.__setattr__(self, "collapse_terms", collapse)
+
     def _on(self, space: Space) -> Dynamics:
         if self.space == space:
             return self
-        return Dynamics(space, self.coherent_terms, self.collapse_terms,
-                        _collapse_origins=self._collapse_origins)
+        return Dynamics(space, self.coherent_terms, self.collapse_terms)
 
     def __add__(self, other: Dynamics) -> Dynamics:
         if not isinstance(other, Dynamics):
@@ -48,8 +57,7 @@ class Dynamics:
         coherent = self.coherent_terms + other.coherent_terms
         collapse = self.collapse_terms + other.collapse_terms
         space = self.space if self.space == other.space else None
-        return Dynamics(space, coherent, collapse,
-                        _collapse_origins=self._collapse_origins + other._collapse_origins)
+        return Dynamics(space, coherent, collapse)
 
 
 def _operator_term(op: Operator):
@@ -69,7 +77,7 @@ def coherent(H: Operator) -> Dynamics:
 def dissipator(L: Operator) -> Dynamics:
     """Add D[L]; L includes the square root of the rate in inverse microseconds."""
     space, expr = _operator_term(L)
-    return Dynamics(space, (), (expr,), _collapse_origins=(L,))
+    return Dynamics(space, (), (expr,))
 
 
 def ns(value) -> float:

@@ -129,26 +129,30 @@ class Bra(_Vector):
 
 
 class Operator(_Linear):
-    # Binding aliases share a symbol; new mathematical amplitudes get a new one.
-    __slots__ = ("_symbol", "_occurrence")
+    __slots__ = ()
 
     def __getstate__(self):
         return object.__getstate__(self)[1]
 
     def __setstate__(self, state):
-        # Older values saved only the node in the inherited dataclass state.
+        # Restore the node and any density positivity flag from symbolic pickles.
         slots = state if isinstance(state, dict) else {"_node": state[0]}
-        for name, value in slots.items():
-            if name != "_placed_from":
-                object.__setattr__(self, name, value)
-        if "_symbol" not in slots:
-            object.__setattr__(self, "_symbol", object())
+        node = slots["_node"]
         if "_placed_from" in slots:
-            from .placement import _inherit_occurrence
+            from .placement import _named_binding
 
             parent, axes = slots["_placed_from"]
             if isinstance(parent, Operator):
-                _inherit_occurrence(self, parent, axes)
+                node = _named_binding(parent.expression, node, axes)
+        elif "_symbol" in slots:
+            # Transitional pickles held the same physical address on the wrapper.
+            from .expression import _Operand
+            from dataclasses import replace
+
+            node = replace(node, _operand=_Operand(slots["_symbol"], slots.get("_occurrence")))
+        object.__setattr__(self, "_node", node)
+        if "_positive_by_construction" in slots:
+            object.__setattr__(self, "_positive_by_construction", slots["_positive_by_construction"])
 
     def __init__(self):
         raise TypeError("construct an Operator with algebra or operator(matrix, source=..., target=...)")
@@ -228,8 +232,6 @@ def from_node(expr: Expression):
     else:
         cls = Bra if expr.target is None else Operator
     value = object.__new__(cls)
-    if cls is Operator:
-        object.__setattr__(value, "_symbol", object())
     object.__setattr__(value, "_node", expr)
     return value
 
