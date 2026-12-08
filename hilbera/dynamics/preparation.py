@@ -4,9 +4,8 @@ import atexit
 from functools import cache, lru_cache
 from numbers import Integral
 
-from ..algebra.expression import Expression
 from ..algebra.linear import Operator, SpaceError
-from ..algebra.placement import common_space, place_square
+from ..algebra.placement import _operator_occurrence, common_space, place_square
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
 from ..numerics.lowering import storage_owners
@@ -76,43 +75,16 @@ def operator_flow(prepared, layout, silent):
     return prepared.flow(layout, silent)
 
 
-def _channel_lineage(op):
-    """The declaration followed by explicit scopes, from local to ambient."""
-    if isinstance(op, Expression):
-        # A serialized model from before scoped selectors kept the original node.
-        return op, ()
-    scopes = []
-    while (binding := getattr(op, "_placed_from", None)) is not None:
-        parent, axes = binding
-        e = op.expression
-        scopes.append(((e.source, e.target, axes), e))
-        op = parent
-    return op.expression, tuple(reversed(scopes))
-
-
 def _same_channel(selector, declared, space):
-    base, placements = _channel_lineage(selector)
-    original, scopes = _channel_lineage(declared)
-    if base is not original:
+    if selector.expression is declared.expression:
+        return True
+    if selector._symbol is not declared._symbol:
         return False
-    shared = base
-    for (key, term), (other, _) in zip(placements, scopes):
-        if key != other:
-            break
-        shared = term
-    else:
-        if len(placements) == len(scopes):
-            return True
-
-    # Qualifying an otherwise unique occurrence preserves its channel identity.
-    # When the common ancestor has several occurrences only equal, explicitly
-    # scoped declarations distinguish which channel should lose its recycling.
     try:
-        place_square(shared, space)
         place_square(selector.expression, space)
+        return _operator_occurrence(selector, space, space) == _operator_occurrence(declared, space, space)
     except SpaceError:
         return False
-    return True
 
 
 def silent_channels(model, no_jump):

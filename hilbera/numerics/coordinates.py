@@ -137,7 +137,7 @@ def _freeze_at_time(time, resolve):
         if time is None:
             raise ValueError("supply time to evaluate a time-dependent expression")
         args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
-        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.has_context)
+        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.scoped)
         if expr.source is None and expr.target is None:
             value = evaluate_scalar(fixed, time, resolve=resolve)
             return Expression("scalar", (value,), None, None)

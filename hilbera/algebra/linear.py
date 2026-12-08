@@ -62,7 +62,7 @@ class _Linear:
         if scalar is NotImplemented:
             return NotImplemented
         expr = self.expression
-        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr), has_context=expr.has_context)
+        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr), scoped=expr.scoped)
 
     __rmul__ = __mul__
 
@@ -77,14 +77,7 @@ class _Linear:
             return NotImplemented
         if isinstance(self, Scalar) or isinstance(other, Scalar):
             raise SpaceError("use * for scalar multiplication")
-        from .states import DensityOperator
-
-        left, right = self.expression, other.expression
-        if isinstance(self, DensityOperator):
-            left = left.with_context()
-        if isinstance(other, DensityOperator):
-            right = right.with_context()
-        return _binary("compose", left, right)
+        return _binary("compose", self.expression, other.expression)
 
 
 def _tensor(left: Expression, right: Expression) -> Expression:
@@ -136,7 +129,8 @@ class Bra(_Vector):
 
 
 class Operator(_Linear):
-    __slots__ = ("_placed_from",)
+    # Binding aliases share a symbol; new mathematical amplitudes get a new one.
+    __slots__ = ("_symbol", "_occurrence")
 
     def __getstate__(self):
         return object.__getstate__(self)[1]
@@ -145,7 +139,16 @@ class Operator(_Linear):
         # Older values saved only the node in the inherited dataclass state.
         slots = state if isinstance(state, dict) else {"_node": state[0]}
         for name, value in slots.items():
-            object.__setattr__(self, name, value)
+            if name != "_placed_from":
+                object.__setattr__(self, name, value)
+        if "_symbol" not in slots:
+            object.__setattr__(self, "_symbol", object())
+        if "_placed_from" in slots:
+            from .placement import _inherit_occurrence
+
+            parent, axes = slots["_placed_from"]
+            if isinstance(parent, Operator):
+                _inherit_occurrence(self, parent, axes)
 
     def __init__(self):
         raise TypeError("construct an Operator with algebra or operator(matrix, source=..., target=...)")
@@ -156,7 +159,7 @@ class Operator(_Linear):
         expr = self.expression
         if not is_endomorphism(expr):
             raise SpaceError("operator powers require the same source and target space")
-        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), has_context=expr.has_context)
+        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), scoped=expr.scoped)
 
 
 class Scalar(_Linear):
@@ -215,8 +218,8 @@ class Scalar(_Linear):
         return _scalar_unary("conj", self)
 
 
-def from_expression(source, target, operation: str, args: tuple, *, has_context=False):
-    return from_node(Expression(operation, args, source, target, has_context))
+def from_expression(source, target, operation: str, args: tuple, *, scoped=False):
+    return from_node(Expression(operation, args, source, target, scoped))
 
 
 def from_node(expr: Expression):
@@ -225,6 +228,8 @@ def from_node(expr: Expression):
     else:
         cls = Bra if expr.target is None else Operator
     value = object.__new__(cls)
+    if cls is Operator:
+        object.__setattr__(value, "_symbol", object())
     object.__setattr__(value, "_node", expr)
     return value
 
@@ -253,7 +258,9 @@ def _binary(operation, left, right):
             node = Expression(operation, (left, right), source, target)
     else:
         node = contextual_binary(operation, left, right)
-    return from_node(node.with_context() if left.has_context or right.has_context else node)
+    if node.source is not OPEN and (left.scoped or right.scoped):
+        node = node.with_scope()
+    return from_node(node)
 
 
 def is_unbound(vector: Ket) -> bool:
@@ -353,4 +360,4 @@ def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
     expr = value.expression
-    return from_expression(expr.target, expr.source, "dag", (expr,), has_context=expr.has_context)
+    return from_expression(expr.target, expr.source, "dag", (expr,), scoped=expr.scoped)

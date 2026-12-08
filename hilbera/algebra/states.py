@@ -36,7 +36,8 @@ def density_expression(expr: Expression, *, positive_by_construction: bool = Fal
     if expr.source is None or expr.source is OPEN or expr.source != expr.target:
         raise SpaceError("a density requires an endomorphism on one declared space")
     result = object.__new__(DensityOperator)
-    object.__setattr__(result, "_node", expr)
+    object.__setattr__(result, "_symbol", object())
+    object.__setattr__(result, "_node", expr.with_scope())
     object.__setattr__(result, "_positive_by_construction", positive_by_construction)
     return result
 

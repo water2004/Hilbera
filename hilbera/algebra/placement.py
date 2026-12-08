@@ -1,15 +1,21 @@
 """Bind local expressions to a declared sum or ordered tensor product."""
 
-from dataclasses import dataclass
 from functools import lru_cache, reduce
 from itertools import chain
 from operator import and_
 
 from .expression import OPEN, Expression, is_endomorphism
 from .linear import Bra, Operator, SpaceError, _tensor, dag, from_node
+from .occurrences import (
+    _child_paths, _occurrences, _product, _selected_axes, _tensor_leaf_paths, occurrence_pairs, section_layout,
+    selected_occurrences, validate_axes,
+)
 from .spaces import (
     Space, SumSpace, TensorSpace, _replace_tensor_subtree, _tensor_nodes, factors, identity, reorder, require_space,
 )
+
+
+_INFER = object()
 
 
 class _Absent(SpaceError):
@@ -37,77 +43,69 @@ def _ordered_matches(local, ambient):
     return earliest, tuple(len(leaves) - 1 - axis for axis in reversed(latest))
 
 
+class ContextRequired(SpaceError):
+    """Inspection requires a declared joint input or output."""
+
+
+@lru_cache(maxsize=512)
+def _inspection_endpoints(expr):
+    """Outer endpoint proposals from actual state/binding declarations in the DAG."""
+    if expr.source is not OPEN:
+        return ((expr.source, expr.target),) if expr.scoped else ()
+    match expr.operation, expr.args:
+        case "add", (left, right):
+            pairs = (*_inspection_endpoints(left), *_inspection_endpoints(right))
+        case "compose", (left, right):
+            # An anchor in the middle supplies the output for its right-hand
+            # neighbour and the input for its left-hand neighbour.
+            pairs = []
+            for source, middle in _inspection_endpoints(right):
+                for a in _bindings(left, middle, _INFER, {}):
+                    pairs.append((source, a.target))
+            for middle, target in _inspection_endpoints(left):
+                for b in _bindings(_adjoint(right), middle, _INFER, {}):
+                    pairs.append((b.target, target))
+        case "dag", (a,):
+            pairs = ((t, s) for s, t in _inspection_endpoints(a))
+        case ("scale", (_, a)) | ("power", (a, _)):
+            return _inspection_endpoints(a)
+        case _:
+            raise ValueError(f"unsupported contextual operation {expr.operation!r}")
+    return tuple(dict.fromkeys(pairs))
+
+
 def common_space(terms):
-    """Use an agreed square endpoint, or the unique explicitly supplied scope."""
+    """An agreed square endpoint or a unique declared scope fitting every term."""
     terms = tuple(terms)
     if not terms:
         return None
     space = terms[0].source
     if space not in (None, OPEN) and all(term.source == term.target == space for term in terms):
         return space
-    try:
-        anchors = {resolve_ambient(term).source for term in terms if term.has_context}
-        if len(anchors) == 1:
-            space, = anchors
+    proposals = {s for term in terms for s, t in _inspection_endpoints(term) if s == t}
+    valid = []
+    for space in proposals:
+        try:
             for term in terms:
                 place_square(term, space)
-            return space
-    except SpaceError:
-        pass
-    return None
+        except SpaceError:
+            continue
+        valid.append(space)
+    return valid[0] if len(valid) == 1 else None
 
 
 @lru_cache(maxsize=512)
 def resolve_ambient(expr):
-    """Inspect using only scopes actually supplied by a state or explicit binding."""
+    """Inspect on endpoints supplied by a concrete operand of this expression."""
     if expr.source is not OPEN:
         return expr
-    if not expr.has_context:
-        raise SpaceError("supply the joint tensor space or direct sum before evaluating this operator")
-    match expr.operation, expr.args:
-        case ("compose" | "add") as operation, (left, right):
-            if left.has_context and right.has_context:
-                a, b = resolve_ambient(left), resolve_ambient(right)
-                match = (a.source, a.target) == (b.source, b.target) if operation == "add" else a.source == b.target
-                if not match:
-                    if operation == "compose":
-                        return _unique_binding(_compose_scoped(a, b))
-                    raise SpaceError("the operand scopes differ; supply the joint tensor space or direct sum")
-            elif right.has_context:
-                b = resolve_ambient(right)
-                a = place(left, b.source, target=b.target) if operation == "add" else place(left, b.target)
-            else:
-                a = resolve_ambient(left)
-                b = place(right, a.source, target=a.target) if operation == "add" else (
-                    _adjoint(place(_adjoint(right), a.source)))
-            return _bound_binary(operation, a, b)
-        case "dag", (operand,):
-            return _adjoint(resolve_ambient(operand))
-        case "scale", (coefficient, operand):
-            value = resolve_ambient(operand)
-            return Expression("scale", (coefficient, value), value.source, value.target)
-        case "power", (operand, n):
-            value = resolve_ambient(operand)
-            if not is_endomorphism(value):
-                raise SpaceError("operator powers require the same source and target space")
-            return Expression("power", (value, n), value.source, value.target)
-    raise ValueError(f"unsupported contextual operation {expr.operation!r}")
-
-
-def _compose_scoped(left, right):
-    """Either explicit operand can supply the shared intermediate endpoint."""
+    def placements():
+        for source, target in _inspection_endpoints(expr):
+            yield from _bindings(expr, source, target, {})
     try:
-        lifted = place(left, right.target)
+        return _unique_binding(placements())
     except _Absent:
-        pass
-    else:
-        yield _bound_binary("compose", lifted, right)
-    try:
-        backwards = place(_adjoint(right), left.source)
-    except _Absent:
-        pass
-    else:
-        yield _bound_binary("compose", left, _adjoint(backwards))
+        raise ContextRequired("supply the joint tensor space or direct sum before evaluating this operator") from None
 
 
 def _unique_path(local, ambient):
@@ -156,8 +154,7 @@ def _tensor_occurrences(local, joint, start=0):
 def tensor_map_geometry(source, target, joint, axes=None):
     """Input/output axes and surviving tensor tree; restrictions fix the input occurrence."""
     leaves = factors(joint)
-    explicit = axes is not None
-    if not explicit:
+    if axes is None:
         axes = tensor_axes(source, joint)
     elif (not isinstance(axes, tuple) or any(type(i) is not int or i < 0 or i >= len(leaves) for i in axes)
           or axes != tuple(sorted(set(axes))) or tuple(leaves[i] for i in axes) != factors(source)):
@@ -171,41 +168,11 @@ def tensor_map_geometry(source, target, joint, axes=None):
         if subtree == source and start == axes[0] and axes == tuple(range(start, start + len(factors(source)))):
             outputs = tuple(range(start, start + len(factors(target))))
             return axes, outputs, _replace_tensor_subtree(joint, path, target)
-    if not explicit or len(axes) != len(factors(target)):
-        raise SpaceError("supply the rectangular map's output space or reorder its source into a tensor subtree")
+    if len(axes) != len(factors(target)):
+        raise _Absent("supply the rectangular map's output space or reorder its source into a tensor subtree")
     replacements = dict(zip(axes, factors(target), strict=True))
     surviving = _replace_tensor_leaves(joint, (replacements.get(i, leaf) for i, leaf in enumerate(leaves)))
     return axes, axes, surviving
-
-
-def _bra_placements(expr, space, target, axes=None):
-    leaves = factors(space)
-    if axes is not None:
-        choices = (axes,)
-    else:
-        matches = _ordered_matches(expr.source, space)
-        if matches is None or target == space:
-            return
-        first, last = matches
-        if first == last:
-            choices = (first,)
-        elif target is _INFER:
-            raise SpaceError("ambiguous destructive placement; select the tensor axes explicitly")
-        else:
-            choices = _tensor_occurrences(factors(expr.source), leaves)
-    for selected in choices:
-        _, _, surviving = tensor_map_geometry(expr.source, None, space, selected)
-        if target is not _INFER and surviving != target:
-            continue
-        for path, subtree, start in _tensor_nodes(space):
-            if subtree == expr.source and selected == tuple(range(start, start + len(factors(subtree)))):
-                yield _embed(expr, space, path)
-                break
-        else:
-            remaining = tuple(i for i in range(len(leaves)) if i not in selected)
-            grouped = expr if surviving is None else _tensor(expr, identity(surviving).expression)
-            change = reorder(space, grouped.source, order=selected + remaining)
-            yield Expression("compose", (grouped, change.expression), space, surviving)
 
 
 def _embed(expr, space, path):
@@ -229,230 +196,132 @@ def tensor_lift(expr, space, axes):
     return Expression("lift", (expr, axes), space, space)
 
 
-@lru_cache(maxsize=256)
-def _branches(space):
-    return ((space.left, space.left_space), (space.right, space.right_space))
+def _sector_include(space, paths):
+    """Map the selected natural-order sector into the ambient space; None is identity."""
+    if not paths or paths == ((),):
+        return None
+    if isinstance(space, SumSpace):
+        side = paths[0][0]
+        branch = space.right if side else space.left
+        inside = _sector_include(branch.source, _child_paths(paths, side))
+        return branch if inside is None else branch @ inside
+    left = _sector_include(space.left, _child_paths(paths, 0))
+    right = _sector_include(space.right, _child_paths(paths, 1))
+    if left is None and right is None:
+        return None
+    return from_node(_tensor((left or identity(space.left)).expression, (right or identity(space.right)).expression))
 
 
-def _zero_lift(expr, Js, Jt):
-    result = from_node(expr)
-    if Jt.expression.operation != "identity":
+def _inclusion(space, paths, local, spectator):
+    """J from local ⊗ ordered spectators to the selected ambient sector."""
+    natural, axes, _ = section_layout(space, paths)
+    include = _sector_include(space, paths)
+    grouped = _product(local, spectator)
+    other = tuple(i for i in range(len(factors(natural))) if i not in axes)
+    order = tuple((axes + other).index(i) for i in range(len(axes) + len(other)))
+    if grouped != natural or order != tuple(range(len(order))):
+        change = reorder(grouped, natural, order=order)
+        include = change if include is None else include @ change
+    return include
+
+
+def _extend(expr, source, target, src, dst):
+    """Lower a proved occurrence pair, retaining tensor lifts and diagonal blocks."""
+    if source == target:
+        if isinstance(source, SumSpace) and src[0] and dst[0] and src[0][0] == dst[0][0]:
+            side = src[0][0]
+            branch = source.right_space if side else source.left_space
+            inner = _extend(expr, branch, branch, _child_paths(src, side), _child_paths(dst, side))
+            blocks = (_zero(source.left_space), inner) if side else (inner, _zero(source.right_space))
+            return Expression("sum", blocks, source, source)
+        if isinstance(source, TensorSpace):
+            leaves, paths = factors(source), _tensor_leaf_paths(source)
+            axes = _selected_axes(source, src)
+            roots = tuple(paths[i] for i in axes)
+            if roots == src == dst and is_endomorphism(expr):
+                return tensor_lift(expr, source, axes)
+            if len(axes) < len(paths):
+                active = reduce(and_, (leaves[i] for i in axes))
+                def restrict(selected):
+                    return tuple(new + path[len(old):] for old, new in zip(roots, _tensor_leaf_paths(active), strict=True)
+                                 for path in selected if path[:len(old)] == old)
+                inner = _extend(expr, active, active, restrict(src), restrict(dst))
+                return tensor_lift(inner, source, axes)
+    if expr.source == source and expr.target == target:
+        return expr
+    # A subtree replacement has the same J geometry with no permutations.
+    # Verify both path lists: equal output trees alone do not identify a site.
+    if target is not None:
+        for path, subtree, _ in _tensor_nodes(source):
+            if subtree != expr.source or _replace_tensor_subtree(source, path, expr.target) != target:
+                continue
+            if (src == tuple(path + p for p in _tensor_leaf_paths(expr.source))
+                    and dst == tuple(path + p for p in _tensor_leaf_paths(expr.target))):
+                return _embed(expr, source, path)
+    _, _, spectator = section_layout(source, src)
+    local = expr if spectator is None else _tensor(expr, identity(spectator).expression)
+    Js = _inclusion(source, src, expr.source, spectator)
+    Jt = None if expr.target is None else _inclusion(target, dst, expr.target, spectator)
+    result = from_node(local)
+    if Jt is not None:
         result = Jt @ result
-    if Js.expression.operation != "identity":
+    if Js is not None:
         result = result @ dag(Js)
     return result.expression
 
 
-@dataclass(frozen=True, slots=True)
-class _Section:
-    # Paths identify actual occurrences even when two sectors or factors
-    # are the very same object. Spectators retain their declaration order.
-    axes: tuple[tuple[int, ...], ...]
-    branches: tuple[tuple[tuple[int, ...], int], ...]
-    gaps: tuple[int, ...]  # Number of preceding spectator factors for each selected axis.
-    spectators: tuple[Space, ...]
-    include: Operator
-
-
-@lru_cache(maxsize=1024)
-def _contains(space, local):
-    """Reject impossible section prefixes before constructing any inclusions."""
-    if space == local:
-        return True
-    if isinstance(space, TensorSpace):
-        return _contains(space.left, local) or _contains(space.right, local)
-    if isinstance(space, SumSpace):
-        return _contains(space.left_space, local) or _contains(space.right_space, local)
-    return False
-
-
-def _sections(support, space, path=()):
-    """Inclusions of nonempty ordered prefixes, across alternating sums/products."""
-    if not support or not _contains(space, support[0]):
+def map_occurrences(local_source, local_target, space, target=_INFER, axes=None):
+    """Outer output and two occurrence paths, independent of operator coordinates."""
+    if axes is not None:
+        validate_axes(space, axes)
+    if local_source == space and (target is _INFER or local_target == target) and axes is None:
+        dst = () if local_target is None else _tensor_leaf_paths(local_target)
+        yield local_target, _tensor_leaf_paths(space), dst
         return
-    if support[0] == space:
-        yield _Section((path,), (), (0,), (), identity(space))
+    if local_source is None:
         return
-    if isinstance(space, SumSpace):
-        for side, (J, branch) in enumerate(_branches(space)):
-            for section in _sections(support, branch, (*path, side)):
-                inside = section.include
-                include = J if inside.expression.operation == "identity" else J @ inside
-                yield _Section(section.axes, ((path, side), *section.branches), section.gaps, section.spectators, include)
-    if isinstance(space, TensorSpace):
-        def with_spectator(parts, subtree, side):
-            yield _Section((), (), (), factors(subtree), identity(subtree))
-            yield from _sections(parts, subtree, (*path, side))
-
-        for a in with_spectator(support, space.left, 0):
-            n = len(a.axes)
-            for b in with_spectator(support[n:], space.right, 1):
-                m = len(b.axes)
-                active = n + m
-                if not active:
-                    continue
-                rest = a.spectators + b.spectators
-                grouped = reduce(and_, support[:active])
-                if rest:
-                    grouped = grouped & reduce(and_, rest)
-                natural = a.include.source & b.include.source
-                right_spectators = active + len(a.spectators)
-                order = (*range(n), *range(active, right_spectators), *range(n, active),
-                         *range(right_spectators, active + len(rest)))
-                if all(item.include.expression.operation == "identity" for item in (a, b)):
-                    include = identity(space)
-                else:
-                    include = from_node(_tensor(a.include.expression, b.include.expression))
-                if grouped != natural or order != tuple(range(len(order))):
-                    change = reorder(grouped, natural, order=order)
-                    include = change if include.expression.operation == "identity" else include @ change
-                gaps = a.gaps + tuple(len(a.spectators) + gap for gap in b.gaps)
-                yield _Section(a.axes + b.axes, a.branches + b.branches, gaps, rest, include)
-
-
-def _same_spectators(s, t):
-    return s.spectators == t.spectators and set(s.gaps) == set(t.gaps)
-
-
-def _section_pairs(expr, source, target, axes=None):
-    sources, targets = factors(expr.source), factors(expr.target)
-    for s in _sections(sources, source):
-        if len(s.axes) != len(sources):
-            continue
-        if axes is not None:
-            selected = tuple(i for i, leaf in enumerate(_tensor_leaf_paths(source))
-                             if any(p[:len(leaf)] == leaf for p in s.axes))
-            if axes != selected:
-                continue
-        for t in _sections(targets, target):
-            if len(t.axes) == len(targets) and _same_spectators(s, t):
-                yield s, t
-
-
-@lru_cache(maxsize=256)
-def _tensor_leaf_paths(space):
-    return tuple(path for path, subtree, _ in _tensor_nodes(space) if not isinstance(subtree, TensorSpace))
-
-
-def _between(expr, source, target, axes=None):
-    """Place a map between declared endpoints, retaining proved subtree structure."""
-    pairs = _section_pairs(expr, source, target, axes)
-    first = next(pairs, None)
-    if first is None:
+    if local_target is None:
+        for src in selected_occurrences(local_source, space, axes):
+            _, _, surviving = section_layout(space, src)
+            if target is _INFER or target == surviving:
+                yield surviving, src, ()
         return
-    second = next(pairs, None)
-    if second is None:
-        # The section search above also checked for other ordered placements.
-        # Only now can the cheaper identity-tensor representation be selected.
-        for path, subtree, offset in _tensor_nodes(source):
-            if subtree != expr.source:
-                continue
-            if axes is not None and axes != tuple(range(offset, offset + len(factors(subtree)))):
-                continue
-            if _replace_tensor_subtree(source, path, expr.target) == target:
-                yield _embed(expr, source, path)
-                return
-        yield _section_lift(expr, (first[0],), (first[1],))
+
+    def fixed(output):
+        for src, dst in occurrence_pairs(local_source, local_target, space, output, axes):
+            yield output, src, dst
+
+    if target is not _INFER:
+        if target is not None:
+            yield from fixed(target)
         return
-    for s, t in chain((first, second), pairs):
-        yield _section_lift(expr, (s,), (t,))
 
-
-def _section_lift(expr, inputs, outputs):
-    if all(not section.spectators and section.include.expression.operation == "identity"
-           for section in inputs + outputs):
-        source = reduce(and_, (section.include.target for section in inputs))
-        target = reduce(and_, (section.include.target for section in outputs))
-        if source == expr.source and target == expr.target:
-            return expr
-    Js = from_node(reduce(_tensor, (section.include.expression for section in inputs)))
-    Jt = from_node(reduce(_tensor, (section.include.expression for section in outputs)))
-    rest = tuple(factor for section in inputs for factor in section.spectators)
-    local = from_node(expr)
-    if rest:
-        local = from_node(_tensor(local.expression, identity(reduce(and_, rest)).expression))
-
-    def align(sections, J, support):
-        active, spectator = 0, len(factors(support)) - len(rest)
-        order = []
-        for section in sections:
-            n, m = len(section.axes), len(section.spectators)
-            order.extend(range(active, active + n))
-            order.extend(range(spectator, spectator + m))
-            active, spectator = active + n, spectator + m
-        order = tuple(order)
-        return J if support == J.source and order == tuple(range(len(order))) else (
-            J @ reorder(support, J.source, order=order))
-
-    return _zero_lift(local.expression, align(inputs, Js, local.source), align(outputs, Jt, local.target))
-
-
-def _tensor_sectors(expr, space):
+    yield from fixed(space)
+    if local_source == local_target:
+        return
+    # Only an actual tensor occurrence determines a new outer space. Entering
+    # a sum sector cannot determine the other sectors of a new output sum.
     leaves = factors(space)
-    sources, targets = factors(expr.source), factors(expr.target)
-
-    # A local operator, including one on a composite sector, may act inside
-    # a single factor of the ambient product.
-    for axis, leaf in enumerate(leaves):
-        for term in _square_placements(expr, leaf):
-            yield tensor_lift(term, space, (axis,))
-
-    if min(len(sources), len(targets)) <= 1:
-        return
-
-    # Shared spectator axes are skipped. Each active axis uses either the
-    # same sector on both ends or a transition between disjoint sectors.
-    def options(src, tgt, start):
-        if not src or not tgt:
-            if not src and not tgt:
-                yield (), (), (), False
-            return
-        for axis in range(start, len(leaves)):
-            leaf = leaves[axis]
-            for s in _sections(src, leaf):
-                for t in _sections(tgt, leaf):
-                    if not _same_spectators(s, t):
-                        continue
-                    same = s.axes == t.axes
-                    choices = dict(t.branches)
-                    transition = not is_endomorphism(expr) and any(
-                        choices.get(path, side) != side for path, side in s.branches)
-                    if not (same or transition):
-                        continue
-                    for axes, inputs, outputs, crosses in options(src[len(s.axes):], tgt[len(t.axes):], axis + 1):
-                        yield (axis, *axes), (s, *inputs), (t, *outputs), crosses or transition
-
-    for axes, inputs, outputs, crosses in options(sources, targets, 0):
-        if len(axes) < 2 or (not is_endomorphism(expr) and not crosses):
+    seen = {space}
+    choices = (axes,) if axes is not None else _tensor_occurrences(factors(local_source), leaves)
+    for selected in choices:
+        if tuple(leaves[i] for i in selected) != factors(local_source):
             continue
-        yield tensor_lift(_section_lift(expr, inputs, outputs), space, axes)
+        try:
+            _, _, output = tensor_map_geometry(local_source, local_target, space, selected)
+        except _Absent:
+            continue
+        if output not in seen:
+            seen.add(output)
+            yield from fixed(output)
 
 
-def _square_placements(expr, space):
-    if expr.source == expr.target == space:
+def _atomic_bindings(expr, space, target, axes=None):
+    if expr.source == space and (target is _INFER or expr.target == target) and axes is None:
         yield expr
-    elif isinstance(space, SumSpace):
-        if not is_endomorphism(expr):
-            # Cross the two immediate branches here. Transitions entirely in
-            # one branch are found by recursion, so each placement occurs once.
-            branches = _branches(space)
-            for (Js, source), (Jt, target) in (branches, branches[::-1]):
-                for term in _between(expr, source, target):
-                    yield _zero_lift(term, Js, Jt)
-        for i, sector in enumerate((space.left_space, space.right_space)):
-            for term in _square_placements(expr, sector):
-                other = space.left_space if i else space.right_space
-                blocks = (_zero(other), term) if i else (term, _zero(other))
-                yield Expression("sum", blocks, space, space)
-    elif isinstance(space, TensorSpace):
-        if any(isinstance(leaf, SumSpace) for leaf in factors(space)):
-            yield from _tensor_sectors(expr, space)
-        elif is_endomorphism(expr):
-            try:
-                axes = tensor_axes(expr.source, space)
-            except _Absent:
-                return
-            yield tensor_lift(expr, space, axes)
+        return
+    for output, src, dst in map_occurrences(expr.source, expr.target, space, target, axes):
+        yield _extend(expr, space, output, src, dst)
 
 
 @lru_cache(maxsize=256)
@@ -501,14 +370,6 @@ def _square_only(expr):
     raise ValueError(f"unsupported contextual operation {expr.operation!r}")
 
 
-def _square_context(expr, space):
-    if expr.operation in ("add", "compose"):
-        return _bound_binary(expr.operation, *(place_square(arg, space) for arg in expr.args))
-    args = tuple(place_square(arg, space) if isinstance(arg, Expression) and arg.source is not None else arg
-                 for arg in expr.args)
-    return Expression(expr.operation, args, space, space)
-
-
 @lru_cache(maxsize=512)
 def _adjoint(expr):
     """Reverse open maps before their input and intermediate spaces are known."""
@@ -530,14 +391,12 @@ def _adjoint(expr):
     return Expression("dag", (expr,), expr.target, expr.source)
 
 
-_INFER = object()
 
-
-def _bindings(expr, space, target, memo):
-    """Replay alternatives lazily so shared expressions are placed once per context."""
-    key = expr, space, target
+def _bindings(expr, space, target, memo, hint=_INFER):
+    """Replay a DAG node for these exact constraints within one binding request."""
+    key = expr, space, target, hint
     if key not in memo:
-        memo[key] = [], _candidates(expr, space, target, memo)
+        memo[key] = [], _candidates(expr, space, target, memo, hint)
     values, pending = memo[key]
     i = 0
     while True:
@@ -550,126 +409,122 @@ def _bindings(expr, space, target, memo):
         i += 1
 
 
-def _tensor_intermediates(left, right, source, target):
-    """Candidate intermediate layouts induced by the two declared tensor endpoints."""
-    if source == target or not isinstance(source, TensorSpace) or not isinstance(target, TensorSpace):
+def _atomic_outputs(expr, source, destination):
+    """Only the axes touched by this input occurrence can change declaration."""
+    if not isinstance(source, TensorSpace) or not isinstance(destination, TensorSpace):
         return
-
-    def changes(before, after, path):
-        if before == after:
-            return
-        if path:
-            # The right map can change this subtree first, or the left can
-            # change it last. The two full-map bindings must still prove it.
-            yield _replace_tensor_subtree(source, path, after)
-            yield _replace_tensor_subtree(target, path, before)
-        if isinstance(before, TensorSpace) and isinstance(after, TensorSpace):
-            yield from changes(before.left, after.left, (*path, 0))
-            yield from changes(before.right, after.right, (*path, 1))
-
-    yield from changes(source, target, ())
-    if len(factors(source)) != len(factors(target)):
+    before, after = factors(source), factors(destination)
+    if len(before) != len(after) or expr.source is None or expr.target is None:
         return
-    # A map on several ordered, noncontiguous factors need not be a subtree.
-    # Its concrete endpoint identities restrict which axes it can change.
-    for local, before, after in ((right.source, source, target), (left.target, target, source)):
-        if local in (OPEN, None) or len(factors(local)) < 2:
-            continue
-        support = factors(local)
-        paths, replacements = _tensor_leaf_paths(before), factors(after)
-        for section in _sections(support, before):
-            if len(section.axes) != len(support):
-                continue
-            middle = before
-            for path, replacement in zip(paths, replacements, strict=True):
-                if any(position[:len(path)] == path for position in section.axes):
-                    middle = _replace_tensor_subtree(middle, path, replacement)
-            yield middle
+    for paths in _occurrences(factors(expr.source), source):
+        selected = _selected_axes(source, paths)
+        leaves = (after[i] if i in selected else old for i, old in enumerate(before))
+        yield _replace_tensor_leaves(source, leaves)
 
 
-def _composition_bindings(left, right, source, target, memo):
-    forward = _bindings(right, source, _INFER, memo)
+def _composition_bindings(left, right, source, target, memo, hint):
+    """A shared edge must be reached by one of its two incident maps."""
+    destination = hint if target is _INFER else target
+    forward = _bindings(right, source, _INFER, memo, destination)
     if target is _INFER or target is None:
         for b in forward:
-            for a in _bindings(left, b.target, target, memo):
+            for a in _bindings(left, b.target, target, memo, destination):
                 yield _bound_binary("compose", a, b)
         return
-
-    # Either boundary can fix the intermediate. When both transitions act
-    # inside sectors of different tensor factors, only both boundaries together
-    # specify the intermediate. Deduplicate layouts, never operator occurrences.
-    reverse = _bindings(_adjoint(left), target, _INFER, memo)
-    middles = chain((b.target for b in forward), (a.target for a in reverse),
-                    _tensor_intermediates(left, right, source, target))
-    seen = set()
-    for middle in middles:
-        if middle in seen or middle is None:
+    # The same intermediate can be discovered from both ends. Bind its
+    # two maps once; distinct occurrences with that endpoint still count.
+    reverse = _bindings(_adjoint(left), target, _INFER, memo, source)
+    middles = set()
+    for bound in chain(forward, reverse):
+        middle = bound.target
+        if middle in middles or middle is None:
             continue
-        seen.add(middle)
+        middles.add(middle)
         for b in _bindings(right, source, middle, memo):
             for a in _bindings(left, middle, target, memo):
                 yield _bound_binary("compose", a, b)
 
 
-def _candidates(expr, space, target, memo):
-    """Enumerate maps compatible with the input and optional output endpoint."""
-    square = target is _INFER or target == space
-    if expr.source is OPEN:
-        if _square_only(expr) and square:
-            try:
-                yield _square_context(expr, space)
-            except _Absent:
-                pass
-            return
-        match expr.operation, expr.args:
-            case "compose", (left, right):
-                yield from _composition_bindings(left, right, space, target, memo)
-            case "add", (left, right):
-                if left is right:
-                    for a in _bindings(left, space, target, memo):
-                        yield _bound_binary("add", a, a)
-                elif target is _INFER:
-                    # Either summand may declare the otherwise missing output.
-                    seen = set()
-                    for operand in (left, right):
-                        for bound in _bindings(operand, space, _INFER, memo):
-                            if bound.target not in seen:
-                                seen.add(bound.target)
-                                yield from _bindings(expr, space, bound.target, memo)
-                else:
-                    for a in _bindings(left, space, target, memo):
-                        for b in _bindings(right, space, target, memo):
-                            yield _bound_binary("add", a, b)
-            case "scale", (c, arg):
-                for bound in _bindings(arg, space, target, memo):
-                    yield Expression("scale", (c, bound), space, bound.target)
-            case "dag", (arg,):
-                yield from _bindings(_adjoint(arg), space, target, memo)
-        return
-    if expr.source == space and (target is _INFER or expr.target == target):
-        yield expr
-        return
-    if expr.source is None:
-        return
-    if expr.target is None:
-        yield from _bra_placements(expr, space, target)
-        return
-    if square:
-        yield from _square_placements(expr, space)
-    if target not in (_INFER, None, space) and expr.target is not None:
-        yield from _between(expr, space, target)
-    elif not is_endomorphism(expr) and target != space:
-        # Without a declared output, a changing map can replace an exact
-        # input subtree. Check each resulting layout for alternative placements.
+def _group_bindings(terms, source, target, memo, hint=_INFER):
+    """Parallel summands or Kraus arms must all reach the same output."""
+    terms = tuple(terms)
+    unique = tuple(dict.fromkeys(terms))
+    if target is _INFER:
         seen = set()
-        for path, subtree, _ in _tensor_nodes(space):
-            if subtree == expr.source:
-                output = _replace_tensor_subtree(space, path, expr.target)
-                if target is not _INFER and target != output:
-                    continue
+        for term in unique:
+            for bound in _bindings(term, source, _INFER, memo, hint):
+                if bound.target not in seen:
+                    seen.add(bound.target)
+                    yield from _group_bindings(terms, source, bound.target, memo)
+        return
+    choices = {term: _bindings(term, source, target, memo) for term in unique}
+    first = {term: next(stream, None) for term, stream in choices.items()}
+    if any(value is None for value in first.values()):
+        return
+    yield tuple(first[term] for term in terms)
+    # Once two real placements share these endpoints, downstream constraints
+    # cannot distinguish them. There is no need for a Cartesian product.
+    for term, stream in choices.items():
+        alternate = next(stream, None)
+        if alternate is not None:
+            yield tuple(alternate if arg is term else first[arg] for arg in terms)
+            return
+
+
+def _candidates(expr, space, target, memo, hint):
+    if expr.source is not OPEN:
+        seen = set()
+        for bound in _atomic_bindings(expr, space, target):
+            seen.add(bound.target)
+            yield bound
+        if target is _INFER and hint is not _INFER and hint != space:
+            for output in _atomic_outputs(expr, space, hint):
                 if output not in seen:
                     seen.add(output)
-                    yield from _bindings(expr, space, output, memo)
+                    yield from _atomic_bindings(expr, space, output)
+        return
+    # A product of endomorphisms on a single declared system needs no
+    # intermediate system proposal. Use the same DAG memo as other operands.
+    if target is _INFER and hint is _INFER and _square_only(expr):
+        target = space
+    match expr.operation, expr.args:
+        case "compose", (left, right):
+            if target == space and _square_only(expr):
+                for a, b in _group_bindings((left, right), space, space, memo):
+                    yield _bound_binary("compose", a, b)
+            else:
+                yield from _composition_bindings(left, right, space, target, memo, hint)
+        case "add", (left, right):
+            for a, b in _group_bindings((left, right), space, target, memo, hint):
+                yield _bound_binary("add", a, b)
+        case "scale", (c, arg):
+            for bound in _bindings(arg, space, target, memo, hint):
+                yield Expression("scale", (c, bound), space, bound.target)
+        case "dag", (arg,):
+            yield from _bindings(_adjoint(arg), space, target, memo, hint)
+        case "power", (arg, n):
+            if target is _INFER or target == space:
+                for bound in _bindings(arg, space, space, memo):
+                    yield Expression("power", (bound, n), space, space)
+        case _:
+            raise ValueError(f"unsupported contextual operation {expr.operation!r}")
+
+
+def place_group(expressions, source, *, target=_INFER):
+    """Bind Kraus operators with joint input and common output constraints."""
+    require_space(source)
+    memo = {}
+    try:
+        choices = _group_bindings(expressions, source, target, memo)
+        first = next(choices, None)
+        if first is None:
+            raise _Absent("operators have no placement with shared input and target spaces")
+        second = next(choices, None)
+        if second is not None:
+            raise SpaceError("ambiguous group placement; specify the output and local occurrences")
+        return first
+    finally:
+        memo.clear()
 
 
 def _unique_binding(choices):
@@ -724,6 +579,42 @@ def contextual_binary(operation, left, right):
     raise SpaceError("composition requires matching intermediate spaces or a unique map placement")
 
 
+def _rebase_paths(space, inner, outer):
+    """Express positions inside a local factor in the enclosing coordinate tree."""
+    leaves = _tensor_leaf_paths(space)
+    return tuple(placed + path[len(leaf):] for path in inner
+                 for leaf, placed in zip(leaves, outer, strict=True) if path[:len(leaf)] == leaf)
+
+
+def _operator_occurrence(value, source, target, axes=None):
+    """A symbol's input/output positions, independent of binding stages and caches."""
+    expr = value.expression
+    if expr.source is OPEN:
+        # A polynomial in different local maps acquires its first complete
+        # endpoints here. Its scope matters (e.g. the identity of a zeroth power).
+        if axes == tuple(range(len(factors(source)))):
+            axes = None
+        return (source, target, axes), _tensor_leaf_paths(source), _tensor_leaf_paths(target)
+    previous = getattr(value, "_occurrence", None)
+    if (expr.source, expr.target) == (source, target):
+        return previous or (None, _tensor_leaf_paths(source), _tensor_leaf_paths(target))
+    pairs = occurrence_pairs(expr.source, expr.target, source, target, axes)
+    occurrence = next(pairs, None)
+    if occurrence is None or next(pairs, None) is not None:
+        raise SpaceError("operator does not identify a unique occurrence at the declared endpoints")
+    if previous is None:
+        return None, *occurrence
+    scope, inputs, outputs = previous
+    return (scope, _rebase_paths(expr.source, inputs, occurrence[0]),
+            _rebase_paths(expr.target, outputs, occurrence[1]))
+
+
+def _inherit_occurrence(result, value, axes):
+    occurrence = _operator_occurrence(value, result.source, result.target, axes)
+    object.__setattr__(result, "_symbol", value._symbol)
+    object.__setattr__(result, "_occurrence", occurrence)
+
+
 def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | Bra:
     """Bind to an input space. Select an output or ordered tensor axes when needed."""
     if not isinstance(value, (Operator, Bra)):
@@ -740,50 +631,31 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
     if expr is value.expression:
         from .states import DensityOperator
 
-        if expr.has_context or isinstance(value, DensityOperator):
+        if expr.scoped or isinstance(value, DensityOperator):
             return value
-    result = from_node(expr.with_context())
-    if isinstance(result, Operator):
-        # A collapse channel may later be selected through its bound operator.
-        # Keep this relation on the public value, independent of node caches.
-        object.__setattr__(result, "_placed_from", (value, axes))
+    result = from_node(expr.with_scope())
+    if isinstance(value, Operator) and isinstance(result, Operator):
+        _inherit_occurrence(result, value, axes)
     return result
 
 
 @lru_cache(maxsize=256)
 def _place_axes(expr, space, axes, target):
     leaves = factors(space)
-    if (not isinstance(axes, tuple) or not axes or any(type(i) is not int for i in axes)
-            or axes != tuple(sorted(set(axes))) or axes[0] < 0 or axes[-1] >= len(leaves)):
-        raise SpaceError("axes must be a nonempty tuple of increasing tensor axis indices")
-    path, local = next(((path, subtree) for path, subtree, start in _tensor_nodes(space)
-                        if axes == tuple(range(start, start + len(factors(subtree))))),
-                       (None, None))
-    if path is None:
+    validate_axes(space, axes)
+    if expr.source is not OPEN:
+        return _unique_binding(_atomic_bindings(expr, space, target, axes))
+    # For a deferred expression the chosen axes declare one complete local
+    # context for its operands; preserve the parent grouping if it exists.
+    local = next((subtree for _, subtree, i in _tensor_nodes(space)
+                  if axes == tuple(range(i, i + len(factors(subtree))))), None)
+    if local is None:
         local = reduce(and_, (leaves[i] for i in axes))
-
     memo = {}
-
-    def choices():
-        for term in _bindings(expr, local, local if target == space else _INFER, memo):
-            if term.target is None:
-                yield from _bra_placements(term, space, target, axes)
-                continue
-            if term.target == local:
-                candidate = tensor_lift(term, space, axes)
-            elif target not in (_INFER, None, space) and term.target is not None:
-                yield from _between(term, space, target, axes)
-                continue
-            elif path is not None:
-                candidate = _embed(term, space, path)
-            else:
-                _, _, output = tensor_map_geometry(term.source, term.target, space, axes)
-                yield from _between(term, space, output, axes)
-                continue
-            if target is _INFER or target == candidate.target:
-                yield candidate
-
     try:
+        def choices():
+            for term in _bindings(expr, local, local if target == space else _INFER, memo):
+                yield from _atomic_bindings(term, space, target, axes)
         return _unique_binding(choices())
     finally:
         memo.clear()

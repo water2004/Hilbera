@@ -13,7 +13,6 @@ from numbers import Number, Real
 from operator import add, mul, neg, pow, truediv
 from struct import pack
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from .spaces import Space
@@ -26,9 +25,6 @@ class _Ambient(Enum):
 OPEN = _Ambient.REQUIRED
 
 
-_scoped_nodes = WeakKeyDictionary()
-
-
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Expression:
     """None is a scalar endpoint; OPEN endpoints await a common input or square context."""
@@ -37,21 +33,21 @@ class Expression:
     args: tuple
     source: Space | None | _Ambient
     target: Space | None | _Ambient
-    has_context: bool = False  # A density operand or explicit binding supplies a scope for inspection.
+    # A concrete map can supply its own endpoints for context-free inspection.
+    # Open expressions never acquire an endpoint from an unfinished subtree.
+    scoped: bool = False
 
-    def with_context(self):
-        if self.has_context:
-            return self
-        scoped = _scoped_nodes.get(self)
-        if scoped is None:
-            scoped = _scoped_nodes.setdefault(self, replace(self, has_context=True))
-        return scoped
+    def with_scope(self):
+        if self.source is OPEN:
+            raise ValueError("an open expression has no endpoints to declare")
+        return self if self.scoped else replace(self, scoped=True)
 
     def __setstate__(self, state):
-        # Older symbolic models serialized the four mathematical fields.
-        operation, args, source, target, *scope = state
+        # Symbolic models predate endpoint hints. Earlier open nodes stored
+        # an inherited flag, whose operand scopes are still in the graph.
+        operation, args, source, target, *hint = state
         for name, value in (("operation", operation), ("args", args), ("source", source),
-                            ("target", target), ("has_context", bool(scope and scope[0]))):
+                            ("target", target), ("scoped", source is not OPEN and bool(hint and hint[0]))):
             object.__setattr__(self, name, value)
 
 

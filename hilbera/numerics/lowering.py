@@ -8,7 +8,7 @@ from threading import RLock
 from weakref import WeakKeyDictionary
 
 from ..algebra.expression import Expression, evaluate_scalar
-from ..algebra.linear import from_expression, from_node
+from ..algebra.linear import Operator, from_expression, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
 from .basis_order import permuted_indices, shape
@@ -89,17 +89,23 @@ def move_value(value, exe):
                 return expr
             out = lowerer(exe)(expr)
             return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32, single or exe.fp32),
-                              expr.source, expr.target)
+                              expr.source, expr.target, expr.scoped)
         args = tuple(migrate(a) if isinstance(a, Expression) else a for a in expr.args)
-        return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.has_context)
+        return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.scoped)
 
     expr = migrate(value.expression)
     if expr is value.expression:
         return value
     if isinstance(value, DensityOperator):
         positive = value.positive_by_construction and not changed_precision(value.expression, exe)
-        return density_expression(expr, positive_by_construction=positive)
-    return from_node(expr)
+        result = density_expression(expr, positive_by_construction=positive)
+    else:
+        result = from_node(expr)
+    if isinstance(value, Operator):
+        object.__setattr__(result, "_symbol", value._symbol)
+        if hasattr(value, "_occurrence"):
+            object.__setattr__(result, "_occurrence", value._occurrence)
+    return result
 
 
 @cache
