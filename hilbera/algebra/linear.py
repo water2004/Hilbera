@@ -62,7 +62,7 @@ class _Linear:
         if scalar is NotImplemented:
             return NotImplemented
         expr = self.expression
-        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr))
+        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr), ambient=expr.ambient)
 
     __rmul__ = __mul__
 
@@ -77,39 +77,59 @@ class _Linear:
             return NotImplemented
         if isinstance(self, Scalar) or isinstance(other, Scalar):
             raise SpaceError("use * for scalar multiplication")
-        return _binary("compose", self.expression, other.expression)
+        left, right = self.expression, other.expression
+        if isinstance(self, Operator) and isinstance(other, Operator):
+            from .placement import _adjoint, place
+            from .states import DensityOperator
 
-    def __or__(self, other: _Linear) -> _Linear:
-        return self._combine(other, "sum")
+            # A density supplies the intermediate space in A @ rho or rho @ B.
+            # Remember the resulting input so the rest of a sandwich keeps its
+            # typed endpoints, including when A changes a subsystem.
+            left_state = isinstance(self, DensityOperator) or left.ambient is not None
+            right_state = isinstance(other, DensityOperator) or right.ambient is not None
+            if left_state or right_state:
+                if left.source != right.target:
+                    try:
+                        if right_state and not left_state:
+                            left = place(left, right.target)
+                        elif left_state and not right_state:
+                            right = _adjoint(place(_adjoint(right), left.source))
+                    except SpaceError:
+                        # The density can also be used as a local observable in a
+                        # larger, yet unspecified, system.
+                        pass
+                if left.source == right.target and right.source is not OPEN:
+                    return _binary("compose", left, right, ambient=right.source)
+        return _binary("compose", left, right)
 
-    def __and__(self, other: _Linear) -> _Linear:
-        return self._combine(other, "tensor")
 
-    def _combine(self, other: _Linear, operation: str) -> _Linear:
-        if not isinstance(other, _Linear):
+def _tensor(left: Expression, right: Expression) -> Expression:
+    """Tensor two concrete maps, omitting scalar endpoints in the product."""
+    def endpoint(a, b):
+        return b if a is None else a if b is None else a & b
+
+    return Expression("tensor", (left, right), endpoint(left.source, right.source),
+                      endpoint(left.target, right.target))
+
+
+class _Vector(_Linear):
+    __slots__ = ()
+
+    def __and__(self, other):
+        if type(self) is not type(other):
             return NotImplemented
-        both_operators = isinstance(self, Operator) and isinstance(other, Operator)
-        if isinstance(self, Scalar) or isinstance(other, Scalar):
-            raise SpaceError("use * for scalar multiplication")
-        a, b = _resolve(self.expression), _resolve(other.expression)
-        if operation == "tensor":
-            def factor(a, b):
-                return b if a is None else a if b is None else a & b
+        return from_node(_tensor(self.expression, other.expression))
 
-            return from_expression(factor(a.source, b.source), factor(a.target, b.target), operation, (a, b))
-        if not both_operators and type(self) is not type(other):
-            raise SpaceError("direct sum requires two kets, two bras, or two operators")
-        source, target = a.source, a.target
-        operation = "stack_kets" if source is None else "stack_bras" if target is None else "sum"
-        return from_expression(
-            None if source is None else source | b.source,
-            None if target is None else target | b.target,
-            operation,
-            (a, b),
-        )
+    def __or__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        left, right = self.expression, other.expression
+        if isinstance(self, Ket):
+            return from_expression(None, left.target | right.target, "stack_kets", (left, right))
+        return from_expression(left.source | right.source, None, "stack_bras", (left, right))
 
 
-class Ket(_Linear):
+class Ket(_Vector):
     __slots__ = ()
 
     def __init__(self):
@@ -120,7 +140,7 @@ class Ket(_Linear):
         return self.target
 
 
-class Bra(_Linear):
+class Bra(_Vector):
     __slots__ = ()
 
     def __init__(self):
@@ -143,7 +163,11 @@ class Operator(_Linear):
         expr = self.expression
         if not is_endomorphism(expr):
             raise SpaceError("operator powers require the same source and target space")
-        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)))
+        if exponent == 0 and expr.source is not OPEN:
+            from .spaces import identity
+
+            return identity(expr.source)
+        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), ambient=expr.ambient)
 
 
 class Scalar(_Linear):
@@ -202,8 +226,8 @@ class Scalar(_Linear):
         return _scalar_unary("conj", self)
 
 
-def from_expression(source, target, operation: str, args: tuple):
-    return from_node(Expression(operation, args, source, target))
+def from_expression(source, target, operation: str, args: tuple, *, ambient=None):
+    return from_node(Expression(operation, args, source, target, ambient))
 
 
 def from_node(expr: Expression):
@@ -224,16 +248,29 @@ def _resolve(expr):
     return expr
 
 
-def _binary(operation, left, right):
-    if left.source is not OPEN and right.source is not OPEN:
-        if operation == "add" and (left.source, left.target) == (right.source, right.target):
-            return from_expression(left.source, left.target, operation, (left, right))
-        if operation == "compose" and left.source == right.target:
-            return from_expression(right.source, left.target, operation, (left, right))
-    # Spaces use linear expressions for their explicit inclusion maps.
-    from .placement import contextual_binary
+def _binary(operation, left, right, *, ambient=None):
+    from .placement import _bound_binary, contextual_binary
 
-    return from_node(contextual_binary(operation, left, right))
+    if operation == "add":
+        same = (left.source, left.target) == (right.source, right.target)
+        source, target = left.source, left.target
+        if left.ambient == right.ambient or right.ambient is None:
+            ambient = left.ambient
+        elif left.ambient is None:
+            ambient = right.ambient
+    else:
+        same = left.source == right.target
+        source, target = right.source, left.target
+    if same and left.source is not OPEN and right.source is not OPEN:
+        if None not in (left.source, right.source, left.target, right.target):
+            node = _bound_binary(operation, left, right)
+        else:
+            node = Expression(operation, (left, right), source, target)
+    else:
+        node = contextual_binary(operation, left, right)
+    if ambient is not None and ambient != node.ambient:
+        node = Expression(node.operation, node.args, node.source, node.target, ambient)
+    return from_node(node)
 
 
 def is_unbound(vector: Ket) -> bool:
@@ -333,4 +370,5 @@ def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
     expr = value.expression
-    return from_expression(expr.target, expr.source, "dag", (expr,))
+    ambient = expr.target if expr.ambient is not None and expr.target is not OPEN else None
+    return from_expression(expr.target, expr.source, "dag", (expr,), ambient=ambient)

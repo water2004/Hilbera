@@ -27,12 +27,13 @@ OPEN = _Ambient.REQUIRED
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Expression:
-    """None is a scalar endpoint; OPEN on both ends is a contextual endomorphism."""
+    """None is a scalar endpoint; OPEN endpoints await a common input or square context."""
 
     operation: str
     args: tuple
     source: Space | None | _Ambient
     target: Space | None | _Ambient
+    ambient: Space | None = None  # Input system supplied by a state used in operator arithmetic.
 
 
 def is_endomorphism(expr: Expression) -> bool:
