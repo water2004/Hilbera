@@ -42,29 +42,52 @@ adapter. The scalar program format, array handles and solver objects are private
 
 ## Space Context
 
-An expression carries concrete endpoints, or records an unresolved
-square expression with the original endpoints of its terms. Combining terms
-does not invent a new composite space or commit to a smaller inferred one.
-Binding uses the input state or operator, an explicit space, or a unique
-existing enclosing space. Tensor axes are matched by identity and in local
-order. Tensor extension adds spectator identities. Direct-sum extension
-uses the canonical inclusions to zero-fill all blocks outside the selected
-sectors, with the source and target allowed to be different sectors.
+A primitive basis belongs to one Hilbert space. Composite spaces record the
+ordered sum or tensor tree of those identities. Only spaces and state vectors
+(kets with kets, bras with bras) have public `&` and `|` operations. Operators
+use addition, ordered composition, scalar multiplication, powers and adjoints.
+Their endpoints are part of their type, including for imported numerical data.
 
-Exact compositions between typed endpoints keep their original meaning.
-A rectangular map with an exact input tensor subtree can replace that
-subtree; a bra can remove it. If the context is a square generator term,
-both endpoints must belong to an allowed square placement in that space.
-States are never embedded implicitly. Missing or ambiguous placements fail,
-including repeated axes or sectors. Binding neither permutes the declared
-factors nor distributes tensor products over direct sums. A resolved tensor
-lift retains the local term and its ordered ambient axes. Direct-sum
-extensions retain explicit inclusion maps. Active support analysis combines
-proven tensor supports through addition and composition without inspecting
-matrix entries. The same analysis handles a sum inside one Hamiltonian term
-or the same sum written as separate coherent contributions. A sum inside a
-collapse term stays one channel. Partial trace shares tensor traversal with
-placement, and does not descend into a direct-sum leaf.
+With matching endpoints, addition and composition have their usual meanings.
+In particular, composing two rectangular maps with a shared intermediate space
+gives a map between their outer endpoints. Otherwise an operator expression
+retains its operands until a calculation supplies its space. A state, an
+explicit binding with `on`, or the space passed to an evaluation supplies
+that context. Containment of one term's endpoints inside another term's
+endpoints alone cannot determine the intended total space. Looking up an
+unresolved matrix without enough information raises a space error.
+
+On a tensor product a local endomorphism gets identity spectators in the
+declared order. On a direct sum it gets zero outside its sector. Thus
+`X + Y` binds on either kind of space, while `X @ Y` gives independent
+product action on separate tensor factors and zero on disjoint diagonal
+sectors. Composition on a shared factor retains its order. A concrete
+subexpression binds as a unit: the zeroth power of a local operator therefore
+extends as the projector onto its sector. Taking the zeroth power after
+binding to the whole sum gives the identity on the whole sum.
+
+For a sector transition from E to G, the square action is
+`Jg @ D @ dag(Je)`, where the two inclusions follow the declared sum tree.
+Applied to E directly, D has output G. On a tensor input a rectangular map
+can replace its input subtree with its output. A destructive bra removes that
+subtree and its adjoint inserts the selected ket. For example,
+`dag(on(dag(zero_spin), spin & nuclei))` inserts the fixed electronic state
+with identity action on the original nuclei. A product of local maps acts
+from right to left on the successive spaces. Each term in a sum must reach
+the same result space. Basis order follows the tree throughout.
+
+Binding requires a unique occurrence. In `G | (orbital & G)`, a square
+operator on G has two occurrences. The sum inclusions select a sector,
+e.g. `nv.left @ H_g @ dag(nv.left)`. Binding once on a larger scope preserves
+that scope on subsequent extension. Independent electrons use independent
+primitive bases. Shared nuclei can be a common tensor factor or the same
+spectator on both ends of a sector transition.
+
+The binder retains local actions, ordered axes and block structure for
+lowering and caches placements by expression and space. Operators inside a
+single collapse amplitude stay coherent. Channel order, density layouts,
+Kraus weights and the joint waiting threshold are properties of the model
+and its calculation.
 
 ## Linear Density Maps
 
