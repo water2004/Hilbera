@@ -50,3 +50,48 @@ def test_distinct_sector_paths_remain_ambiguous_even_with_an_axis_restriction():
         on(identity(A), repeated, axes=(0,))
     projected = (A | A).right @ dag((A | A).right)
     assert_allclose(matrix(projected, space=repeated), np.diag([0, 1]))
+
+
+def test_public_operations_use_the_same_nested_sector_on_an_entangled_input():
+    from scipy.linalg import block_diag, expm
+
+    from hilbera import coherent, density, evolve, expectation, ket, kraus_map
+
+    unused, spin, nucleus, field = (HilbertSpace(*(Ket() for _ in range(n))) for n in (1, 2, 3, 2))
+    joint = (unused | (spin & nucleus)) & field
+    h = np.array([[.2, 1 + .3j], [1 - .3j, -.7]])
+    local = operator(h, source=spin, target=spin)
+    reference = np.kron(block_diag(np.zeros((1, 1)), np.kron(h, np.eye(3))), np.eye(2))
+    rng = np.random.default_rng(23)
+    amplitudes = rng.normal(size=joint.dim) + 1j * rng.normal(size=joint.dim)
+    amplitudes /= np.linalg.norm(amplitudes)
+    state = ket(joint, amplitudes)
+    acted = reference @ amplitudes
+    assert_allclose(matrix(local, space=joint), reference)
+    assert_allclose(matrix(on(local, joint)), reference)
+    assert_allclose(matrix(local @ state).ravel(), acted)
+    assert_allclose(expectation(state, local), np.vdot(amplitudes, acted))
+    assert_allclose(matrix(evolve(state, coherent(local), .17)).ravel(),
+                    expm(-.17j * reference) @ amplitudes, atol=2e-12)
+    expected = np.outer(acted, acted.conj())
+    assert_allclose(matrix(kraus_map((local,)) @ density(state)), expected, atol=2e-14)
+    assert_allclose(matrix(local @ density(state) @ dag(local)), expected, atol=2e-14)
+
+
+def test_repeated_rectangular_factors_match_the_declared_spectators():
+    from functools import reduce
+    from operator import and_
+
+    A, B = HilbertSpace(Ket()), HilbertSpace(Ket())
+    joint = reduce(and_, [A] * 18)
+    output = reduce(and_, [B] + [A] * 17)
+    source = reduce(and_, [A] * 9)
+    change = operator([[2j]], source=source, target=reduce(and_, [B] + [A] * 8))
+    with pytest.raises(SpaceError, match="no placement"):
+        on(change, joint, target=output, axes=tuple(range(9, 18)))
+    with pytest.raises(SpaceError, match="ambiguous"):
+        on(change, joint, target=output)
+    selected = on(change, joint, target=output, axes=tuple(range(0, 18, 2)))
+    assert_allclose(matrix(selected), [[2j]])
+    with pytest.raises(SpaceError, match="no placement"):
+        on(change, joint, target=reduce(and_, [B] * 18))

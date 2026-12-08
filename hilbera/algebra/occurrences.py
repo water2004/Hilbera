@@ -1,6 +1,7 @@
 """Ordered occurrences of local spaces in a declared sum/product tree."""
 
-from functools import lru_cache
+from collections import Counter
+from functools import cache, lru_cache
 
 from .linear import SpaceError
 
@@ -128,16 +129,92 @@ def _same_tensor_sites(space, source, target):
                                         _child_paths(source, a), _child_paths(target, b))
 
 
+def _flat_pairs(source, target, ambient_source, ambient_target, axes):
+    """Align two tensor words by their common unchanged factors.
+
+    Each spectator separates two runs of changed factors. A run may change
+    length, but must be present on both sides. Its end is fixed by the next
+    spectator, so each physical pair has exactly one traversal.
+    """
+    before, after = factors(ambient_source), factors(ambient_target)
+    local_in, local_out = factors(source), factors(target)
+    spectators = len(before) - len(local_in)
+    if (spectators < 0 or spectators != len(after) - len(local_out)
+            or Counter(before) + Counter(local_out) != Counter(after) + Counter(local_in)):
+        return
+    chosen = None if axes is None else frozenset(axes)
+    if chosen is not None and len(chosen) != len(local_in):
+        return
+    src_paths, dst_paths = _tensor_leaf_paths(ambient_source), _tensor_leaf_paths(ambient_target)
+
+    def run(local, word, start, offset, allowed):
+        stop = start
+        while (stop < len(local) and local[stop] == word[stop + offset]
+               and (allowed is None or stop + offset in allowed)):
+            stop += 1
+        return range(start, stop + 1)
+
+    def choices(i, j, k):
+        # i, j active factors and k common spectators have been consumed.
+        for a in run(local_in, before, i, k, chosen):
+            for b in run(local_out, after, j, k, None):
+                if (i == a) != (j == b):
+                    continue
+                if k == spectators:
+                    if a == len(local_in) and b == len(local_out):
+                        yield a, b
+                elif before[a + k] == after[b + k] and (chosen is None or a + k not in chosen):
+                    yield a, b
+
+    @cache
+    def possible(i, j, k):
+        return any(k == spectators or possible(a, b, k + 1) for a, b in choices(i, j, k))
+
+    def visit(i, j, k):
+        for a, b in choices(i, j, k):
+            left, right = src_paths[i + k:a + k], dst_paths[j + k:b + k]
+            if k == spectators:
+                yield left, right
+            elif possible(a, b, k + 1):
+                for src, dst in visit(a, b, k + 1):
+                    yield left + src, right + dst
+
+    yield from visit(0, 0, 0)
+
+
 def occurrence_pairs(source, target, ambient_source, ambient_target, axes=None):
     """Compatible paths for both non-scalar endpoints; no inclusion operators are built."""
+    if axes is not None:
+        validate_axes(ambient_source, axes)
+    if not any(isinstance(leaf, SumSpace) for space in (ambient_source, ambient_target) for leaf in factors(space)):
+        if ambient_source != ambient_target:
+            yield from _flat_pairs(source, target, ambient_source, ambient_target, axes)
+            return
+        if factors(source) != factors(target):
+            return
+        for paths in selected_occurrences(source, ambient_source, axes):
+            yield paths, paths
+        return
     if not _fits(factors(target), ambient_target):
         return
+    # An untouched outer tensor leaf must survive whole somewhere at the
+    # other endpoint. Each leaf which cannot survive needs a local factor.
+    if ambient_source != ambient_target:
+        for local, ambient, other in ((source, ambient_source, ambient_target),
+                                      (target, ambient_target, ambient_source)):
+            missing = tuple(i for i, leaf in enumerate(factors(ambient)) if not _fits((leaf,), other))
+            if len(missing) > len(factors(local)) or (ambient is ambient_source and axes is not None
+                                                     and not set(missing).issubset(axes)):
+                return
     for src in selected_occurrences(source, ambient_source, axes):
         if source == target and ambient_source == ambient_target:
             yield src, src
             continue
         spectators = _signature(ambient_source, src)
-        for dst in _occurrences(factors(target), ambient_target):
+        if not _fits(spectators[0], ambient_target):
+            continue
+        sites = _selected_axes(ambient_source, src) if ambient_source == ambient_target else None
+        for dst in selected_occurrences(target, ambient_target, sites):
             if (spectators == _signature(ambient_target, dst)
                     and (ambient_source != ambient_target or _same_tensor_sites(ambient_source, src, dst))):
                 yield src, dst
