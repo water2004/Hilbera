@@ -146,7 +146,7 @@ def test_bound_local_maps_can_compose_after_receiving_a_joint_context():
     assert_allclose(matrix(chain @ density(psi)), matrix(density(expected)))
     assert_allclose(matrix(chain.on(a & b) @ density(psi)), matrix(density(expected)))
     summed = (flip + phase) @ density(psi)
-    assert_allclose(matrix(summed), matrix(density((za & identity(b)) @ psi) + density((identity(a) & xb) @ psi)))
+    assert_allclose(matrix(summed), matrix(density(za @ psi) + density(xb @ psi)))
 
 
 def test_destructive_solve_does_not_guess_the_missing_factor_position():

@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     NATIVE, DensityOperator, HilbertSpace, Ket, SpaceError, coherent, dag, density,
-    dissipator, evolution_map, evolve, evolve_once, expectation, identity, matrix, partial_trace,
+    dissipator, evolution_map, evolve, evolve_once, expectation, matrix, on, partial_trace,
     time_coefficient, trace,
 )
 
@@ -33,9 +33,9 @@ def test_local_dynamics_lift_only_into_a_compatible_state():
     H = e @ dag(e)
     L = g @ dag(e)
     psi = e & n
-    model = coherent(H & identity(N)) + dissipator(L)
+    model = coherent(H) + dissipator(L)
     result = evolve(psi, model, 0.5)
-    expected = evolve(psi, coherent(H & identity(N)) + dissipator(L & identity(N)), 0.5)
+    expected = evolve(psi, coherent(on(H, O & N)) + dissipator(on(L, O & N)), 0.5)
     assert_allclose(matrix(result), matrix(expected))
     with pytest.raises(SpaceError):
         evolve(n, dissipator(L), 0.5)
@@ -47,7 +47,7 @@ def test_amplitude_decay_of_a_ket_preserves_spectator_coherence():
     spin = (n0 + 1j * n1) / sqrt(2)
     e_state, g_state = e & spin, g & spin
     rate, duration = 1.7, 0.6
-    jump = sqrt(rate) * ((g @ dag(e)) & identity(N))
+    jump = sqrt(rate) * (g @ dag(e))
 
     result = evolve(e_state, dissipator(jump), duration)
     assert isinstance(result, DensityOperator)
@@ -162,9 +162,9 @@ def test_saturating_counter_has_poisson_tail_and_preserves_driven_system_margina
 
     system_model = coherent(H) + dissipator(jump)
     counted_model = (
-        coherent(H & identity(counter))
-        + dissipator(jump & S_up)
-        + dissipator(jump & P_overflow)
+        coherent(H)
+        + dissipator(jump @ S_up)
+        + dissipator(jump @ P_overflow)
     )
     joint = evolve(psi & n0, counted_model, duration)
 

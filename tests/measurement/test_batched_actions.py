@@ -97,3 +97,26 @@ def test_structured_rectangles_permutations_and_kraus_coherence_blocks(backend, 
                          for block in np.moveaxis(blocks, 2, 0)], axis=2)
     assert_allclose(export_array(exe, actual), expected.reshape(d*d, count, order="F"),
                     atol=4*tol, rtol=4*tol)
+
+
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, precision):
+    from scipy.sparse import csr_matrix
+
+    a, b, c, d = [hb.HilbertSpace(*(hb.Ket() for _ in range(size))) for size in (2, 3, 3, 2)]
+    source, target = a & b, c & d
+    source_basis = source.with_basis(*(x & y for x in a.basis for y in b.basis))
+    target_basis = target.with_basis(*(x & y for x in c.basis for y in d.basis))
+    left = np.array([[1, 0], [0, 2j], [-1, 3]])
+    right = np.array([[1j, 0, 2], [3, -2j, 0]])
+    k = hb.operator(left, source=a, target=c) @ hb.operator(csr_matrix(right), source=b, target=d)
+    expected = np.kron(left, right)
+    settings = dict(backend=backend, precision=precision)
+    assert_allclose(hb.matrix(k, source_basis=source_basis, target_basis=target_basis, **settings), expected)
+
+    x = np.arange(36).reshape((6, 6)) + 1j * np.eye(6)
+    weighted = hb.kraus_map([k], source=hb.OperatorSpace(source), target=hb.OperatorSpace(target), **settings)
+    output = weighted @ hb.operator(x, source=source, target=source)
+    assert output.source == output.target == target
+    assert_allclose(hb.matrix(output), expected @ x @ expected.conj().T)
+    assert_allclose(weighted.matrix(), np.kron(expected.conj(), expected))

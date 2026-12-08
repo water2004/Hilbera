@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, operator, time_coefficient
+from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, on, operator, time_coefficient
 from hilbera.algebra.expression import Expression, evaluate_scalar
 from hilbera.algebra.linear import from_node
 from hilbera.numerics.coordinates import export_array, upload_array
@@ -59,7 +59,7 @@ def test_direct_sum_keeps_rectangular_blocks_and_separate_frequencies():
     a, b, c, d = (space_of(dim) for dim in (2, 1, 1, 3))
     x = operator([[2, 3j]], source=a, target=b)
     y = operator([[4], [5], [6]], source=c, target=d)
-    coefficients = modes((harmonic(2) * x) | (harmonic(-3) * y))
+    coefficients = modes(on(harmonic(2) * x + harmonic(-3) * y, a | c, target=b | d))
     assert coefficients.keys() == {2, -3}
     expected = np.zeros((4, 3), dtype=complex)
     expected[:1, :2] = [[2, 3j]]
@@ -137,7 +137,7 @@ def test_unsupported_callback_is_never_sampled():
 
     a, b = space_of(2), space_of(1)
     opaque = time_coefficient(callback) * (a.basis[0] @ dag(a.basis[1]))
-    value = (opaque | (harmonic(4) * (b.basis[0] @ dag(b.basis[0]))))**2
+    value = on(opaque + harmonic(4) * (b.basis[0] @ dag(b.basis[0])), a | b)**2
     assert modes(value) is None
     assert_array_equal(modes(value**0)[0], np.eye(3))
     assert_array_equal(matrix(value**0), np.eye(3))

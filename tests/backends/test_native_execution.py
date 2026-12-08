@@ -340,8 +340,8 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     LA = math.sqrt(gamma) * (gA @ hb.dag(eA))
     LB = math.sqrt(gamma) * (gB @ hb.dag(eB))
     occupied = (a @ hb.dag(a)) + (b @ hb.dag(b))
-    write = (LA & (a @ hb.dag(vac))) + (LB & (b @ hb.dag(vac)))
-    model = hb.coherent(H) + hb.dissipator(write) + hb.dissipator(LA & occupied) + hb.dissipator(LB & occupied)
+    write = LA @ (a @ hb.dag(vac)) + LB @ (b @ hb.dag(vac))
+    model = hb.coherent(H) + hb.dissipator(write) + hb.dissipator(LA @ occupied) + hb.dissipator(LB @ occupied)
     def state_from_paths(left, right):
         superposition = (left + right) / math.sqrt(2)
         return hb.density(.6 * hb.density(superposition) + .4 * hb.density(left)) if mixed else superposition
@@ -371,7 +371,7 @@ def test_continuation_does_not_download_state(environment, monkeypatch):
     matter, field = hb.HilbertSpace(g, e), hb.HilbertSpace(vac, photon)
     X = g @ hb.dag(e) + e @ hb.dag(g)
     stage = hb.coherent(hb.exp(-hb.t**2) * X)
-    emit = hb.dissipator((g @ hb.dag(e)) & (photon @ hb.dag(vac)))
+    emit = hb.dissipator((g @ hb.dag(e)) @ (photon @ hb.dag(vac)))
     instrument = hb.Instrument({0: [hb.dag(vac)], 1: [hb.dag(photon)]})
     click = hb.instrument_map(instrument, 1)
     U = hb.at_time((g @ hb.dag(g)) + hb.exp(1j * hb.t) * (e @ hb.dag(e)), 0.3)
@@ -569,10 +569,10 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
     joint = (A & B) & (P & Q)
     vacuum = p0 & q0
     initial = ((ae & bg) + (ag & be)) / math.sqrt(2) & vacuum
-    a = (ag @ hb.dag(ae)) & ((p1 @ hb.dag(p0)) & (q0 @ hb.dag(q0)))
-    b = (bg @ hb.dag(be)) & ((p0 @ hb.dag(p0)) & (q1 @ hb.dag(q0)))
+    a = (ag @ hb.dag(ae)) @ (p1 @ hb.dag(p0)) @ (q0 @ hb.dag(q0))
+    b = (bg @ hb.dag(be)) @ (p0 @ hb.dag(p0)) @ (q1 @ hb.dag(q0))
     gamma, loss, omega = 2.0, 0.4, 5.7
-    L = math.sqrt(gamma) * (hb.on(a, joint) + hb.harmonic(omega) * hb.on(b, joint))
+    L = math.sqrt(gamma) * (a + hb.harmonic(omega) * b)
     model = (hb.coherent(0.31 * (ae @ hb.dag(ae) + be @ hb.dag(be))) + hb.dissipator(L)
              + hb.dissipator(math.sqrt(loss) * (lost_a @ hb.dag(ae)))
              + hb.dissipator(math.sqrt(loss) * (lost_b @ hb.dag(be))))

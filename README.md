@@ -111,7 +111,7 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 The input state $|e_1\rangle\otimes|n_0\rangle$ establishes the factor order. In that space, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
-Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Space identity, rather than dimension, determines which factor an operator acts on. If the same space occurs twice, use an explicit placement such as `Sz & identity(electron)` to select the left factor.
+Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Each independently declared electron has its own basis and operators. If a model deliberately repeats a space in a tensor product, `on(Sz, pair, axes=(0,))` selects its first occurrence.
 
 ## Independent decay channels
 
@@ -248,7 +248,21 @@ initial_optical = optical.left @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ~~~
 
-The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. Use `H_ground | identity(E)` when the excited block should instead have an identity. If a space can be reached in more than one way, select the sector or factor explicitly.
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. To keep the identity on E in a rotation, use `on(U_ground + identity(E), optical)`. If a space can be reached in more than one way, select the sector or factor explicitly.
+
+### Local maps and measurement records
+
+For a matter transition `D` and a record update `write = photon @ dag(vacuum)`,
+`dissipator(D @ write)` acts on the declared matter and field space. Two
+indistinguishable emission paths enter the same amplitude before squaring,
+as in `dissipator(D_A @ write_A + D_B @ write_B)`. Two separate calls to
+`dissipator` define two ordered channels.
+
+A destructive record bra can act directly on the joint state. To keep the
+map for later use, `read = on(dag(photon), matter & field)` has output
+`matter`, and `dag(read)` inserts that record while preserving all matter
+amplitudes. If a transition admits both a square sector placement and a
+factor replacement, `on(D, source, target=output)` specifies its output.
 
 ## Development
 

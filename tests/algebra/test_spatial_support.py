@@ -52,7 +52,7 @@ def test_local_terms_find_same_union_for_coherent_sum_and_keep_collapse_sum():
     assert (axes, active) == (separate_axes, separate_active) == expected_support
     assert_allclose(matrix(from_node(combined)), sum(matrix(from_node(term)) for term in separate))
     assert channel.operation == other_channel.operation == "add"
-    assert_allclose(matrix(from_node(channel)), matrix((la & identity(F)) + 1j * (identity(A) & lf)))
+    assert_allclose(matrix(from_node(channel)), np.kron(matrix(la), np.eye(F.dim)) + 1j * np.kron(np.eye(A.dim), matrix(lf)))
     assert_allclose(matrix(from_node(tensor_lift(channel, joint, axes))), matrix(collapse, space=joint))
 
 
@@ -63,10 +63,10 @@ def test_local_terms_follow_nested_lifts_and_explicit_tensor_algebra():
     a, f = a0 @ dag(a1), f0 @ dag(f1)
     pair = A & S
     joint = pair & (F & S)
-    a_joint = on(a, pair) & identity(F & S)
-    f_joint = identity(pair) & (f & identity(S))
+    a_joint = on(on(a, pair), joint, axes=(0, 1))
+    f_joint = on(f, joint)
     wrapped = (dag(harmonic(3) * (a_joint + f_joint)) @ (a_joint + f_joint)) ** 2
-    tensor = on(a, pair) & (f & identity(S))
+    tensor = a_joint @ f_joint
     axes, active, terms, () = local_terms(joint, (wrapped.expression, tensor.expression), ())
     assert (axes, active) == ((0, 2), A & F)
     for reduced, original in zip(terms, (wrapped, tensor), strict=True):
@@ -95,7 +95,7 @@ def test_conjugation_by_an_explicit_permutation_reorders_active_factors():
     P = reorder(space, grouped, order=(2, 0, 1))
     coordinates = np.arange(64).reshape(8, 8) + 1j * np.eye(8)
     active = F & A
-    O = operator(coordinates, source=active, target=active) & identity(S)
+    O = on(operator(coordinates, source=active, target=active), grouped)
     for value in ((dag(P) @ O) @ P, dag(P) @ (O @ P)):
         axes, resolved, (local,), () = local_terms(space, (value.expression,), ())
         assert (axes, resolved) == ((0, 2), A & F)
@@ -138,3 +138,17 @@ def test_partial_trace_does_not_descend_into_a_direct_sum_leaf():
         partial_trace(state, over=(0, 0))
     for selection in (sectors, (0,)):
         assert_allclose(matrix(partial_trace(state, over=selection)), matrix(density(S.basis[1])))
+
+
+def test_zero_operators_keep_resident_precision_and_validate_scope():
+    from hilbera import coherent, evolve, zero
+    from hilbera.numerics.lowering import storage_owners
+
+    a, b = _space(2), _space(2)
+    stored = evolve(density(a.basis[0]), coherent(zero(a)), .1, precision="fp32")
+    owners = storage_owners(stored.expression)
+    sector_product = on(stored @ identity(b), a | b)
+    for value in (stored**0, on((stored + identity(b))**0, a | b), sector_product):
+        assert storage_owners(value.expression) == owners
+    assert_allclose(matrix(stored**0, space=a | b), np.diag([1, 1, 0, 0]))
+    assert_allclose(matrix(sector_product), np.zeros((4, 4)))

@@ -7,7 +7,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
-    expectation, identity, ket, matrix, operator, partial_trace, reorder, scalar_value, swap, trace,
+    expectation, identity, ket, matrix, on, operator, partial_trace, reorder, scalar_value, swap, trace,
 )
 
 
@@ -43,8 +43,7 @@ def test_dirac_operator_stays_rectangular_until_given_an_enclosing_space():
     H = d + dag(d)
     with pytest.raises(SpaceError, match="direct sum"):
         matrix(H)
-    with pytest.raises(SpaceError, match="intermediate"):
-        d @ d
+    assert_allclose(matrix(d @ d, space=G | E), np.zeros((3, 3)))
     O = G | E
     T = O.right @ d @ dag(O.left)
     assert T.source == T.target == O
@@ -65,7 +64,7 @@ def test_direct_sum_vectors_operators_and_duplicate_summands():
     assert_allclose(matrix(dag(s) | dag(t)), matrix(dag(v)))
     assert scalar_value(dag(v) @ v) == 2
     z = s @ dag(s) - t @ dag(t)
-    assert_allclose(matrix(z | identity(S)), np.diag([1, -1, 1, 1]))
+    assert_allclose(matrix(O.left @ z @ dag(O.left) + O.right @ dag(O.right)), np.diag([1, -1, 1, 1]))
 
 
 def test_tensor_order_grouping_and_explicit_identities():
@@ -75,7 +74,7 @@ def test_tensor_order_grouping_and_explicit_identities():
     psi = a0 & b1
     assert_allclose(matrix(x @ psi), matrix(a1 & b1))
     with pytest.raises(SpaceError, match="intermediate"):
-        (identity(B) & x) @ psi
+        on(x, B & A) @ psi
     same = identity(A & (B & C)) @ ((a0 & b1) & c0)
     assert same.space == (A & B) & C
     assert_allclose(matrix(same), matrix((a0 & b1) & c0))
@@ -83,7 +82,7 @@ def test_tensor_order_grouping_and_explicit_identities():
     grouped = associate @ (((a0 & b1) & c0) + 1j * ((a1 & b0) & c1))
     assert grouped.space == A & (B & C)
     assert_allclose(matrix(grouped), matrix((a0 & (b1 & c0)) + 1j * (a1 & (b0 & c1))))
-    assert_allclose(matrix((x & identity(B)) @ psi), matrix(a1 & b1))
+    assert_allclose(matrix(on(x, A & B) @ psi), matrix(a1 & b1))
     exchange = swap(A, B)
     assert_allclose(matrix(exchange @ psi), matrix(b1 & a0))
     assert_allclose(matrix(dag(exchange) @ exchange), np.eye(4))
@@ -118,10 +117,10 @@ def test_tensor_reorder_uses_explicit_positions_for_repeated_factors():
         reorder(pair, pair, order=(0, 0))
 
 
-def test_mixed_tensors_suppress_scalar_endpoints_without_reordering():
+def test_remove_and_insert_a_fixed_ket_without_reordering():
     a0, a1, c0, c1 = (Ket() for _ in range(4))
     A, C = HilbertSpace(a0, a1), HilbertSpace(c0, c1)
-    remove = identity(A) & dag(c1)
+    remove = on(dag(c1), A & C)
     assert isinstance(remove, Operator)
     assert remove.source == A & C and remove.target is A
     assert_allclose(matrix(remove), [[0, 1, 0, 0], [0, 0, 0, 1]])
@@ -129,10 +128,8 @@ def test_mixed_tensors_suppress_scalar_endpoints_without_reordering():
     assert_allclose(matrix(dag(remove) @ a0), matrix(a0 & c1))
     with pytest.raises(SpaceError):
         remove @ (c1 & a1)
-    with pytest.raises(SpaceError):
-        identity(A) | dag(c1)
 
-    outer = dag(c1) & a0
+    outer = a0 @ dag(c1)
     assert outer.source is C and outer.target is A
     assert_allclose(matrix(outer), [[0, 1], [0, 0]])
     assert_allclose(matrix(dag(a1) & dag(c1)), matrix(dag(a1 & c1)))
@@ -198,15 +195,16 @@ def test_density_construction_defers_trace_and_positivity_checks():
     assert nonpositive.positive_by_construction is False
     assert unnormalized in WeakSet([unnormalized])
     assert density(unnormalized) is unnormalized
-    assert type(unnormalized & nonpositive) is Operator
+    assert type(unnormalized @ nonpositive) is Operator
     assert trace(unnormalized) == pytest.approx(2)
     assert trace(nonpositive) == pytest.approx(1)
     with pytest.raises(ValueError, match="trace"):
         expectation(unnormalized, Pa)
     with pytest.raises(ValueError, match="positive"):
         expectation(nonpositive, Pa)
+    other = HilbertSpace(Ket())
     with pytest.raises(SpaceError):
-        density(identity(S) & a)
+        density(a @ dag(other.basis[0]))
 
     psi = ket(S, [1 / sqrt(2), 1j / sqrt(2)])
     Y = 1j * (b @ dag(a) - a @ dag(b))

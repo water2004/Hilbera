@@ -1,10 +1,8 @@
 import numpy as np
 import pytest
 
-from hilbera import HilbertSpace, Ket, dag, harmonic, identity, operator, zero
+from hilbera import HilbertSpace, Ket, dag, harmonic, identity, on, operator, zero
 from hilbera.algebra.expression import evaluate_scalar
-from hilbera.algebra.linear import from_node
-from hilbera.algebra.placement import tensor_lift
 from hilbera.numerics.fourier import operator_terms
 from hilbera.numerics.tensor_drift import factorized_drift
 
@@ -13,12 +11,8 @@ def _space(dim):
     return HilbertSpace(*(Ket() for _ in range(dim)))
 
 
-def _lift(local, space, *axes):
-    return from_node(tensor_lift(local.expression, space, axes))
-
-
 def _drift(space, h, *channels):
-    groups = tuple(operator_terms(op.expression, separate_summands=True) for op in (h, *channels))
+    groups = tuple(operator_terms(on(op, space).expression, separate_summands=True) for op in (h, *channels))
     return factorized_drift(space, groups, evaluate_scalar)
 
 
@@ -40,11 +34,9 @@ def _path_model(overlap=0):
     occupied_second = sa @ dag(sa) + sb @ dag(sb)
     first_a, first_b = fa @ dag(f0), (fb + overlap * fa) @ dag(f0)
     second_a, second_b = sa @ dag(s0), sb @ dag(s0)
-    first_click = (_lift(la & (first_a & empty_second), space, 0, 2, 3)
-                   + _lift(lb & (first_b & empty_second), space, 1, 2, 3))
-    second_click = (_lift(la & (occupied_first & second_a), space, 0, 2, 3)
-                    + _lift(lb & (occupied_first & second_b), space, 1, 2, 3))
-    overflow = (_lift(la & occupied_second, space, 0, 3), _lift(lb & occupied_second, space, 1, 3))
+    first_click = la @ first_a @ empty_second + lb @ first_b @ empty_second
+    second_click = la @ occupied_first @ second_a + lb @ occupied_first @ second_b
+    overflow = la @ occupied_second, lb @ occupied_second
     return space, a, b, la, emit_a, emit_b, (first_click, second_click, *overflow)
 
 
@@ -52,10 +44,9 @@ def test_path_records_prove_factorization_with_complementary_selectors():
     space, a, b, la, emit_a, emit_b, channels = _path_model()
     ha = np.array([[2, -1j], [1j, -3]])
     hb = np.diag([1, 2, 3])
-    h = (_lift(operator(ha, source=a, target=a), space, 0)
-         + _lift(operator(hb, source=b, target=b), space, 1))
+    h = operator(ha, source=a, target=a) + operator(hb, source=b, target=b)
     # Same-support summands of one channel must interfere before forming its loss.
-    combined = _lift(la, space, 0) + 1j * _lift(identity(a), space, 0)
+    combined = la + 1j * on(identity(a), space)
     loss_a = emit_a + 1j * np.eye(a.dim)
     result = _drift(space, h, *channels, combined)
     assert result == (
@@ -68,9 +59,9 @@ def test_collective_local_collapse_retains_cross_terms():
     a, b = _space(2), _space(2)
     space = a & b
     la, lb = (node.basis[0] @ dag(node.basis[1]) for node in (a, b))
-    separate = _drift(space, zero(space), _lift(la, space, 0), _lift(lb, space, 1))
+    separate = _drift(space, zero(space), la, lb)
     assert separate == ((0, {(1, 1): -0.5}), (1, {(1, 1): -0.5}))
-    assert _drift(space, zero(space), _lift(la, space, 0) + 2**-50 * _lift(lb, space, 1)) is None
+    assert _drift(space, zero(space), la + 2**-50 * lb) is None
 
 
 def test_full_support_channels_can_have_a_spectator_in_the_drift():
@@ -78,8 +69,8 @@ def test_full_support_channels_can_have_a_spectator_in_the_drift():
     g, e = matter.basis
     zero_record, hit_record = record.basis
     release = g @ dag(e)
-    write = release & (hit_record @ dag(zero_record))
-    keep = release & (hit_record @ dag(hit_record))
+    write = release @ (hit_record @ dag(zero_record))
+    keep = release @ (hit_record @ dag(hit_record))
     space = matter & record
 
     assert _drift(space, zero(space), write, keep) == ((0, {(1, 1): -0.5}),)
@@ -100,5 +91,5 @@ def test_path_factorization_declines_unproven_cross_terms_or_selectors(defect):
 def test_timed_coefficients_are_never_evaluated():
     a, b = _space(2), _space(2)
     space = a & b
-    terms = operator_terms((harmonic(1) * _lift(identity(a), space, 0)).expression, separate_summands=True)
+    terms = operator_terms((harmonic(1) * on(identity(a), space)).expression, separate_summands=True)
     assert factorized_drift(space, (terms,), lambda _: pytest.fail("timed coefficient evaluated")) is None

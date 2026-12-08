@@ -74,7 +74,7 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 `Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到因子顺序后，`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
-没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。框架按基矢所属空间匹配，维数相同也不会混用；位置有歧义时，例如同一空间在 `electron & electron` 中出现两次，可以用 `Sz & identity(electron)` 指定左侧。
+没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。两个独立电子分别声明自己的基矢和空间。如果模型有意在张量积中重复使用同一空间，可以用 `on(Sz, pair, axes=(0,))` 选中第一次出现的位置。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -190,7 +190,13 @@ initial_optical = optical.left @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。需要激发块上也有单位算符时，显式写 `H_ground | identity(E)`。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。如果旋转变换需要在激发态上保留单位作用，写作 `on(U_ground + identity(E), optical)`。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
+
+### 局域跃迁与光子记录
+
+设 `D` 是物质跃迁，`write = photon @ dag(vacuum)` 将光场从真空变为有光子。`dissipator(D @ write)` 作用于声明的物质与光场联合空间。两条不可区分路径的振幅可以写入同一个 `dissipator(D_A @ write_A + D_B @ write_B)`。分别调用两次 `dissipator` 则保留两个独立通道及其顺序。
+
+破坏性读出可以直接对联合态使用光场的 bra。若要复用该映射，`read = on(dag(photon), matter & field)` 的输出空间是 `matter`，其伴随 `dag(read)` 在保留全部物质态振幅的同时插入指定光场态。一个跃迁若既能解释为扇区之间的跃迁，又能替换输入中的一个张量因子，可用 `on(D, source, target=output)` 声明所需输出。
 
 ## 开发
 

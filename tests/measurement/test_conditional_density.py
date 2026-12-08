@@ -38,7 +38,7 @@ def test_conditioning_rejects_amplified_negative_population(precision, trusted_i
     if trusted_input:
         spectator = hb.Ket()
         space = hb.HilbertSpace(spectator)
-        rho = hb.partial_trace(hb.density(rho & hb.density(spectator)), over=space)
+        rho = hb.partial_trace(hb.density(hb.on(rho @ hb.density(spectator), rho.space & space)), over=space)
         assert rho.positive_by_construction
 
     # The input passes the ordinary PSD tolerance, but the rare branch
@@ -55,7 +55,7 @@ def test_very_rare_mixed_outcome_preserves_spectator_coherences(precision):
     spectator = hb.HilbertSpace(a, b)
     hb.HilbertSpace(g, e)
     rho = hb.density(0.9 * hb.density((2 * a + b) / sqrt(5)) + 0.1 * hb.density(a))
-    state = hb.density(rho & hb.density(g))
+    state = hb.density(hb.on(rho @ hb.density(g), spectator & g.space))
     amplitude = 1e-17 if precision == "fp32" else 1e-140
     instrument = hb.Instrument({
         "rare": amplitude * hb.dag(g),

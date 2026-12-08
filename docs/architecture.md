@@ -55,7 +55,12 @@ retains its operands until a calculation supplies its space. A state, an
 explicit binding with `on`, or the space passed to an evaluation supplies
 that context. Containment of one term's endpoints inside another term's
 endpoints alone cannot determine the intended total space. Looking up an
-unresolved matrix without enough information raises a space error.
+unresolved matrix without enough information raises a space error. Inspection
+can use a scope supplied by an earlier `on`. In a sandwich such as
+`K @ rho @ dag(K)`, the density supplies the intermediate space even when K
+changes the system. An explicit input to a later calculation binds the
+original expression on that input. It preserves the endpoints of every
+previously bound operand.
 
 On a tensor product a local endomorphism gets identity spectators in the
 declared order. On a direct sum it gets zero outside its sector. Thus
@@ -78,8 +83,11 @@ the same result space. Basis order follows the tree throughout.
 
 Binding requires a unique occurrence. In `G | (orbital & G)`, a square
 operator on G has two occurrences. The sum inclusions select a sector,
-e.g. `nv.left @ H_g @ dag(nv.left)`. Binding once on a larger scope preserves
-that scope on subsequent extension. Independent electrons use independent
+e.g. `nv.left @ H_g @ dag(nv.left)`. For repeated tensor factors,
+`on(op, space, axes=(0, 2))` selects ordered leaves. A rectangular action
+can also specify `target=` to distinguish a change of system from a square
+transition. If alternative positions give the same output space, the axes
+or sector inclusions still have to distinguish them. Independent electrons use independent
 primitive bases. Shared nuclei can be a common tensor factor or the same
 spectator on both ends of a sector transition.
 

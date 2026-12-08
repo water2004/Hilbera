@@ -122,8 +122,8 @@ def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(m
         scoped.setattr(DeviceLowerer, "_evaluate", scalar_only)
         fixed = at_time(timed, .3)
     assert seen == [.3]
-    expected = (0.4 + .6j) * (((a @ dag(b)) & identity(B)) + (identity(A) & (y @ dag(x))))
-    np.testing.assert_allclose(matrix(fixed, space=A & B), matrix(expected), atol=1e-13)
+    expected = (0.4 + .6j) * (np.kron(matrix(a @ dag(b)), np.eye(2)) + np.kron(np.eye(2), matrix(y @ dag(x))))
+    np.testing.assert_allclose(matrix(fixed, space=A & B), expected, atol=1e-13)
 
 
 def test_harmonic_native_trajectory_matches_time_dependent_reference():

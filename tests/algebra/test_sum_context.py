@@ -16,7 +16,7 @@ def test_local_identity_in_a_sum_is_the_sector_projector():
     Je = nv.left @ optical.right
     Pg = on(identity(G), nv)
     assert_allclose(matrix(Pg), np.diag([1, 0, 0, 0]))
-    assert_allclose(matrix(identity(G) | identity(E)), np.eye(3))
+    assert_allclose(matrix(identity(G) + identity(E), space=optical), np.eye(3))
 
     D = g @ dag(ey)
     assert (D @ ey).space is G
@@ -42,15 +42,15 @@ def test_transition_with_joint_support_selects_sum_sectors_and_tensor_spectators
 
     # The optical operator has unequal source/target tensor ranks before
     # placement. The joint term still acts on the optical and photon axes only.
-    emitted = (D & (photon @ dag(v))) @ initial
+    emitted = (D @ (photon @ dag(v))) @ initial
     assert emitted.space == joint
     assert_allclose(matrix(emitted), matrix(((nv.left @ g) & nuclear) & photon))
     assert_allclose(matrix(D @ ((orbital & g) & nuclear)), matrix(g & nuclear))
 
-    local_interaction = identity(G) & (n1 @ dag(n1))
+    local_interaction = identity(G) @ (n1 @ dag(n1))
     with pytest.raises(SpaceError, match="ambiguous"):
         local_interaction @ ((nv.left @ g) & n1)
-    local_interaction = (nv.left @ dag(nv.left)) & (n1 @ dag(n1))
+    local_interaction = (nv.left @ dag(nv.left)) @ (n1 @ dag(n1))
     expected = (nv.left @ g) & n1
     assert_allclose(matrix(local_interaction @ expected), matrix(expected))
     assert not np.any(matrix(local_interaction @ ((nv.right @ (orbital & g)) & n1)))
@@ -75,8 +75,58 @@ def test_resolution_never_guesses_sector_identity_order_or_ket_embedding():
     with pytest.raises(SpaceError):
         on(D, A | C)  # Equal dimension does not make C the input sector.
     with pytest.raises(SpaceError):
-        on(D & identity(C), C & (A | B))
+        on(on(D, B & C), C & (A | B))
     with pytest.raises(SpaceError):
         matrix(D + dag(D), space=A & B)  # Sibling tensor factors are not sectors.
     with pytest.raises(SpaceError):
         a + b
+
+
+def test_nested_ground_occurrence_requires_a_sector_and_preserves_bound_scope():
+    g, o, f = Ket(), Ket(), Ket()
+    G, O, F = HilbertSpace(g), HilbertSpace(o), HilbertSpace(f)
+    E = O & G
+    nv = G | E
+    Hg, He = 2 * identity(G), 3 * identity(E)
+    with pytest.raises(SpaceError, match="supply"):
+        matrix(Hg + He)
+    with pytest.raises(SpaceError, match="ambiguous"):
+        matrix(Hg + He, space=nv)
+    grounded = nv.left @ Hg @ dag(nv.left)
+    energy = on(grounded + He, nv)
+    assert_allclose(matrix(energy, space=F & nv), np.diag([2, 3]))
+    repeated = G & G
+    with pytest.raises(SpaceError, match="ambiguous"):
+        on(Hg, repeated)
+    assert_allclose(matrix(on(Hg, repeated, axes=(1,))), [[2]])
+
+
+def test_transition_across_alternating_sum_and_tensor_sectors_keeps_nuclear_coherences():
+    a, b, c, n0, n1 = (Ket() for _ in range(5))
+    A, B, C, N = HilbertSpace(a), HilbertSpace(b), HilbertSpace(c), HilbertSpace(n0, n1)
+    optical = A | B
+    system = (optical & N) | (C & N)
+    decay = c @ dag(a)
+    expected = np.zeros((6, 6))
+    expected[4:, :2] = np.eye(2)
+    assert_allclose(matrix(decay, space=system), expected)
+    nuclear = (n0 + 1j * n1) / sqrt(2)
+    initial = system.left @ ((optical.left @ a) & nuclear)
+    assert_allclose(matrix(decay @ initial), matrix(system.right @ (c & nuclear)))
+
+
+def test_rectangular_subtree_and_noncontiguous_occurrence_can_have_the_same_output():
+    a, b, k0, k1 = (Ket() for _ in range(4))
+    A, B, K = HilbertSpace(a), HilbertSpace(b), HilbertSpace(k0, k1)
+    transition = (b & k1) @ dag(a & k0)
+    source, target = (A & K) & K, (B & K) & K
+
+    with pytest.raises(SpaceError, match="ambiguous"):
+        on(transition, source)
+    with pytest.raises(SpaceError, match="ambiguous"):
+        on(transition, source, target=target)
+    flip = np.array([[0, 0], [1, 0]])
+    for axes, reference in (((0, 1), np.kron(flip, np.eye(2))), ((0, 2), np.kron(np.eye(2), flip))):
+        selected = on(transition, source, target=target, axes=axes)
+        assert selected.source == source and selected.target == target
+        assert_allclose(matrix(selected), reference)

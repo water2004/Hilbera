@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     NATIVE, QUTIP, HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, dag,
-    density, dissipator, evolution_map, evolve, evolve_once, identity, matrix, on, reorder, trace,
+    density, dissipator, evolution_map, evolve, evolve_once, matrix, on, reorder, trace,
 )
 from hilbera.dynamics.backend import Backend
 from hilbera.dynamics.preparation import prepare_dynamics
@@ -84,7 +84,7 @@ def test_local_trajectory_preserves_spectator_coherence(backend):
     spectator = (b0 + 1j * b1) / sqrt(2)
     initial = spectator & a1
     model = dissipator(l_a)
-    explicit = dissipator(identity(spectator.space) & l_a)
+    explicit = dissipator(on(l_a, initial.space))
     kwargs = dict(backend=backend, start=0.35)
     result = evolve_once(initial, model, 0.7, rng=np.random.default_rng(97), **kwargs)
     reference = evolve_once(initial, explicit, 0.7, rng=np.random.default_rng(97), **kwargs)
@@ -104,7 +104,7 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
         with pytest.raises(SpaceError):
             evolve_once(state, model, 0, backend=backend, rng=np.random.default_rng(0))
     with pytest.raises(SpaceError):
-        evolution_map(coherent(h_a & identity(B)), 0).on(B & A)
+        evolution_map(coherent(on(h_a, A & B)), 0).on(B & A)
     with pytest.raises(SpaceError):
         evolution_map(model, 0, space=A, layout=OperatorSpace(B), backend=backend)
     for factory in (coherent, dissipator):
@@ -161,7 +161,7 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     S, F = HilbertSpace(s0, s1), HilbertSpace(vacuum, photon)
     optical = G | E
     D = g @ dag(e)
-    model = coherent(D + dag(D)) + dissipator(D & (photon @ dag(vacuum)))
+    model = coherent(D + dag(D)) + dissipator(D @ (photon @ dag(vacuum)))
     full = prepare_dynamics(model, (optical & S) & F, execution(NATIVE))
     assert full.generator._kernel.model.space == optical & F
 
@@ -247,3 +247,23 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
         assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
         assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)
     assert set(prepared_spaces) == active_spaces
+
+
+def test_repeated_channel_scopes_survive_cache_eviction():
+    from hilbera.algebra.placement import _place_axes, place
+
+    spin, g, e = _qubit()
+    space = spin & spin
+    decay = g @ dag(e)
+    first, second = (on(decay, space, axes=(axis,)) for axis in (0, 1))
+    model = dissipator(first) + dissipator(second)
+    place.cache_clear()
+    _place_axes.cache_clear()
+    selected = on(decay, space, axes=(0,))
+    assert selected.expression is not first.expression
+    quiet = evolution_map(model, 0.5, no_jump=(selected,))
+    survival = exp(-0.5)
+    assert_allclose(matrix(quiet @ density(e & e)),
+                    np.diag([0, 0, survival * (1 - survival), survival**2]), atol=1e-12)
+    with pytest.raises(ValueError, match="distinct collapse"):
+        evolution_map(model, 0, no_jump=(decay,)).on(space)
