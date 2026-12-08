@@ -158,3 +158,22 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
         actual = hb.on(bra, repeated, axes=axes) @ hb.ket(repeated, x)
         assert actual.space is k
         assert_allclose(hb.matrix(actual).ravel(), expected)
+
+
+def test_destructive_sandwich_accepts_the_local_bra_on_either_side():
+    a, s, f = (hb.HilbertSpace(hb.Ket(), hb.Ket()) for _ in range(3))
+    joint = (a & s) & f
+    field = hb.ket(a & f, np.array([1, .5j, -.2j, 2]))
+    read = hb.dag(field)
+    rng = np.random.default_rng(13)
+    psi = rng.normal(size=8) + 1j * rng.normal(size=8)
+    rho = hb.density(hb.ket(joint, psi))
+    x = np.outer(psi, psi.conj())
+    k = np.einsum('af,st->satf', np.array([[1, -.5j], [.2j, 2]]), np.eye(2)).reshape(2, 8)
+    left, right = read @ rho, rho @ hb.dag(read)
+    assert (left.source, left.target, right.source, right.target) == (joint, s, s, joint)
+    assert_allclose(hb.matrix(left), k @ x)
+    assert_allclose(hb.matrix(right), x @ k.conj().T)
+    for result in (left @ hb.dag(read), read @ right, hb.kraus_map((read,)) @ rho):
+        assert result.source == result.target == s
+        assert_allclose(hb.matrix(result), k @ x @ k.conj().T)

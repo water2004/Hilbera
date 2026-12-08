@@ -688,13 +688,16 @@ def contextual_binary(operation, left, right):
             pass
         else:
             return Expression("compose", (lifted, right), right.source, lifted.target)
-    if right.source is not None and right.target is not None and left.source not in (None, OPEN):
+    if right.target is not None and left.source not in (None, OPEN):
         try:
             lifted = place(_adjoint(right), left.source)
         except _Absent:
             pass
         else:
-            return Expression("compose", (left, _adjoint(lifted)), lifted.target, left.target)
+            # The adjoint of a local bra with surviving spectators is a
+            # rectangular insertion. A ket entering a sum still needs its J.
+            if right.source is not None or lifted.target is not None:
+                return Expression("compose", (left, _adjoint(lifted)), lifted.target, left.target)
     raise SpaceError("composition requires matching intermediate spaces or a unique map placement")
 
 
