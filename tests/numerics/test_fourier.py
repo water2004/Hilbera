@@ -166,3 +166,33 @@ def test_periodic_flow_does_not_invert_a_numerically_decayed_frame(duration):
     actual = export_array(exe, flow.apply(initial, core.Options(start, duration, 1e-10, 1e-12, np.inf)))
     expected = np.exp(-50 * duration + np.sin(start + duration) - np.sin(start)) * np.array([[1.0, 2j]])
     assert_allclose(actual, expected, rtol=3e-10, atol=2e-12)
+
+
+def test_shared_additive_dag_preserves_local_actions_and_channel_amplitudes():
+    from hilbera import identity
+    from hilbera.numerics.tensor_support import independent_terms
+
+    a, b = space_of(2), space_of(2)
+    x = operator([[0, 1j], [-1j, 0]], source=a, target=a)
+    y = operator([[1, 0], [0, -1]], source=b, target=b)
+    h = x + y
+    # The two parents below share the same previous sum but are distinct
+    # objects. The multiplicity is therefore not a same-child special case.
+    for _ in range(28):
+        h = (h + x) + (h + y)
+    weight = 2**29 - 1
+    expr = on(h, a & b).expression
+    groups = independent_terms(a & b, (expr,), (on(identity(a), a & b).expression,))
+    assert tuple(len(terms) for _, _, terms, _, _ in groups) == (1, 1)
+    assert tuple(ids for _, _, _, _, ids in groups) == ((0,), ())
+    for (_, _, (part,), _, _), reference in zip(groups, (x, y), strict=True):
+        assert_allclose(matrix(from_node(part)), weight * matrix(reference))
+
+    channel = dag(harmonic(1.5) * on(h, a & b)).expression
+    terms = operator_terms(channel, separate_summands=True)
+    assert len(terms) == 2
+    assert not independent_terms(a & b, (), (expr,))
+    time = 0.23
+    combined = sum(evaluate_scalar(c, time) * matrix(from_node(op)) for c, op in terms)
+    expected = np.kron(matrix(x), np.eye(2)) + np.kron(np.eye(2), matrix(y))
+    assert_allclose(combined, np.exp(-1.5j * time) * weight * expected)

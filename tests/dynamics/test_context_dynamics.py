@@ -250,21 +250,26 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
 
 
 def test_repeated_channel_scopes_survive_cache_eviction():
-    from hilbera.algebra.placement import _place_axes, place
+    from hilbera.algebra.placement import _named_binding, _place_axes, place
+    from hilbera.dynamics.preparation import _preparer
 
     spin, g, e = _qubit()
     space = spin & spin
     decay = g @ dag(e)
     first, second = (on(decay, space, axes=(axis,)) for axis in (0, 1))
     model = dissipator(first) + dissipator(second)
+    initial = density(e & e)
+    survival = exp(-0.5)
+    expected = np.diag([0, 0, survival * (1 - survival), survival**2])
+    assert_allclose(matrix(evolution_map(model, 0.5, no_jump=(first,)) @ initial), expected, atol=1e-12)
+    _preparer.cache_clear()
+    _named_binding.cache_clear()
     place.cache_clear()
     _place_axes.cache_clear()
     selected = on(decay, space, axes=(0,))
     assert selected.expression is not first.expression
     quiet = evolution_map(model, 0.5, no_jump=(selected,))
-    survival = exp(-0.5)
-    assert_allclose(matrix(quiet @ density(e & e)),
-                    np.diag([0, 0, survival * (1 - survival), survival**2]), atol=1e-12)
+    assert_allclose(matrix(quiet @ initial), expected, atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):
         evolution_map(model, 0, no_jump=(decay,)).on(space)
 

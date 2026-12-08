@@ -16,11 +16,12 @@ def _zero(term):
     return Expression("zero", (), term.source, term.target)
 
 
-def operator_terms(expression, *, separate_summands=False):
+def operator_terms(expression, *, separate_summands=False, separate_time=True):
     """Return (scalar expression, constant linear expression) pairs.
 
     Multiplication distributes without changing operator order. A direct sum
     distributes into zero-extended terms, not tensor identity extensions.
+    For tensor-support analysis, separate_time=False keeps products intact.
     """
     timed, scalar_order = {}, {}
 
@@ -32,21 +33,20 @@ def operator_terms(expression, *, separate_summands=False):
             coefficient, term = expr.args
             return tuple((product(coefficient, c), op) for c, op in visit(term))
         split = separate_summands and expr.operation in ("add", "dag", "lift")
-        if not split and not expression_timed(expr, memo=timed):
+        if not split and (not separate_time or not expression_timed(expr, memo=timed)):
             return ((_ONE, expr),)
         match expr.operation, expr.args:
             case "add", (a, b):
                 terms = (*visit(a), *visit(b))
                 # Distinct local supports in the same channel are separate
                 # linear actions, even when their scalar coefficients agree.
-                return terms if split else grouped(terms)
+                return shared_actions(terms) if split else grouped(terms)
             case "dag", (term,):
-                return tuple((dag(from_node(c)).expression, dag(from_node(op)).expression)
-                             for c, op in visit(term))
+                return tuple((_ONE if c is _ONE else adjoint(c), adjoint(op)) for c, op in visit(term))
             case "compose" | "tensor", (a, b):
                 return combine(visit(a), visit(b), expr)
             case "lift", (a, axes):
-                return tuple((c, Expression("lift", (op, axes), expr.source, expr.target)) for c, op in visit(a))
+                return tuple((c, lift(op, axes, expr.source)) for c, op in visit(a))
             case "sum" | "stack_kets" | "stack_bras", (a, b):
                 left = [(c, Expression(expr.operation, (term, _zero(b)), expr.source, expr.target))
                         for c, term in visit(a)]
@@ -64,6 +64,25 @@ def operator_terms(expression, *, separate_summands=False):
                         terms = combine(terms, terms, product_node)
                 return result
         raise ValueError(f"cannot separate time dependence of {expr.operation!r}")
+
+    @cache
+    def adjoint(node):
+        return dag(from_node(node)).expression
+
+    @cache
+    def lift(op, axes, space):
+        return Expression("lift", (op, axes), space, space)
+
+    def shared_actions(terms):
+        # The same bound amplitude can occur through many paths in an additive
+        # DAG. Accumulate its coefficient once; different sites have different
+        # operator nodes, even when their matrices happen to coincide.
+        weights = {}
+        for coefficient, op in terms:
+            if op in weights:
+                coefficient = Expression("add", (weights[op], coefficient), None, None)
+            weights[op] = coefficient
+        return tuple((c, op) for op, c in weights.items())
 
     @cache
     def factors(node):
@@ -101,6 +120,12 @@ def operator_terms(expression, *, separate_summands=False):
                        for ca, left in a for cb, right in b)
 
     return visit(resolve_ambient(expression))
+
+
+def linear_summands(expression):
+    """Split coherent terms by additive structure without distributing products."""
+    for c, op in operator_terms(expression, separate_summands=True, separate_time=False):
+        yield op if c is _ONE else Expression("scale", (c, op), op.source, op.target)
 
 
 def mode_terms(terms, *, resolve=None):

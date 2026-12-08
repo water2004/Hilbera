@@ -8,6 +8,7 @@ from ..algebra.expression import Expression, is_endomorphism
 from ..algebra.linear import _tensor, dag, from_node
 from ..algebra.placement import tensor_lift
 from ..algebra.spaces import Space, TensorSpace, factors, identity, reorder
+from .fourier import linear_summands
 
 
 def _axis_union(actions):
@@ -115,24 +116,7 @@ def independent_terms(space, coherent, collapse):
     if not isinstance(space, TensorSpace):
         return ()
 
-    def summands(expr):
-        match expr.operation, expr.args:
-            case "add", (a, b):
-                yield from summands(a)
-                yield from summands(b)
-            case "dag", (operand,):
-                for item in summands(operand):
-                    yield Expression("dag", (item,), item.target, item.source)
-            case "lift", (local, axes):
-                for item in summands(local):
-                    yield tensor_lift(item, expr.source, axes)
-            case "scale", (c, operand):
-                for item in summands(operand):
-                    yield Expression("scale", (c, item), expr.source, expr.target)
-            case _:
-                yield expr
-
-    H = tuple(_tensor_action(part) for term in coherent for part in summands(term))
+    H = tuple(_tensor_action(part) for term in coherent for part in linear_summands(term))
     L = tuple(_tensor_action(term) for term in collapse)
     groups = []
     for support, _ in H + L:
