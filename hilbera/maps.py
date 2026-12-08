@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 from weakref import proxy, ref
 
 from .algebra.expression import OPEN
-from .algebra.linear import Bra, Operator, SpaceError, dag
-from .algebra.placement import factors, on, replace_factor, tensor_axes
+from .algebra.linear import Bra, Operator, SpaceError, dag, from_node
+from .algebra.placement import place_square, tensor_map_geometry
 from .algebra.spaces import Space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
@@ -187,25 +187,28 @@ class OperatorMap:
         if kind == "coordinates":
             return _BoundMap(kind, terms, source, self._target)
         if kind in ("kraus", "instrument"):
+            declared_output = self._target.space if self._target is not None else None
             try:
                 if kind == "kraus":
                     local = terms
                     endpoints = kraus_endpoints(terms)
-                    operators, output = place_kraus(terms, source.space)
+                    operators, output = place_kraus(terms, source.space, declared_output)
                 else:
                     instrument, outcome = terms
                     local = instrument.outcomes[outcome]
                     endpoints = instrument.source, instrument.target
-                    placed = place_instrument(instrument, source.space)
+                    placed = place_instrument(instrument, source.space, declared_output)
                     operators, output = placed.outcomes[outcome], placed.target
             except SpaceError as error:
+                if declared_output is not None:
+                    raise SpaceError(f"Kraus source layout and target layout cannot bind this map: {error}") from error
                 raise SpaceError(f"Kraus source layout does not match input space: {error}") from error
             if output is None:
                 raise SpaceError("an operator map needs a surviving Hilbert space")
             target = self._target or OperatorSpace(output)
             if target.space != output:
                 raise SpaceError("Kraus target layout does not match the output space")
-            placement = (kraus_tensor_factors(*endpoints, source.space)
+            placement = (kraus_tensor_factors(*endpoints, source.space, output)
                          if endpoints is not None and not source.blocks and not target.blocks else None)
             return _BoundMap("kraus", (operators, None) if placement is None else (local, placement),
                              source, target, self._selection)
@@ -271,11 +274,17 @@ class OperatorMap:
         """Apply the map, optionally choosing settings for unpinned stages and the result."""
         if not isinstance(other, Operator):
             raise SpaceError("operator map requires an endomorphism on a declared space")
-        try:
-            space = other.source
-        except SpaceError:
-            space = self._input_layout().space
-            other = on(other, space)
+        if other.expression.source is OPEN:
+            fixed = self._bound.source if self._bound is not None else self._source
+            if fixed is not None and other.expression.ambient is None:
+                space = fixed.space
+            else:
+                try:
+                    space = other.source
+                except SpaceError:
+                    space = self._input_layout().space
+            other = from_node(place_square(other.expression, space))
+        space = other.source
         if space != other.target:
             raise SpaceError("operator map requires an endomorphism on a declared space")
         bound = self._bind(self._input_layout(space))
@@ -310,10 +319,8 @@ class OperatorMap:
                 return inner.source
             if inner.source.blocks or inner.target.blocks:
                 raise SpaceError("rhs space does not match the block-restricted target layout")
-            if inner.source.space == inner.target.space:
-                tensor_axes(inner.target.space, target)
-                return OperatorSpace(target)
-            return OperatorSpace(replace_factor(inner.target.space, inner.source.space, target))
+            _, _, source = tensor_map_geometry(inner.target.space, inner.source.space, target)
+            return OperatorSpace(source)
 
         kind, terms = self._kind, self._terms
         if kind in ("identity", "evolution"):
@@ -347,7 +354,10 @@ class OperatorMap:
         """Solve self @ x = rhs without normalizing, materializing only for the solve."""
         if not isinstance(rhs, Operator):
             raise SpaceError("rhs must be an endomorphism on the map's target space")
-        if space is None and layout is None:
+        if (rhs.expression.source is OPEN and rhs.expression.ambient is None
+                and (self._bound is not None or self._source is not None)):
+            source = self._input_layout(space, layout)
+        elif space is None and layout is None:
             try:
                 rhs_space = rhs.source
             except SpaceError:
@@ -391,12 +401,8 @@ def _bind_local_map(inner, source):
     if inner.source.blocks or inner.target.blocks or source.blocks:
         raise SpaceError("a block-restricted map cannot determine its action on a joint operator")
     a, b = inner.source.space, inner.target.space
-    axes = tensor_axes(a, source.space, exact=a != b)
-    if a == b:
-        target, output_axes = source, axes
-    else:
-        target = OperatorSpace(replace_factor(a, b, source.space))
-        output_axes = tuple(range(axes[0], axes[0] + len(factors(b))))
+    axes, output_axes, surviving = tensor_map_geometry(a, b, source.space)
+    target = source if surviving == source.space else OperatorSpace(surviving)
     return _BoundMap("local", (inner, axes, output_axes), source, target)
 
 
@@ -423,7 +429,7 @@ class _BoundMap:
 
 def _encode(layout, op, exe):
     if op.expression.source is OPEN:
-        op = on(op, layout.space)
+        op = from_node(place_square(op.expression, layout.space))
     if op.source != layout.space or op.target != layout.space:
         raise SpaceError("operator must act on the layout's declared space")
     return pack(layout, lowerer(exe)(op.expression), exe)

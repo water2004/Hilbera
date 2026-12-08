@@ -10,8 +10,8 @@ from types import MappingProxyType
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError
-from ..algebra.placement import common_space, on, tensor_axes
-from ..algebra.spaces import Space, factors
+from ..algebra.placement import common_space, on, tensor_map_geometry
+from ..algebra.spaces import Space
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -35,11 +35,7 @@ class Instrument:
         kraus = tuple(k for group in ops.values() for k in group)
         validate_kraus(kraus)
         endpoints = kraus_endpoints(kraus)
-        if endpoints is None:
-            if any(isinstance(k, Bra) for k in kraus):
-                raise SpaceError("destructive bras must share source and target spaces")
-            endpoints = None, None
-        source, target = endpoints
+        source, target = (None, None) if endpoints is None else endpoints
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "outcomes", MappingProxyType(ops))
@@ -77,36 +73,32 @@ def kraus_source(operators):
     return None
 
 
-def place_kraus(operators, space):
-    bound = tuple(on(k, space) for k in operators)
+def place_kraus(operators, space, target=None):
+    # An explicit output layout can distinguish sector action from a change
+    # of tensor factors. Without one, the linear-map binder infers the output.
+    bound = tuple(on(k, space) if target is None else on(k, space, target=target) for k in operators)
     endpoints = kraus_endpoints(bound)
     if endpoints is None or endpoints[0] != space:
         raise SpaceError("Kraus operators must share source and target spaces after placement")
     return bound, endpoints[1]
 
 
-def kraus_tensor_factors(source, target, joint):
+def kraus_tensor_factors(source, target, joint, output):
     """Find the input and output factors of an exact tensor-local Kraus action."""
     if source is None or source == joint:
         return None
     try:
-        axes = tensor_axes(source, joint, exact=target != source)
+        inputs, outputs, surviving = tensor_map_geometry(source, target, joint)
     except SpaceError:
         return None
-    if target is None:
-        output = ()
-    elif target == source:
-        output = axes
-    else:
-        output = tuple(range(axes[0], axes[0] + len(factors(target))))
-    return axes, output
+    return (inputs, outputs) if surviving == output else None
 
 
 @lru_cache(maxsize=128)
-def place_instrument(instrument: Instrument, space: Space) -> Instrument:
-    if instrument.source == space:
+def place_instrument(instrument: Instrument, space: Space, target: Space | None = None) -> Instrument:
+    if instrument.source == space and (target is None or target == instrument.target):
         return instrument
     operators = tuple(k for group in instrument.outcomes.values() for k in group)
-    bound, _ = place_kraus(operators, space)
+    bound, _ = place_kraus(operators, space, target)
     ordered = iter(bound)
     return Instrument({outcome: tuple(islice(ordered, len(group))) for outcome, group in instrument.outcomes.items()})

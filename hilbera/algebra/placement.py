@@ -524,7 +524,24 @@ def _adjoint(expr):
 _INFER = object()
 
 
-def _bindings(expr, space, target):
+def _bindings(expr, space, target, memo):
+    """Replay alternatives lazily so shared expressions are placed once per context."""
+    key = expr, space, target
+    if key not in memo:
+        memo[key] = [], _candidates(expr, space, target, memo)
+    values, pending = memo[key]
+    i = 0
+    while True:
+        if i == len(values):
+            item = next(pending, None)
+            if item is None:
+                return
+            values.append(item)
+        yield values[i]
+        i += 1
+
+
+def _candidates(expr, space, target, memo):
     """Enumerate maps compatible with the input and optional output endpoint."""
     square = target is _INFER or target == space
     if expr.source is OPEN:
@@ -536,18 +553,21 @@ def _bindings(expr, space, target):
             return
         match expr.operation, expr.args:
             case "compose", (left, right):
-                for b in _bindings(right, space, _INFER):
-                    for a in _bindings(left, b.target, target):
+                for b in _bindings(right, space, _INFER, memo):
+                    for a in _bindings(left, b.target, target, memo):
                         yield _bound_binary("compose", a, b)
             case "add", (left, right):
-                for a in _bindings(left, space, target):
-                    for b in _bindings(right, space, a.target):
+                for a in _bindings(left, space, target, memo):
+                    if left is right:
+                        yield _bound_binary("add", a, a)
+                        continue
+                    for b in _bindings(right, space, a.target, memo):
                         yield _bound_binary("add", a, b)
             case "scale", (c, arg):
-                for bound in _bindings(arg, space, target):
+                for bound in _bindings(arg, space, target, memo):
                     yield Expression("scale", (c, bound), space, bound.target)
             case "dag", (arg,):
-                yield from _bindings(_adjoint(arg), space, target)
+                yield from _bindings(_adjoint(arg), space, target, memo)
         return
     if expr.source == space and (target is _INFER or expr.target == target):
         yield expr
@@ -587,7 +607,13 @@ def _unique_binding(choices):
 def place(expr, space, *, target=_INFER):
     """Bind a linear map at the input, optionally constraining its output."""
     require_space(space)
-    return _unique_binding(_bindings(expr, space, target))
+    if target is _INFER and _square_only(expr):
+        return place_square(expr, space)
+    memo = {}
+    try:
+        return _unique_binding(_bindings(expr, space, target, memo))
+    finally:
+        memo.clear()
 
 
 def place_square(expr, space):
@@ -627,7 +653,14 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
         expr = place(value.expression, space, target=target)
     else:
         expr = _place_axes(value.expression, space, axes, target)
-    return value if expr is value.expression else from_node(expr)
+    if expr is value.expression:
+        return value
+    result = from_node(expr)
+    if isinstance(result, Operator):
+        # A collapse channel may later be selected through its bound operator.
+        # Keep this relation on the public value, independent of node caches.
+        object.__setattr__(result, "_placed_from", (value, axes))
+    return result
 
 
 @lru_cache(maxsize=256)
@@ -642,8 +675,9 @@ def _place_axes(expr, space, axes, target):
     if path is None:
         local = reduce(and_, (leaves[i] for i in axes))
 
+    memo = {}
     def choices():
-        for term in _bindings(expr, local, local if target == space else _INFER):
+        for term in _bindings(expr, local, local if target == space else _INFER, memo):
             if term.target == local:
                 candidate = tensor_lift(term, space, axes)
             elif path is not None:
@@ -653,4 +687,7 @@ def _place_axes(expr, space, axes, target):
             if target is _INFER or target == candidate.target:
                 yield candidate
 
-    return _unique_binding(choices())
+    try:
+        return _unique_binding(choices())
+    finally:
+        memo.clear()

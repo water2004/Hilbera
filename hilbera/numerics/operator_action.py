@@ -115,9 +115,10 @@ def native_actions(lower, *, columns=1):
         # Estimate the local products and reads/writes of intermediate arrays
         # per RHS, after separating spectators. One fused sparse multiply also
         # reads CSR indices; compare that with a dense multiply and one-time
-        # coordinate preparation. No ambient identity is part of the table.
-        if (batch > 1 and rows * cols * item_bytes <= compact_bytes and
-                expr.operation in ("tensor", "sum", "stack_kets", "stack_bras")):
+        # coordinate preparation. A large local shape may have only a few
+        # entries (a transition between two sectors or a record update).
+        # compact_read bounds the nonzeros before either storage is chosen.
+        if batch > 1 and expr.operation in ("tensor", "sum", "stack_kets", "stack_bras"):
             coordinates = compact_read(expr)
             if coordinates is not None:
                 (left_rows, left_cols), (right_rows, right_cols) = map(shape, expr.args)

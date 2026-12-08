@@ -137,7 +137,7 @@ def _freeze_at_time(time, resolve):
         if time is None:
             raise ValueError("supply time to evaluate a time-dependent expression")
         args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
-        fixed = Expression(expr.operation, args, expr.source, expr.target)
+        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.ambient)
         if expr.source is None and expr.target is None:
             value = evaluate_scalar(fixed, time, resolve=resolve)
             return Expression("scalar", (value,), None, None)
@@ -169,11 +169,21 @@ def _basis_matrix(expressions, lower, freeze, exe):
 def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
            target_basis: Basis | None = None, time: float | None = None,
            backend=None, device=None, precision=None):
-    """Explicitly download coordinates, preserving any existing storage precision."""
+    """Export coordinates. A space or source basis declares the input context.
+
+    The linear map determines its output; a target basis can specify that
+    endpoint explicitly. Kets retain the space in which they were constructed.
+    """
     if not isinstance(value, (Ket, Bra, Operator)):
         raise TypeError("matrix requires a ket, bra, or operator")
+    if any(basis is not None and not isinstance(basis, Basis) for basis in (source_basis, target_basis)):
+        raise SpaceError("coordinate basis does not belong to this space")
+    if source_basis is not None:
+        if space is not None and space != source_basis.space:
+            raise SpaceError("source basis does not belong to the declared input space")
+        space = source_basis.space
     if space is not None:
-        value = on(value, space)
+        value = on(value, space) if target_basis is None else on(value, space, target=target_basis.space)
     if time is not None:
         time = real(time, "time")
     expr = value.expression

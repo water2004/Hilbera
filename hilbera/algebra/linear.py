@@ -152,7 +152,16 @@ class Bra(_Vector):
 
 
 class Operator(_Linear):
-    __slots__ = ()
+    __slots__ = ("_placed_from",)
+
+    def __getstate__(self):
+        return object.__getstate__(self)[1]
+
+    def __setstate__(self, state):
+        # Older values saved only the node in the inherited dataclass state.
+        slots = state if isinstance(state, dict) else {"_node": state[0]}
+        for name, value in slots.items():
+            object.__setattr__(self, name, value)
 
     def __init__(self):
         raise TypeError("construct an Operator with algebra or operator(matrix, source=..., target=...)")

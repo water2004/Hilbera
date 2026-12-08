@@ -3,8 +3,9 @@
 import atexit
 from functools import cache, lru_cache
 
+from ..algebra.expression import Expression
 from ..algebra.linear import Operator, SpaceError
-from ..algebra.placement import common_space
+from ..algebra.placement import common_space, place_square
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
 from ..numerics.lowering import storage_owners
@@ -74,16 +75,53 @@ def operator_flow(prepared, layout, silent):
     return prepared.flow(layout, silent)
 
 
+def _channel_lineage(op):
+    """The declaration followed by explicit scopes, from local to ambient."""
+    if isinstance(op, Expression):
+        # A serialized model from before scoped selectors kept the original node.
+        return op, ()
+    scopes = []
+    while (binding := getattr(op, "_placed_from", None)) is not None:
+        parent, axes = binding
+        e = op.expression
+        scopes.append(((e.source, e.target, axes), e))
+        op = parent
+    return op.expression, tuple(reversed(scopes))
+
+
+def _same_channel(selector, declared, space):
+    base, placements = _channel_lineage(selector)
+    original, scopes = _channel_lineage(declared)
+    if base is not original:
+        return False
+    shared = base
+    for (key, term), (other, _) in zip(placements, scopes):
+        if key != other:
+            break
+        shared = term
+    else:
+        if len(placements) == len(scopes):
+            return True
+
+    # Qualifying an otherwise unique occurrence preserves its channel identity.
+    # When the common ancestor has several occurrences only equal, explicitly
+    # scoped declarations distinguish which channel should lose its recycling.
+    try:
+        place_square(shared, space)
+        place_square(selector.expression, space)
+    except SpaceError:
+        return False
+    return True
+
+
 def silent_channels(model, no_jump):
-    channels = model.collapse_terms
     selected = []
     for collapse in no_jump:
         matches = []
         if isinstance(collapse, Operator):
-            expr = collapse.expression
-            matches = [i for i, (term, origin) in enumerate(zip(channels, model._collapse_origins, strict=True))
-                       if expr is term or expr is origin]
-        if len(matches) != 1 or channels.count(channels[matches[0]]) != 1 or matches[0] in selected:
+            matches = [i for i, declared in enumerate(model._collapse_origins)
+                       if _same_channel(collapse, declared, model.space)]
+        if len(matches) != 1 or matches[0] in selected:
             raise ValueError("each no-jump operator must identify one distinct collapse term in the model")
         selected.append(matches[0])
     return tuple(sorted(selected))

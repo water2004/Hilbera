@@ -63,7 +63,7 @@ def _prepared(state, instrument, backend, device, precision):
     coords = state_data(state, exe)
     single = single or single_history(state.expression)
     placed = place_instrument(instrument, state.space)
-    geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space)
+    geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space, placed.target)
     spectators = state.space.dim // instrument.source.dim if geometry is not None else 1
     if spectators == 1:
         return coords, placed, exe, _compile(placed, exe), None, single

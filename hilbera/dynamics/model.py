@@ -7,7 +7,7 @@ from math import pi
 
 from ..algebra.expression import OPEN, Expression, is_endomorphism
 from ..algebra.linear import Operator, SpaceError, from_node, real
-from ..algebra.placement import common_space, place_square
+from ..algebra.placement import place_square
 from ..algebra.spaces import Space, require_space
 
 
@@ -18,7 +18,7 @@ class Dynamics:
     space: Space | None
     coherent_terms: tuple[Expression, ...]
     collapse_terms: tuple[Expression, ...]
-    _collapse_origins: tuple[Expression, ...] = field(default=(), repr=False, kw_only=True)
+    _collapse_origins: tuple[Operator, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.space is not None:
@@ -29,7 +29,7 @@ class Dynamics:
                    for expr in terms):
                 raise SpaceError("every evolution term must be an operator")
             if name == "collapse_terms" and not self._collapse_origins:
-                object.__setattr__(self, "_collapse_origins", terms)
+                object.__setattr__(self, "_collapse_origins", tuple(from_node(term) for term in terms))
             if self.space is not None:
                 terms = tuple(place_square(expr, self.space) for expr in terms)
             object.__setattr__(self, name, terms)
@@ -51,30 +51,6 @@ class Dynamics:
         return Dynamics(space, coherent, collapse,
                         _collapse_origins=self._collapse_origins + other._collapse_origins)
 
-    def __and__(self, spectator: Operator) -> Dynamics:
-        return self._tensor_identity(spectator, left=False)
-
-    def __rand__(self, spectator: Operator) -> Dynamics:
-        return self._tensor_identity(spectator, left=True)
-
-    def _tensor_identity(self, spectator, *, left):
-        if not isinstance(spectator, Operator):
-            return NotImplemented
-        if spectator.expression.operation != "identity":
-            raise SpaceError("tensor a generator with an explicit spectator identity")
-        local = self.space or common_space(self.coherent_terms + self.collapse_terms)
-        if local is None:
-            raise SpaceError("tensoring a generator requires a known space for its terms")
-        model = self._on(local)
-        space = spectator.source & local if left else local & spectator.source
-
-        def lift(expr):
-            op = from_node(expr)
-            return (spectator & op if left else op & spectator).expression
-
-        return Dynamics(space, tuple(map(lift, model.coherent_terms)), tuple(map(lift, model.collapse_terms)),
-                        _collapse_origins=self._collapse_origins)
-
 
 def _operator_term(op: Operator):
     if not isinstance(op, Operator):
@@ -93,7 +69,7 @@ def coherent(H: Operator) -> Dynamics:
 def dissipator(L: Operator) -> Dynamics:
     """Add D[L]; L includes the square root of the rate in inverse microseconds."""
     space, expr = _operator_term(L)
-    return Dynamics(space, (), (expr,))
+    return Dynamics(space, (), (expr,), _collapse_origins=(L,))
 
 
 def ns(value) -> float:
