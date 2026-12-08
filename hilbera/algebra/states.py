@@ -21,6 +21,14 @@ class DensityOperator(Operator):
     def __init__(self):
         raise TypeError("construct a density with density(ket_or_operator)")
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Historical density pickles kept the scope in the Python type.
+        # Revalidate positivity when that format did not record its proof.
+        object.__setattr__(self, "_node", self.expression.with_scope())
+        positive = isinstance(state, dict) and state.get("_positive_by_construction", False)
+        object.__setattr__(self, "_positive_by_construction", positive)
+
     @property
     def space(self) -> Space:
         return self.target

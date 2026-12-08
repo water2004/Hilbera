@@ -135,7 +135,7 @@ class Operator(_Linear):
         return object.__getstate__(self)[1]
 
     def __setstate__(self, state):
-        # Restore the node and any density positivity flag from symbolic pickles.
+        # Older symbolic operators kept the placement on their Python wrapper.
         slots = state if isinstance(state, dict) else {"_node": state[0]}
         node = slots["_node"]
         if "_placed_from" in slots:
@@ -144,15 +144,7 @@ class Operator(_Linear):
             parent, axes = slots["_placed_from"]
             if isinstance(parent, Operator):
                 node = _named_binding(parent.expression, node, axes)
-        elif "_symbol" in slots:
-            # Transitional pickles held the same physical address on the wrapper.
-            from .expression import _Operand
-            from dataclasses import replace
-
-            node = replace(node, _operand=_Operand(slots["_symbol"], slots.get("_occurrence")))
         object.__setattr__(self, "_node", node)
-        if "_positive_by_construction" in slots:
-            object.__setattr__(self, "_positive_by_construction", slots["_positive_by_construction"])
 
     def __init__(self):
         raise TypeError("construct an Operator with algebra or operator(matrix, source=..., target=...)")

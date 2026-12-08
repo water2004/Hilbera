@@ -5,7 +5,6 @@ from __future__ import annotations
 from functools import lru_cache
 
 from ..algebra.linear import Ket, SpaceError
-from ..algebra.placement import _unique_path
 from ..algebra.spaces import Space, _replace_tensor_subtree, _tensor_nodes, factors
 from ..algebra.states import DensityOperator
 from .basis_order import permuted_indices
@@ -39,12 +38,11 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, 
     coords = state_data(state, exe)
     space = state.space
     if isinstance(over, Space):
-        try:
-            path, offset = _unique_path(over, space)
-        except SpaceError as exc:
-            raise SpaceError("discarded space must occur once; use a tensor path to disambiguate") from exc
-        if not path:
+        nodes = ((path, offset) for path, subtree, offset in _tensor_nodes(space) if path and subtree == over)
+        match = next(nodes, None)
+        if match is None or next(nodes, None) is not None:
             raise SpaceError("discarded space must occur once; use a tensor path to disambiguate")
+        path, offset = match
         discarded = over
     elif isinstance(over, tuple) and over and all(type(i) is int and i in (0, 1) for i in over):
         path = over

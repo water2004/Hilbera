@@ -161,3 +161,23 @@ def test_common_output_can_include_a_concrete_arms_direct_output_as_a_sector():
     hermitian = on(row + dag(row), total)
     assert hermitian.target == total
     assert_allclose(matrix(hermitian), [[4, 1j], [-1j, 0]])
+
+
+def test_product_contracts_a_shared_local_range_and_domain_before_extending():
+    from hilbera import operator
+
+    a, d, b, c, e = (HilbertSpace(Ket()) for _ in range(5))
+    nuclear = HilbertSpace(Ket(), Ket())
+    row = operator([[2]], source=a, target=b) + operator([[3j]], source=d, target=b)
+    column = operator([[1j]], source=b, target=c) + operator([[4]], source=b, target=e)
+    product = column @ row
+    sectors = (a | d) | (c | e)
+    # b is the declared internal edge, even when absent or repeated in the ambient sum.
+    for ambient in (sectors, (sectors | b) | b):
+        reference = np.zeros((ambient.dim, ambient.dim), complex)
+        reference[2:4, :2] = np.array([[1j], [4]]) @ np.array([[2, 3j]])
+        expected = np.kron(np.eye(nuclear.dim), reference)
+        assert_allclose(matrix(product, space=nuclear & ambient), expected)
+        assert_allclose(matrix(dag(product), space=nuclear & ambient), expected.conj().T)
+    with pytest.raises(SpaceError, match="ambiguous"):
+        matrix(product, space=sectors | a)
