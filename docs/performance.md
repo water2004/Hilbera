@@ -6,6 +6,31 @@ The [third-stage execution study](execution-study.cn.md) reports local-operator 
 
 The [fourth-stage CPU study](cpu-parallel-study.cn.md) measures the real sparse propagation and spectral preparation on one to eight pinned CPUs, along with latency, memory and reproducible throughput for independent two-node trajectories.
 
+## Operator algebra on the native CPU
+
+The comparison starts at `3b164998` and uses the same Linux Release CPU
+extension, FP64, one pinned CPU and one OpenBLAS thread. The joint space
+has 36 and 72 matter levels and two three-level field or spectator factors.
+One collective jump records the coherent sum of emissions, and two separate
+channels act when the record is occupied. The old model used explicit
+operator products for the record. The migrated model uses `@` and takes its
+space from the input ket.
+
+| Operation | Solver baseline | Ordinary operator algebra |
+| --- | ---: | ---: |
+| Generator preparation | 20.84 ms | 10.52 ms |
+| First trajectory after preparation | 11.42 ms | 11.09 ms |
+| Warm trajectory | 4.25 ms | 3.49 ms |
+| Peak process RSS | 40.03 MiB | 39.90 MiB |
+
+Each column is the median of three fresh processes. Each process recorded
+30 warm calls after its first trajectory. Baseline preparation varied from
+20.19 to 33.44 ms and migrated preparation from 10.05 to 10.80 ms.
+Both models retained three ordered channels and used the factorized waiting
+drift. With the same draws fixing emission at 0.13 µs, both final kets had
+2-norm error `2.78e-16` against the analytic interfering amplitudes. These
+figures apply to this CPU model. CUDA was outside the scope of this run.
+
 ## Linux CPU solver strategy
 
 The baseline is main at `e1836c4`. Both checkouts used local Release builds on
