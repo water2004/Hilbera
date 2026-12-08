@@ -318,6 +318,11 @@ def test_channel_scope_freezing_and_resident_transfer():
     local = on(amplitude, joint)
     full = on(amplitude, extended)
     model = dissipator(local)
+    # Explicit axes declare a local context for the polynomial before lifting it.
+    tensor_local = on(amplitude, A & B)
+    tensor_whole = (A & B) & A
+    evolution_map(dissipator(tensor_local), 0,
+                  no_jump=(on(amplitude, tensor_whole, axes=(0, 1)),)).on(tensor_whole)
     with pytest.raises(ValueError, match="distinct collapse"):
         evolution_map(model, 0, no_jump=(full,)).on(extended)
     evolution_map(model, 0, no_jump=(on(local, extended),)).on(extended)

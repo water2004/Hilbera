@@ -95,3 +95,21 @@ def test_repeated_rectangular_factors_match_the_declared_spectators():
     assert_allclose(matrix(selected), [[2j]])
     with pytest.raises(SpaceError, match="no placement"):
         on(change, joint, target=reduce(and_, [B] * 18))
+
+
+def test_kraus_arms_share_the_output_before_resolving_a_selected_axis():
+    from hilbera import kraus_map
+
+    f = Ket()
+    F, A, B = HilbertSpace(f), HilbertSpace(Ket(), Ket()), HilbertSpace(Ket(), Ket())
+    source = (F & A) | (F & B)
+    read = dag(f)
+    with pytest.raises(SpaceError, match="ambiguous"):
+        on(read, source, axes=(0,))
+    second = np.array([[0, 0, 1j, 0], [0, 0, 0, 1]])
+    k = operator(second, source=source, target=A)
+    channel = kraus_map((read, k)).on(source, axes=(0,))
+    coordinates = np.arange(16).reshape(4, 4) + 1j * np.eye(4)
+    output = channel @ operator(coordinates, source=source, target=source)
+    assert output.source == output.target == A
+    assert_allclose(matrix(output), coordinates[:2, :2] + second @ coordinates @ second.conj().T)

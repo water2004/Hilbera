@@ -10,7 +10,7 @@ from types import MappingProxyType
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError, from_node
-from ..algebra.placement import common_space, on, place_group, tensor_map_geometry
+from ..algebra.placement import common_space, place_group, tensor_map_geometry
 from ..algebra.spaces import Space
 
 
@@ -75,9 +75,7 @@ def kraus_source(operators):
 
 def place_kraus(operators, space, target=None, axes=None):
     options = {} if target is None else {"target": target}
-    if axes is not None:
-        operators = tuple(on(k, space, axes=axes, **options) for k in operators)
-    expressions = place_group(tuple(k.expression for k in operators), space, **options)
+    expressions = place_group(tuple(k.expression for k in operators), space, axes=axes, **options)
     return tuple(from_node(expr) for expr in expressions), expressions[0].target
 
 

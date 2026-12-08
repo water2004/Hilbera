@@ -149,3 +149,15 @@ def test_explicit_rectangular_product_endpoints_fix_the_same_action_in_either_or
         result = on(product, source, target=target)
         assert result.source == source and result.target == target
         assert_allclose(matrix(result), expected)
+
+
+def test_common_output_can_include_a_concrete_arms_direct_output_as_a_sector():
+    from hilbera import operator
+
+    sector, other = HilbertSpace(Ket()), HilbertSpace(Ket())
+    total = sector | other
+    row = operator([[2, 1j]], source=total, target=sector)
+    assert on(row, total).target == sector
+    hermitian = on(row + dag(row), total)
+    assert hermitian.target == total
+    assert_allclose(matrix(hermitian), [[4, 1j], [-1j, 0]])

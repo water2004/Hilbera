@@ -47,31 +47,45 @@ class ContextRequired(SpaceError):
     """Inspection requires a declared joint input or output."""
 
 
-@lru_cache(maxsize=512)
-def _inspection_endpoints(expr):
-    """Outer endpoint proposals from actual state/binding declarations in the DAG."""
+def _inspection_endpoints(expr, memo):
+    """Only concrete scopes can propose endpoints for an open expression."""
+    if expr not in memo:
+        memo[expr] = [], _scope_proposals(expr, memo)
+    yield from _replay(memo[expr])
+
+
+def _scope_proposals(expr, memo):
     if expr.source is not OPEN:
-        return ((expr.source, expr.target),) if expr.scoped else ()
+        if expr.scoped:
+            yield expr.source, expr.target
+        return
     match expr.operation, expr.args:
         case "add", (left, right):
-            pairs = (*_inspection_endpoints(left), *_inspection_endpoints(right))
+            proposals = chain(_inspection_endpoints(left, memo), _inspection_endpoints(right, memo))
         case "compose", (left, right):
-            # An anchor in the middle supplies the output for its right-hand
-            # neighbour and the input for its left-hand neighbour.
-            pairs = []
-            for source, middle in _inspection_endpoints(right):
-                for a in _bindings(left, middle, _INFER, {}):
-                    pairs.append((source, a.target))
-            for middle, target in _inspection_endpoints(left):
-                for b in _bindings(_adjoint(right), middle, _INFER, {}):
-                    pairs.append((b.target, target))
+            def from_edge(anchors, far):
+                for outer, middle in anchors:
+                    if _square_only(far):
+                        yield outer, middle
+                    else:
+                        for bound in _bindings(far, middle, _INFER, memo):
+                            yield outer, bound.target
+            forward = from_edge(_inspection_endpoints(right, memo), left)
+            inverse = ((t, s) for s, t in _inspection_endpoints(left, memo))
+            backwards = from_edge(inverse, _adjoint(right))
+            proposals = chain(forward, ((s, t) for t, s in backwards))
         case "dag", (a,):
-            pairs = ((t, s) for s, t in _inspection_endpoints(a))
+            proposals = ((t, s) for s, t in _inspection_endpoints(a, memo))
         case ("scale", (_, a)) | ("power", (a, _)):
-            return _inspection_endpoints(a)
+            yield from _inspection_endpoints(a, memo)
+            return
         case _:
             raise ValueError(f"unsupported contextual operation {expr.operation!r}")
-    return tuple(dict.fromkeys(pairs))
+    seen = set()
+    for pair in proposals:
+        if pair not in seen:
+            seen.add(pair)
+            yield pair
 
 
 def common_space(terms):
@@ -82,16 +96,16 @@ def common_space(terms):
     space = terms[0].source
     if space not in (None, OPEN) and all(term.source == term.target == space for term in terms):
         return space
-    proposals = {s for term in terms for s, t in _inspection_endpoints(term) if s == t}
+    memo = {}
+    proposals = {s for term in terms for s, t in _inspection_endpoints(term, memo) if s == t}
     valid = []
-    for space in proposals:
-        try:
-            for term in terms:
-                place_square(term, space)
-        except SpaceError:
-            continue
-        valid.append(space)
-    return valid[0] if len(valid) == 1 else None
+    try:
+        for space in proposals:
+            if all(next(_bindings(term, space, space, memo), None) is not None for term in terms):
+                valid.append(space)
+        return valid[0] if len(valid) == 1 else None
+    finally:
+        memo.clear()
 
 
 @lru_cache(maxsize=512)
@@ -99,13 +113,17 @@ def resolve_ambient(expr):
     """Inspect on endpoints supplied by a concrete operand of this expression."""
     if expr.source is not OPEN:
         return expr
+    memo = {}
+
     def placements():
-        for source, target in _inspection_endpoints(expr):
-            yield from _bindings(expr, source, target, {})
+        for source, target in _inspection_endpoints(expr, memo):
+            yield from _bindings(expr, source, target, memo)
     try:
         return _unique_binding(placements())
     except _Absent:
         raise ContextRequired("supply the joint tensor space or direct sum before evaluating this operator") from None
+    finally:
+        memo.clear()
 
 
 def _unique_path(local, ambient):
@@ -274,7 +292,8 @@ def map_occurrences(local_source, local_target, space, target=_INFER, axes=None)
     """Outer output and two occurrence paths, independent of operator coordinates."""
     if axes is not None:
         validate_axes(space, axes)
-    if local_source == space and (target is _INFER or local_target == target) and axes is None:
+    if (local_source == space and (target is _INFER or local_target == target)
+            and (axes is None or axes == tuple(range(len(factors(space)))))):
         dst = () if local_target is None else _tensor_leaf_paths(local_target)
         yield local_target, _tensor_leaf_paths(space), dst
         return
@@ -374,7 +393,8 @@ def _square_only(expr):
 def _adjoint(expr):
     """Reverse open maps before their input and intermediate spaces are known."""
     if expr.operation == "dag":
-        return expr.args[0]
+        operand, = expr.args
+        return operand.with_scope() if expr.scoped else operand
     if expr.source is OPEN:
         match expr.operation, expr.args:
             case "compose", (a, b):
@@ -388,7 +408,7 @@ def _adjoint(expr):
             case _:
                 raise ValueError(f"unsupported contextual adjoint {expr.operation!r}")
         return Expression(expr.operation, args, OPEN, OPEN)
-    return Expression("dag", (expr,), expr.target, expr.source)
+    return Expression("dag", (expr,), expr.target, expr.source, expr.scoped)
 
 
 
@@ -397,7 +417,11 @@ def _bindings(expr, space, target, memo, hint=_INFER):
     key = expr, space, target, hint
     if key not in memo:
         memo[key] = [], _candidates(expr, space, target, memo, hint)
-    values, pending = memo[key]
+    yield from _replay(memo[key])
+
+
+def _replay(stream):
+    values, pending = stream
     i = 0
     while True:
         if i == len(values):
@@ -422,6 +446,48 @@ def _atomic_outputs(expr, source, destination):
         yield _replace_tensor_leaves(source, leaves)
 
 
+@lru_cache(maxsize=512)
+def _identities(space):
+    if isinstance(space, SumSpace):
+        return _identities(space.left_space) | _identities(space.right_space)
+    if isinstance(space, TensorSpace):
+        return _identities(space.left) | _identities(space.right)
+    return frozenset((space,))
+
+
+@lru_cache(maxsize=512)
+def _operand_identities(expr):
+    if expr.source is not OPEN:
+        return _identities(expr.source) | _identities(expr.target)
+    return frozenset().union(*(_operand_identities(arg) for arg in expr.args
+                               if isinstance(arg, Expression) and arg.source is not None))
+
+
+def _independent_middle(left, right, source, target):
+    """Prove which declared tensor axes each side must leave untouched."""
+    if not isinstance(source, TensorSpace) or not isinstance(target, TensorSpace):
+        return None
+    lhs, rhs = _operand_identities(left), _operand_identities(right)
+    if not lhs.isdisjoint(rhs):
+        return None
+
+    def intermediate(before, after):
+        local = _identities(before) | _identities(after)
+        touches_left, touches_right = not lhs.isdisjoint(local), not rhs.isdisjoint(local)
+        if not touches_left:
+            return after if touches_right or before == after else None
+        if not touches_right:
+            return before
+        if isinstance(before, TensorSpace) and isinstance(after, TensorSpace):
+            a = intermediate(before.left, after.left)
+            b = intermediate(before.right, after.right)
+            if a is not None and b is not None:
+                return a & b
+        return None
+
+    return intermediate(source, target)
+
+
 def _composition_bindings(left, right, source, target, memo, hint):
     """A shared edge must be reached by one of its two incident maps."""
     destination = hint if target is _INFER else target
@@ -431,33 +497,46 @@ def _composition_bindings(left, right, source, target, memo, hint):
             for a in _bindings(left, b.target, target, memo, destination):
                 yield _bound_binary("compose", a, b)
         return
-    # The same intermediate can be discovered from both ends. Bind its
-    # two maps once; distinct occurrences with that endpoint still count.
-    reverse = _bindings(_adjoint(left), target, _INFER, memo, source)
-    middles = set()
-    for bound in chain(forward, reverse):
-        middle = bound.target
-        if middle in middles or middle is None:
+    # With disjoint physical identities and disjoint declared tensor axes,
+    # the right operand has already reached its final factors, while the
+    # left operand's factors are still those of the input.
+    proven = _independent_middle(left, right, source, target)
+    if proven is not None:
+        middles = (proven,)
+    else:
+        reverse = _bindings(_adjoint(left), target, _INFER, memo, source)
+        middles = (bound.target for bound in chain(forward, reverse))
+    seen = set()
+    for middle in middles:
+        if middle in seen or middle is None:
             continue
-        middles.add(middle)
+        seen.add(middle)
         for b in _bindings(right, source, middle, memo):
             for a in _bindings(left, middle, target, memo):
                 yield _bound_binary("compose", a, b)
 
 
-def _group_bindings(terms, source, target, memo, hint=_INFER):
+def _group_bindings(terms, source, target, memo, hint=_INFER, axes=None):
     """Parallel summands or Kraus arms must all reach the same output."""
     terms = tuple(terms)
     unique = tuple(dict.fromkeys(terms))
+
+    def alternatives(term, output):
+        if axes is not None:
+            return _axes_bindings(term, source, axes, output, memo)
+        return _bindings(term, source, output, memo, hint if output is _INFER else _INFER)
+
+    if target is _INFER and hint is _INFER and all(_square_only(term) for term in unique):
+        target = source
     if target is _INFER:
         seen = set()
         for term in unique:
-            for bound in _bindings(term, source, _INFER, memo, hint):
+            for bound in alternatives(term, _INFER):
                 if bound.target not in seen:
                     seen.add(bound.target)
-                    yield from _group_bindings(terms, source, bound.target, memo)
+                    yield from _group_bindings(terms, source, bound.target, memo, axes=axes)
         return
-    choices = {term: _bindings(term, source, target, memo) for term in unique}
+    choices = {term: alternatives(term, target) for term in unique}
     first = {term: next(stream, None) for term, stream in choices.items()}
     if any(value is None for value in first.values()):
         return
@@ -510,12 +589,12 @@ def _candidates(expr, space, target, memo, hint):
             raise ValueError(f"unsupported contextual operation {expr.operation!r}")
 
 
-def place_group(expressions, source, *, target=_INFER):
+def place_group(expressions, source, *, target=_INFER, axes=None):
     """Bind Kraus operators with joint input and common output constraints."""
     require_space(source)
     memo = {}
     try:
-        choices = _group_bindings(expressions, source, target, memo)
+        choices = _group_bindings(expressions, source, target, memo, axes=axes)
         first = next(choices, None)
         if first is None:
             raise _Absent("operators have no placement with shared input and target spaces")
@@ -557,8 +636,48 @@ def place_square(expr, space):
     return place(expr, space, target=space)
 
 
+def _join_composable_edges(left, right):
+    """Compose adjacent concrete maps even across parentheses in an open product."""
+    if left.source is OPEN and left.operation == "scale":
+        coefficient, operand = left.args
+        joined = _join_composable_edges(operand, right)
+    elif right.source is OPEN and right.operation == "scale":
+        coefficient, operand = right.args
+        joined = _join_composable_edges(left, operand)
+    else:
+        coefficient = None
+    if coefficient is not None:
+        if joined is None:
+            return None
+        return Expression("scale", (coefficient, joined), joined.source, joined.target, joined.scoped)
+    if left.source is OPEN and left.operation == "compose":
+        a, b = left.args
+        joined = _join_composable_edges(b, right)
+        if joined is not None:
+            return _product_node(a, joined)
+    elif right.source is OPEN and right.operation == "compose":
+        a, b = right.args
+        joined = _join_composable_edges(left, a)
+        if joined is not None:
+            return _product_node(joined, b)
+    elif left.source is not OPEN and left.source == right.target:
+        return _product_node(left, right)
+    return None
+
+
+def _product_node(left, right):
+    if left.source is not OPEN and left.source == right.target:
+        node = _bound_binary("compose", left, right)
+        return node.with_scope() if left.scoped or right.scoped else node
+    return Expression("compose", (left, right), OPEN, OPEN)
+
+
 def contextual_binary(operation, left, right):
     if all(expr.source is not None and expr.target is not None for expr in (left, right)):
+        if operation == "compose":
+            joined = _join_composable_edges(left, right)
+            if joined is not None:
+                return joined
         return Expression(operation, (left, right), OPEN, OPEN)
     if operation == "add":
         raise SpaceError("addition requires the same source and target for general linear maps")
@@ -591,9 +710,7 @@ def _operator_occurrence(expr, source, target, axes=None):
     if expr.source is OPEN:
         # A polynomial in different local maps acquires its first complete
         # endpoints here. Its scope matters (e.g. the identity of a zeroth power).
-        if axes == tuple(range(len(factors(source)))):
-            axes = None
-        return (source, target, axes), _tensor_leaf_paths(source), _tensor_leaf_paths(target)
+        return (source, target), _tensor_leaf_paths(source), _tensor_leaf_paths(target)
     previous = expr.operand.occurrence
     if (expr.source, expr.target) == (source, target):
         return previous
@@ -634,6 +751,8 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
         expr = place(value.expression, space, target=target)
     else:
         expr = _place_axes(value.expression, space, axes, target)
+        if value.expression.source is OPEN:
+            return from_node(expr)
     if expr is value.expression:
         from .states import DensityOperator
 
@@ -644,23 +763,38 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
     return from_node(expr.with_scope())
 
 
-@lru_cache(maxsize=256)
-def _place_axes(expr, space, axes, target):
-    leaves = factors(space)
+def _axis_space(space, axes):
+    return _replace_tensor_leaves(space, (leaf if i in axes else None for i, leaf in enumerate(factors(space))))
+
+
+def _axes_bindings(expr, space, axes, target, memo):
     validate_axes(space, axes)
     if expr.source is not OPEN:
-        return _unique_binding(_atomic_bindings(expr, space, target, axes))
-    # For a deferred expression the chosen axes declare one complete local
-    # context for its operands; preserve the parent grouping if it exists.
-    local = next((subtree for _, subtree, i in _tensor_nodes(space)
-                  if axes == tuple(range(i, i + len(factors(subtree))))), None)
-    if local is None:
-        local = reduce(and_, (leaves[i] for i in axes))
+        yield from _atomic_bindings(expr, space, target, axes)
+        return
+    leaves = factors(space)
+    if len(axes) == len(leaves):
+        for term in _bindings(expr, space, target, memo):
+            yield _named_binding(expr, term)
+        return
+    # Evaluate the polynomial within the selected input. When both outer
+    # endpoints declare the same spectator axes, they fix the local output.
+    local = _axis_space(space, axes)
+    output = _INFER
+    if target is not _INFER and target is not None:
+        other = factors(target)
+        if len(other) == len(leaves) and all(other[i] == leaf for i, leaf in enumerate(leaves) if i not in axes):
+            output = _axis_space(target, axes)
+    for term in _bindings(expr, local, output, memo):
+        for final, src, dst in map_occurrences(term.source, term.target, space, target, axes):
+            bound = _extend(term, space, final, src, dst)
+            yield bound.as_placement(expr, ((local, term.target), src, dst))
+
+
+@lru_cache(maxsize=256)
+def _place_axes(expr, space, axes, target):
     memo = {}
     try:
-        def choices():
-            for term in _bindings(expr, local, local if target == space else _INFER, memo):
-                yield from _atomic_bindings(term, space, target, axes)
-        return _unique_binding(choices())
+        return _unique_binding(_axes_bindings(expr, space, axes, target, memo))
     finally:
         memo.clear()

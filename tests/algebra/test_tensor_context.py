@@ -138,3 +138,42 @@ def test_shared_rectangular_subexpression_binds_once():
     for _ in range(25):
         assert node.args[0] is node.args[1]
         node = node.args[0]
+
+
+def test_joint_scope_is_checked_against_every_operand_independent_of_grouping():
+    from hilbera import at_time
+
+    a, b, c = (HilbertSpace(Ket(), Ket()) for _ in range(3))
+    joint = (a & b) & c
+    x = on(a.basis[0] @ dag(a.basis[1]), a)
+    y = b.basis[1] @ dag(b.basis[0])
+    z = on(c.basis[1] @ dag(c.basis[1]), joint)
+    small = x + y
+    with pytest.raises(SpaceError, match="supply"):
+        matrix(small)
+    expected = (np.kron(np.array([[0, 1], [0, 0]]), np.eye(4))
+                + np.kron(np.eye(2), np.kron([[0, 0], [1, 0]], np.eye(2)))
+                + np.kron(np.eye(4), np.diag([0, 1])))
+    for combination in (small + z, x + (y + z)):
+        timed = harmonic(2.5) * combination
+        assert_allclose(matrix(at_time(timed, 0.2)), np.exp(0.5j) * expected)
+        assert_allclose(matrix(dag(combination) ** 2), expected.conj().T @ expected.conj().T)
+    with pytest.raises(SpaceError, match="supply"):
+        matrix(small)
+
+
+def test_adjacent_local_maps_compose_even_across_open_product_parentheses():
+    from hilbera import operator
+
+    a, b, c, p, q, r, s, u, v = (HilbertSpace(Ket()) for _ in range(9))
+    a_to_b = operator([[2j]], source=a, target=b)
+    b_to_c = operator([[-2]], source=b, target=c)
+    p_to_q = operator([[1j]], source=p, target=q)
+    source, target = (a | r) & (p | u), (c | s) & (q | v)
+    # The local intermediate b is known. No ambient b-sector has been declared.
+    reference = np.diag([4., 0, 0, 0])
+    for product in ((b_to_c @ a_to_b) @ p_to_q, b_to_c @ (a_to_b @ p_to_q),
+                    b_to_c @ dag(dag(p_to_q) @ dag(a_to_b)),
+                    b_to_c @ (1j * (a_to_b @ p_to_q)) / 1j):
+        assert_allclose(matrix(on(product, source, target=target)), reference)
+        assert_allclose(matrix(on(dag(product), target, target=source)), reference.conj().T)

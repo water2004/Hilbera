@@ -362,4 +362,8 @@ def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
     expr = value.expression
+    if expr.source is OPEN:
+        from .placement import _adjoint
+
+        return from_node(_adjoint(expr))
     return from_expression(expr.target, expr.source, "dag", (expr,), scoped=expr.scoped)
