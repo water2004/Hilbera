@@ -36,7 +36,7 @@ class EvolutionInterval:
     model: Dynamics
     start: float
     duration: float
-    no_jump: tuple[Operator, ...]
+    no_jump: tuple[int | Operator, ...]
     adapter: Backend | None
     rtol: float | None
     atol: float | None

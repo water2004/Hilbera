@@ -41,13 +41,14 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
 
 def evolution_map(model: Dynamics, duration: float, *, start: float = 0,
                   space: Space | None = None, layout: OperatorSpace | None = None,
-                  no_jump: Iterable[Operator] = (), max_step: float | None = None,
+                  no_jump: Iterable[int | Operator] = (), max_step: float | None = None,
                   rtol: float | None = None, atol: float | None = None, backend: Backend | str | None = None,
                   device: int | None = None, precision: str | None = None) -> OperatorMap:
     """The linear density map for one continuous interval, without normalization.
 
     With no_jump, omit recycling in the selected collapse terms and keep their
-    loss. Specify a space or layout to bind the input, or supply it at use.
+    loss. Select by a uniquely identifying operator or a zero-based index in
+    collapse declaration order. Specify a space or layout to bind the input, or supply it at use.
     """
     start, duration, _, options = _time_options(duration, start, (), max_step, rtol, atol)
     require_dynamics(model)

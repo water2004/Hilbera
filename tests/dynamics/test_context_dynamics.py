@@ -267,3 +267,16 @@ def test_repeated_channel_scopes_survive_cache_eviction():
                     np.diag([0, 0, survival * (1 - survival), survival**2]), atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):
         evolution_map(model, 0, no_jump=(decay,)).on(space)
+
+
+def test_duplicate_declarations_can_be_selected_by_slot():
+    spin, g, e = _qubit()
+    decay = g @ dag(e)
+    model = dissipator(decay) + dissipator(decay)
+    survival = exp(-2 * .4)
+    for index in (0, 1, np.int64(1)):
+        quiet = evolution_map(model, .4, no_jump=(index,)) @ density(e)
+        assert_allclose(matrix(quiet), np.diag([(1 - survival) / 2, survival]), atol=1e-12)
+    for selectors in ((decay,), (True,), (-1,), (2,), (0, 0)):
+        with pytest.raises(ValueError, match="distinct collapse"):
+            evolution_map(model, 0, no_jump=selectors).on(spin)

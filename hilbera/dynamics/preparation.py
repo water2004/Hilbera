@@ -2,6 +2,7 @@
 
 import atexit
 from functools import cache, lru_cache
+from numbers import Integral
 
 from ..algebra.expression import Expression
 from ..algebra.linear import Operator, SpaceError
@@ -118,10 +119,13 @@ def silent_channels(model, no_jump):
     selected = []
     for collapse in no_jump:
         matches = []
-        if isinstance(collapse, Operator):
+        if isinstance(collapse, Integral) and not isinstance(collapse, bool):
+            if 0 <= collapse < len(model.collapse_terms):
+                matches = [int(collapse)]
+        elif isinstance(collapse, Operator):
             matches = [i for i, declared in enumerate(model._collapse_origins)
                        if _same_channel(collapse, declared, model.space)]
         if len(matches) != 1 or matches[0] in selected:
-            raise ValueError("each no-jump operator must identify one distinct collapse term in the model")
+            raise ValueError("each no-jump selector must identify one distinct collapse term in the model")
         selected.append(matches[0])
     return tuple(sorted(selected))
