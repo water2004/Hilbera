@@ -207,3 +207,53 @@ def test_bound_rectangular_map_selects_an_ordered_occurrence():
         actual = channel.on(joint, axes=axes) @ operator(x, source=joint, target=joint)
         assert actual.source == actual.target == output
         assert_allclose(matrix(actual), expected)
+
+
+def test_destructive_kraus_arms_constrain_each_others_output():
+    import numpy as np
+    from hilbera import on
+
+    a, b = (HilbertSpace(Ket(), Ket()) for _ in range(2))
+    joint = (a & b) & a
+    zero, one = (dag(v) for v in a.basis)
+    # The second arm declares B ⊗ A as output, selecting the first A for both.
+    selected = on(one, joint, axes=(0,))
+    x = np.arange(64).reshape(8, 8) + 2j * np.eye(8)
+    rho = operator(x, source=joint, target=joint)
+    expected = x[:4, :4] + x[4:, 4:]
+    for group in ((zero, selected), (selected, zero)):
+        result = kraus_map(group) @ rho
+        assert result.source == result.target == b & a
+        assert_allclose(matrix(result), expected)
+    read = Instrument({0: zero, 1: selected})
+    assert_allclose(matrix(instrument_map(read, 0) @ rho), x[:4, :4])
+    # Selecting the last A keeps the off-diagonal spectator entries in A ⊗ B.
+    for readout in (kraus_map((zero,)), instrument_map(Instrument({0: zero, 1: one}), 0)):
+        result = readout.on(joint, axes=(2,)) @ rho
+        assert result.source == result.target == a & b
+        assert_allclose(matrix(result), x[::2, ::2])
+
+
+def test_coordinate_map_between_sectors_preserves_all_spectator_blocks():
+    import numpy as np
+    from hilbera import OperatorMap
+
+    a, b, s = (HilbertSpace(Ket(), Ket()) for _ in range(3))
+    joint = (s & a) | (s & b)
+    rng = np.random.default_rng(1227)
+    x = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
+    rho = operator(x, source=joint, target=joint)
+    # Column vectorization: an arbitrary linear map, including non-CP maps,
+    # acts independently on each ordered spectator pair.
+    coeff = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+    channel = OperatorMap(OperatorSpace(a), OperatorSpace(b), coeff)
+    expected = np.zeros_like(x)
+    for i in range(2):
+        for j in range(2):
+            row, col = 2 * i, 2 * j
+            block = x[row:row + 2, col:col + 2].reshape(-1, order="F")
+            expected[4 + row:6 + row, 4 + col:6 + col] = (coeff @ block).reshape((2, 2), order="F")
+    for bound in (channel, channel.on(joint)):
+        assert_allclose(matrix(bound @ rho), expected, atol=2e-14)
+    with pytest.raises(SpaceError, match="ambiguous"):
+        channel.on(joint | (s & a))

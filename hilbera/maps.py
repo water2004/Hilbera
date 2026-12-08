@@ -10,7 +10,8 @@ from weakref import proxy, ref
 
 from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag, from_node
-from .algebra.placement import place_square, resolve_ambient, tensor_map_geometry
+from .algebra.occurrences import section_layout
+from .algebra.placement import ContextRequired, _sector_include, map_occurrences, place_square, resolve_ambient
 from .algebra.spaces import Space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
@@ -160,7 +161,7 @@ class OperatorMap:
             object.__setattr__(self, "_bindings", bind)
         return bind(source)
 
-    def _bind_layout(self, source: OperatorSpace) -> _BoundMap:
+    def _bind_layout(self, source: OperatorSpace, axes=None) -> _BoundMap:
         """Resolve endpoints and Kraus placement without touching numerical data."""
         fixed = self._bound.source if self._bound is not None else self._source
         if fixed is not None and fixed != source:
@@ -192,12 +193,12 @@ class OperatorMap:
                 if kind == "kraus":
                     local = terms
                     endpoints = kraus_endpoints(terms)
-                    operators, output = place_kraus(terms, source.space, declared_output)
+                    operators, output = place_kraus(terms, source.space, declared_output, axes)
                 else:
                     instrument, outcome = terms
                     local = instrument.outcomes[outcome]
                     endpoints = instrument.source, instrument.target
-                    placed = place_instrument(instrument, source.space, declared_output)
+                    placed = place_instrument(instrument, source.space, declared_output, axes)
                     operators, output = placed.outcomes[outcome], placed.target
             except SpaceError as error:
                 if declared_output is not None:
@@ -208,7 +209,7 @@ class OperatorMap:
             target = self._target or OperatorSpace(output)
             if target.space != output:
                 raise SpaceError("Kraus target layout does not match the output space")
-            placement = (kraus_tensor_factors(*endpoints, source.space, output)
+            placement = (kraus_tensor_factors(*endpoints, source.space, output, axes)
                          if endpoints is not None and not source.blocks and not target.blocks else None)
             return _BoundMap("kraus", (operators, None) if placement is None else (local, placement),
                              source, target, self._selection)
@@ -240,8 +241,11 @@ class OperatorMap:
         else:
             if not isinstance(axes, tuple):
                 raise SpaceError("axes must be a tuple of tensor axis indices")
-            inner = self._bind(self._input_layout())
-            bound = _bind_local_map(inner, source, axes)
+            if self._kind in ("kraus", "instrument") and self._bound is None and self._source is None:
+                bound = self._bind_layout(source, axes)
+            else:
+                inner = self._bind(self._input_layout())
+                bound = _bind_local_map(inner, source, axes)
         if self._bound is bound:
             return self
         return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound,
@@ -285,7 +289,7 @@ class OperatorMap:
         if other.expression.source is OPEN:
             try:
                 expr = resolve_ambient(other.expression)
-            except SpaceError:
+            except ContextRequired:
                 expr = place_square(other.expression, self._input_layout().space)
             other = from_node(expr)
         space = other.source
@@ -323,7 +327,7 @@ class OperatorMap:
                 return inner.source
             if inner.source.blocks or inner.target.blocks:
                 raise SpaceError("rhs space does not match the block-restricted target layout")
-            _, _, source = tensor_map_geometry(inner.target.space, inner.source.space, target)
+            source, _, _ = _map_occurrence(inner.target.space, inner.source.space, target)
             return OperatorSpace(source)
 
         kind, terms = self._kind, self._terms
@@ -361,7 +365,7 @@ class OperatorMap:
         if space is None and layout is None:
             try:
                 expr = resolve_ambient(rhs.expression)
-            except SpaceError:
+            except ContextRequired:
                 source = self._input_layout()  # A declared map can bind a contextual rhs.
             else:
                 if expr.source != expr.target:
@@ -399,15 +403,38 @@ def _with_target(bound, layout):
     return _BoundMap("compose", (bridge, bound), bound.source, layout)
 
 
+def _map_occurrence(a, b, joint, axes=None):
+    sites = map_occurrences(a, b, joint, axes=axes)
+    site = next(sites, None)
+    if site is None:
+        raise SpaceError("map has no placement in this Hilbert space")
+    if next(sites, None) is not None:
+        raise SpaceError("ambiguous map placement; select the sector or tensor axes explicitly")
+    return site
+
+
 def _bind_local_map(inner, source, axes=None):
     if inner.source.blocks or inner.target.blocks or source.blocks:
         raise SpaceError("a block-restricted map cannot determine its action on a joint operator")
     a, b = inner.source.space, inner.target.space
-    axes, output_axes, surviving = tensor_map_geometry(a, b, source.space, axes)
-    if inner.source == source and inner.target.space == surviving:
-        return inner
-    target = source if surviving == source.space else OperatorSpace(surviving)
-    return _BoundMap("local", (inner, axes, output_axes), source, target)
+    output, src, dst = _map_occurrence(a, b, source.space, axes)
+    sector_in, inputs, _ = section_layout(source.space, src)
+    sector_out, outputs, _ = section_layout(output, dst)
+    # Apply the same operator-space map to every pair of spectator indices.
+    # Keep both coherences and weights when an inclusion selects a sum sector.
+    part = inner
+    if (sector_in, sector_out) != (a, b):
+        part = _BoundMap("local", (inner, inputs, outputs), OperatorSpace(sector_in), OperatorSpace(sector_out))
+    include = _sector_include(source.space, src)
+    if include is not None:
+        restrict = _BoundMap("kraus", ((dag(include),), None), source, part.source)
+        part = _BoundMap("compose", (part, restrict), source, part.target)
+    include = _sector_include(output, dst)
+    if include is not None:
+        target = OperatorSpace(output)
+        inject = _BoundMap("kraus", ((include,), None), part.target, target)
+        part = _BoundMap("compose", (inject, part), source, target)
+    return part
 
 
 @dataclass(frozen=True, eq=False)

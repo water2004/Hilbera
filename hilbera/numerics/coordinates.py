@@ -9,7 +9,7 @@ from numbers import Number
 
 from ..algebra.expression import Expression, evaluate_scalar, expression_timed
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
-from ..algebra.placement import on, resolve_ambient
+from ..algebra.placement import on, place, resolve_ambient
 from ..algebra.spaces import Basis, Space, require_space
 from .lowering import execution_for, lowerer, move_value, single_history
 
@@ -182,11 +182,15 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
         if space is not None and space != source_basis.space:
             raise SpaceError("source basis does not belong to the declared input space")
         space = source_basis.space
-    if space is not None:
-        value = on(value, space) if target_basis is None else on(value, space, target=target_basis.space)
+    if space is None:
+        expr = resolve_ambient(value.expression)
+    else:
+        if isinstance(value, Ket):
+            raise SpaceError("a ket has no Hilbert input; use target_basis to specify its coordinates")
+        options = {} if target_basis is None else {"target": target_basis.space}
+        expr = place(value.expression, space, **options)
     if time is not None:
         time = real(time, "time")
-    expr = resolve_ambient(value.expression)
     source = () if source_basis is None else _basis_expressions(source_basis, expr.source)
     target = () if target_basis is None else _basis_expressions(target_basis, expr.target)
     exe = execution_for(expr, *source, *target, backend=backend, device=device, precision=precision)

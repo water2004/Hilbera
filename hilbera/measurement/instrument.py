@@ -9,8 +9,8 @@ from itertools import islice
 from types import MappingProxyType
 
 from ..algebra.expression import OPEN
-from ..algebra.linear import Bra, Operator, SpaceError
-from ..algebra.placement import common_space, on, tensor_map_geometry
+from ..algebra.linear import Bra, Operator, SpaceError, from_node
+from ..algebra.placement import common_space, on, place_group, tensor_map_geometry
 from ..algebra.spaces import Space
 
 
@@ -73,32 +73,30 @@ def kraus_source(operators):
     return None
 
 
-def place_kraus(operators, space, target=None):
-    # An explicit output layout can distinguish sector action from a change
-    # of tensor factors. Without one, the linear-map binder infers the output.
-    bound = tuple(on(k, space) if target is None else on(k, space, target=target) for k in operators)
-    endpoints = kraus_endpoints(bound)
-    if endpoints is None or endpoints[0] != space:
-        raise SpaceError("Kraus operators must share source and target spaces after placement")
-    return bound, endpoints[1]
+def place_kraus(operators, space, target=None, axes=None):
+    options = {} if target is None else {"target": target}
+    if axes is not None:
+        operators = tuple(on(k, space, axes=axes, **options) for k in operators)
+    expressions = place_group(tuple(k.expression for k in operators), space, **options)
+    return tuple(from_node(expr) for expr in expressions), expressions[0].target
 
 
-def kraus_tensor_factors(source, target, joint, output):
+def kraus_tensor_factors(source, target, joint, output, axes=None):
     """Find the input and output factors of an exact tensor-local Kraus action."""
     if source is None or source == joint:
         return None
     try:
-        inputs, outputs, surviving = tensor_map_geometry(source, target, joint)
+        inputs, outputs, surviving = tensor_map_geometry(source, target, joint, axes)
     except SpaceError:
         return None
     return (inputs, outputs) if surviving == output else None
 
 
 @lru_cache(maxsize=128)
-def place_instrument(instrument: Instrument, space: Space, target: Space | None = None) -> Instrument:
-    if instrument.source == space and (target is None or target == instrument.target):
+def place_instrument(instrument: Instrument, space: Space, target: Space | None = None, axes=None) -> Instrument:
+    if axes is None and instrument.source == space and (target is None or target == instrument.target):
         return instrument
     operators = tuple(k for group in instrument.outcomes.values() for k in group)
-    bound, _ = place_kraus(operators, space, target)
+    bound, _ = place_kraus(operators, space, target, axes)
     ordered = iter(bound)
     return Instrument({outcome: tuple(islice(ordered, len(group))) for outcome, group in instrument.outcomes.items()})
