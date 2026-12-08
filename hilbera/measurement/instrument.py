@@ -10,7 +10,8 @@ from types import MappingProxyType
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Bra, Operator, SpaceError, from_node
-from ..algebra.placement import common_space, place_group, tensor_map_geometry
+from ..algebra.occurrences import section_layout
+from ..algebra.placement import common_space, map_occurrence, place_group
 from ..algebra.spaces import Space
 
 
@@ -79,15 +80,18 @@ def place_kraus(operators, space, target=None, axes=None):
     return tuple(from_node(expr) for expr in expressions), expressions[0].target
 
 
+@lru_cache(maxsize=128)
 def kraus_tensor_factors(source, target, joint, output, axes=None):
-    """Find the input and output factors of an exact tensor-local Kraus action."""
+    """Use a tensor-local kernel only when the proved placement needs no sector restriction."""
     if source is None or source == joint:
         return None
     try:
-        inputs, outputs, surviving = tensor_map_geometry(source, target, joint, axes)
+        _, src, dst = map_occurrence(source, target, joint, output, axes)
     except SpaceError:
         return None
-    return (inputs, outputs) if surviving == output else None
+    natural_in, inputs, _ = section_layout(joint, src)
+    natural_out, outputs, _ = section_layout(output, dst)
+    return (inputs, outputs) if natural_in == joint and natural_out == output else None
 
 
 @lru_cache(maxsize=128)

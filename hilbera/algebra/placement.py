@@ -2,7 +2,7 @@
 
 from functools import lru_cache, reduce
 from itertools import chain
-from operator import and_
+from operator import and_, attrgetter, itemgetter
 
 from .expression import OPEN, Expression, is_endomorphism
 from .linear import Bra, Operator, SpaceError, _tensor, dag, from_node
@@ -20,27 +20,6 @@ _INFER = object()
 
 class _Absent(SpaceError):
     """No admissible placement (as distinct from multiple placements)."""
-
-
-@lru_cache(maxsize=512)
-def _ordered_matches(local, ambient):
-    leaves, support = factors(ambient), factors(local)
-
-    def first(haystack, needle):
-        matches = []
-        for axis, factor in enumerate(haystack):
-            if factor == needle[len(matches)]:
-                matches.append(axis)
-                if len(matches) == len(needle):
-                    return tuple(matches)
-        return None
-
-    # An ordered embedding is unique iff the first and last choices coincide.
-    earliest = first(leaves, support)
-    if earliest is None:
-        return None
-    latest = first(leaves[::-1], support[::-1])
-    return earliest, tuple(len(leaves) - 1 - axis for axis in reversed(latest))
 
 
 class ContextRequired(SpaceError):
@@ -136,17 +115,6 @@ def _unique_path(local, ambient):
     return match
 
 
-def tensor_axes(local, ambient):
-    """Unique ordered occurrence of the declared tensor factors."""
-    matches = _ordered_matches(local, ambient)
-    if matches is None:
-        raise _Absent("local space is not an ordered tensor subsystem of the input space")
-    earliest, latest = matches
-    if earliest != latest:
-        raise SpaceError("ambiguous tensor placement; select the intended axes explicitly with on(..., axes=...)")
-    return earliest
-
-
 def _replace_tensor_leaves(space, replacements):
     """Rebuild the declared tree, pruning deleted leaves and empty branches."""
     if not isinstance(space, TensorSpace):
@@ -168,29 +136,15 @@ def _tensor_occurrences(local, joint, start=0):
                     yield (i, *tail)
 
 
-@lru_cache(maxsize=512)
-def tensor_map_geometry(source, target, joint, axes=None):
-    """Input/output axes and surviving tensor tree; restrictions fix the input occurrence."""
-    leaves = factors(joint)
-    if axes is None:
-        axes = tensor_axes(source, joint)
-    elif (not isinstance(axes, tuple) or any(type(i) is not int or i < 0 or i >= len(leaves) for i in axes)
-          or axes != tuple(sorted(set(axes))) or tuple(leaves[i] for i in axes) != factors(source)):
-        raise SpaceError("selected axes must match the ordered tensor factors of the map source")
-    if source == target:
-        return axes, axes, joint
-    if target is None:
-        surviving = _replace_tensor_leaves(joint, (None if i in axes else leaf for i, leaf in enumerate(leaves)))
-        return axes, (), surviving
+def _replacement_space(source, target, joint, axes):
+    """Replace an exact tensor subtree, or substitute equally many selected leaves."""
     for path, subtree, start in _tensor_nodes(joint):
-        if subtree == source and start == axes[0] and axes == tuple(range(start, start + len(factors(source)))):
-            outputs = tuple(range(start, start + len(factors(target))))
-            return axes, outputs, _replace_tensor_subtree(joint, path, target)
-    if len(axes) != len(factors(target)):
-        raise _Absent("supply the rectangular map's output space or reorder its source into a tensor subtree")
-    replacements = dict(zip(axes, factors(target), strict=True))
-    surviving = _replace_tensor_leaves(joint, (replacements.get(i, leaf) for i, leaf in enumerate(leaves)))
-    return axes, axes, surviving
+        if subtree == source and axes == tuple(range(start, start + len(factors(source)))):
+            return _replace_tensor_subtree(joint, path, target)
+    if len(axes) == len(factors(target)):
+        replacements = dict(zip(axes, factors(target), strict=True))
+        return _replace_tensor_leaves(joint, (replacements.get(i, leaf) for i, leaf in enumerate(factors(joint))))
+    return None
 
 
 def _embed(expr, space, path):
@@ -326,11 +280,8 @@ def map_occurrences(local_source, local_target, space, target=_INFER, axes=None)
     for selected in choices:
         if tuple(leaves[i] for i in selected) != factors(local_source):
             continue
-        try:
-            _, _, output = tensor_map_geometry(local_source, local_target, space, selected)
-        except _Absent:
-            continue
-        if output not in seen:
+        output = _replacement_space(local_source, local_target, space, selected)
+        if output is not None and output not in seen:
             seen.add(output)
             yield from fixed(output)
 
@@ -595,33 +546,43 @@ def place_group(expressions, source, *, target=_INFER, axes=None):
     memo = {}
     try:
         choices = _group_bindings(expressions, source, target, memo, axes=axes)
-        first = next(choices, None)
-        if first is None:
-            raise _Absent("operators have no placement with shared input and target spaces")
-        second = next(choices, None)
-        if second is not None:
-            raise SpaceError("ambiguous group placement; specify the output and local occurrences")
-        return first
+        return _unique_binding(choices, output=lambda group: group[0].target)
     finally:
         memo.clear()
 
 
-def _unique_binding(choices):
+def _unique_binding(choices, output=attrgetter("target")):
     first = next(choices, None)
     if first is None:
         raise _Absent("operator has no placement in the declared Hilbert space")
     second = next(choices, None)
     if second is not None:
-        if first.target != second.target:
+        if output(first) != output(second):
             raise SpaceError("ambiguous space placement; operator can also replace a tensor factor; specify target=")
         raise SpaceError("ambiguous space placement; select the intended sum sector or tensor axes")
     return first
 
 
 @lru_cache(maxsize=512)
+def map_occurrence(local_source, local_target, space, target=_INFER, axes=None):
+    """Resolve one geometric site before constructing numerical or symbolic actions."""
+    sites = map_occurrences(local_source, local_target, space, target, axes)
+    return _unique_binding(sites, output=itemgetter(0))
+
+
+def _place_concrete(expr, space, target, axes=None):
+    if axes is None and expr.source == space and (target is _INFER or target == expr.target):
+        return expr
+    output, src, dst = map_occurrence(expr.source, expr.target, space, target, axes)
+    return _extend(expr, space, output, src, dst)
+
+
+@lru_cache(maxsize=512)
 def place(expr, space, *, target=_INFER):
     """Bind a linear map at the input, optionally constraining its output."""
     require_space(space)
+    if expr.source is not OPEN:
+        return _place_concrete(expr, space, target)
     if target is _INFER and _square_only(expr):
         return place_square(expr, space)
     memo = {}
@@ -717,15 +678,11 @@ def _operator_occurrence(expr, source, target, axes=None):
     previous = expr.operand.occurrence
     if (expr.source, expr.target) == (source, target):
         return previous
-    pairs = occurrence_pairs(expr.source, expr.target, source, target, axes)
-    occurrence = next(pairs, None)
-    if occurrence is None or next(pairs, None) is not None:
-        raise SpaceError("operator does not identify a unique occurrence at the declared endpoints")
+    _, src, dst = map_occurrence(expr.source, expr.target, source, target, axes)
     if previous is None:
-        return None, *occurrence
+        return None, src, dst
     scope, inputs, outputs = previous
-    return (scope, _rebase_paths(expr.source, inputs, occurrence[0]),
-            _rebase_paths(expr.target, outputs, occurrence[1]))
+    return scope, _rebase_paths(expr.source, inputs, src), _rebase_paths(expr.target, outputs, dst)
 
 
 @lru_cache(maxsize=512)
@@ -796,6 +753,8 @@ def _axes_bindings(expr, space, axes, target, memo):
 
 @lru_cache(maxsize=256)
 def _place_axes(expr, space, axes, target):
+    if expr.source is not OPEN:
+        return _place_concrete(expr, space, target, axes)
     memo = {}
     try:
         return _unique_binding(_axes_bindings(expr, space, axes, target, memo))

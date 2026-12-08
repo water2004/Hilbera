@@ -11,7 +11,7 @@ from weakref import proxy, ref
 from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag, from_node
 from .algebra.occurrences import section_layout
-from .algebra.placement import ContextRequired, _sector_include, map_occurrences, place_square, resolve_ambient
+from .algebra.placement import ContextRequired, _sector_include, map_occurrence, place_square, resolve_ambient
 from .algebra.spaces import Space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
@@ -327,7 +327,7 @@ class OperatorMap:
                 return inner.source
             if inner.source.blocks or inner.target.blocks:
                 raise SpaceError("rhs space does not match the block-restricted target layout")
-            source, _, _ = _map_occurrence(inner.target.space, inner.source.space, target)
+            source, _, _ = map_occurrence(inner.target.space, inner.source.space, target)
             return OperatorSpace(source)
 
         kind, terms = self._kind, self._terms
@@ -403,21 +403,11 @@ def _with_target(bound, layout):
     return _BoundMap("compose", (bridge, bound), bound.source, layout)
 
 
-def _map_occurrence(a, b, joint, axes=None):
-    sites = map_occurrences(a, b, joint, axes=axes)
-    site = next(sites, None)
-    if site is None:
-        raise SpaceError("map has no placement in this Hilbert space")
-    if next(sites, None) is not None:
-        raise SpaceError("ambiguous map placement; select the sector or tensor axes explicitly")
-    return site
-
-
 def _bind_local_map(inner, source, axes=None):
     if inner.source.blocks or inner.target.blocks or source.blocks:
         raise SpaceError("a block-restricted map cannot determine its action on a joint operator")
     a, b = inner.source.space, inner.target.space
-    output, src, dst = _map_occurrence(a, b, source.space, axes)
+    output, src, dst = map_occurrence(a, b, source.space, axes=axes)
     sector_in, inputs, _ = section_layout(source.space, src)
     sector_out, outputs, _ = section_layout(output, dst)
     # Apply the same operator-space map to every pair of spectator indices.
