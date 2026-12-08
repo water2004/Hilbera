@@ -9,7 +9,7 @@ from numbers import Number
 
 from ..algebra.expression import Expression, evaluate_scalar, expression_timed
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
-from ..algebra.placement import on
+from ..algebra.placement import on, resolve_ambient
 from ..algebra.spaces import Basis, Space, require_space
 from .lowering import execution_for, lowerer, move_value, single_history
 
@@ -137,7 +137,7 @@ def _freeze_at_time(time, resolve):
         if time is None:
             raise ValueError("supply time to evaluate a time-dependent expression")
         args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
-        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.ambient)
+        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.has_context)
         if expr.source is None and expr.target is None:
             value = evaluate_scalar(fixed, time, resolve=resolve)
             return Expression("scalar", (value,), None, None)
@@ -186,9 +186,9 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
         value = on(value, space) if target_basis is None else on(value, space, target=target_basis.space)
     if time is not None:
         time = real(time, "time")
-    expr = value.expression
-    source = () if source_basis is None else _basis_expressions(source_basis, value.source)
-    target = () if target_basis is None else _basis_expressions(target_basis, value.target)
+    expr = resolve_ambient(value.expression)
+    source = () if source_basis is None else _basis_expressions(source_basis, expr.source)
+    target = () if target_basis is None else _basis_expressions(target_basis, expr.target)
     exe = execution_for(expr, *source, *target, backend=backend, device=device, precision=precision)
     lower = lowerer(exe)
     freeze = _freeze_at_time(time, lower.scalar)

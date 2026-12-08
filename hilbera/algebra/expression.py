@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import cmath
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from functools import cache
@@ -13,6 +13,7 @@ from numbers import Number, Real
 from operator import add, mul, neg, pow, truediv
 from struct import pack
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from .spaces import Space
@@ -25,6 +26,9 @@ class _Ambient(Enum):
 OPEN = _Ambient.REQUIRED
 
 
+_scoped_nodes = WeakKeyDictionary()
+
+
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Expression:
     """None is a scalar endpoint; OPEN endpoints await a common input or square context."""
@@ -33,7 +37,22 @@ class Expression:
     args: tuple
     source: Space | None | _Ambient
     target: Space | None | _Ambient
-    ambient: Space | None = None  # Input system supplied by a state used in operator arithmetic.
+    has_context: bool = False  # A density operand or explicit binding supplies a scope for inspection.
+
+    def with_context(self):
+        if self.has_context:
+            return self
+        scoped = _scoped_nodes.get(self)
+        if scoped is None:
+            scoped = _scoped_nodes.setdefault(self, replace(self, has_context=True))
+        return scoped
+
+    def __setstate__(self, state):
+        # Older symbolic models serialized the four mathematical fields.
+        operation, args, source, target, *scope = state
+        for name, value in (("operation", operation), ("args", args), ("source", source),
+                            ("target", target), ("has_context", bool(scope and scope[0]))):
+            object.__setattr__(self, name, value)
 
 
 def is_endomorphism(expr: Expression) -> bool:
@@ -54,7 +73,7 @@ def expression_timed(expr: Expression, *, memo: dict[Expression, bool] | None = 
     if memo is None:
         memo = {}
     if expr not in memo:
-        if expr.operation == "power" and expr.args[1] == 0:
+        if expr.operation == "zero" or (expr.operation == "power" and expr.args[1] == 0):
             memo[expr] = False
         else:
             memo[expr] = expr.operation in ("time", "harmonic") or any(
@@ -68,7 +87,7 @@ def expression_has_callback(expr: Expression) -> bool:
     seen, pending = set(), [expr]
     while pending:
         node = pending.pop()
-        if node in seen or (node.operation == "power" and node.args[1] == 0):
+        if node in seen or node.operation == "zero" or (node.operation == "power" and node.args[1] == 0):
             continue
         seen.add(node)
         if node.operation == "time" and node.args:

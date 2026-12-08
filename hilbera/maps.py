@@ -10,7 +10,7 @@ from weakref import proxy, ref
 
 from .algebra.expression import OPEN
 from .algebra.linear import Bra, Operator, SpaceError, dag, from_node
-from .algebra.placement import place_square, tensor_map_geometry
+from .algebra.placement import place_square, resolve_ambient, tensor_map_geometry
 from .algebra.spaces import Space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
@@ -20,7 +20,7 @@ from .measurement.instrument import (
 )
 from .numerics.coordinates import export_array, frozen_matrix
 from .numerics.execution import validate_selection
-from .numerics.lowering import lowerer, numeric_value, storage_info, storage_owners
+from .numerics.lowering import lowerer, numeric_value, storage_info
 from .numerics.map_execution import build_plan, coordinates, export_plan, factor, select_plan
 from .numerics.operator_space import OperatorSpace, includes_layout, pack, require_layout, unpack
 
@@ -275,15 +275,11 @@ class OperatorMap:
         if not isinstance(other, Operator):
             raise SpaceError("operator map requires an endomorphism on a declared space")
         if other.expression.source is OPEN:
-            fixed = self._bound.source if self._bound is not None else self._source
-            if fixed is not None and other.expression.ambient is None:
-                space = fixed.space
-            else:
-                try:
-                    space = other.source
-                except SpaceError:
-                    space = self._input_layout().space
-            other = from_node(place_square(other.expression, space))
+            try:
+                expr = resolve_ambient(other.expression)
+            except SpaceError:
+                expr = place_square(other.expression, self._input_layout().space)
+            other = from_node(expr)
         space = other.source
         if space != other.target:
             raise SpaceError("operator map requires an endomorphism on a declared space")
@@ -354,18 +350,16 @@ class OperatorMap:
         """Solve self @ x = rhs without normalizing, materializing only for the solve."""
         if not isinstance(rhs, Operator):
             raise SpaceError("rhs must be an endomorphism on the map's target space")
-        if (rhs.expression.source is OPEN and rhs.expression.ambient is None
-                and (self._bound is not None or self._source is not None)):
-            source = self._input_layout(space, layout)
-        elif space is None and layout is None:
+        if space is None and layout is None:
             try:
-                rhs_space = rhs.source
+                expr = resolve_ambient(rhs.expression)
             except SpaceError:
                 source = self._input_layout()  # A declared map can bind a contextual rhs.
             else:
-                if rhs_space != rhs.target:
+                if expr.source != expr.target:
                     raise SpaceError("rhs must be an endomorphism on the map's target space")
-                source = self._source_for(rhs_space)
+                source = self._source_for(expr.source)
+                rhs = from_node(expr)
         else:
             source = self._input_layout(space, layout)
         bound = self._bind(source)

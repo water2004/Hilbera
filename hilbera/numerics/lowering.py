@@ -8,7 +8,7 @@ from threading import RLock
 from weakref import WeakKeyDictionary
 
 from ..algebra.expression import Expression, evaluate_scalar
-from ..algebra.linear import SpaceError, from_expression, from_node
+from ..algebra.linear import from_expression, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
 from .basis_order import permuted_indices, shape
@@ -91,7 +91,7 @@ def move_value(value, exe):
             return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32, single or exe.fp32),
                               expr.source, expr.target)
         args = tuple(migrate(a) if isinstance(a, Expression) else a for a in expr.args)
-        return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.ambient)
+        return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.has_context)
 
     expr = migrate(value.expression)
     if expr is value.expression:

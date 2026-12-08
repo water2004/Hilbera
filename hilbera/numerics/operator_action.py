@@ -88,7 +88,7 @@ def native_actions(lower, *, columns=1):
     @cache
     def prepare(expr, batch=columns):
         rows, cols = shape(expr)
-        if expr.operation == "identity":
+        if expr.operation == "identity" or (expr.operation == "power" and expr.args[1] == 0):
             return OperatorAction.identity(rows)
         if expr.operation == "zero":
             return OperatorAction.zero(rows, cols)
