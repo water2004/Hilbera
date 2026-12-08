@@ -208,6 +208,29 @@ class CpuRuntime final : public Runtime {
         }
     }
 
+    template<class T>
+    void tall_gemv(T* dest, const Array& out, const Eigen::Map<const Matrix<T>>& a,
+                   const Eigen::Map<const Matrix<T>>& b, bool adjoint, bool temporary,
+                   Complex alpha, Complex beta) {
+        // Finish the product before adding the old output, including
+        // when a view of an input aliases that output.
+        auto* buffer = !temporary && beta != Complex{} ? scratch<T>(out.size()) : dest;
+        auto om = map(dest, out);
+        Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> product(buffer, om.rows());
+        if (adjoint) {
+            for (Eigen::Index j = 0; j < a.cols(); ++j)
+                product(j) = a.col(j).dot(b.col(0));
+        } else {
+            product = a.col(0) * b(0, 0);
+            for (Eigen::Index j = 1; j < a.cols(); ++j)
+                product += a.col(j) * b(j, 0);
+        }
+        if (beta != Complex{})
+            om.col(0) = narrow<T>(alpha) * product + narrow<T>(beta) * cmap(data<T>(out), out).col(0);
+        else if (alpha != Complex{1})
+            product *= narrow<T>(alpha);
+    }
+
     static const std::vector<Index>& index_data(const Indices& ix) {
         return *static_cast<const std::vector<Index>*>(ix.storage.get());
     }
@@ -317,32 +340,17 @@ public:
             }
             const auto am = cmap(gemm_input<T>(a, gemm_a_), a);
             const auto bm = cmap(gemm_input<T>(b, gemm_b_), b);
-            auto om = map(dest, out);
-            const auto scale = narrow<T>(alpha);
             // Stream a cache-resident tall basis locally when a BLAS team is
             // configured. Repeated Krylov projections otherwise wake the workers
             // for a GEMV and leave them spinning through the serial recurrence.
             if (out.cols == 1 && !adjoint_b && a.rows > a.cols &&
                 a.size() <= static_cast<std::size_t>(Eigen::l2CacheSize()) / sizeof(T) &&
                 host_blas::threads() > 1) {
-                // Finish the product before adding the old output, including
-                // when a view of an input aliases that output.
-                auto* buffer = !temporary && beta != Complex{} ? scratch<T>(out.size()) : dest;
-                Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> product(buffer, om.rows());
-                if (adjoint_a) {
-                    for (Eigen::Index j = 0; j < am.cols(); ++j)
-                        product(j) = am.col(j).dot(bm.col(0));
-                } else {
-                    product = am.col(0) * bm(0, 0);
-                    for (Eigen::Index j = 1; j < am.cols(); ++j)
-                        product += am.col(j) * bm(j, 0);
-                }
-                if (beta != Complex{})
-                    om.col(0) = scale * product + narrow<T>(beta) * cmap(data<T>(out), out).col(0);
-                else if (alpha != Complex{1})
-                    product *= scale;
+                tall_gemv(dest, out, am, bm, adjoint_a, temporary, alpha, beta);
                 return;
             }
+            auto om = map(dest, out);
+            const auto scale = narrow<T>(alpha);
             if (beta != Complex{}) {
                 if (temporary) om = narrow<T>(beta) * cmap(data<T>(out), out);
                 else if (beta != Complex{1}) om *= narrow<T>(beta);
