@@ -4,7 +4,7 @@ from functools import cache
 from math import inf, sqrt
 
 from ..algebra.expression import is_endomorphism
-from ..algebra.placement import local_terms
+from .tensor_support import local_terms
 from ..algebra.spaces import factors
 from .basis_order import ket_permutation, permuted_indices, shape
 from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader

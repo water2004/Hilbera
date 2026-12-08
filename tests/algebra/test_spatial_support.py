@@ -4,7 +4,8 @@ from numpy.testing import assert_allclose
 
 from hilbera import HilbertSpace, Ket, SpaceError, at_time, dag, density, harmonic, identity, matrix, on, operator, partial_trace, reorder, swap
 from hilbera.algebra.linear import from_node
-from hilbera.algebra.placement import local_terms, tensor_lift
+from hilbera.algebra.placement import tensor_lift
+from hilbera.numerics.tensor_support import local_terms
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.execution import execution
 from hilbera.numerics.lowering import DeviceLowerer
@@ -41,11 +42,9 @@ def test_local_terms_find_same_union_for_coherent_sum_and_keep_collapse_sum():
     ha, hf = la + dag(la), lf + dag(lf)
     collapse = la + 1j * lf
     expected_support = (0, 2), A & F
-    assert local_terms(joint, ((ha + hf).expression,), ())[:2] == expected_support
-    assert local_terms(joint, (ha.expression, hf.expression), ())[:2] == expected_support
 
     def extract(terms):
-        return local_terms(joint, (term.expression for term in terms), (collapse.expression,))
+        return local_terms(joint, (on(term, joint).expression for term in terms), (on(collapse, joint).expression,))
 
     axes, active, (combined,), (channel,) = extract((ha + hf,))
     separate_axes, separate_active, separate, (other_channel,) = extract((ha, hf))
@@ -78,7 +77,7 @@ def test_local_terms_do_not_treat_sector_zeros_or_explicit_permutations_as_ident
     A, B, S = _space(2), _space(2), _space(3)
     sectors = A | B
     project = identity(A)
-    axes, active, (term,), () = local_terms(sectors & S, (project.expression,), ())
+    axes, active, (term,), () = local_terms(sectors & S, (on(project, sectors & S).expression,), ())
     assert (axes, active) == ((0,), sectors)
     assert_allclose(matrix(from_node(term)), np.diag([1, 1, 0, 0]))
     assert local_terms(A & A, (swap(A, A).expression,), ()) is None

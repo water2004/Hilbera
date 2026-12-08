@@ -2,7 +2,7 @@
 
 from functools import cached_property
 
-from ..algebra.placement import independent_terms, local_terms
+from ..numerics.tensor_support import independent_terms, local_terms
 from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution as select, uniform

@@ -6,7 +6,7 @@ from operator import add
 
 from ..algebra.expression import expression_timed, scalar_is_real
 from ..algebra.linear import dag, from_node
-from ..algebra.placement import local_terms
+from .tensor_support import local_terms
 from ..algebra.spaces import TensorSpace
 from .fourier import coefficient_matrices, mode_terms, operator_terms
 from .sparse_coordinates import HOST_COORDINATE_BYTES, HOST_COORDINATE_CAPACITY, accumulate, sparse_reader

@@ -6,7 +6,7 @@ from itertools import combinations, product
 from math import isfinite, prod
 
 from ..algebra.expression import UnsupportedScalarExpression, expression_timed, scalar_program
-from ..algebra.placement import local_terms
+from .tensor_support import local_terms
 from ..algebra.spaces import factors
 from .sparse_coordinates import HOST_COORDINATE_CAPACITY, _TooManyEntries, accumulate, adjoint, multiply, sparse_reader
 

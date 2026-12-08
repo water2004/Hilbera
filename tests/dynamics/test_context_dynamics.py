@@ -243,7 +243,7 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
         return flow(kernel, *args, **kwargs)
 
     monkeypatch.setattr(structured_density, "DensityFlow", only_active)
-    for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c):
+    for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c, coherent(dag(h_a + h_f)) + c):
         assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
         assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)
     assert set(prepared_spaces) == active_spaces
