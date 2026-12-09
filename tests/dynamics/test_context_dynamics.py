@@ -267,7 +267,7 @@ def test_repeated_channel_scopes_survive_cache_eviction():
     place.cache_clear()
     _place_axes.cache_clear()
     selected = on(decay, space, axes=(0,))
-    assert selected.expression is not first.expression
+    assert selected._expression is not first._expression
     quiet = evolution_map(model, 0.5, no_jump=(selected,))
     assert_allclose(matrix(quiet @ initial), expected, atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):
@@ -336,7 +336,7 @@ def test_channel_scope_freezing_and_resident_transfer():
     moved = transfer(resident, precision="fp32")
     timed = (1 + t) * resident
     fixed = at_time(timed, 0)
-    for declared in (dissipator(resident), Dynamics(A, (), (resident.expression,))):
+    for declared in (dissipator(resident), Dynamics(A, (), (resident._expression,))):
         evolution_map(declared, 0, no_jump=(moved,)).on(A)
     with pytest.raises(ValueError, match="distinct collapse"):
         evolution_map(dissipator(timed), 0, no_jump=(fixed,)).on(A)

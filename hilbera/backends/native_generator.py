@@ -47,10 +47,10 @@ class NativeGenerator:
                 return lower.scalar(expr)
             # Factor a contraction before it enters the scalar VM; each
             # constant bra-ket coordinate is evaluated only at preparation.
-            return sum(lower.scalar(term) * from_node(coeff) for coeff, term in operator_terms(expr)).expression
+            return sum(lower.scalar(term) * from_node(coeff) for coeff, term in operator_terms(expr))._expression
 
         coefficients = [coeff for group in structure.groups for coeff, _ in group]
-        conjugates = [dag(from_node(coeff)).expression for coeff in coefficients]
+        conjugates = [dag(from_node(coeff))._expression for coeff in coefficients]
         code, roots = scalar_programs(coefficients + conjugates, resolve=get_scalar)
         instructions, callbacks = [], []
         for name, operands, payload in code:
@@ -99,7 +99,7 @@ class NativeGenerator:
             return None
         lower = self.structure.lower
         modes = [(w, a) for w, op in drift.items()
-                 if self.exe.runtime.max_abs(a := lower(op.expression))]
+                 if self.exe.runtime.max_abs(a := lower(op._expression))]
         return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
 
     @cached_property
@@ -123,7 +123,7 @@ class NativeGenerator:
         for w in sorted(modes, key=abs, reverse=True):
             if not w:
                 break
-            values = read(modes[w].expression)
+            values = read(modes[w]._expression)
             if values is None or values:
                 return abs(w)
         return 0

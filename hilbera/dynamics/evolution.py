@@ -74,7 +74,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     require_dynamics(model)
     space = target_space(state.space, layout)
     adapter, backend = adapter_and_backend(backend)
-    owners, single = storage_info(state.expression)
+    owners, single = storage_info(state._expression)
     exe = execution(backend, device=device, precision=precision, owners=owners | dynamics_owners(model))
     prepared = prepare_dynamics(model, space, exe, adapter)
     r = exe.runtime

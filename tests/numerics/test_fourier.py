@@ -19,7 +19,7 @@ def space_of(dim):
 
 def modes(value):
     exe = execution("native")
-    expression = value if isinstance(value, Expression) else value.expression
+    expression = value if isinstance(value, Expression) else value._expression
     coefficients = operator_modes(expression, lowerer(exe))
     return None if coefficients is None else {w: export_array(exe, array) for w, array in coefficients.items()}
 
@@ -34,19 +34,19 @@ def test_constant_prefactor_exposes_the_operator_and_keeps_shared_coefficients()
     phase = time_coefficient(lambda t: 1 + 1j*t)
     weight = 0.7 - 0.2j
     channel = weight*x + phase*x + phase*dag(x)
-    static, timed = operator_terms(channel.expression)
-    assert static[1] is x.expression
+    static, timed = operator_terms(channel._expression)
+    assert static[1] is x._expression
     assert evaluate_scalar(static[0]) == weight
-    assert timed[0] is phase.expression
+    assert timed[0] is phase._expression
     assert_array_equal(matrix(from_node(timed[1])), matrix(x) + matrix(dag(x)))
 
     # An explicitly scaled constant composite is still a single operator.
     composite = x @ dag(x) + dag(x) @ x
-    assert operator_terms((weight*composite).expression)[0][1] is composite.expression
+    assert operator_terms((weight*composite)._expression)[0][1] is composite._expression
 
     # Local terms in a single channel remain coherent on the joint space.
     joint = a & space_of(3)
-    lifted = Expression("lift", (dag(channel).expression, (0,)), joint, joint)
+    lifted = Expression("lift", (dag(channel)._expression, (0,)), joint, joint)
     terms = operator_terms(lifted, separate_summands=True)
     assert all(op.operation == "lift" and op.args[1] == (0,) for _, op in terms)
     for t in (-0.4, 0.8):
@@ -120,7 +120,7 @@ def test_lift_extends_each_coefficient_in_declared_order(axes):
     x = np.arange(16).reshape(4, 4) + 2j
     diagonal = (a.basis[0] & c.basis[1]) @ dag(a.basis[0] & c.basis[1])
     value = harmonic(-3) * operator(x, source=local, target=local) + diagonal
-    expression = Expression("lift", (value.expression, axes), ambient, ambient)
+    expression = Expression("lift", (value._expression, axes), ambient, ambient)
     coefficients = modes(expression)
     assert coefficients.keys() == {-3, 0}
     for frequency, coefficient in [(-3, x), (0, np.diag([0, 1, 0, 0]))]:
@@ -181,14 +181,14 @@ def test_shared_additive_dag_preserves_local_actions_and_channel_amplitudes():
     for _ in range(28):
         h = (h + x) + (h + y)
     weight = 2**29 - 1
-    expr = on(h, a & b).expression
-    groups = independent_terms(a & b, (expr,), (on(identity(a), a & b).expression,))
+    expr = on(h, a & b)._expression
+    groups = independent_terms(a & b, (expr,), (on(identity(a), a & b)._expression,))
     assert tuple(len(terms) for _, _, terms, _, _ in groups) == (1, 1)
     assert tuple(ids for _, _, _, _, ids in groups) == ((0,), ())
     for (_, _, (part,), _, _), reference in zip(groups, (x, y), strict=True):
         assert_allclose(matrix(from_node(part)), weight * matrix(reference))
 
-    channel = dag(harmonic(1.5) * on(h, a & b)).expression
+    channel = dag(harmonic(1.5) * on(h, a & b))._expression
     terms = operator_terms(channel, separate_summands=True)
     assert len(terms) == 2
     assert not independent_terms(a & b, (), (expr,))

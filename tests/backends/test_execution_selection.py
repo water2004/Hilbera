@@ -61,7 +61,7 @@ def test_cross_precision_revalidates_states_and_keeps_branch_weight():
     stored = hb.evolve(hb.density(psi), free, .3, precision="fp32")
     moved = hb.transfer(stored, precision="fp64")
     assert isinstance(moved, hb.DensityOperator)
-    assert not moved.positive_by_construction
+    assert not moved._positive_by_construction
     assert hb.measure(moved, hb.Instrument({0: hb.identity(space)}))[0] == 0
     assert_allclose(hb.matrix(hb.evolve(stored, free, .2, precision="fp64")),
                     [[.5, .5 * np.exp(.5j)], [.5 * np.exp(-.5j), .5]], atol=2e-7)
@@ -105,9 +105,9 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeyp
             joint = psi & vac
             outcome, psi = hb.measure(joint, probe, precision="fp64")
             assert outcome == 0 and psi.space is matter
-            assert storage_owners(psi.expression) == {execution(hb.CUDA, device=0, precision="fp64")}
+            assert storage_owners(psi._expression) == {execution(hb.CUDA, device=0, precision="fp64")}
             reduced = hb.partial_trace(joint, over=field)
-            assert storage_owners(reduced.expression) == {cuda}
+            assert storage_owners(reduced._expression) == {cuda}
             assert hb.expectation(psi, b @ hb.dag(b)).real == pytest.approx(sin(.5)**2, abs=2e-7)
             continued = hb.evolve(psi, drive, .2)
             assert copies == [(-1, False, 0, True), (0, True, 0, False)]
@@ -144,7 +144,7 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
         m.setattr(map_execution, "coordinates", no_matrix)
         actual = chain @ rho
         assert actual.source is actual.target is target
-        assert storage_owners(actual.expression) == {execution(hb.CUDA, device=0, precision="fp64")}
+        assert storage_owners(actual._expression) == {execution(hb.CUDA, device=0, precision="fp64")}
         assert hb.trace(actual) == pytest.approx(weight, abs=1e-7)
     assert_allclose(hb.matrix(actual), expected, atol=1e-7)
     assert_allclose(chain.matrix() @ layout.encode(rho), expected.ravel(order="F"), atol=1e-7)

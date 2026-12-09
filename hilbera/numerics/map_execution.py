@@ -162,7 +162,7 @@ class _MapExecution:
 
 
 def _kraus_storage(bound):
-    terms = tuple(k.expression for k in bound.terms[0])
+    terms = tuple(k._expression for k in bound.terms[0])
     return storage_owners(*terms), single_history(*terms)
 
 

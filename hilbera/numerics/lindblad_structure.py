@@ -64,7 +64,7 @@ class LindbladStructure:
         for group in (drift, *self.mode_operators):
             values = {}
             for w, op in group.items():
-                entries = read(op.expression)
+                entries = read(op._expression)
                 if entries is None:
                     return None
                 stored += 1 + len(entries)
@@ -116,7 +116,7 @@ class LindbladStructure:
         read = sparse_reader(self.lower.scalar)
         constant = {}
         for w, op in self.drift_operators.items():
-            values = read(op.expression)
+            values = read(op._expression)
             if values is None or (w and values):
                 return None
             if not w:

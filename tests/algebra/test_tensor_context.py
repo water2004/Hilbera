@@ -134,7 +134,7 @@ def test_shared_rectangular_subexpression_binds_once():
     expression = (b @ dag(a)) @ (d @ dag(c))
     for _ in range(25):
         expression = expression + expression
-    node = on(expression, A & C, target=B & D).expression
+    node = on(expression, A & C, target=B & D)._expression
     for _ in range(25):
         assert node.args[0] is node.args[1]
         node = node.args[0]

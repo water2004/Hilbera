@@ -18,7 +18,7 @@ def _axis_union(actions):
 def _on_axes(action, space, axes):
     support, expr = action
     if not support:
-        return identity(space).expression
+        return identity(space)._expression
     return tensor_lift(expr, space, tuple(axes.index(axis) for axis in support))
 
 
@@ -41,7 +41,7 @@ def _permuted_action(left, right, space):
         leaves = factors(space)
         active = reduce(and_, (leaves[i] for i in ordered))
         change = reorder(local.source, active, order=tuple(axes.index(i) for i in ordered))
-        local = (change @ from_node(local) @ dag(change)).expression
+        local = (change @ from_node(local) @ dag(change))._expression
     return ordered, local
 
 

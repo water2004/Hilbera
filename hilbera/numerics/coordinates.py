@@ -149,7 +149,7 @@ def _freeze_at_time(time, resolve):
 def _basis_expressions(basis, space):
     if not isinstance(basis, Basis) or basis.space != space:
         raise SpaceError("coordinate basis does not belong to this space")
-    return tuple(v.expression for v in basis.vectors)
+    return tuple(v._expression for v in basis.vectors)
 
 
 def _basis_matrix(expressions, lower, freeze, exe):
@@ -183,12 +183,12 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
             raise SpaceError("source basis does not belong to the declared input space")
         space = source_basis.space
     if space is None:
-        expr = resolve_ambient(value.expression)
+        expr = resolve_ambient(value._expression)
     else:
         if isinstance(value, Ket):
             raise SpaceError("a ket has no Hilbert input; use target_basis to specify its coordinates")
         options = {} if target_basis is None else {"target": target_basis.space}
-        expr = place(value.expression, space, **options)
+        expr = place(value._expression, space, **options)
     if time is not None:
         time = real(time, "time")
     source = () if source_basis is None else _basis_expressions(source_basis, expr.source)
@@ -213,7 +213,7 @@ def scalar_value(value: Scalar, *, time: float | None = None, backend=None, devi
         raise TypeError("scalar_value requires a scalar expression")
     if time is not None:
         time = real(time, "time")
-    expr = value.expression
+    expr = value._expression
 
     @cache
     def select():
@@ -237,7 +237,7 @@ def at_time(value: Operator, time: float, *, space: Space | None = None, backend
     time = real(time, "time")
     if space is not None:
         value = on(value, space)
-    expr = value.expression
+    expr = value._expression
 
     @cache
     def select():

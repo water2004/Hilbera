@@ -191,8 +191,8 @@ def test_density_construction_defers_trace_and_positivity_checks():
     nonpositive = density(1.25 * Pa - 0.25 * Pb)
     assert isinstance(unnormalized, DensityOperator)
     assert unnormalized.space is S
-    assert unnormalized.positive_by_construction is True
-    assert nonpositive.positive_by_construction is False
+    assert unnormalized._positive_by_construction is True
+    assert nonpositive._positive_by_construction is False
     assert unnormalized in WeakSet([unnormalized])
     assert density(unnormalized) is unnormalized
     assert type(unnormalized @ nonpositive) is Operator

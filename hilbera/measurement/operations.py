@@ -38,18 +38,18 @@ def _compile(instrument, exe, spectators=1):
     # Native completeness verification already multiplies dense input slices.
     # Seek a sparse Gram proof for structured operands before applying K†K.
     valid = None
-    if all(k.expression.operation not in ("array", "buffer") for k in operators):
+    if all(k._expression.operation not in ("array", "buffer") for k in operators):
         valid = trace_preserving(operators, lower, dim, tolerance if exe.fp32 or single else 1e-10)
     if valid is False:
         raise ValueError("incomplete instrument: the sum of K^dagger K must equal identity")
     prepare = native_actions(lower, columns=spectators)
-    groups = [[prepare(k.expression) for k in group] for group in instrument.outcomes.values()]
+    groups = [[prepare(k._expression) for k in group] for group in instrument.outcomes.values()]
     return Measurement(exe.runtime, groups, tolerance, spectators, valid is True)
 
 
 @lru_cache(maxsize=64)
 def _instrument_storage(instrument):
-    terms = tuple(k.expression for group in instrument.outcomes.values() for k in group)
+    terms = tuple(k._expression for group in instrument.outcomes.values() for k in group)
     return storage_owners(*terms), single_history(*terms)
 
 
@@ -59,9 +59,9 @@ def _prepared(state, instrument, backend, device, precision):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator")
     owners, single = _instrument_storage(instrument)
-    exe = execution(backend, device=device, precision=precision, owners=owners | storage_owners(state.expression))
+    exe = execution(backend, device=device, precision=precision, owners=owners | storage_owners(state._expression))
     coords = state_data(state, exe)
-    single = single or single_history(state.expression)
+    single = single or single_history(state._expression)
     placed = place_instrument(instrument, state.space)
     geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space, placed.target)
     spectators = state.space.dim // instrument.source.dim if geometry is not None else 1

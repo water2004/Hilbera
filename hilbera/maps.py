@@ -286,11 +286,11 @@ class OperatorMap:
         """Apply the map, optionally choosing settings for unpinned stages and the result."""
         if not isinstance(other, Operator):
             raise SpaceError("operator map requires an endomorphism on a declared space")
-        if other.expression.source is OPEN:
+        if other._expression.source is OPEN:
             try:
-                expr = resolve_ambient(other.expression)
+                expr = resolve_ambient(other._expression)
             except ContextRequired:
-                expr = place_square(other.expression, self._input_layout().space)
+                expr = place_square(other._expression, self._input_layout().space)
             other = from_node(expr)
         space = other.source
         if space != other.target:
@@ -298,7 +298,7 @@ class OperatorMap:
         bound = self._bind(self._input_layout(space))
         if bound.kind == "identity" and not bound.source.blocks and backend is device is precision is None:
             return other
-        owners, single = storage_info(other.expression)
+        owners, single = storage_info(other._expression)
         plan = select_plan(bound, owners, backend, device, precision)
         if plan.homogeneous:
             values = _encode(bound.source, other, plan.output)
@@ -364,7 +364,7 @@ class OperatorMap:
             raise SpaceError("rhs must be an endomorphism on the map's target space")
         if space is None and layout is None:
             try:
-                expr = resolve_ambient(rhs.expression)
+                expr = resolve_ambient(rhs._expression)
             except ContextRequired:
                 source = self._input_layout()  # A declared map can bind a contextual rhs.
             else:
@@ -377,7 +377,7 @@ class OperatorMap:
         bound = self._bind(source)
         if source.dim != bound.target.dim:
             raise ValueError("solve requires a square operator map")
-        owners, single = storage_info(rhs.expression)
+        owners, single = storage_info(rhs._expression)
         plan = select_plan(bound, owners, backend, device, precision)
         exe = plan.output
         coords = _encode(bound.target, rhs, exe)
@@ -449,11 +449,11 @@ class _BoundMap:
 
 
 def _encode(layout, op, exe):
-    if op.expression.source is OPEN:
-        op = from_node(place_square(op.expression, layout.space))
+    if op._expression.source is OPEN:
+        op = from_node(place_square(op._expression, layout.space))
     if op.source != layout.space or op.target != layout.space:
         raise SpaceError("operator must act on the layout's declared space")
-    return pack(layout, lowerer(exe)(op.expression), exe)
+    return pack(layout, lowerer(exe)(op._expression), exe)
 
 
 def _decode(layout, coords, exe, *, single):

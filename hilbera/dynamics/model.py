@@ -39,7 +39,7 @@ class Dynamics:
         if legacy:
             # Previous symbolic pickles stored separate, unbound origins.
             origins, = legacy
-            originals = (item.expression if isinstance(item, Operator) else item for item in origins)
+            originals = (item._expression if isinstance(item, Operator) else item for item in origins)
             collapse = tuple(term if term is original else _named_binding(original, term)
                              for original, term in zip(originals, collapse, strict=True))
         object.__setattr__(self, "space", space)
@@ -63,7 +63,7 @@ class Dynamics:
 def _operator_term(op: Operator):
     if not isinstance(op, Operator):
         raise SpaceError("an evolution term must be an operator")
-    expr = op.expression
+    expr = op._expression
     space = expr.source if expr.source is not OPEN and is_endomorphism(expr) else None
     return space, expr
 

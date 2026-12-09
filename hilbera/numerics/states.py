@@ -17,13 +17,13 @@ _validated = WeakKeyDictionary()
 def state_data(state, exe):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
-    value = lowerer(exe)(state.expression)
-    expr = state.expression
+    value = lowerer(exe)(state._expression)
+    expr = state._expression
     if expr.operation == "buffer" and expr.args[2] and expr.args[0].precision == exe.precision:
         return value
     pure = isinstance(state, Ket)
     if pure or exe not in _validated.get(state, ()):
-        positivity = not pure and (not state.positive_by_construction or changed_precision(expr, exe))
+        positivity = not pure and (not state._positive_by_construction or changed_precision(expr, exe))
         exe.runtime.validate(value, pure, positivity,
                              exe.state_tolerance(state.space.dim, single_history=single_history(expr)))
         if not pure:
@@ -36,9 +36,9 @@ def density_diagnostics(state: DensityOperator, *, backend=None, device=None,
     """Inspect a density including the minimum eigenvalue of its Hermitian part."""
     if not isinstance(state, DensityOperator):
         raise TypeError("density_diagnostics requires a DensityOperator")
-    exe = execution_for(state.expression, backend=backend, device=device, precision=precision)
+    exe = execution_for(state._expression, backend=backend, device=device, precision=precision)
     r = exe.runtime
-    value = lowerer(exe)(state.expression)
+    value = lowerer(exe)(state._expression)
     dual = r.transform(value, True, True)
     return {
         "trace": r.trace(value),
@@ -50,7 +50,7 @@ def density_diagnostics(state: DensityOperator, *, backend=None, device=None,
 def trace(op: Operator, *, space: Space | None = None, backend=None, device=None, precision=None) -> complex:
     if not isinstance(op, Operator):
         raise SpaceError("trace requires an endomorphism")
-    expr = resolve_ambient(op.expression) if space is None else place_square(op.expression, space)
+    expr = resolve_ambient(op._expression) if space is None else place_square(op._expression, space)
     if expr.source != expr.target:
         raise SpaceError("trace requires an endomorphism")
     exe = execution_for(expr, backend=backend, device=device, precision=precision)
@@ -62,8 +62,8 @@ def expectation(state: State, op: Operator, *, backend=None, device=None, precis
         raise SpaceError("observable must be an endomorphism")
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator")
-    expr = place_square(op.expression, state.space)
-    exe = execution_for(state.expression, expr, backend=backend, device=device, precision=precision)
+    expr = place_square(op._expression, state.space)
+    exe = execution_for(state._expression, expr, backend=backend, device=device, precision=precision)
     lower = lowerer(exe)
     value = state_data(state, exe)
     if isinstance(state, Ket):

@@ -25,14 +25,14 @@ class _Linear:
 
     @property
     def source(self) -> Space | None:
-        return _resolve(self.expression).source
+        return _resolve(self._expression).source
 
     @property
     def target(self) -> Space | None:
-        return _resolve(self.expression).target
+        return _resolve(self._expression).target
 
     @property
-    def expression(self) -> Expression:
+    def _expression(self) -> Expression:
         if self._node is None:
             raise SpaceError("unbound ket; assemble its HilbertSpace before using it in an expression")
         return self._node
@@ -47,7 +47,7 @@ class _Linear:
     def __add__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
-        return _binary("add", self.expression, other.expression)
+        return _binary("add", self._expression, other._expression)
 
     def __sub__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
@@ -61,8 +61,8 @@ class _Linear:
         scalar = _scalar(coefficient)
         if scalar is NotImplemented:
             return NotImplemented
-        expr = self.expression
-        return from_expression(expr.source, expr.target, "scale", (scalar.expression, expr), scoped=expr.scoped)
+        expr = self._expression
+        return from_expression(expr.source, expr.target, "scale", (scalar._expression, expr), scoped=expr.scoped)
 
     __rmul__ = __mul__
 
@@ -70,14 +70,14 @@ class _Linear:
         scalar = _scalar(divisor)
         if scalar is NotImplemented:
             return NotImplemented
-        return self * from_expression(None, None, "reciprocal", (scalar.expression,))
+        return self * from_expression(None, None, "reciprocal", (scalar._expression,))
 
     def __matmul__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
         if isinstance(self, Scalar) or isinstance(other, Scalar):
             raise SpaceError("use * for scalar multiplication")
-        return _binary("compose", self.expression, other.expression)
+        return _binary("compose", self._expression, other._expression)
 
 
 def _tensor(left: Expression, right: Expression) -> Expression:
@@ -95,12 +95,12 @@ class _Vector(_Linear):
     def __and__(self, other):
         if type(self) is not type(other):
             return NotImplemented
-        return from_node(_tensor(self.expression, other.expression))
+        return from_node(_tensor(self._expression, other._expression))
 
     def __or__(self, other):
         if type(self) is not type(other):
             return NotImplemented
-        left, right = self.expression, other.expression
+        left, right = self._expression, other._expression
         if isinstance(self, Ket):
             return from_expression(None, left.target | right.target, "stack_kets", (left, right))
         return from_expression(left.source | right.source, None, "stack_bras", (left, right))
@@ -143,7 +143,7 @@ class Operator(_Linear):
 
             parent, axes = slots["_placed_from"]
             if isinstance(parent, Operator):
-                node = _named_binding(parent.expression, node, axes)
+                node = _named_binding(parent._expression, node, axes)
         object.__setattr__(self, "_node", node)
 
     def __init__(self):
@@ -152,7 +152,7 @@ class Operator(_Linear):
     def __pow__(self, exponent: int) -> Operator:
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
             raise ValueError("operator powers require a nonnegative integer")
-        expr = self.expression
+        expr = self._expression
         if not is_endomorphism(expr):
             raise SpaceError("operator powers require the same source and target space")
         return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), scoped=expr.scoped)
@@ -288,14 +288,14 @@ def _scalar_binary(operation, left, right):
     left, right = _scalar(left), _scalar(right)
     if left is NotImplemented or right is NotImplemented:
         return NotImplemented
-    return from_expression(None, None, operation, (left.expression, right.expression))
+    return from_expression(None, None, operation, (left._expression, right._expression))
 
 
 def _scalar_unary(operation, value):
     scalar = _scalar(value)
     if scalar is NotImplemented:
         raise TypeError(f"{operation} requires a number or a scalar expression")
-    return from_expression(None, None, operation, (scalar.expression,))
+    return from_expression(None, None, operation, (scalar._expression,))
 
 
 # Absolute solver time in microseconds.
@@ -353,7 +353,7 @@ def harmonic(omega: Real) -> Scalar:
 def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
-    expr = value.expression
+    expr = value._expression
     if expr.source is OPEN:
         from .placement import _adjoint
 

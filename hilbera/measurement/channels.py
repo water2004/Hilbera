@@ -12,7 +12,7 @@ from ..numerics.sparse_coordinates import sparse_reader
 def trace_preserving(operators, lower, dim, tolerance):
     """Check the Gram sum when it has bounded host coordinates."""
     gram = reduce(add, (dag(k) @ k for k in operators))
-    entries = sparse_reader(lower.scalar)(gram.expression)
+    entries = sparse_reader(lower.scalar)(gram._expression)
     if entries is None:
         return None
     return (all(abs(entries.get((i, i), 0) - 1) <= tolerance for i in range(dim)) and
@@ -51,7 +51,7 @@ def _cross_leaks(runtime, pairs):
 def prepare_kraus(lower, operators, *, source=None, target=None):
     """Prepare a Kraus group, proving a requested blocked output first."""
     prepare = native_actions(lower, columns=operators[0].source.dim)
-    actions = tuple(prepare(k.expression) for k in operators)
+    actions = tuple(prepare(k._expression) for k in operators)
     if target is not None and target.blocks:
         _check_blocks(source, target, operators, actions, lower)
     return actions
@@ -62,7 +62,7 @@ def _check_blocks(source, target, operators, actions, lower):
     read = sparse_reader(lower.scalar)
     # A Kraus operator supported on one output block for each input block
     # cannot generate off-block coherences in the first place.
-    if all(_single_target(read(k.expression), source_blocks, target_blocks) for k in operators):
+    if all(_single_target(read(k._expression), source_blocks, target_blocks) for k in operators):
         return
     r, input_dim, output_dim = lower.runtime, source.space.dim, target.space.dim
     for columns in source_blocks:

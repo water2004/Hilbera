@@ -67,7 +67,7 @@ def operator_terms(expression, *, separate_summands=False, separate_time=True):
 
     @cache
     def adjoint(node):
-        return dag(from_node(node)).expression
+        return dag(from_node(node))._expression
 
     @cache
     def lift(op, axes, space):

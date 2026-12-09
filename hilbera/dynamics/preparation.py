@@ -84,7 +84,7 @@ def silent_channels(model, no_jump):
                 matches = [int(collapse)]
         elif isinstance(collapse, Operator):
             try:
-                operand = place_amplitude(collapse.expression, model.space).operand
+                operand = place_amplitude(collapse._expression, model.space).operand
             except SpaceError:
                 pass
             else:

@@ -104,7 +104,7 @@ class OperatorSpace:
         """Extract coordinates; allow off-block projection only with check=False."""
         if not isinstance(op, Operator):
             raise TypeError("encode requires an Operator")
-        space = self.space if op.expression.source is OPEN else None
+        space = self.space if op._expression.source is OPEN else None
         if space is None and (op.source != self.space or op.target != self.space):
             raise SpaceError("operator must act on the layout's declared space")
         entries = matrix(op, space=space, backend=backend, device=device, precision=precision)

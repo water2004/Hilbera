@@ -39,7 +39,7 @@ def test_conditioning_rejects_amplified_negative_population(precision, trusted_i
         spectator = hb.Ket()
         space = hb.HilbertSpace(spectator)
         rho = hb.partial_trace(hb.density(hb.on(rho @ hb.density(spectator), rho.space & space)), over=space)
-        assert rho.positive_by_construction
+        assert rho._positive_by_construction
 
     # The input passes the ordinary PSD tolerance, but the rare branch
     # has spectrum (0, 2, -1) after normalization.
@@ -68,6 +68,6 @@ def test_very_rare_mixed_outcome_preserves_spectator_coherences(precision):
     for result in (rare.state, sampled):
         assert isinstance(result, hb.DensityOperator)
         assert result.space is spectator
-        assert result.positive_by_construction
+        assert result._positive_by_construction
         # This matrix is PSD but not diagonally dominant.
         assert_allclose(hb.matrix(result), [[0.82, 0.36], [0.36, 0.18]], atol=2e-6, rtol=0)

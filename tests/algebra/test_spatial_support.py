@@ -20,8 +20,8 @@ def test_bound_lift_retains_local_expression_and_ordered_ambient_positions():
     joint = A & (S & F)
     entries = np.arange(64).reshape(8, 8) + 1j * np.eye(8)
     op = operator(entries, source=A & F, target=A & F)
-    bound = on(op, joint).expression
-    assert (bound.operation, bound.args) == ("lift", (op.expression, (0, 2)))
+    bound = on(op, joint)._expression
+    assert (bound.operation, bound.args) == ("lift", (op._expression, (0, 2)))
     assert bound.source == bound.target == joint
     expected = np.einsum("afbg,st->asfbtg", entries.reshape(2, 4, 2, 4), np.eye(3))
     assert_allclose(matrix(from_node(bound)), expected.reshape(24, 24))
@@ -29,7 +29,7 @@ def test_bound_lift_retains_local_expression_and_ordered_ambient_positions():
     # Every leaf can be active even when the local and ambient tensor groupings differ.
     regrouped = (A & S) & F
     op = operator(expected.reshape(24, 24), source=regrouped, target=regrouped)
-    assert on(op, joint).expression.args == (op.expression, (0, 1, 2))
+    assert on(op, joint)._expression.args == (op._expression, (0, 1, 2))
     assert_allclose(matrix(on(op, joint)), matrix(op))
 
 
@@ -44,7 +44,7 @@ def test_local_terms_find_same_union_for_coherent_sum_and_keep_collapse_sum():
     expected_support = (0, 2), A & F
 
     def extract(terms):
-        return local_terms(joint, (on(term, joint).expression for term in terms), (on(collapse, joint).expression,))
+        return local_terms(joint, (on(term, joint)._expression for term in terms), (on(collapse, joint)._expression,))
 
     axes, active, (combined,), (channel,) = extract((ha + hf,))
     separate_axes, separate_active, separate, (other_channel,) = extract((ha, hf))
@@ -66,7 +66,7 @@ def test_local_terms_follow_nested_lifts_and_explicit_tensor_algebra():
     f_joint = on(f, joint)
     wrapped = (dag(harmonic(3) * (a_joint + f_joint)) @ (a_joint + f_joint)) ** 2
     tensor = a_joint @ f_joint
-    axes, active, terms, () = local_terms(joint, (wrapped.expression, tensor.expression), ())
+    axes, active, terms, () = local_terms(joint, (wrapped._expression, tensor._expression), ())
     assert (axes, active) == ((0, 2), A & F)
     for reduced, original in zip(terms, (wrapped, tensor), strict=True):
         assert reduced.source == reduced.target == active
@@ -77,10 +77,10 @@ def test_local_terms_do_not_treat_sector_zeros_or_explicit_permutations_as_ident
     A, B, S = _space(2), _space(2), _space(3)
     sectors = A | B
     project = identity(A)
-    axes, active, (term,), () = local_terms(sectors & S, (on(project, sectors & S).expression,), ())
+    axes, active, (term,), () = local_terms(sectors & S, (on(project, sectors & S)._expression,), ())
     assert (axes, active) == ((0,), sectors)
     assert_allclose(matrix(from_node(term)), np.diag([1, 1, 0, 0]))
-    assert local_terms(A & A, (swap(A, A).expression,), ()) is None
+    assert local_terms(A & A, (swap(A, A)._expression,), ()) is None
 
     # Having both a square sector transition and a rectangular replacement is ambiguous.
     transition = B.basis[0] @ dag(A.basis[0])
@@ -96,7 +96,7 @@ def test_conjugation_by_an_explicit_permutation_reorders_active_factors():
     active = F & A
     O = on(operator(coordinates, source=active, target=active), grouped)
     for value in ((dag(P) @ O) @ P, dag(P) @ (O @ P)):
-        axes, resolved, (local,), () = local_terms(space, (value.expression,), ())
+        axes, resolved, (local,), () = local_terms(space, (value._expression,), ())
         assert (axes, resolved) == ((0, 2), A & F)
         lifted = from_node(tensor_lift(local, space, axes))
         assert_allclose(matrix(lifted), matrix(value))
@@ -123,7 +123,7 @@ def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices(mon
     monkeypatch.setattr(DeviceLowerer, "_evaluate", no_lift)
     exe = execution()
     fixed = at_time(combo, 0.35)
-    result = DeviceLowerer(exe).apply(fixed.expression, upload_array(exe, columns))
+    result = DeviceLowerer(exe).apply(fixed._expression, upload_array(exe, columns))
     assert_allclose(export_array(exe, result), expected, atol=1e-10)
 
 
@@ -145,9 +145,9 @@ def test_zero_operators_keep_resident_precision_and_validate_scope():
 
     a, b = _space(2), _space(2)
     stored = evolve(density(a.basis[0]), coherent(zero(a)), .1, precision="fp32")
-    owners = storage_owners(stored.expression)
+    owners = storage_owners(stored._expression)
     sector_product = on(stored @ identity(b), a | b)
     for value in (stored**0, on((stored + identity(b))**0, a | b), sector_product):
-        assert storage_owners(value.expression) == owners
+        assert storage_owners(value._expression) == owners
     assert_allclose(matrix(stored**0, space=a | b), np.diag([1, 1, 0, 0]))
     assert_allclose(matrix(sector_product), np.zeros((4, 4)))

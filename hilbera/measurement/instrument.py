@@ -58,7 +58,7 @@ def validate_kraus(operators):
 
 
 def kraus_endpoints(operators):
-    expressions = tuple(k.expression for k in operators)
+    expressions = tuple(k._expression for k in operators)
     endpoints = expressions[0].source, expressions[0].target
     if endpoints[0] is not OPEN and all((k.source, k.target) == endpoints for k in expressions):
         return endpoints
@@ -70,13 +70,13 @@ def kraus_source(operators):
     if endpoints is not None:
         return endpoints[0]
     if not any(isinstance(k, Bra) for k in operators):
-        return common_space(tuple(k.expression for k in operators))
+        return common_space(tuple(k._expression for k in operators))
     return None
 
 
 def place_kraus(operators, space, target=None, axes=None):
     options = {} if target is None else {"target": target}
-    expressions = place_group(tuple(k.expression for k in operators), space, axes=axes, **options)
+    expressions = place_group(tuple(k._expression for k in operators), space, axes=axes, **options)
     return tuple(from_node(expr) for expr in expressions), expressions[0].target
 
 

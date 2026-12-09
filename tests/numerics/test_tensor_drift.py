@@ -12,7 +12,7 @@ def _space(dim):
 
 
 def _drift(space, h, *channels):
-    groups = tuple(operator_terms(on(op, space).expression, separate_summands=True) for op in (h, *channels))
+    groups = tuple(operator_terms(on(op, space)._expression, separate_summands=True) for op in (h, *channels))
     return factorized_drift(space, groups, evaluate_scalar)
 
 
@@ -91,5 +91,5 @@ def test_path_factorization_declines_unproven_cross_terms_or_selectors(defect):
 def test_timed_coefficients_are_never_evaluated():
     a, b = _space(2), _space(2)
     space = a & b
-    terms = operator_terms((harmonic(1) * on(identity(a), space)).expression, separate_summands=True)
+    terms = operator_terms((harmonic(1) * on(identity(a), space))._expression, separate_summands=True)
     assert factorized_drift(space, (terms,), lambda _: pytest.fail("timed coefficient evaluated")) is None

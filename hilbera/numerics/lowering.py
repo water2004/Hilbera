@@ -75,7 +75,7 @@ def transfer(value, *, backend=None, device=None, precision=None):
     Without a target, move to the configured defaults; otherwise inherit
     unspecified attributes from the value's numerical leaves.
     """
-    expr = value.expression
+    expr = value._expression
     exe = (execution() if backend is device is precision is None else
            execution_for(expr, backend=backend, device=device, precision=precision))
     return move_value(value, exe)
@@ -94,13 +94,13 @@ def move_value(value, exe):
         args = tuple(migrate(a) if isinstance(a, Expression) else a for a in expr.args)
         return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.scoped)
 
-    expr = migrate(value.expression)
-    if expr is value.expression:
+    expr = migrate(value._expression)
+    if expr is value._expression:
         return value
     if isinstance(value, Operator):
-        expr = replace(expr, _operand=value.expression.operand)
+        expr = replace(expr, _operand=value._expression.operand)
     if isinstance(value, DensityOperator):
-        positive = value.positive_by_construction and not changed_precision(value.expression, exe)
+        positive = value._positive_by_construction and not changed_precision(value._expression, exe)
         return density_expression(expr, positive_by_construction=positive)
     return from_node(expr)
 

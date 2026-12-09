@@ -34,7 +34,7 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, 
     """Discard a tensor subtree, addressed by space or a path of 0/1 child indices."""
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator")
-    exe = execution_for(state.expression, backend=backend, device=device, precision=precision)
+    exe = execution_for(state._expression, backend=backend, device=device, precision=precision)
     coords = state_data(state, exe)
     space = state.space
     if isinstance(over, Space):
@@ -65,4 +65,4 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, 
     else:
         reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
     return numeric_value(reduced, exe, kept, kept, normalized=True, positive=True,
-                         single_history=single_history(state.expression))
+                         single_history=single_history(state._expression))

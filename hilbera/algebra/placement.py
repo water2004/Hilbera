@@ -142,8 +142,8 @@ def _embed(expr, space, path):
         return expr
     side, *rest = path
     if side == 0:
-        return _tensor(_embed(expr, space.left, rest), identity(space.right).expression)
-    return _tensor(identity(space.left).expression, _embed(expr, space.right, rest))
+        return _tensor(_embed(expr, space.left, rest), identity(space.right)._expression)
+    return _tensor(identity(space.left)._expression, _embed(expr, space.right, rest))
 
 
 def tensor_lift(expr, space, axes):
@@ -171,7 +171,7 @@ def _sector_include(space, paths):
     right = _sector_include(space.right, _child_paths(paths, 1))
     if left is None and right is None:
         return None
-    return from_node(_tensor((left or identity(space.left)).expression, (right or identity(space.right)).expression))
+    return from_node(_tensor((left or identity(space.left))._expression, (right or identity(space.right))._expression))
 
 
 def _inclusion(space, paths, local, spectator):
@@ -221,7 +221,7 @@ def _extend(expr, source, target, src, dst):
                     and dst == tuple(path + p for p in _tensor_leaf_paths(expr.target))):
                 return _embed(expr, source, path)
     _, _, spectator = section_layout(source, src)
-    local = expr if spectator is None else _tensor(expr, identity(spectator).expression)
+    local = expr if spectator is None else _tensor(expr, identity(spectator)._expression)
     Js = _inclusion(source, src, expr.source, spectator)
     Jt = None if expr.target is None else _inclusion(target, dst, expr.target, spectator)
     result = from_node(local)
@@ -229,7 +229,7 @@ def _extend(expr, source, target, src, dst):
         result = Jt @ result
     if Js is not None:
         result = result @ dag(Js)
-    return result.expression
+    return result._expression
 
 
 def _output_layouts(domains, ranges, space, axes=None):
@@ -774,18 +774,18 @@ def on(value: Operator | Bra, space, *, target=_INFER, axes=None) -> Operator | 
     if axes is not None and not isinstance(axes, tuple):
         raise SpaceError("axes must be a tuple of increasing tensor axis indices")
     if axes is None:
-        expr = place(value.expression, space, target=target)
+        expr = place(value._expression, space, target=target)
     else:
-        expr = _place_axes(value.expression, space, axes, target)
-        if value.expression.source is OPEN:
+        expr = _place_axes(value._expression, space, axes, target)
+        if value._expression.source is OPEN:
             return from_node(expr)
-    if expr is value.expression:
+    if expr is value._expression:
         from .states import DensityOperator
 
         if expr.scoped or isinstance(value, DensityOperator):
             return value
     if isinstance(value, Operator) and expr.target is not None:
-        return from_node(_named_binding(value.expression, expr, axes))
+        return from_node(_named_binding(value._expression, expr, axes))
     return from_node(expr.with_scope())
 
 

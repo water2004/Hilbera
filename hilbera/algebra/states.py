@@ -25,18 +25,13 @@ class DensityOperator(Operator):
         super().__setstate__(state)
         # Historical density pickles kept the scope in the Python type.
         # Revalidate positivity when that format did not record its proof.
-        object.__setattr__(self, "_node", self.expression.with_scope())
+        object.__setattr__(self, "_node", self._expression.with_scope())
         positive = isinstance(state, dict) and state.get("_positive_by_construction", False)
         object.__setattr__(self, "_positive_by_construction", positive)
 
     @property
     def space(self) -> Space:
         return self.target
-
-    @property
-    def positive_by_construction(self) -> bool:
-        """Whether positivity follows from construction, independently of trace."""
-        return self._positive_by_construction
 
 
 def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator:
@@ -54,7 +49,7 @@ def density(state: Ket | Operator) -> DensityOperator:
     if isinstance(state, DensityOperator):
         return state
     if isinstance(state, Ket):
-        return density_expression((state @ dag(state)).expression, positive_by_construction=True)
+        return density_expression((state @ dag(state))._expression, positive_by_construction=True)
     if not isinstance(state, Operator):
         raise SpaceError("a density requires an endomorphism on one declared space")
-    return density_expression(resolve_ambient(state.expression))
+    return density_expression(resolve_ambient(state._expression))
