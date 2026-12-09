@@ -250,7 +250,8 @@ class _Materialization:
         pending = [root]
         while pending:
             parent = pending.pop()
-            if parent.export or parent.bound.kind == "scale" or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
+            if (parent.export or parent.bound.kind == "scale" or
+                    parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
                 for child in parent.children:
                     if not child.has_callback:
                         self.references[child] += 1

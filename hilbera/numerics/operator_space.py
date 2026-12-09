@@ -53,6 +53,14 @@ class OperatorSpace:
         object.__setattr__(self, "space", space)
         object.__setattr__(self, "blocks", blocks)
 
+    def __getstate__(self):
+        return {"space": self.space, "blocks": self.blocks}
+
+    def __setstate__(self, state):
+        # Old pickles may include a cached NumPy index vector; restored NumPy
+        # buffers are writable. Derive all coordinate indices from the layout.
+        self.__init__(state["space"], blocks=state["blocks"])
+
     @property
     def dim(self) -> int:
         return sum(block.dim**2 for block in self.blocks) if self.blocks else self.space.dim**2
@@ -102,6 +110,8 @@ class OperatorSpace:
 
     def encode(self, op: Operator, *, check: bool = True, backend=None, device=None, precision=None) -> NDArray:
         """Extract coordinates; allow off-block projection only with check=False."""
+        if not isinstance(check, bool):
+            raise TypeError("check must be True or False")
         if not isinstance(op, Operator):
             raise TypeError("encode requires an Operator")
         space = self.space if op._expression.source is OPEN else None
@@ -114,7 +124,7 @@ class OperatorSpace:
         """Build an operator with zero off-block entries, without normalization."""
         import numpy as np
 
-        return operator(self._unpack(np.asarray(coords)), source=self.space, target=self.space)
+        return operator(self._unpack(np.asarray(coords)), source=self.space)
 
 
 def pack(layout, data, exe, *, check=True):
@@ -219,8 +229,3 @@ def density_permutation(exe, space, axes, columns):
                       for y in range(rest) for x in range(rest)
                       for col in range(active) for row in range(active))
     return (*column_permutation(exe, positions, columns), active, rest)
-
-
-def require_layout(layout: OperatorSpace) -> None:
-    if not isinstance(layout, OperatorSpace):
-        raise TypeError("expected an OperatorSpace layout")

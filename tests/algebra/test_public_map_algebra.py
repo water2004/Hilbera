@@ -1,3 +1,5 @@
+import pickle
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -75,6 +77,13 @@ def test_target_selects_destructive_occurrence_and_preserves_weight():
     assert_allclose(matrix(on(read, joint, target=b & a) @ value), x[:2, :2])
     assert_allclose(matrix(on(read, joint, target=a & b) @ value), x[::2, ::2])
 
+    # Scaling, addition and composition with an identity preserve both endpoint choices.
+    expression = (2 * identity_map()) @ (3 * read - read)
+    assert_allclose(matrix(on(expression, joint, target=b & a) @ value), 4 * x[:2, :2])
+    assert_allclose(matrix(on(expression, joint, target=a & b) @ value), 4 * x[::2, ::2])
+    assert_allclose(matrix(read @ (2 * identity_map()), space=b & a),
+                    2 * matrix(read, space=b & a))
+
 
 def test_fixed_map_acts_on_both_sides_of_each_spectator_coherence():
     a, b = (HilbertSpace(Ket(), Ket()) for _ in range(2))
@@ -84,5 +93,17 @@ def test_fixed_map_acts_on_both_sides_of_each_spectator_coherence():
     x = np.arange(16).reshape(4, 4) + 2j * np.eye(4)
     expected = x.reshape(2, 2, 2, 2).transpose(2, 1, 0, 3).reshape(4, 4)
     assert_allclose(matrix(on(transpose, joint, target=joint) @ operator(x, source=joint)), expected)
+    assert_allclose(matrix(transpose @ (2 * identity_map() - identity_map())), matrix(transpose))
     assert_allclose(matrix(identity_map(a)), np.eye(4))
     assert_allclose(matrix(kraus_map(identity(a))), np.eye(4))
+
+
+def test_serialized_layout_derives_readonly_indices_and_requires_explicit_projection():
+    a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
+    layout = OperatorSpace(a | b, blocks=(a, b))
+    assert not layout.indices.flags.writeable
+    restored = pickle.loads(pickle.dumps(layout))
+    assert_allclose(restored.indices, [0, 3])
+    assert not restored.indices.flags.writeable
+    with pytest.raises(TypeError, match="check"):
+        restored.encode(identity(restored.space), check=0)

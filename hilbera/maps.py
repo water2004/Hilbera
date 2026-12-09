@@ -67,7 +67,7 @@ class OperatorMap:
     stages, including their execution settings and unnormalized weights.
     """
 
-    _kind: str
+    _kind: str = field(repr=False)
     _terms: tuple = field(repr=False)
     _source: OperatorSpace | None = field(repr=False)
     _target: OperatorSpace | None = field(repr=False)
@@ -132,7 +132,7 @@ class OperatorMap:
         if self._kind == "compose":
             left, right = self._terms
             hint = right._source_hint()
-            if isinstance(hint, OperatorSpace) or right._kind not in ("identity", "evolution"):
+            if isinstance(hint, OperatorSpace) or not right._preserves_layout():
                 return hint
             return left._source_hint() or hint
         if self._kind in ("add", "subtract"):
@@ -143,6 +143,14 @@ class OperatorMap:
             if hints and all(hint == hints[0] for hint in hints):
                 return hints[0]
         return None
+
+    def _preserves_layout(self) -> bool:
+        """Can a downstream domain determine this map's input without reversing a transition?"""
+        if self._kind == "scale":
+            return self._terms[0]._preserves_layout()
+        if self._kind in ("compose", "add", "subtract"):
+            return all(child._preserves_layout() for child in self._terms)
+        return self._kind in ("identity", "evolution")
 
     def _input_layout(self, space=None, layout=None):
         space = target_space(space, layout)
@@ -227,17 +235,27 @@ class OperatorMap:
 
         if kind == "scale":
             child, coefficient = terms
-            inner = child._bind(source)
+            inner = child._select(source, axes, output_space)
             return _BoundMap(kind, (inner, coefficient), source, inner.target)
 
         left, right = terms
-        right = right._bind(source)
-        left = left._bind(right.target if kind == "compose" else source)
         if kind == "compose":
+            try:
+                right = right._bind(source)
+            except SpaceError:
+                if output_space is None:
+                    raise
+                # A uniquely reversible endpoint can distinguish two destructive sites.
+                intermediate = left._source_for(output_space)
+                right = right._select(source, None, intermediate.space)
+            left = left._select(right.target, None, output_space)
             if left.kind == "identity":
                 return right
             if right.kind == "identity":
                 return left
+        else:
+            right = right._select(source, axes, output_space)
+            left = left._select(source, axes, output_space)
         target = left.target
         if kind != "compose":
             if target.space != right.target.space:
@@ -256,25 +274,34 @@ class OperatorMap:
             require_space(target)
         if axes is not None and not isinstance(axes, tuple):
             raise SpaceError("axes must be a tuple of tensor axis indices")
-        if axes is None and target is None:
-            bound = self._bind(source)
-        elif self._kind in ("kraus", "instrument") and self._bound is None and self._source is None:
-            bound = self._bind_layout(source, axes, target)
-        elif axes is not None or (self._source is not None and self._source.space != source.space
-                                   or self._bound is not None and self._bound.source.space != source.space):
-            inner = self._bind(self._input_layout())
-            bound = _bind_local_map(inner, source, axes, target)
-        else:
-            bound = self._bind(source)
-        if target is not None and bound.target.space != target:
-            raise SpaceError("requested target does not match this operator map's output space")
+        bound = self._select(source, axes, target)
         if self._bound is bound:
             return self
         return self._from_terms(self._kind, self._terms, source=self._source, target=self._target, bound=bound,
                                 selection=self._selection)
 
+    def _select(self, source, axes, target):
+        if axes is None and target is None:
+            return self._bind(source)
+        fixed = self._bound.source if self._bound is not None else self._source
+        scoped_here = self._bound is None and (fixed is None or fixed == source)
+        if scoped_here and (self._kind in ("kraus", "instrument", "scale", "add", "subtract")
+                            or self._kind == "compose" and axes is None):
+            bound = self._bind_layout(source, axes, target)
+        elif axes is None and fixed is None and self._kind in ("evolution", "identity"):
+            bound = self._bind(source)
+        else:
+            inner = self._bind(self._input_layout())
+            if axes is None and source.space == inner.source.space and target == inner.target.space:
+                bound = self._bind(source)
+            else:
+                bound = _bind_local_map(inner, source, axes, target)
+        if target is not None and bound.target.space != target:
+            raise SpaceError("requested target does not match this operator map's output space")
+        return bound
+
     def _matrix(self, *, space: Space | None = None, layout: OperatorSpace | None = None,
-               backend=None, device=None, precision=None):
+                backend=None, device=None, precision=None):
         """Materialize coordinates, respecting stage settings and the requested export environment."""
         bound = self._bind(self._input_layout(space, layout))
         plan = select_plan(bound, (), backend, device, precision)
