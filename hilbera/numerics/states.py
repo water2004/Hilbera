@@ -51,7 +51,7 @@ def density_diagnostics(state: DensityOperator, *, backend=None, device=None,
     }
 
 
-def trace(op: Operator, *, space: Space | None = None, backend=None, device=None, precision=None) -> complex:
+def trace(op: Operator | Scalar, *, space: Space | None = None, backend=None, device=None, precision=None) -> complex:
     if not isinstance(op, (Operator, Scalar)):
         raise SpaceError("trace requires an endomorphism")
     expr = resolve_ambient(op._expression) if space is None else place_square(op._expression, space)
@@ -61,7 +61,7 @@ def trace(op: Operator, *, space: Space | None = None, backend=None, device=None
     return exe.runtime.trace(lowerer(exe)(expr))
 
 
-def expectation(state: State, op: Operator, *, backend=None, device=None, precision=None) -> complex:
+def expectation(state: State, op: Operator | Scalar, *, backend=None, device=None, precision=None) -> complex:
     if not isinstance(op, (Operator, Scalar)):
         raise SpaceError("observable must be an endomorphism")
     if not isinstance(state, (Ket, DensityOperator)):

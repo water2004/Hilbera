@@ -35,7 +35,7 @@ class DensityOperator(Operator):
         return self.target
 
 
-def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator:
+def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator | Scalar:
     """Wrap an endomorphism node with its trusted construction-time positivity."""
     if expr.source is OPEN or expr.source != expr.target:
         raise SpaceError("a density requires an endomorphism on one declared space")
@@ -49,7 +49,7 @@ def density_expression(expr: Expression, *, positive_by_construction: bool = Fal
     return result
 
 
-def density(state: Ket | Operator) -> DensityOperator:
+def density(state: Ket | Operator | Scalar) -> DensityOperator | Scalar:
     """Declare a density without changing its trace, positivity, or Hilbert space."""
     if isinstance(state, (DensityOperator, Scalar)):
         return state

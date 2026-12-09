@@ -37,15 +37,20 @@ def density_endpoint(backend, flow, columns, start, duration):
 
 
 def test_static_hamiltonian_is_checked_as_a_sum_in_flat_coordinate_order():
+    from hilbera.dynamics.preparation import prepare_dynamics
+    from hilbera.numerics.execution import execution
+
     g, e, n0, n1 = (Ket() for _ in range(4))
     optical = HilbertSpace(g) | HilbertSpace(e)
     spin = HilbertSpace(n0, n1)
-    transfer = (g @ dag(e)) @ identity(optical & spin)
+    system = optical & spin
+    transfer = identity(system) @ (g @ dag(e)) @ identity(system)
 
     with pytest.raises(ValueError, match="total Hamiltonian must be Hermitian"):
-        prepare(coherent(transfer))
+        prepare_dynamics(coherent(transfer), system, execution("qutip"))
 
-    backend = prepare(coherent(transfer) + coherent(dag(transfer)))
+    backend = prepare_dynamics(coherent(transfer) + coherent(dag(transfer)),
+                               system, execution("qutip")).generator
     state = np.array([1, 2j, 0, 0]) / np.sqrt(5)
     result = coherent_endpoint(backend, state, -2.0, -2.0 + np.pi / 2)
     assert_allclose(result, np.array([0, 0, -1j, 2]) / np.sqrt(5), atol=1e-9)

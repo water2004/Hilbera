@@ -104,7 +104,7 @@ def _sparse_entries(entries, expected_shape):
     return values, tuple(map(int, csr.indices)), tuple(map(int, csr.indptr)), expected_shape
 
 
-def ket(coordinates, *, space: Space | None = None, basis: Basis | None = None) -> Ket:
+def ket(coordinates, *, space: Space | None = None, basis: Basis | None = None) -> Ket | Scalar:
     """Import amplitudes, converting an explicit basis once to canonical coordinates."""
     if basis is not None:
         if not isinstance(basis, Basis):
@@ -129,11 +129,11 @@ def ket(coordinates, *, space: Space | None = None, basis: Basis | None = None) 
         np = _numpy()
         raw = np.frombuffer(data, dtype=np.complex128).reshape(column_shape, order="F")
         data = _dense_entries(_import_basis(basis, space) @ raw, column_shape, what="ket")[1]
-    return from_expression(UNIT, space, "array", (data,))
+    return from_expression(UNIT, space, "array", (data,), scoped=True)
 
 
 def operator(entries, *, source: Space, target: Space | None = None,
-             source_basis: Basis | None = None, target_basis: Basis | None = None) -> Operator:
+             source_basis: Basis | None = None, target_basis: Basis | None = None) -> Ket | Bra | Operator | Scalar:
     """Import a matrix in the declared endpoint bases; the default target is the source."""
     require_space(source)
     target = source if target is None else target
@@ -154,9 +154,9 @@ def operator(entries, *, source: Space, target: Space | None = None,
         if source_basis is not None:
             entries = entries @ _import_basis(source_basis, source).conj().T
     if callable(getattr(entries, "tocsr", None)):
-        return from_expression(source, target, "csr", _sparse_entries(entries, expected))
+        return from_expression(source, target, "csr", _sparse_entries(entries, expected), scoped=True)
     data = _dense_entries(entries, expected, what="operator")[1]
-    return from_expression(source, target, "array", (data,))
+    return from_expression(source, target, "array", (data,), scoped=True)
 
 
 def _freeze_at_time(time, resolve):
@@ -314,7 +314,7 @@ def at_time(value: Operator, time: float, *, space: Space | None = None, backend
         raise TypeError("at_time requires an Operator; inspect scalar coefficients with scalar_value(value, time=...)")
     time = real(time, "time")
     if space is not None:
-        value = from_node(place(value._expression, space))
+        value = from_node(place(value._expression, space).with_scope())
     expr = value._expression
 
     @cache

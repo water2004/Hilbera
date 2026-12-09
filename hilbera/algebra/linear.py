@@ -25,11 +25,11 @@ class _Linear:
     _node: Expression | None
 
     @property
-    def source(self) -> Space | None:
+    def source(self) -> Space:
         return _resolve(self._expression).source
 
     @property
-    def target(self) -> Space | None:
+    def target(self) -> Space:
         return _resolve(self._expression).target
 
     @property
@@ -98,15 +98,15 @@ class _Vector(_Linear):
     def __and__(self, other):
         if type(self) is not type(other):
             return NotImplemented
-        return from_node(_tensor(self._expression, other._expression))
+        return from_node(_tensor(self._expression, other._expression).with_scope())
 
     def __or__(self, other):
         if type(self) is not type(other):
             return NotImplemented
         left, right = self._expression, other._expression
         if isinstance(self, Ket):
-            return from_expression(UNIT, left.target | right.target, "stack_kets", (left, right))
-        return from_expression(left.source | right.source, UNIT, "stack_bras", (left, right))
+            return from_expression(UNIT, left.target | right.target, "stack_kets", (left, right), scoped=True)
+        return from_expression(left.source | right.source, UNIT, "stack_bras", (left, right), scoped=True)
 
 
 class Ket(_Vector):

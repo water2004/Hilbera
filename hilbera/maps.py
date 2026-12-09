@@ -378,6 +378,8 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
     if not isinstance(other, (Operator, Scalar)):
         if isinstance(other, Number):
             other = _scalar(other)
+            if other is NotImplemented:
+                raise TypeError("an operator-map input scalar must be a finite number, not a boolean")
         else:
             raise SpaceError("operator map requires an endomorphism, including a scalar on the tensor unit")
     if other._expression.source is OPEN:
@@ -409,13 +411,15 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
 
 
 def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None, layout: OperatorSpace | None = None,
-          backend=None, device=None, precision=None) -> Operator:
+          backend=None, device=None, precision=None) -> Operator | Scalar:
     """Solve mapping @ x = rhs without normalizing, materializing only for the solve."""
     if not isinstance(mapping, OperatorMap):
         raise TypeError("solve requires an OperatorMap")
     if not isinstance(rhs, (Operator, Scalar)):
         if isinstance(rhs, Number):
             rhs = _scalar(rhs)
+            if rhs is NotImplemented:
+                raise TypeError("a scalar rhs must be a finite number, not a boolean")
         else:
             raise SpaceError("rhs must be an endomorphism on the map's target space")
     if space is None and layout is None:

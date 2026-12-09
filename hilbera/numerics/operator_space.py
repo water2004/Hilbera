@@ -117,8 +117,8 @@ class OperatorSpace:
         entries = matrix(op, space=space, backend=backend, device=device, precision=precision)
         return self._pack(entries, check=check)
 
-    def decode(self, coords: ArrayLike) -> Operator:
-        """Build an operator with zero off-block entries, without normalization."""
+    def decode(self, coords: ArrayLike) -> Operator | Scalar:
+        """Restore an operator (a Scalar on UNIT), without normalization."""
         import numpy as np
 
         return operator(self._unpack(np.asarray(coords)), source=self.space)

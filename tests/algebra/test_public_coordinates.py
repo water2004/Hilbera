@@ -92,3 +92,52 @@ def test_public_entry_point_and_map_operations_have_one_spelling():
     with pytest.raises(TypeError, match="operator_map"):
         hb.OperatorMap()
     assert repr(hb.identity_map()) == "OperatorMap()"
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_explicit_coordinate_endpoints_supply_context_for_local_algebra(sparse):
+    from scipy.sparse import csr_matrix
+
+    a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
+    A, B = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
+    X = a0 @ hb.dag(a1) + a1 @ hb.dag(a0)
+    entries = np.arange(16).reshape(4, 4) + 1j * np.diag([1, 2, 3, 4])
+    joint = hb.operator(csr_matrix(entries) if sparse else entries, source=B & A)
+    local = np.kron([[0, 1], [1, 0]], np.eye(2))
+    assert (joint + X).source == (joint + X).target == A & B
+    assert_allclose(hb.matrix(joint + X), entries + local)
+    assert_allclose(hb.matrix(joint @ X), entries @ local)
+    assert_allclose(hb.matrix(X @ joint), local @ entries)
+    assert_allclose(hb.matrix(hb.dag(joint + X)), (entries + local).conj().T)
+
+
+def test_completed_joint_states_and_resident_results_keep_their_endpoint_context():
+    a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
+    A, B = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
+    local = a0 @ hb.dag(a1)
+    product = (a0 & b1) @ hb.dag(a1 & b0)
+    inserted = (b1 @ a0) @ hb.dag(b0 @ a1)
+    direct = (a0 | b1) @ hb.dag(a1 | b0)
+    local_matrix = np.array([[0, 1], [0, 0]])
+    for joint, lifted in ((product, np.kron(local_matrix, np.eye(2))),
+                          (inserted, np.kron(local_matrix, np.eye(2))),
+                          (direct, np.pad(local_matrix, ((0, 2), (0, 2))))):
+        entries = hb.matrix(joint)
+        assert_allclose(hb.matrix(joint + local), entries + lifted)
+        assert_allclose(hb.matrix(local @ joint), lifted @ entries)
+        resident = hb.kraus_map(hb.identity(joint.source)) @ joint
+        assert resident._expression.operation == "buffer"
+        assert_allclose(hb.matrix(resident + local), entries + lifted)
+        assert_allclose(hb.matrix(hb.dag(resident + local)), (entries + lifted).conj().T)
+    fixed = hb.at_time((1 + hb.t) * local, .2, space=A & B)
+    assert_allclose(hb.matrix(fixed + local), 2.2 * np.kron(local_matrix, np.eye(2)))
+    C = hb.HilbertSpace(hb.Ket(), hb.Ket(), hb.Ket())
+    assert_allclose(hb.matrix(product + local, space=(A & B) & C),
+                    np.kron(hb.matrix(product) + np.kron(local_matrix, np.eye(2)), np.eye(3)))
+    with pytest.raises(hb.SpaceError, match="ambiguous"):
+        hb.matrix(hb.identity(A) @ hb.identity(A | B))
+    sectors = (A & C) | (B & C)
+    psi = sectors.inclusion(A & C) @ (a0 & C.basis[0])
+    spectator = C.basis[0] @ hb.dag(C.basis[1])
+    with pytest.raises(hb.SpaceError, match="ambiguous"):
+        hb.matrix(psi @ hb.dag(psi) + spectator)

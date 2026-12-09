@@ -255,3 +255,20 @@ def test_coordinate_map_layout_order_is_separate_from_equal_physical_space():
     assert_allclose(hb.matrix(E, layout=target), m @ permutation)
     assert_allclose(hb.matrix(E), m)
     assert_allclose(hb.matrix(F @ E), n @ permutation @ m, atol=5e-13)
+
+
+@pytest.mark.parametrize("invalid,error", [
+    (True, TypeError), (False, TypeError), (None, TypeError),
+    (np.bool_(True), TypeError), (float("inf"), ValueError), (complex(1, float("nan")), ValueError),
+])
+def test_public_kraus_and_instrument_reject_invalid_single_and_grouped_terms(invalid, error):
+    for value in (invalid, [invalid]):
+        with pytest.raises(error):
+            hb.kraus_map(value)
+        with pytest.raises(error):
+            hb.Instrument({"outcome": value})
+    mapping = hb.identity_map()
+    with pytest.raises(error):
+        hb.apply(mapping, invalid)
+    with pytest.raises(error):
+        hb.solve(mapping, invalid)

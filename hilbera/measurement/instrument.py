@@ -58,7 +58,10 @@ def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_
     if isinstance(value, _Linear):
         return (value,)
     if isinstance(value, Number):
-        return (_scalar(value),)
+        scalar = _scalar(value)
+        if scalar is NotImplemented:
+            raise TypeError("a Kraus scalar must be a finite number, not a boolean")
+        return (scalar,)
     try:
         operators = tuple(value)
     except TypeError as error:

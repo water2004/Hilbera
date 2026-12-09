@@ -2,7 +2,12 @@
 
 from functools import reduce
 from itertools import permutations
+import multiprocessing
+import os
+from pathlib import Path
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -39,6 +44,66 @@ def test_legacy_ordered_space_pickle_states_are_rejected_explicitly():
         restored = object.__new__(kind)
         with pytest.raises(ValueError, match="serialized Hilbert-space schema"):
             restored.__setstate__(legacy)
+
+
+def test_serialized_space_keys_remain_valid_in_a_fresh_hash_process():
+    A, B, C = space(2), space(3), space(1)
+    payload = pickle.dumps((A, B, C, A & B, (A | C) & B, A.basis[1] & B.basis[0]))
+    environment = dict(os.environ)
+    environment["PYTHONHASHSEED"] = "98765"
+    environment["PYTHONPATH"] = os.pathsep.join((str(Path(hb.__file__).resolve().parents[1]),
+                                               environment.get("PYTHONPATH", "")))
+    result = subprocess.run([sys.executable, "-c", """
+import pickle
+import sys
+import hilbera as hb
+from numpy.testing import assert_allclose
+A, B, C, joint, sectors, state = pickle.loads(sys.stdin.buffer.read())
+keys = {joint: 'joint', sectors: 'sectors'}
+assert keys[B & A] == 'joint'
+assert keys[B & (C | A)] == 'sectors'
+assert joint == B & A and hash(joint) == hash(B & A)
+assert_allclose(hb.matrix(state), [[0], [0], [0], [1], [0], [0]])
+"""], input=payload, env=environment, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_forked_declarations_keep_independent_identities_after_pickle_merge(tmp_path):
+    inherited = space(2)
+    context = multiprocessing.get_context("fork")
+    paths = [tmp_path / f"child_{i}.pickle" for i in range(2)]
+
+    def declare_in_child(path):
+        path.write_bytes(pickle.dumps((inherited, space(2))))
+
+    children = [context.Process(target=declare_in_child, args=(path,)) for path in paths]
+    try:
+        # Start both children before declaring in the parent. Without the
+        # process-boundary reset all three declarations reuse the same UID.
+        for child in children:
+            child.start()
+        parent_new = space(2)
+        for child in children:
+            child.join(timeout=10)
+            assert child.exitcode == 0
+        restored = [pickle.loads(path.read_bytes()) for path in paths]
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=10)
+
+    fresh = (parent_new, *(new for _, new in restored))
+    assert len(set(fresh)) == 3
+    assert inherited not in fresh
+    for original, new in restored:
+        assert original == inherited and hash(original) == hash(inherited)
+        assert original.basis[0].space == inherited
+        assert new.basis[0].space == new
+    joint = product((inherited, *fresh))
+    assert joint.dim == 16
+    assert pickle.loads(pickle.dumps(joint)) == joint
 
 
 def test_tensor_identity_associates_commutes_and_rejects_concurrent_repetition():

@@ -1,4 +1,4 @@
-"""Bind local expressions to a declared sum or ordered tensor product."""
+"""Resolve local linear maps from physical endpoints and spectator identities."""
 
 from functools import lru_cache, reduce
 from itertools import chain
@@ -640,7 +640,7 @@ def contextual_binary(operation, left, right):
             pass
         else:
             return Expression("compose", (lifted, right), right.source, lifted.target,
-                              left.scoped or right.scoped)
+                              scoped=True)
     if left.source is not OPEN:
         try:
             lifted = place(_adjoint(right), left.source)
@@ -648,7 +648,7 @@ def contextual_binary(operation, left, right):
             pass
         else:
             return Expression("compose", (left, _adjoint(lifted)), lifted.target, left.target,
-                              left.scoped or right.scoped)
+                              scoped=True)
     # A state fixes its entire domain. Missing factors cannot be invented.
     if right.source is UNIT:
         raise SpaceError("composition requires matching physical endpoints; different-space bra and ket are not an inner product")

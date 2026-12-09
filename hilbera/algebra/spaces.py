@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import count
 from math import prod
+import os
 from uuid import uuid4
 
 from .space_base import Space, UNIT
@@ -18,6 +19,18 @@ _namespace = uuid4().hex
 _declarations = count()
 _SCHEMA = "hilbera.physical-space"
 _SCHEMA_VERSION = 1
+
+
+def _reset_forked_identity_allocator():
+    # Fork inherits existing physical objects unchanged, but declarations made
+    # afterwards must not reuse the parent's namespace and counter sequence.
+    global _namespace, _declarations
+    _namespace = uuid4().hex
+    _declarations = count()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_forked_identity_allocator)
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)

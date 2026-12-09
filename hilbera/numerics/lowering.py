@@ -23,7 +23,7 @@ def numeric_value(values, exe, source, target, *, normalized=False, positive=Fal
     args = (exe, values, normalized, single_history or exe.fp32)
     if positive:
         return density_expression(Expression("buffer", args, source, target), positive_by_construction=True)
-    return from_expression(source, target, "buffer", args)
+    return from_expression(source, target, "buffer", args, scoped=True)
 
 
 _storage = WeakKeyDictionary()
