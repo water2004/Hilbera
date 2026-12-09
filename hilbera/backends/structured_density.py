@@ -11,9 +11,10 @@ from weakref import ref
 from ..algebra.expression import Expression
 from ..dynamics.model import Dynamics
 from ..numerics.execution import cpu_threads
+from ..numerics.effective_space import invariant_coordinates
 from ..numerics.fourier import period
 from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support, triangular_jordan_edge
-from ..numerics.operator_space import OperatorSpace, basis_batches, grouped_density, ungrouped_density
+from ..numerics.density_coordinates import DensityCoordinates, basis_batches, grouped_density, ungrouped_density
 from ..numerics.retention import ByteLRU
 from ..numerics.sparse_coordinates import csr_entries, number_bytes
 from .native_generator import NativeGenerator, solver_options
@@ -38,7 +39,7 @@ def _endpoints(exe):
 def _constant_key(model, layout, silent):
     # Expression nodes are immutable and compare by identity. Weak keys keep
     # uploaded inputs and closed-over model data out of the retention budget.
-    return (layout.space, layout.blocks, tuple(map(ref, model._coherent_terms)),
+    return (layout.space, layout.positions, tuple(map(ref, model._coherent_terms)),
             tuple(map(ref, model._collapse_terms)), tuple(silent))
 
 
@@ -217,10 +218,10 @@ class _ClosedUnitaryBlocks:
                 return None
         blocks, positions = [], []
         operators = self._endpoints(options.duration)
-        for (first, direction), op in zip(self.blocks, operators, strict=True):
+        for (ix, direction), op in zip(self.blocks, operators, strict=True):
             n = direction.rows
-            blocks.append(r.kraus([op], coords.view(n, n, first)))
-            positions.append(r.indices(range(first, first + n**2)))
+            blocks.append(r.kraus([op], r.gather(coords, ix, n, n)))
+            positions.append(ix)
         return r.place(blocks, positions, self.size, 1)
 
 
@@ -231,7 +232,7 @@ def closed_unitary_blocks(kernel, layout, groups):
     coordinates. Outgoing collapse columns and Hamiltonian couplings must
     be zero on the entire sector, not just on the current state.
     """
-    if not layout.blocks:
+    if not layout.restricted or layout._block_rows is None:
         return None
     _, h, *channels = groups
     if any(h.keys() - {0}):
@@ -241,18 +242,18 @@ def closed_unitary_blocks(kernel, layout, groups):
     if not H:
         return None
     owners = {row: block for block, rows in enumerate(layout._block_rows) for row in rows}
-    damped = {owners[j] for channel in channels for terms in channel.values() for _, j in terms}
-    coupled = {owners[j] for i, j in H if owners[i] != owners[j]}
-    first = 0
+    damped = {owners[j] for channel in channels for terms in channel.values() for _, j in terms if j in owners}
+    coupled = {owners[j] for i, j in H if j in owners and owners.get(i) != owners[j]}
+    compressed = {position: i for i, position in enumerate(layout._positions)}
     other, blocks = [], []
     for k, inside in enumerate(layout._block_rows):
         n = len(inside)
+        positions = [compressed[i + layout.space.dim * j] for j in inside for i in inside]
         if k not in damped and k not in coupled:
             G = _upload(kernel.exe, n**2, (-1j * H.get((i, j), 0j) for j in inside for i in inside)).view(n, n)
-            blocks.append((first, G))
+            blocks.append((r.indices(positions), G))
         else:
-            other.extend(range(first, first + n**2))
-        first += n**2
+            other.extend(positions)
     if not blocks:
         return None
     indices = (r.indices(other), len(other)) if other else None
@@ -362,7 +363,7 @@ def prepare_structured(kernel, layout, silent, groups):
     size, exe = layout.dim, kernel.exe
     r = exe.runtime
     drift, _, *channels = groups
-    if not layout.blocks and all(i in silent or not channel for i, channel in enumerate(channels)):
+    if not layout.restricted and all(i in silent or not channel for i, channel in enumerate(channels)):
         # Each full, unrecycled density evolves as U rho U†. If G is
         # diagonal, the packed (i,j) mode rate is G_i(w) + conj(G_j(-w)).
         # Otherwise its constant action can work on Hilbert matrices directly.
@@ -429,7 +430,7 @@ class DensityFlow:
         self.unrecycled = len(silent) == len(kernel.model._collapse_terms)
         self.static_endpoint = not structure.timed or (
             self.unrecycled and groups is not None and not any(groups[0]))
-        amplitude = (self.unrecycled and not layout.blocks and groups is not None and not any(groups[0])
+        amplitude = (self.unrecycled and not layout.restricted and groups is not None and not any(groups[0])
                      and not any(groups[1]) and any(i != j for entries in groups[0].values() for i, j in entries))
         hilbert = _amplitude_kernel(kernel, groups) if amplitude else None
         if hilbert is not None:
@@ -445,6 +446,7 @@ class DensityFlow:
         self.closed = (closed_unitary_blocks(kernel, layout, groups)
                        if self.linear is not None and not isinstance(self.linear, _DiagonalDensityFlow) else None)
         if self.linear is None:
+            self.invariant = invariant_coordinates(kernel.model, layout, silent)
             _ = self.kernel.core
 
     def apply(self, coords, start, duration, *, rtol, atol, max_step):
@@ -456,8 +458,8 @@ class DensityFlow:
             return result
         if self.linear is not None:
             return self.linear.apply(coords, options)
-        if self.layout.blocks:
-            return kernel.core.density_projected(coords, options, self.layout._positions, self.silent)
+        if self.layout.restricted:
+            return kernel.core.density_projected(coords, options, self.layout._positions, self.silent, self.invariant)
         if self.static_endpoint and not self.unrecycled:
             matrix = _constant_endpoint(kernel.exe, self.endpoint_key, options)
             if matrix is not None:
@@ -470,7 +472,7 @@ class DensityFlow:
                 self.kernel.exe, start, duration, timed=self.kernel.structure.timed, **options))
             if materialized is not None:
                 return materialized
-        if self.linear is None and not self.layout.blocks and self.static_endpoint:
+        if self.linear is None and not self.layout.restricted and self.static_endpoint:
             exe = self.kernel.exe
             native = solver_options(exe, start, duration, **options)
             if not self.unrecycled:
@@ -491,7 +493,7 @@ class DensityFlow:
 class LocalDensityFlow:
     def __init__(self, layout, kernel, axes, silent):
         self.layout, self.axes, self.exe = layout, axes, kernel.exe
-        self.local = DensityFlow(kernel, OperatorSpace(kernel.model.space), silent)
+        self.local = DensityFlow(kernel, DensityCoordinates(kernel.model.space), silent)
 
     def apply(self, coords, start, duration, **options):
         exe, space, axes = self.exe, self.layout.space, self.axes

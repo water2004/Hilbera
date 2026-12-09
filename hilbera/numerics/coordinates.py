@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from ..maps import OperatorMap
-    from .operator_space import OperatorSpace
 
 
 def _numpy():
@@ -216,7 +215,7 @@ if TYPE_CHECKING:
 
 
     @overload
-    def matrix(value: OperatorMap, *, space: Space | None = None, layout: OperatorSpace | None = None,
+    def matrix(value: OperatorMap, *, space: Space | None = None,
                backend=None, device=None, precision=None) -> NDArray: ...
 
 
@@ -225,7 +224,7 @@ def matrix(value, *, space=None, backend=None, device=None, precision=None, **co
 
     Rows are output coordinates, columns are input coordinates. Hilbert values
     take source_basis, target_basis and time. A finite operator map takes a
-    density-coordinate layout and exports its full matrix in those coordinates.
+    full column-stacked matrix on its declared mathematical endpoints.
     """
     if isinstance(value, (Ket, Bra, Operator)):
         if coordinates and (invalid := coordinates.keys() - {"time", "source_basis", "target_basis"}):
@@ -235,9 +234,9 @@ def matrix(value, *, space=None, backend=None, device=None, precision=None, **co
     from ..maps import OperatorMap
 
     if isinstance(value, OperatorMap):
-        if coordinates and (invalid := coordinates.keys() - {"layout"}):
-            raise TypeError(f"Operator-map matrix export does not accept {', '.join(sorted(invalid))}. "
-                            "Use layout to choose operator coordinates. Evolution maps already carry their interval.")
+        if coordinates:
+            raise TypeError(f"Operator-map matrix export does not accept {', '.join(sorted(coordinates))}. "
+                            "Operator maps use full column-stacked coordinates and carry their interval.")
         return value._matrix(space=space, backend=backend, device=device, precision=precision, **coordinates)
     if isinstance(value, Scalar):
         raise TypeError("a scalar has one complex value; use scalar_value(value, time=...)")

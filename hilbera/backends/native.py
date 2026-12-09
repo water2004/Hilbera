@@ -74,11 +74,11 @@ class _Prepared:
         return exe.runtime.gather(result, last, state.rows, 1)
 
     def operator_flow(self, layout, silent):
-        if self.components and not layout.blocks:
+        if self.components and not layout.restricted:
             return ProductDensityFlow(LocalDensityFlow(layout, kernel, axes,
                 tuple(i for i, channel in enumerate(ids) if channel in silent))
                 for axes, kernel, ids in self.components)
-        if self.axes and not layout.blocks:
+        if self.axes and not layout.restricted:
             return LocalDensityFlow(layout, self._kernel, self.axes, silent)
         return DensityFlow(self.full, layout, silent)
 

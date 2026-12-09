@@ -1,4 +1,4 @@
-"""Symbolic linear maps on operators, with independent layout binding and execution."""
+"""Symbolic linear maps on full operator domains, with per-call execution."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from .algebra.expression import OPEN, number
 from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, dag, from_node
 from .algebra.occurrences import section_layout
 from .algebra.placement import ContextRequired, map_occurrence, place_square, resolve_ambient
-from .algebra.spaces import Space
+from .algebra.spaces import Space, require_space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
-from .dynamics.preparation import dynamics_space, silent_channels, target_space
+from .dynamics.preparation import dynamics_space, silent_channels
 from .measurement.instrument import (
     Instrument, kraus_endpoints, kraus_group, kraus_source, kraus_tensor_factors, place_instrument, place_kraus,
 )
@@ -24,7 +24,7 @@ from .numerics.coordinates import _numpy, export_array, frozen_matrix
 from .numerics.execution import validate_selection
 from .numerics.lowering import lowerer, numeric_value, storage_info
 from .numerics.map_execution import build_plan, coordinates, export_plan, factor, select_plan
-from .numerics.operator_space import OperatorSpace, includes_layout, pack, unpack
+from .numerics.density_coordinates import DensityCoordinates, pack, unpack
 
 _UNPINNED = (None, None, None)
 
@@ -68,8 +68,8 @@ class OperatorMap:
 
     _kind: str = field(repr=False)
     _terms: tuple = field(repr=False)
-    _source: OperatorSpace | None = field(repr=False)
-    _target: OperatorSpace | None = field(repr=False)
+    _source: DensityCoordinates | None = field(repr=False)
+    _target: DensityCoordinates | None = field(repr=False)
     _selection: tuple = field(repr=False)
     _bindings: object = field(init=False, repr=False)
 
@@ -80,6 +80,9 @@ class OperatorMap:
         return "OperatorMap()"
 
     def _set(self, kind, terms, source, target, selection):
+        if any(endpoint is not None and endpoint.restricted for endpoint in (source, target)):
+            raise ValueError("restricted OperatorSpace map domains are no longer supported; "
+                             "use an explicit mathematical projection or retain the old version to export the map")
         object.__setattr__(self, "_kind", kind)
         object.__setattr__(self, "_terms", terms)
         object.__setattr__(self, "_source", source)
@@ -101,21 +104,13 @@ class OperatorMap:
 
     @property
     def source(self) -> Space:
-        return self.source_layout.space
+        return self._bind(self._input_layout()).source.space
 
     @property
     def target(self) -> Space:
-        return self.target_layout.space
+        return self._bind(self._input_layout()).target.space
 
-    @property
-    def source_layout(self) -> OperatorSpace:
-        return self._bind(self._input_layout()).source
-
-    @property
-    def target_layout(self) -> OperatorSpace:
-        return self._bind(self._input_layout()).target
-
-    def _source_hint(self) -> Space | OperatorSpace | None:
+    def _source_hint(self) -> Space | DensityCoordinates | None:
         if self._source is not None:
             return self._source
         if self._kind == "scale":
@@ -130,24 +125,24 @@ class OperatorMap:
         if self._kind == "compose":
             left, right = self._terms
             hint = right._source_hint()
-            if isinstance(hint, OperatorSpace) or not right._preserves_layout():
+            if isinstance(hint, DensityCoordinates) or not right._preserves_space():
                 return hint
             return left._source_hint() or hint
         if self._kind in ("add", "subtract"):
             hints = [hint for term in self._terms if (hint := term._source_hint()) is not None]
-            layouts = [hint for hint in hints if isinstance(hint, OperatorSpace)]
-            if layouts:
-                return _shared_source(layouts)
+            declared = [hint for hint in hints if isinstance(hint, DensityCoordinates)]
+            if declared:
+                return _shared_source(declared)
             if hints and all(hint == hints[0] for hint in hints):
                 return hints[0]
         return None
 
-    def _preserves_layout(self) -> bool:
+    def _preserves_space(self) -> bool:
         """Can a downstream domain determine this map's input without reversing a transition?"""
         if self._kind == "scale":
-            return self._terms[0]._preserves_layout()
+            return self._terms[0]._preserves_space()
         if self._kind in ("compose", "add", "subtract"):
-            return all(child._preserves_layout() for child in self._terms)
+            return all(child._preserves_space() for child in self._terms)
         return self._kind in ("identity", "evolution")
 
     def _declared_layouts(self):
@@ -167,27 +162,26 @@ class OperatorMap:
                          if instrument.source is not None else None)
         else:
             return None
-        return None if endpoints is None else tuple(OperatorSpace(space) for space in endpoints)
+        return None if endpoints is None else tuple(DensityCoordinates(space) for space in endpoints)
 
-    def _input_layout(self, space=None, layout=None):
-        space = target_space(space, layout)
-        if layout is not None:
-            return layout
+    def _input_layout(self, space=None):
+        if space is not None:
+            require_space(space)
         hint = self._source_hint()
-        if isinstance(hint, OperatorSpace) and (space is None or space == hint.space):
+        if isinstance(hint, DensityCoordinates) and (space is None or space == hint.space):
             return hint
         if space is None:
             if self._target is not None:
                 try:
                     return self._source_for(self._target.space)
                 except SpaceError as error:
-                    raise SpaceError(f"target layout does not determine a joint source layout: {error}") from error
+                    raise SpaceError(f"target space does not determine a joint source space: {error}") from error
             space = hint
         if space is None:
-            raise SpaceError("operator map needs a joint source layout; pass space= or layout=")
-        return OperatorSpace(space)
+            raise SpaceError("operator map needs a joint source space; pass space=")
+        return DensityCoordinates(space)
 
-    def _bind(self, source: OperatorSpace) -> _BoundMap:
+    def _bind(self, source: DensityCoordinates) -> _BoundMap:
         # A process-wide strong key would retain the map's imported coefficients.
         bind = self._bindings
         if bind is None:
@@ -195,16 +189,11 @@ class OperatorMap:
             object.__setattr__(self, "_bindings", bind)
         return bind(source)
 
-    def _bind_layout(self, source: OperatorSpace, output_space: Space | None = None) -> _BoundMap:
+    def _bind_layout(self, source: DensityCoordinates, output_space: Space | None = None) -> _BoundMap:
         """Resolve endpoints and Kraus placement without touching numerical data."""
         fixed = self._source
         if fixed is not None and fixed != source:
             inner = self._bind(fixed)
-            if fixed.space == source.space:
-                if not includes_layout(fixed, source):
-                    raise SpaceError("operator map would discard coordinates from its source or intermediate layout")
-                bridge = _BoundMap("layout", (), source, fixed)
-                return _BoundMap("compose", (inner, bridge), source, inner.target)
             return _bind_local_map(inner, source, output_space)
 
         kind, terms = self._kind, self._terms
@@ -236,13 +225,13 @@ class OperatorMap:
                     operators, output = placed.outcomes[outcome], placed.target
             except SpaceError as error:
                 if declared_output is not None:
-                    raise SpaceError(f"Kraus source layout and target layout are incompatible with this map: {error}") from error
-                raise SpaceError(f"Kraus source layout does not match input space: {error}") from error
-            target = self._target or OperatorSpace(output)
+                    raise SpaceError(f"Kraus source and target spaces are incompatible with this map: {error}") from error
+                raise SpaceError(f"Kraus source does not match input space: {error}") from error
+            target = self._target or DensityCoordinates(output)
             if target.space != output:
-                raise SpaceError("Kraus target layout does not match the output space")
+                raise SpaceError("Kraus target does not match the output space")
             placement = (kraus_tensor_factors(*endpoints, source.space, output)
-                         if endpoints is not None and not source.blocks and not target.blocks else None)
+                         if endpoints is not None else None)
             return _BoundMap("kraus", (operators, None) if placement is None else (local, placement),
                              source, target, self._selection)
 
@@ -273,10 +262,6 @@ class OperatorMap:
         if kind != "compose":
             if target.space != right.target.space:
                 raise SpaceError(f"{_OPERATION_NAMES[kind]} requires matching target Hilbert spaces")
-            if not includes_layout(target, right.target):
-                target = right.target if includes_layout(right.target, target) else OperatorSpace(target.space)
-            left = _with_target(left, target)
-            right = _with_target(right, target)
         return _BoundMap(kind, (left, right), source, target)
 
     def _select(self, source, target=None):
@@ -295,10 +280,10 @@ class OperatorMap:
             raise SpaceError("requested target does not match this operator map's output space")
         return bound
 
-    def _matrix(self, *, space: Space | None = None, layout: OperatorSpace | None = None,
+    def _matrix(self, *, space: Space | None = None,
                 backend=None, device=None, precision=None):
         """Materialize coordinates, respecting stage settings and the requested export environment."""
-        bound = self._bind(self._input_layout(space, layout))
+        bound = self._bind(self._input_layout(space))
         plan = select_plan(bound, (), backend, device, precision)
         result = export_array(plan.output, coordinates(plan))
         if not _numpy().isfinite(result).all():
@@ -308,7 +293,6 @@ class OperatorMap:
     def _combine(self, kind, other):
         if not isinstance(other, OperatorMap):
             return NotImplemented
-        left, right = self._source_hint(), other._source_hint()
         a, b = self._declared_layouts(), other._declared_layouts()
         source = None
         if a is not None and b is not None:
@@ -318,18 +302,7 @@ class OperatorMap:
                 source = a[0]
         # Complete local maps compose before extension. An intermediate
         # sector need not be present in the eventual ambient space.
-        result = self._from_terms(kind, (self, other), source=source)
-        # Full local maps can still find an enclosing tensor space at use.
-        # A block restriction, in contrast, cannot be extended to spectators.
-        if isinstance(left, OperatorSpace) and isinstance(right, OperatorSpace) and (left.blocks or right.blocks):
-            source = right if kind == "compose" else _shared_source((left, right))
-            if source is None:
-                raise SpaceError(f"{_OPERATION_NAMES[kind]} requires matching source operator layouts")
-            try:
-                result._bind(source)
-            except SpaceError as error:
-                raise SpaceError(f"{_OPERATION_NAMES[kind]} has incompatible intermediate or target layouts: {error}") from error
-        return result
+        return self._from_terms(kind, (self, other), source=source)
 
     def __matmul__(self, other: OperatorMap | Operator | Scalar | Number) -> OperatorMap | Operator | Scalar:
         if isinstance(other, OperatorMap):
@@ -360,43 +333,41 @@ class OperatorMap:
             return NotImplemented
         return self * (1 / number(divisor))
 
-    def _source_for(self, target: Space, layout: OperatorSpace | None = None) -> OperatorSpace:
+    def _source_for(self, target: Space) -> DensityCoordinates:
         """Read the endpoint relation in reverse, without choosing a new tensor factor."""
         if self._source is not None:
             inner = self._bind(self._source)
             if target == inner.target.space:
                 return inner.source
-            if inner.source.blocks or inner.target.blocks:
-                raise SpaceError("rhs space does not match the block-restricted target layout")
             source, _, _ = map_occurrence(inner.target.space, inner.source.space, target)
-            return OperatorSpace(source)
+            return DensityCoordinates(source)
 
         kind, terms = self._kind, self._terms
         if kind == "scale":
-            return terms[0]._source_for(target, layout)
+            return terms[0]._source_for(target)
         if kind in ("identity", "evolution"):
-            return layout or OperatorSpace(target)
+            return DensityCoordinates(target)
         if kind == "compose":
             left, right = terms
-            intermediate = left._source_for(target, layout)
-            return right._source_for(intermediate.space, intermediate)
+            intermediate = left._source_for(target)
+            return right._source_for(intermediate.space)
         if kind in ("add", "subtract"):
             candidates = []
             for term in terms:
                 try:
-                    candidates.append(term._source_for(target, layout))
+                    candidates.append(term._source_for(target))
                 except SpaceError:
                     continue
             if (source := _shared_source(candidates)) is not None:
                 return source
-            raise SpaceError("operator map has no unique source for this rhs; pass space= or layout=")
+            raise SpaceError("operator map has no unique source for this rhs; pass space=")
         if kind == "instrument":
             terms = _instrument_terms(terms[0])
         try:
             _, source = place_kraus(tuple(dag(k) for k in terms), target)
         except SpaceError as error:
             raise SpaceError(f"cannot infer the map's source for this rhs: {error}") from error
-        return OperatorSpace(source)
+        return DensityCoordinates(source)
 
 
 def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=None, device=None, precision=None) -> Operator | Scalar:
@@ -420,13 +391,17 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
     if space != other.target:
         raise SpaceError("operator map requires an endomorphism on a declared space")
     bound = mapping._bind(mapping._input_layout(space))
-    if bound.kind == "identity" and not bound.source.blocks and backend is device is precision is None:
+    if bound.kind == "identity" and backend is device is precision is None:
         return other
     owners, single = storage_info(other._expression)
     plan = select_plan(bound, owners, backend, device, precision)
+    from .numerics.support import support
+
+    proved = support(other._expression)
     if plan.homogeneous:
         values = _encode(bound.source, other, plan.output)
-        return _decode(bound.target, plan.apply(lambda _: values), plan.output, single=plan.single or single)
+        values, proved = plan.apply(lambda _: values, proved)
+        return _decode(bound.target, values, plan.output, single=plan.single or single, support=proved)
 
     encoded = {}
 
@@ -435,10 +410,11 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
             encoded[exe] = _encode(bound.source, other, exe)
         return encoded[exe]
 
-    return _decode(bound.target, plan.apply(read), plan.output, single=plan.single or single)
+    values, proved = plan.apply(read, proved)
+    return _decode(bound.target, values, plan.output, single=plan.single or single, support=proved)
 
 
-def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None, layout: OperatorSpace | None = None,
+def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None,
           backend=None, device=None, precision=None) -> Operator | Scalar:
     """Solve mapping @ x = rhs without normalizing, materializing only for the solve."""
     if not isinstance(mapping, OperatorMap):
@@ -450,7 +426,7 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
                 raise TypeError("a scalar rhs must be a finite number, not a boolean")
         else:
             raise SpaceError("rhs must be an endomorphism on the map's target space")
-    if space is None and layout is None:
+    if space is None:
         try:
             expr = resolve_ambient(rhs._expression)
         except ContextRequired:
@@ -461,7 +437,7 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
             source = mapping._source_for(expr.source)
             rhs = from_node(expr)
     else:
-        source = mapping._input_layout(space, layout)
+        source = mapping._input_layout(space)
     bound = mapping._bind(source)
     if source.dim != bound.target.dim:
         raise ValueError("solve requires a square operator map")
@@ -481,19 +457,10 @@ def _instrument_terms(instrument):
 
 
 def _shared_source(layouts):
-    return next((layout for layout in layouts if all(includes_layout(other, layout) for other in layouts)), None)
-
-
-def _with_target(bound, layout):
-    if bound.target == layout:
-        return bound
-    bridge = _BoundMap("layout", (), bound.target, layout)
-    return _BoundMap("compose", (bridge, bound), bound.source, layout)
+    return next((layout for layout in layouts if all(other == layout for other in layouts)), None)
 
 
 def _bind_local_map(inner, source, target=None):
-    if inner.source.blocks or inner.target.blocks or source.blocks:
-        raise SpaceError("a block-restricted map cannot determine its action on a joint operator")
     a, b = inner.source.space, inner.target.space
     options = {} if target is None else {"target": target}
     output, src, dst = map_occurrence(a, b, source.space, **options)
@@ -504,14 +471,14 @@ def _bind_local_map(inner, source, target=None):
     # space, so off-diagonal configuration pairs belong to the same batch.
     part = inner
     if (support_in, support_out) != (a, b):
-        part = _BoundMap("local", (inner, inputs, outputs), OperatorSpace(support_in), OperatorSpace(support_out))
+        part = _BoundMap("local", (inner, inputs, outputs), DensityCoordinates(support_in), DensityCoordinates(support_out))
     if support_in != source.space:
         include = source.space.inclusion(support_in)
         restrict = _BoundMap("kraus", ((dag(include),), None), source, part.source)
         part = _BoundMap("compose", (part, restrict), source, part.target)
     if support_out != output:
         include = output.inclusion(support_out)
-        target = OperatorSpace(output)
+        target = DensityCoordinates(output)
         inject = _BoundMap("kraus", ((include,), None), part.target, target)
         part = _BoundMap("compose", (inject, part), source, target)
     return part
@@ -521,8 +488,8 @@ def _bind_local_map(inner, source, target=None):
 class _BoundMap:
     kind: str
     terms: tuple
-    source: OperatorSpace
-    target: OperatorSpace
+    source: DensityCoordinates
+    target: DensityCoordinates
     selection: tuple = _UNPINNED
 
     def __reduce__(self):
@@ -537,29 +504,38 @@ class _BoundMap:
     def export_plan(self):
         return lru_cache(maxsize=32)(export_plan)
 
+    @cached_property
+    def support_terms(self):
+        operators, placement = self.terms
+        if placement is not None:
+            operators, _ = place_kraus(operators, self.source.space, self.target.space)
+        return tuple(operator._expression for operator in operators)
+
 
 def _encode(layout, op, exe):
     if op._expression.source is OPEN:
         op = from_node(place_square(op._expression, layout.space))
     if op.source != layout.space or op.target != layout.space:
-        raise SpaceError("operator must act on the layout's declared space")
+        raise SpaceError("operator must act on the map's declared space")
     return pack(layout, lowerer(exe)(op._expression), exe)
 
 
-def _decode(layout, coords, exe, *, single):
-    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space, single_history=single)
+def _decode(layout, coords, exe, *, single, support=None):
+    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space,
+                         single_history=single, support=support)
 
 
-def _layout(endpoint: Space | OperatorSpace) -> OperatorSpace:
-    if isinstance(endpoint, OperatorSpace):
-        return endpoint
+def _layout(endpoint: Space) -> DensityCoordinates:
+    if isinstance(endpoint, DensityCoordinates):
+        raise TypeError("numerical coordinates are not a public map endpoint; declare a Hilbert Space. "
+                        "Express projection with kraus_map; restricted operator domains are not supported.")
     if isinstance(endpoint, Space):
-        return OperatorSpace(endpoint)
-    raise TypeError("map endpoints must be a Hilbert space or an OperatorSpace layout")
+        return DensityCoordinates(endpoint)
+    raise TypeError("map endpoints must be a Hilbert Space")
 
 
-def operator_map(entries: ArrayLike, *, source: Space | OperatorSpace,
-                 target: Space | OperatorSpace | None = None) -> OperatorMap:
+def operator_map(entries: ArrayLike, *, source: Space,
+                 target: Space | None = None) -> OperatorMap:
     """Import a matrix acting on column-stacked operators. The default target is the source."""
     source = _layout(source)
     target = source if target is None else _layout(target)
@@ -567,14 +543,14 @@ def operator_map(entries: ArrayLike, *, source: Space | OperatorSpace,
     return OperatorMap._from_terms("coordinates", (data,), source=source, target=target)
 
 
-def identity_map(source: Space | OperatorSpace | None = None) -> OperatorMap:
+def identity_map(source: Space | None = None) -> OperatorMap:
     """The identity on operators; the operand can supply its Hilbert space."""
     layout = None if source is None else _layout(source)
     return OperatorMap._from_terms("identity", source=layout)
 
 
-def kraus_map(operators: _Linear | Number | Iterable[_Linear | Number], *, source: Space | OperatorSpace | None = None,
-              target: Space | OperatorSpace | None = None, backend=None, device=None, precision=None) -> OperatorMap:
+def kraus_map(operators: _Linear | Number | Iterable[_Linear | Number], *, source: Space | None = None,
+              target: Space | None = None, backend=None, device=None, precision=None) -> OperatorMap:
     """Build X -> sum(K @ X @ K^dagger), without normalizing or requiring completeness."""
     terms = kraus_group(operators)
     source = None if source is None else _layout(source)
@@ -583,8 +559,8 @@ def kraus_map(operators: _Linear | Number | Iterable[_Linear | Number], *, sourc
     return OperatorMap._from_terms("kraus", terms, source=source, target=target, selection=(name, device, precision))
 
 
-def instrument_map(instrument: Instrument, outcome: Hashable, *, source: Space | OperatorSpace | None = None,
-                   target: Space | OperatorSpace | None = None, backend=None, device=None, precision=None) -> OperatorMap:
+def instrument_map(instrument: Instrument, outcome: Hashable, *, source: Space | None = None,
+                   target: Space | None = None, backend=None, device=None, precision=None) -> OperatorMap:
     """The unnormalized operation for one outcome of an instrument."""
     if not isinstance(instrument, Instrument):
         raise TypeError("expected an Instrument")

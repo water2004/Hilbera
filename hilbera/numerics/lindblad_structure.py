@@ -221,7 +221,7 @@ def density_generator_modes(groups, layout, silent):
     dim = layout.space.dim
     drift, _, *channels = groups
     active_channels = [group for i, group in enumerate(channels) if i not in silent]
-    if not layout.blocks:
+    if not layout.restricted:
         # Applying L rho L† as two Hilbert-space products costs about 2d*nnz(L)
         # multiply-adds. A single mode's Kronecker action touches nnz(L)**2
         # coordinates. Compare the largest such term against the *whole*
@@ -239,7 +239,7 @@ def density_generator_modes(groups, layout, silent):
     pair_count = 2 * len(drift) + sum(len(group)**2 for group in active_channels)
     workspace = _DENSITY_PREPARATION_BYTES - (source_entries + 2 * indexed_entries) * HOST_COORDINATE_BYTES
     workspace -= 384 * pair_count
-    if layout.blocks:
+    if layout.restricted:
         workspace -= layout.dim * 96
     if workspace < 0:
         return None
@@ -270,7 +270,7 @@ def density_generator_modes(groups, layout, silent):
         return None
     capacity = workspace // HOST_COORDINATE_BYTES
     positions = layout._positions
-    compressed = {x: i for i, x in enumerate(positions)} if layout.blocks else None
+    compressed = {x: i for i, x in enumerate(positions)} if layout.restricted else None
     result, stored = {}, 0
     for w, (left, right, recycling) in terms.items():
         entries = {}

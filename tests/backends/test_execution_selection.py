@@ -124,11 +124,10 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
     g, e, n0, n1, n2 = (hb.Ket() for _ in range(5))
     G, E, target = hb.HilbertSpace(g), hb.HilbertSpace(e), hb.HilbertSpace(n0, n1, n2)
     space = G | E
-    layout = hb.OperatorSpace(space, blocks=(G, E))
     excited = space.inclusion(E) @ e
     L = g @ hb.dag(e)
     decay = hb.dissipator(L)
-    quiet = hb.evolution_map(decay, .2, no_jump=(L,), layout=layout, backend="native", precision="fp64")
+    quiet = hb.evolution_map(decay, .2, no_jump=(L,), space=space, backend="native", precision="fp64")
     total = hb.evolution_map(decay, .4, space=space, device=0, precision="fp32")
     K = (n0 @ hb.dag(space.inclusion(G) @ g) + n1 @ hb.dag(excited)) / sqrt(2)
     output = hb.kraus_map([K], backend="cuda", precision="fp64")
@@ -147,7 +146,7 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
         assert storage_owners(actual._expression) == {execution("cuda", device=0, precision="fp64")}
         assert hb.trace(actual) == pytest.approx(weight, abs=1e-7)
     assert_allclose(hb.matrix(actual), expected, atol=1e-7)
-    assert_allclose(hb.matrix(chain) @ layout.encode(rho), expected.ravel(order="F"), atol=1e-7)
+    assert_allclose(hb.matrix(chain) @ hb.matrix(rho).ravel(order="F"), expected.ravel(order="F"), atol=1e-7)
 
 
 def test_map_arithmetic_and_solve_resolve_conflicting_executions(cuda):
@@ -166,7 +165,7 @@ def test_map_arithmetic_and_solve_resolve_conflicting_executions(cuda):
     settings = dict(backend="native", precision="fp64")
     result = hb.apply(click, rho, **settings)
     assert_allclose(hb.matrix(result), np.diag([.37 * (1 - exp(-.2)), 0]), atol=1e-7)
-    M = hb.identity_map(hb.OperatorSpace(space)) - click
+    M = hb.identity_map(space) - click
     solution = hb.solve(M, rho, **settings)
     assert hb.matrix(solution).dtype == np.complex128
     assert hb.trace(solution) == pytest.approx(.37 * (2 - exp(-.2)), abs=2e-7)

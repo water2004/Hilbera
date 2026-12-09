@@ -494,11 +494,14 @@ def test_small_cross_block_coupling_is_not_treated_as_zero(environment):
     g, e = hb.Ket(), hb.Ket()
     ground, excited = hb.HilbertSpace(g), hb.HilbertSpace(e)
     space = ground | excited
-    layout = hb.OperatorSpace(space, blocks=(ground, excited))
     transition = g @ hb.dag(e)
     model = hb.coherent(1e-16 * (transition + hb.dag(transition)))
-    with pytest.raises(ValueError, match="not invariant"):
-        hb.evolve(space.inclusion(ground) @ g, model, 0.2, layout=layout)
+    initial = hb.density(space.inclusion(ground) @ g)
+    from hilbera.numerics.effective_space import effective_coordinates
+    assert effective_coordinates(model._on(space), initial._expression).dim == 4
+    result = hb.matrix(hb.evolve(initial, model, .2))
+    assert result[0, 1].imag > 0
+    assert_allclose(result[0, 1], 2e-17j, rtol=2e-6, atol=0)
 
 
 def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(environment):

@@ -6,7 +6,7 @@ import hilbera as hb
 
 
 @pytest.mark.parametrize("precision,dtype", [("fp32", np.complex64), ("fp64", np.complex128)])
-def test_coordinate_round_trip_and_density_layout_boundary(precision, dtype):
+def test_coordinate_round_trip_and_full_operator_map_boundary(precision, dtype):
     a, b = hb.Ket(), hb.Ket()
     space = hb.HilbertSpace(a, b)
     psi = hb.ket([2, 3j], space=space)
@@ -19,11 +19,10 @@ def test_coordinate_round_trip_and_density_layout_boundary(precision, dtype):
     with pytest.raises(ValueError, match="shape"):
         hb.ket(column.T, space=space)
 
-    layout = hb.OperatorSpace(space)
-    flow = hb.identity_map(layout)
+    flow = hb.identity_map(space)
     assert_allclose(hb.matrix(flow, precision=precision), np.eye(4))
     with pytest.raises(TypeError, match="layout"):
-        hb.matrix(psi, layout=layout)
+        hb.matrix(psi, layout=None)
     for options in ({"time": 0.0}, {"target_basis": hb.Basis(a, b)}, {"source_basis": None}):
         with pytest.raises(TypeError):
             hb.matrix(flow, **options)
@@ -76,7 +75,7 @@ def test_bases_follow_the_actual_endpoints_of_vectors_and_local_contractions():
 
 def test_public_entry_point_and_map_operations_have_one_spelling():
     removed = {
-        "Backend", "NATIVE", "CUDA", "QUTIP", "TensorSpace", "SumSpace", "abs", "conjugate", "evolve_once", "on", "reorder", "swap",
+        "Backend", "NATIVE", "CUDA", "QUTIP", "TensorSpace", "SumSpace", "abs", "conjugate", "evolve_once", "on", "reorder", "swap", "OperatorSpace",
     }
     assert len(hb.__all__) == len(set(hb.__all__))
     assert removed.isdisjoint(hb.__all__)

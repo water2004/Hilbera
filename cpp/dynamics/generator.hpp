@@ -38,11 +38,12 @@ public:
                   const std::vector<Index>& silent = {}) const;
     // Explicit full-layout endpoint; timed generators retain their normal flow.
     std::optional<Array> density_matrix(const Options& options, const std::vector<Index>& silent) const;
-    // The input and output follow active order. Proves that the full density
-    // generator does not leak from any active basis column at evaluation time.
+    // The input and output follow active order. A boolean symbolic closure can
+    // certify invariance for the whole interval. Otherwise verify every active
+    // basis column at evaluation time, preserving the internal checked path.
     Array density_projected(const Array& state, const Options& options,
                             const std::vector<Index>& active,
-                            const std::vector<Index>& silent = {}) const;
+                            const std::vector<Index>& silent = {}, bool invariant = false) const;
     // A ket batch (d-by-columns) represents one pure state with spectators.
     // A mixed trajectory takes and returns a square density matrix.
     Array once(const Array& state, const Options& options, bool mixed = false,

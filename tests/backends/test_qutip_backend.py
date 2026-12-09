@@ -4,8 +4,9 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 pytest.importorskip("qutip")
 
-from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, identity, time_coefficient
+from hilbera import HilbertSpace, Ket, coherent, dag, dissipator, identity, time_coefficient
 from hilbera.backends.qutip import prepare
+from hilbera.numerics.density_coordinates import DensityCoordinates
 from hilbera.numerics.coordinates import export_array, upload_array
 
 
@@ -71,7 +72,7 @@ def test_timed_master_equation_uses_each_intervals_interior_and_absolute_time():
     collapse = time_coefficient(amplitude) * projector
     backend = prepare(coherent(collapse) + coherent(dag(collapse)) + dissipator(collapse))
     assert not seen
-    flow = backend.operator_flow(OperatorSpace(space), ())
+    flow = backend.operator_flow(DensityCoordinates(space), ())
     initial = np.ones((4, 1)) / 2
 
     for left, right in ((0.5, 1.0), (1.0, 1.5), (0.5, 1.0)):
@@ -159,6 +160,6 @@ def test_one_dimensional_states_keep_their_shape():
     psi, rho = np.ones(1), np.ones((1, 1))
     assert_allclose(coherent_endpoint(prepare(h), psi, 0, 1), np.exp(-2j) * psi)
     backend = prepare(h + dissipator(identity(space)))
-    flow = backend.operator_flow(OperatorSpace(space), ())
+    flow = backend.operator_flow(DensityCoordinates(space), ())
     assert_allclose(density_endpoint(backend, flow, rho, 0, 1), rho)
     assert_allclose(sampled_endpoint(backend, rho, 0, 1, 42), rho)

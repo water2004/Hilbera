@@ -19,8 +19,11 @@ from .operator_action import native_actions
 from .sparse_coordinates import number_bytes
 
 
-def numeric_value(values, exe, source, target, *, normalized=False, positive=False, single_history=False):
-    args = (exe, values, normalized, single_history or exe.fp32)
+def numeric_value(values, exe, source, target, *, normalized=False, positive=False, single_history=False,
+                  support=None):
+    # This is a proved upper bound from the operation that produced the value,
+    # never a scan of its rounded coordinates or a new physical endpoint.
+    args = (exe, values, normalized, single_history or exe.fp32, support)
     if positive:
         return density_expression(Expression("buffer", args, source, target), positive_by_construction=True)
     return from_expression(source, target, "buffer", args, scoped=True)
@@ -88,11 +91,12 @@ def move_value(value, exe):
     @lru_cache(maxsize=None)
     def migrate(expr):
         if expr.operation == "buffer":
-            owner, values, normalized, single = expr.args
+            owner, values, normalized, single, *metadata = expr.args
             if exe is owner:
                 return expr
             out = lowerer(exe)(expr)
-            return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32, single or exe.fp32),
+            return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32,
+                                          single or exe.fp32, metadata[0] if metadata else None),
                               expr.source, expr.target, expr.scoped)
         args = tuple(migrate(a) if isinstance(a, Expression) else a for a in expr.args)
         return expr if args == expr.args else Expression(expr.operation, args, expr.source, expr.target, expr.scoped)

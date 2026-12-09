@@ -125,21 +125,22 @@ def test_unit_and_coordinate_maps_pickle_with_their_space_identity():
     assert_allclose(hb.matrix(result), np.diag([0, 1, 0, 1]))
 
 
-def test_noncontiguous_sector_layout_checks_actual_hilbert_coordinates():
+def test_noncontiguous_sector_projection_preserves_internal_coherence():
     a, b, c = (hb.HilbertSpace(hb.Ket()) for _ in range(3))
     space = a | b | c
-    layout = hb.OperatorSpace(space, blocks=(a | c, b))
-    # The first block contains rows 0 and 2 in canonical coordinates.
+    # The chosen physical subspace contains rows 0 and 2.
     x = np.array([[2, 0, 1j], [0, 3, 0], [-2j, 0, -1]], dtype=complex)
-    channel = hb.kraus_map(hb.identity(space), source=layout, target=layout)
+    include = space.inclusion(a | c)
+    complement = space.inclusion(b)
+    channel = hb.kraus_map((include @ hb.dag(include), complement @ hb.dag(complement)))
     assert_allclose(hb.matrix(channel @ hb.operator(x, source=space)), x)
-    assert_allclose(layout.encode(hb.operator(x, source=space)), [2, -2j, 1j, -1, 3])
-    assert_allclose(hb.matrix(layout.decode([2, -2j, 1j, -1, 3])), x)
+    assert hb.matrix(channel).shape == (9, 9)
     av, bv, cv = a.basis[0], b.basis[0], c.basis[0]
     flip = hb.identity(space) @ (av @ hb.dag(bv) + bv @ hb.dag(av) + cv @ hb.dag(cv))
-    invalid = hb.kraus_map(flip, source=layout, target=layout)
-    with pytest.raises(ValueError, match="off-block"):
-        invalid @ hb.operator(x, source=space)
+    transformed = hb.kraus_map(flip) @ hb.operator(x, source=space)
+    f = hb.matrix(flip)
+    assert_allclose(hb.matrix(transformed), f @ x @ f.conj().T)
+    assert hb.matrix(transformed)[1, 2] != 0
 
 
 def test_fixed_local_evolution_and_global_generator_have_different_sector_actions():
@@ -235,30 +236,19 @@ def test_partial_input_and_output_contractions_are_adjoint_operations():
     assert_allclose(hb.matrix((hb.dag(ket) @ ket) @ H), 5 * h)
 
 
-def test_coordinate_map_layout_order_is_separate_from_equal_physical_space():
+def test_coordinate_maps_use_canonical_full_domain_on_equal_physical_spaces():
     a, b, c = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (1, 2, 1))
-    source = hb.OperatorSpace(a | b | c, blocks=(a | c, b))
-    target = hb.OperatorSpace(c | b | a, blocks=(b, c | a))
-    # Both layouts contain the same operator coordinates in different orders.
-    # Their shared physical space must not make their resident vectors equal.
-    source_positions = np.array([0, 3, 12, 15, 5, 6, 9, 10])
-    target_positions = np.array([5, 6, 9, 10, 0, 3, 12, 15])
-    permutation = np.eye(8)[[4, 5, 6, 7, 0, 1, 2, 3]]
+    source, target = a | b | c, c | b | a
     rng = np.random.default_rng(934)
-    m, n = (rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8)) for _ in range(2))
-    v = rng.normal(size=8) + 1j * rng.normal(size=8)
+    m, n = (rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16)) for _ in range(2))
+    v = rng.normal(size=16) + 1j * rng.normal(size=16)
     E = hb.operator_map(m, source=source, target=target)
-    F = hb.operator_map(n, source=source, target=target)
-    flat = np.zeros(16, dtype=complex)
-    flat[source_positions] = v
-    X = hb.operator(flat.reshape(4, 4, order="F"), source=source.space)
-    expected = np.zeros(16, dtype=complex)
-    expected[target_positions] = m @ v
-    assert_allclose(hb.matrix(E @ X), expected.reshape(4, 4, order="F"), atol=5e-13)
+    F = hb.operator_map(n, source=target, target=source)
+    X = hb.operator(v.reshape(4, 4, order="F"), source=source)
+    assert_allclose(hb.matrix(E @ X), (m @ v).reshape(4, 4, order="F"), atol=5e-13)
     assert_allclose(hb.matrix(E), m)
-    assert_allclose(hb.matrix(E, layout=target), m @ permutation)
-    assert_allclose(hb.matrix(E), m)
-    assert_allclose(hb.matrix(F @ E), n @ permutation @ m, atol=5e-13)
+    assert_allclose(hb.matrix(E, space=target), m)
+    assert_allclose(hb.matrix(F @ E), n @ m, atol=5e-13)
 
 
 @pytest.mark.parametrize("invalid,error", [

@@ -2,14 +2,13 @@
 
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose, assert_array_equal
+from numpy.testing import assert_allclose
 
 import hilbera as hb
 from hilbera.algebra.expression import evaluate_scalar
 from hilbera.algebra.placement import place
 from hilbera.algebra.spaces import UNIT, factors
 from hilbera.numerics.fourier import operator_terms
-from hilbera.numerics.operator_space import includes_layout
 from hilbera.numerics.tensor_drift import factorized_drift
 from hilbera.numerics.tensor_support import independent_terms, local_terms
 
@@ -76,7 +75,7 @@ def test_partial_trace_composite_sum_factor_and_unit():
     assert hb.scalar_value(hb.partial_trace(general, over=source)) == pytest.approx(np.trace(entries))
 
 
-def test_empty_configuration_keeps_coherence_and_can_be_a_layout_block():
+def test_empty_configuration_keeps_coherence_until_explicit_projection():
     nuclear, occupied = _space(2), _space(1)
     electronic = UNIT | occupied
     source = nuclear | (occupied & nuclear)
@@ -90,10 +89,10 @@ def test_empty_configuration_keeps_coherence_and_can_be_a_layout_block():
     expected = amplitudes.reshape(2, 2) @ amplitudes.reshape(2, 2).conj().T
     assert reduced.space == electronic
     assert_allclose(hb.matrix(reduced, source_basis=electronic_basis, target_basis=electronic_basis), expected)
-    layout = hb.OperatorSpace(electronic, blocks=(UNIT, occupied))
-    with pytest.raises(ValueError, match="off-block"):
-        layout.encode(reduced)
-    assert_allclose(layout.encode(reduced, check=False), np.diag(expected))
+    projectors = (vacuum @ hb.dag(vacuum), present @ hb.dag(present))
+    projected = hb.kraus_map(projectors, source=electronic) @ reduced
+    assert_allclose(hb.matrix(projected, source_basis=electronic_basis, target_basis=electronic_basis),
+                    np.diag(np.diag(expected)))
 
 
 def test_partial_trace_rejects_absent_or_partial_configuration_factor():
@@ -109,89 +108,41 @@ def test_partial_trace_rejects_absent_or_partial_configuration_factor():
         hb.partial_trace(value, over=ground | excited)
 
 
-def test_operator_blocks_partition_configurations_and_preserve_block_order():
+def test_explicit_sector_projection_preserves_full_mathematical_endpoints():
     nuclear, ground, excited = _space(2), _space(2), _space(1)
-    factorized = (ground | excited) & nuclear
-    distributed = (ground & nuclear) | (excited & nuclear)
-    blocks = ground & nuclear, excited & nuclear
-    left = hb.OperatorSpace(factorized, blocks=blocks)
-    right = hb.OperatorSpace(distributed, blocks=blocks)
-    assert left == right and hash(left) == hash(right)
-    assert left.dim == blocks[0].dim**2 + blocks[1].dim**2
-    # Each local matrix uses its own canonical coordinates; block order remains
-    # a declared operator-coordinate choice even when Hilbert identities agree.
-    x = np.arange(blocks[0].dim**2).reshape(blocks[0].dim, blocks[0].dim) + .5j
-    y = np.array([[3, 2j], [4 - 1j, 5]])
-    jg, je = (factorized.inclusion(block) for block in blocks)
-    value = jg @ hb.operator(x, source=blocks[0]) @ hb.dag(jg) + je @ hb.operator(y, source=blocks[1]) @ hb.dag(je)
-    expected = np.concatenate((x.ravel(order="F"), y.ravel(order="F")))
-    assert_allclose(left.encode(value), expected)
-    assert_allclose(hb.matrix(right.decode(expected)), hb.matrix(value))
-    reverse = hb.OperatorSpace(distributed, blocks=tuple(reversed(blocks)))
-    assert reverse != left
-    assert_allclose(reverse.encode(value), np.concatenate((y.ravel(order="F"), x.ravel(order="F"))))
-    assert_array_equal(left.indices, right.indices)
-
-
-def test_operator_blocks_reject_missing_overlapping_and_unrelated_configurations():
-    a, b, c, d = (_space(1) for _ in range(4))
-    total = (a | b) & (c | d)
-    valid = (a & (c | d), b & c, b & d)
-    assert hb.OperatorSpace(total, blocks=valid).dim == 6
-    for blocks in ((a & c, b & c),
-                   (a & (c | d), (a & d) | (b & c) | (b & d)),
-                   (a & c, a & d, b & c, d)):
-        with pytest.raises(hb.SpaceError, match="partition"):
-            hb.OperatorSpace(total, blocks=blocks)
-
-
-def test_blocked_layout_inclusions_use_configuration_subspaces():
-    a, b, c, d = (_space(1) for _ in range(4))
-    total = (a | b) & (c | d)
-    fine = hb.OperatorSpace(total, blocks=(a & c, a & d, b & c, b & d))
-    grouped = hb.OperatorSpace(total, blocks=(a & (c | d), b & (c | d)))
-    crossed = hb.OperatorSpace(total, blocks=((a | b) & c, (a | b) & d))
-    full = hb.OperatorSpace(total)
-    assert includes_layout(grouped, fine)
-    assert includes_layout(crossed, fine)
-    assert includes_layout(full, grouped)
-    assert not includes_layout(fine, grouped)
-    assert not includes_layout(grouped, crossed)
-    assert not includes_layout(crossed, grouped)
-    # Explicit full-space blocks are merely a coordinate layout and are valid
-    # even on an irreducible primitive or the empty configuration.
-    assert includes_layout(hb.OperatorSpace(a, blocks=(a,)), hb.OperatorSpace(a))
-    assert includes_layout(hb.OperatorSpace(UNIT, blocks=(UNIT,)), hb.OperatorSpace(UNIT))
-
-
-def test_operator_blocks_do_not_discard_cross_configuration_coherences():
-    nuclear, ground, excited = _space(2), _space(1), _space(1)
     total = (ground | excited) & nuclear
-    layout = hb.OperatorSpace(total, blocks=(ground & nuclear, excited & nuclear))
+    sectors = (ground & nuclear, excited & nuclear)
+    projectors = tuple((j := total.inclusion(sector)) @ hb.dag(j) for sector in sectors)
+    dephase = hb.kraus_map(projectors, source=total, target=total)
     psi = (ground.basis[0] | (1j * excited.basis[0])) & nuclear.basis[0]
-    value = hb.density(psi)
-    with pytest.raises(ValueError, match="off-block"):
-        layout.encode(value)
-    projected = layout.decode(layout.encode(value, check=False))
-    expected = hb.density(total.inclusion(ground & nuclear) @ (ground.basis[0] & nuclear.basis[0]))
-    expected += hb.density(total.inclusion(excited & nuclear) @ (excited.basis[0] & nuclear.basis[0]))
+    original = hb.density(psi)
+    projected = dephase @ original
+    components = tuple(hb.density(total.inclusion(sector) @ state) for sector, state in zip(
+        sectors, (ground.basis[0] & nuclear.basis[0], excited.basis[0] & nuclear.basis[0])))
+    expected = components[0] + components[1]
+    assert dephase.source == dephase.target == total
+    assert projected.source == projected.target == total
     assert_allclose(hb.matrix(projected), hb.matrix(expected))
-    with pytest.raises(ValueError, match="off-block"):
-        hb.identity_map(layout) @ value
+    assert np.linalg.norm(hb.matrix(projected) - hb.matrix(original)) > 1
+    # A projection is a singular full-domain map, never an invertible map on
+    # the old numerical block coordinates. Identity keeps every coherence.
+    assert_allclose(hb.matrix(hb.identity_map(total) @ original), hb.matrix(original))
+    with pytest.raises((ValueError, RuntimeError), match="singular|rank|invert"):
+        hb.solve(dephase, projected)
 
 
-def test_blocked_evolution_proves_invariance_and_preserves_complex_solves():
+def test_shared_factor_evolution_and_general_complex_solve_preserve_full_domain():
     nuclear, ground, excited = _space(2), _space(1), _space(1)
     total = (ground | excited) & nuclear
-    layout = hb.OperatorSpace(total, blocks=(ground & nuclear, excited & nuclear))
     g, e = ground.basis[0], excited.basis[0]
     n0, n1 = nuclear.basis
     electron_vectors = _electronic_basis(ground, excited)
     basis = hb.Basis(*(v & n for v in electron_vectors for n in nuclear.basis))
-    source = hb.density(hb.operator(np.diag([.4, 0, 0, .6]), source=total,
-                                   source_basis=basis, target_basis=basis))
+    source = .4 * hb.density(total.inclusion(ground & nuclear) @ (g & n0))
+    source += .6 * hb.density(total.inclusion(excited & nuclear) @ (e & n1))
+    source = hb.density(source)
     x = n0 @ hb.dag(n1) + n1 @ hb.dag(n0)
-    result = hb.evolve(source, hb.coherent(.7 * x), .3, layout=layout)
+    result = hb.evolve(source, hb.coherent(.7 * x), .3)
     theta = .7 * .3
     u = np.array([[np.cos(theta), -1j * np.sin(theta)],
                   [-1j * np.sin(theta), np.cos(theta)]])
@@ -201,11 +152,14 @@ def test_blocked_evolution_proves_invariance_and_preserves_complex_solves():
     assert_allclose(hb.matrix(result, source_basis=basis, target_basis=basis), expected, atol=2e-10)
 
     rhs = (2 - 3j) * source
-    solved = hb.solve((1 + 2j) * hb.identity_map(layout), rhs)
+    solved = hb.solve((1 + 2j) * hb.identity_map(total), rhs)
     assert_allclose(hb.matrix(solved), hb.matrix(rhs) / (1 + 2j))
     transition = g @ hb.dag(e)
-    with pytest.raises(ValueError, match="invariant|leakage"):
-        hb.evolve(source, hb.coherent(transition + hb.dag(transition)), .2, layout=layout)
+    model = hb.coherent(transition + hb.dag(transition))
+    expanded = hb.evolve(result, model, .2)
+    assert expanded.space == total
+    cross = hb.matrix(expanded, source_basis=basis, target_basis=basis)[:2, 2:]
+    assert np.linalg.norm(cross) > .05
 
 
 def test_tensor_support_recovers_shared_factors_without_splitting_channels():

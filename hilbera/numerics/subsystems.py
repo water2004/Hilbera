@@ -13,6 +13,7 @@ from ..algebra.states import DensityOperator, density
 from .basis_order import combination_indices, invert_indices
 from .lowering import changed_precision, execution_for, lowerer, numeric_value, single_history
 from .states import validated_state_buffer
+from .support import traced_support
 
 
 @lru_cache(maxsize=16)
@@ -63,6 +64,7 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
     if kept is None:
         raise SpaceError("discarded space must be a complete common tensor factor of the input")
     discarded = over
+    retained_support = traced_support(expr, kept, discarded, pure=pure)
     exe = execution_for(expr, backend=backend, device=device, precision=precision)
     coords = lowerer(exe)(expr)
     ix = _trace_indices(exe, kept, discarded, pure)
@@ -77,5 +79,5 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
     positive = pure or (isinstance(state, DensityOperator) and
                         (trusted or (state._positive_by_construction and not changed_precision(expr, exe))))
     result = numeric_value(reduced, exe, kept, kept, normalized=trusted, positive=positive and kept is not UNIT,
-                           single_history=single_history(expr))
+                           single_history=single_history(expr), support=retained_support)
     return density(result) if kept is not UNIT and isinstance(state, DensityOperator) and not positive else result

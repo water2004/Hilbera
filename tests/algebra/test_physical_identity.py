@@ -231,21 +231,20 @@ def test_physical_swap_uses_explicit_basis_correspondence():
         assert not hasattr(hb, removed)
 
 
-def test_operator_coordinate_layout_order_does_not_alias_map_cache():
+def test_equal_hilbert_spaces_do_not_alias_distinct_operator_map_coefficients():
     A, B, C = space(1), space(1), space(1)
-    total = A | B | C
-    source = hb.OperatorSpace(total, blocks=(C, A, B))
-    target = hb.OperatorSpace(total, blocks=(B, C, A))
-    direct = hb.OperatorSpace(total, blocks=(A, B, C))
-    values = hb.operator(np.diag([2, 3, 5]), source=total)
-    coefficients = np.diag([.2, .3, .4])
-    rotated = hb.operator_map(coefficients, source=source, target=target)
-    canonical = hb.operator_map(coefficients, source=direct, target=direct)
+    total, reordered = A | B | C, C | A | B
+    assert total == reordered
+    values = hb.operator(np.arange(9).reshape(3, 3) + 1j * np.eye(3), source=total)
+    first = np.diag(np.arange(1, 10))
+    second = first[::-1]
+    canonical = hb.operator_map(first, source=total)
+    changed = hb.operator_map(second, source=reordered)
     for _ in range(3):
-        assert_allclose(hb.matrix(rotated @ values), np.diag([1.2, 1, .6]))
-        assert_allclose(hb.matrix(canonical @ values), np.diag([.4, .9, 2]))
-        assert_allclose(hb.matrix(rotated), coefficients)
-        assert_allclose(hb.matrix(canonical), coefficients)
+        assert_allclose(hb.matrix(canonical @ values).ravel(order="F"), first @ hb.matrix(values).ravel(order="F"))
+        assert_allclose(hb.matrix(changed @ values).ravel(order="F"), second @ hb.matrix(values).ravel(order="F"))
+        assert_allclose(hb.matrix(canonical), first)
+        assert_allclose(hb.matrix(changed), second)
 
 
 @pytest.mark.parametrize("precision,tolerance", [("fp32", 3e-6), ("fp64", 2e-12)])
@@ -254,7 +253,6 @@ def test_noncontiguous_invariant_sector_blocks_match_dense_propagation(precision
 
     A, B, C = space(2), space(3), space(2)
     total = A | B | C
-    layout = hb.OperatorSpace(total, blocks=(A | C, B))
     h = np.diag(np.arange(7) * .3).astype(complex)
     h[0, 6], h[6, 0] = .4j, -.4j
     h[2, 3] = h[3, 2] = .2
@@ -265,11 +263,9 @@ def test_noncontiguous_invariant_sector_blocks_match_dense_propagation(precision
     model = hb.coherent(hb.operator(h, source=total))
     unitary = expm(-.37j * h)
     expected = unitary @ rho @ unitary.conj().T
-    result = hb.evolve(state, model, .37, layout=layout, precision=precision)
+    result = hb.evolve(state, model, .37, precision=precision)
     assert_allclose(hb.matrix(result), expected, atol=tolerance, rtol=tolerance)
-    mapping = hb.evolution_map(model, .37, layout=layout, precision=precision)
+    mapping = hb.evolution_map(model, .37, space=total, precision=precision)
     assert_allclose(hb.matrix(mapping @ state), expected, atol=tolerance, rtol=tolerance)
-    rows = [0, 1, 5, 6]
-    selected = [r + 7*c for c in rows for r in rows] + [r + 7*c for c in (2, 3, 4) for r in (2, 3, 4)]
-    expected_map = np.kron(unitary.conj(), unitary)[np.ix_(selected, selected)]
+    expected_map = np.kron(unitary.conj(), unitary)
     assert_allclose(hb.matrix(mapping), expected_map, atol=tolerance, rtol=tolerance)

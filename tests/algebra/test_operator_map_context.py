@@ -4,7 +4,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    HilbertSpace, Instrument, Ket, Operator, OperatorSpace, SpaceError,
+    HilbertSpace, Instrument, Ket, Operator, SpaceError,
     dag, density, identity, identity_map, instrument_map, kraus_map, matrix, operator, operator_map, scalar_value, solve, trace,
 )
 from hilbera.numerics import map_execution
@@ -75,8 +75,8 @@ def test_deferred_sum_uses_context_and_requires_matching_output_spaces():
     a, b = HilbertSpace(a0), HilbertSpace(b0)
     f, g = kraus_map([2 * identity(a)]), kraus_map([3 * identity(b)])
     expr = g @ (f + g)
-    with pytest.raises(SpaceError, match="joint source layout"):
-        _ = expr.source_layout
+    with pytest.raises(SpaceError, match="joint source space"):
+        _ = expr.source
     for joint in (a & b, b & a):
         assert trace(expr @ identity(joint)) == 9 * (4 + 9)
 
@@ -101,10 +101,10 @@ def test_kraus_and_instrument_resolve_cross_sector_terms_in_declared_sum():
     assert_allclose(matrix(jump @ state), matrix(density(joint.inclusion(b) @ b1)))
     assert_allclose(matrix(mixed @ state), matrix((jump + stay) @ state))
 
-    layout = OperatorSpace(joint, blocks=(a, b))
-    compiled = instrument_map(instrument, "jump", source=layout, target=layout)
-    assert compiled.source_layout is compiled.target_layout is layout
-    assert_allclose(matrix(compiled @ layout.decode([1, 4, 0, 0, 0])), matrix(jump @ state))
+    compiled = instrument_map(instrument, "jump", source=joint, target=joint)
+    assert compiled.source == compiled.target == joint
+    diagonal = operator([[1, 0, 0], [0, 4, 0], [0, 0, 0]], source=joint)
+    assert_allclose(matrix(compiled @ diagonal), matrix(jump @ state))
 
 
 def test_solve_resolves_the_joint_rhs_instead_of_using_the_local_default():
@@ -159,25 +159,19 @@ def test_destructive_solve_infers_missing_unit_dimension_factor_by_identity():
     assert_allclose(matrix(restored), matrix(2 * density(f0 & a1)))
 
 
-def test_block_layouts_are_propagated_but_not_inferred_from_values():
+def test_input_support_never_restricts_an_identity_maps_domain():
     a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
     joint = a | b
-    full, blocked = OperatorSpace(joint), OperatorSpace(joint, blocks=(a, b))
     f = kraus_map([identity(joint)])
-    x = blocked.decode([2, -3j])
-    chain = f @ identity_map(blocked)
-    assert chain.source_layout is blocked
-    assert chain.target_layout == full
+    x = operator([[2, 0], [0, -3j]], source=joint)
+    chain = f @ identity_map(joint)
+    assert chain.source == chain.target == joint
     assert_allclose(matrix(chain @ x), matrix(x))
-    keep_layout = identity_map(blocked) @ identity_map()
-    assert keep_layout.source_layout is keep_layout.target_layout is blocked
-    assert_allclose(matrix(solve(keep_layout, x)), matrix(x))
-    with pytest.raises(ValueError, match="off-block"):
-        chain @ operator([[2, 1], [0, 3]], source=joint, target=joint)
-    with pytest.raises(SpaceError, match="intermediate"):
-        (identity_map(blocked) @ f) @ x
-    with pytest.raises(SpaceError, match="intermediate"):
-        _ = (identity_map(blocked) @ f).target_layout
+    full = operator([[2, 1 + 2j], [7j, 3]], source=joint)
+    assert_allclose(matrix(chain @ full), matrix(full))
+    assert_allclose(matrix(solve(chain, full)), matrix(full))
+    assert_allclose(matrix(solve(chain, x)), matrix(x))
+    assert_allclose(matrix(chain), [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
 
 
 def test_rectangular_map_resolves_labeled_nonadjacent_factors():
@@ -188,7 +182,7 @@ def test_rectangular_map_resolves_labeled_nonadjacent_factors():
     joint, output = (a & r) & k, (b & r) & k
     rng = np.random.default_rng(721)
     coefficients = rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16))
-    channel = operator_map(coefficients, source=OperatorSpace(local_in), target=OperatorSpace(local_out))
+    channel = operator_map(coefficients, source=local_in, target=local_out)
     x = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
     # Canonical input order is a,k,r; output is k,b,r. The local output's
     # canonical k,b ordering is likewise the order in the coordinate map.
@@ -234,7 +228,7 @@ def test_coordinate_map_between_sectors_preserves_all_spectator_blocks():
     x = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
     rho = operator(x, source=joint, target=joint)
     coeff = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
-    channel = operator_map(coeff, source=OperatorSpace(a), target=OperatorSpace(b))
+    channel = operator_map(coeff, source=a, target=b)
     expected = np.zeros_like(x)
     for i in range(2):
         for j in range(2):

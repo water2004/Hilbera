@@ -243,7 +243,8 @@ NB_MODULE(_core, module) {
         .def("coherent", &Generator::coherent, nogil())
         .def("density", &Generator::density, nogil())
         .def("density_matrix", &Generator::density_matrix, nogil())
-        .def("density_projected", &Generator::density_projected, nogil())
+        .def("density_projected", &Generator::density_projected, "state"_a, "options"_a,
+             "active"_a, "silent"_a, "invariant"_a = false, nogil())
         .def("once", &Generator::once, "state"_a, "options"_a, "mixed"_a, "uniform"_a.none() = nb::none(),
              "waiting_flow"_a.none() = nb::none(), nogil());
     nb::class_<LinearFlow>(module, "LinearFlow")

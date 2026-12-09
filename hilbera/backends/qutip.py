@@ -122,7 +122,7 @@ class _Prepared:
         return upload_array(self.exe, result)
 
     def operator_flow(self, layout, silent):
-        if layout.blocks:
+        if layout.restricted:
             raise NotImplementedError("the QuTiP adapter evaluates full density maps; use Native for block layouts")
         return _OperatorFlow(self, silent)
 

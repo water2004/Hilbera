@@ -129,4 +129,4 @@ def test_equivalent_configurations_reuse_model_and_operator_map_preparation():
     exe = execution("native", precision="fp64")
     assert prepare_dynamics(model, left, exe) is prepare_dynamics(model, right, exe)
     channel = hb.evolution_map(model, .1)
-    assert channel._bind(hb.OperatorSpace(left)) is channel._bind(hb.OperatorSpace(right))
+    assert channel._bind(channel._input_layout(left)) is channel._bind(channel._input_layout(right))

@@ -14,8 +14,9 @@ from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import lowerer, numeric_value, single_history, storage_owners
 from ..numerics.operator_action import native_actions
-from ..numerics.operator_space import grouped_density, grouped_projector_index, ungrouped_density
+from ..numerics.density_coordinates import grouped_density, grouped_projector_index, ungrouped_density
 from ..numerics.states import State, state_data
+from ..numerics.support import ket_support, kraus_support, projector_support, support
 from .channels import trace_preserving
 from .instrument import Instrument, kraus_tensor_factors, place_instrument
 
@@ -63,6 +64,7 @@ def _prepared(state, instrument, backend, device, precision):
         raise TypeError("expected an Instrument")
     if not isinstance(state, (Ket, DensityOperator, Scalar)):
         raise TypeError("expected a Ket, DensityOperator or unit scalar state")
+    input_support = support(state._expression)
     owners, single = _instrument_storage(instrument)
     exe = execution(backend, device=device, precision=precision, owners=owners | storage_owners(state._expression))
     if isinstance(state, Scalar):
@@ -76,7 +78,7 @@ def _prepared(state, instrument, backend, device, precision):
     geometry = kraus_tensor_factors(instrument.source, instrument.target, space, placed.target)
     spectators = space.dim // instrument.source.dim if geometry is not None else 1
     if spectators == 1:
-        return coords, placed, exe, _compile(placed, exe), None, single
+        return coords, placed, exe, _compile(placed, exe), None, single, input_support
     axes, output_axes = geometry
     if isinstance(state, Ket):
         if _trailing_axes(space, axes):
@@ -86,7 +88,7 @@ def _prepared(state, instrument, backend, device, precision):
             coords = exe.runtime.gather(coords, gather, active, rest)
     else:
         coords = grouped_density(exe, coords.view(space.dim**2, 1), space, axes)
-    return coords, placed, exe, _compile(instrument, exe, spectators), output_axes, single
+    return coords, placed, exe, _compile(instrument, exe, spectators), output_axes, single, input_support
 
 
 def _trailing_axes(space, axes):
@@ -94,7 +96,7 @@ def _trailing_axes(space, axes):
     return axes == tuple(range(count - len(axes), count))
 
 
-def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
+def _conditional(values, pure, target, exe, axes, input_pure, prepared, single, group, input_support):
     if target is UNIT:
         return _scalar(1)
     if axes is not None:
@@ -114,19 +116,25 @@ def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
     # numerically positive, and conditioning can amplify its small defects.
     if not input_pure:
         prepared.validate_mixed(values, exe.state_tolerance(target.dim, single_history=single))
+    expressions = tuple(operator._expression for operator in group)
+    if pure:
+        output_support = ket_support(expressions[0], input_support) if input_pure and len(group) == 1 else None
+    else:
+        density_support = projector_support(input_support, expressions[0].source.dim) if input_pure else input_support
+        output_support = kraus_support(expressions, density_support)
     return numeric_value(values, exe, UNIT if pure else target, target, normalized=True, positive=not pure,
-                         single_history=single)
+                         single_history=single, support=output_support)
 
 
 def measurement_outcomes(state: State | Scalar, instrument: Instrument, *, backend=None, device=None,
                          precision=None) -> tuple[MeasurementOutcome, ...]:
     """Return probabilities and conditioned states; impossible outcomes have no state."""
-    coords, instrument, exe, prepared, axes, single = _prepared(state, instrument, backend, device, precision)
+    coords, instrument, exe, prepared, axes, single, input_support = _prepared(state, instrument, backend, device, precision)
     input_pure = isinstance(state, Ket)
     numerical = prepared.outcomes(coords, input_pure, exe.state_tolerance(1 if isinstance(state, Scalar) else state.space.dim, single_history=single))
     return tuple(
         MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe, axes, input_pure, prepared,
-                                                single) if p else None)
+                                                single, instrument.outcomes[key], input_support) if p else None)
         for key, (p, a, pure) in zip(instrument.outcomes, numerical, strict=True)
     )
 
@@ -136,10 +144,11 @@ def measure(state: State | Scalar, instrument: Instrument, *, rng=None, backend=
     """Sample an outcome from the continuing stream; do not refine it implicitly."""
     if rng is not None and not callable(getattr(rng, "random", None)):
         raise TypeError("rng must provide random()")
-    coords, instrument, exe, prepared, axes, single = _prepared(state, instrument, backend, device, precision)
+    coords, instrument, exe, prepared, axes, single, input_support = _prepared(state, instrument, backend, device, precision)
     draw = -1 if rng is None else uniform(rng)
     input_pure = isinstance(state, Ket)
     index, value, pure = prepared.sample(coords, input_pure, draw,
                                          exe.state_tolerance(1 if isinstance(state, Scalar) else state.space.dim, single_history=single))
-    return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe, axes, input_pure,
-                                                          prepared, single)
+    outcome = tuple(instrument.outcomes)[index]
+    return outcome, _conditional(value, pure, instrument.target, exe, axes, input_pure, prepared, single,
+                                 instrument.outcomes[outcome], input_support)

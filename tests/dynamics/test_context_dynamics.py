@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, dag,
+    HilbertSpace, Ket, SpaceError, coherent, dag,
     density, dissipator, evolution_map, evolve, sample_evolution, matrix, identity, trace,
 )
 from hilbera.backends import BUILTINS, Backend
@@ -36,8 +36,8 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
     expected = -1j * ((a1 & b1 & c0) + 1j * (a0 & b0 & c1)) / sqrt(2)
 
     assert model.space is None
-    with pytest.raises(SpaceError, match="source layout"):
-        _ = evolution_map(model, 1).source_layout
+    with pytest.raises(SpaceError, match="source"):
+        _ = evolution_map(model, 1).source
     for endpoint in (evolve(psi, model, 1, backend=backend),
                      sample_evolution(psi, model, 1, backend=backend, rng=np.random.default_rng(42))):
         assert isinstance(endpoint, Ket)
@@ -73,10 +73,10 @@ def test_contextual_decay_channels_remain_independent(backend):
         assert trace(quiet) == pytest.approx(survival)
     for selectors in ((a0 @ dag(a1),), (l_a, bound_a)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            evolution_map(model, 0, no_jump=selectors, space=A & B).source_layout
+            evolution_map(model, 0, no_jump=selectors, space=A & B).source
     duplicate = dissipator(l_a) + dissipator(bound_a)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(duplicate, 0, no_jump=(l_a,), space=A & B).source_layout
+        evolution_map(duplicate, 0, no_jump=(l_a,), space=A & B).source
 
 
 def test_local_trajectory_preserves_spectator_coherence(backend):
@@ -109,8 +109,8 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
         a0 & a1
     with pytest.raises(SpaceError):
         A | A
-    with pytest.raises(SpaceError):
-        evolution_map(model, 0, space=A, layout=OperatorSpace(B), backend=backend)
+    with pytest.raises(TypeError, match="layout"):
+        evolution_map(model, 0, space=A, layout=B, backend=backend)
     for factory in (coherent, dissipator):
         with pytest.raises(SpaceError):
             evolve(a0 & b0, factory(b0 @ dag(a0)), 0, backend=backend)
@@ -177,52 +177,54 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     assert_allclose(matrix(run), matrix(local & spectator), atol=2e-9)
 
 
-def test_layout_is_shared_by_deterministic_evolution_and_maps(backend, monkeypatch):
+def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeypatch):
     A, a0, a1 = _qubit()
     B, b0, _ = _qubit()
     l_a = a0 @ dag(a1)
-    layout = OperatorSpace(A & B)
+    space = A & B
     model = dissipator(l_a)
-    generator = prepare_dynamics(model, layout.space, execution(backend)).generator
+    generator = prepare_dynamics(model, space, execution(backend)).generator
     prepared_type = type(generator)
     original = prepared_type.operator_flow
     built = []
 
-    def operator_flow(prepared, layout, silent):
-        built.append(prepared)
-        return original(prepared, layout, silent)
+    def operator_flow(prepared, coordinates, silent):
+        built.append((prepared, coordinates))
+        return original(prepared, coordinates, silent)
 
     monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
     initial = a1 & b0
-    op_map = evolution_map(model, 0.4, layout=layout, backend=backend)
-    assert op_map.source_layout is op_map.target_layout is layout
+    op_map = evolution_map(model, 0.4, space=space, backend=backend)
+    assert op_map.source == op_map.target == space
     assert not built
-    assert_allclose(matrix(evolve(initial, model, 0.4, layout=layout, backend=backend)),
+    assert_allclose(matrix(evolve(initial, model, 0.4, backend=backend)),
                     matrix(op_map @ density(initial)), atol=2e-9)
-    assert built == [generator]
+    assert len(built) == 1 and built[0][0] is generator
     assert isinstance(sample_evolution(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
 
 
-def test_block_layout_checks_state_and_generator_without_projecting():
+def test_automatic_space_preserves_cross_sector_coherence_and_new_connections():
     A, a0, _ = _qubit()
     B, b0, _ = _qubit()
     space = A | B
-    layout = OperatorSpace(space, blocks=(A, B))
     a, b = space.inclusion(A) @ a0, space.inclusion(B) @ b0
     model = coherent(a @ dag(a))
-    result = evolve(a, model, 0.2, layout=layout)
-    op_map = evolution_map(model, 0.2, layout=layout)
-    assert op_map.source_layout is layout
+    result = evolve(density(a), model, 0.2)
+    op_map = evolution_map(model, 0.2, space=space)
+    assert op_map.source == op_map.target == space
     assert_allclose(matrix(result), matrix(op_map @ density(a)), atol=1e-12)
 
-    with pytest.raises(ValueError, match="off-block"):
-        evolve((a + b) / sqrt(2), model, 0.2, layout=layout)
-    with pytest.raises(SpaceError, match="discard coordinates"):
-        op_map._bind(OperatorSpace(space))
+    coherent_input = (a + b) / sqrt(2)
+    expected = density((np.exp(-.2j) * a + b) / sqrt(2))
+    assert_allclose(matrix(evolve(density(coherent_input), model, 0.2)), matrix(expected), atol=1e-12)
+    assert_allclose(matrix(op_map @ density(coherent_input)), matrix(expected), atol=1e-12)
 
     coupled = coherent(a @ dag(b) + b @ dag(a))
-    with pytest.raises(ValueError, match="not invariant"):
-        evolve(a, coupled, 0.2, layout=layout)
+    expanded = evolve(result, coupled, 0.2)
+    assert expanded.space == space
+    expected = density(np.cos(.2) * a - 1j * np.sin(.2) * b)
+    assert_allclose(matrix(expanded), matrix(expected), atol=1e-12)
+
 
 def test_native_full_density_uses_local_support_for_either_coherent_spelling(monkeypatch):
     _, a0, a1 = _qubit()
@@ -269,7 +271,7 @@ def test_channel_physical_identities_survive_cache_eviction():
     quiet = evolution_map(model, 0.5, no_jump=(first,))
     assert_allclose(matrix(quiet @ initial), expected, atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(model, 0, no_jump=(g @ dag(e),), space=space).source_layout
+        evolution_map(model, 0, no_jump=(g @ dag(e),), space=space).source
 
 
 def test_duplicate_declarations_can_be_selected_by_slot():
@@ -282,7 +284,7 @@ def test_duplicate_declarations_can_be_selected_by_slot():
         assert_allclose(matrix(quiet), np.diag([(1 - survival) / 2, survival]), atol=1e-12)
     for selectors in ((decay,), (True,), (-1,), (2,), (0, 0)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            evolution_map(model, 0, no_jump=selectors, space=spin).source_layout
+            evolution_map(model, 0, no_jump=selectors, space=spin).source
 
 
 def test_channel_identities_survive_regrouping_and_serialization():
@@ -316,16 +318,16 @@ def test_channel_scope_freezing_and_resident_transfer():
     full = from_node(place_amplitude(amplitude._expression, extended))
     model = dissipator(local)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(model, 0, no_jump=(full,), space=extended).source_layout
+        evolution_map(model, 0, no_jump=(full,), space=extended).source
     selector = from_node(place_amplitude(local._expression, extended))
-    evolution_map(model, 0, no_jump=(selector,), space=extended).source_layout
+    evolution_map(model, 0, no_jump=(selector,), space=extended).source
 
     resident = evolve(density(a), coherent(identity(A)), 0)
     moved = transfer(resident, precision="fp32")
     timed = (1 + t) * resident
     fixed = at_time(timed, 0)
     for declared in (dissipator(resident), Dynamics._from_terms(A, (), (resident._expression,))):
-        evolution_map(declared, 0, no_jump=(moved,), space=A).source_layout
+        evolution_map(declared, 0, no_jump=(moved,), space=A).source
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(dissipator(timed), 0, no_jump=(fixed,), space=A).source_layout
-    evolution_map(dissipator(timed), 0, no_jump=(timed,), space=A).source_layout
+        evolution_map(dissipator(timed), 0, no_jump=(fixed,), space=A).source
+    evolution_map(dissipator(timed), 0, no_jump=(timed,), space=A).source

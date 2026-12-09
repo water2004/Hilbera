@@ -115,7 +115,7 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
     assert_allclose(hb.matrix(k, source_basis=source_basis, target_basis=target_basis, **settings), expected)
 
     x = np.arange(36).reshape((6, 6)) + 1j * np.eye(6)
-    weighted = hb.kraus_map([k], source=hb.OperatorSpace(source), target=hb.OperatorSpace(target), **settings)
+    weighted = hb.kraus_map([k], source=source, target=target, **settings)
     output = weighted @ hb.operator(x, source=source, target=source)
     assert output.source == output.target == target
     assert_allclose(hb.matrix(output), expected @ x @ expected.conj().T)

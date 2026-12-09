@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    HilbertSpace, Ket, OperatorSpace, SpaceError, apply, dag, identity, identity_map,
+    HilbertSpace, Ket, SpaceError, apply, dag, identity, identity_map,
     kraus_map, matrix, operator, operator_map, solve,
 )
 
@@ -45,23 +45,22 @@ def test_map_scalars_preserve_arbitrary_operators_and_stage_precision(precision,
         stage / 0
 
 
-def test_full_and_block_endpoints_of_coordinate_import_are_distinct():
+def test_coordinate_import_requires_the_full_declared_operator_domain():
     a = HilbertSpace(Ket(), Ket())
     b = HilbertSpace(Ket())
     joint = a | b
-    block = OperatorSpace(joint, blocks=(a, b))
-    coefficients = np.arange(45).reshape(9, 5)
-    change = operator_map(coefficients, source=block, target=joint)
-    assert change.source_layout is block
-    assert change.target_layout == OperatorSpace(joint)
-    x = np.array([2, 3j, -4, 5, 1])
-    assert_allclose(matrix(change @ block.decode(x)).ravel(order="F"), coefficients @ x)
+    # A former 9-by-5 restricted-domain matrix is not silently zero-extended.
+    restricted = np.arange(45).reshape(9, 5)
     with pytest.raises(ValueError, match="shape"):
-        operator_map(coefficients, source=joint, target=joint)
-    with pytest.raises(SpaceError):
-        matrix(change, layout=OperatorSpace(joint))
-    with pytest.raises(TypeError):
-        matrix(change, time=None)
+        operator_map(restricted, source=joint, target=joint)
+    coefficients = np.arange(81).reshape(9, 9)
+    change = operator_map(coefficients, source=joint)
+    assert change.source == change.target == joint
+    x = np.arange(9).reshape(3, 3) + 2j * np.eye(3)
+    assert_allclose(matrix(change @ operator(x, source=joint)).ravel(order="F"), coefficients @ x.ravel(order="F"))
+    for options in ({"layout": None}, {"time": None}):
+        with pytest.raises(TypeError):
+            matrix(change, **options)
 
 
 def test_physical_identity_selects_destructive_factor_and_preserves_weight():
@@ -93,15 +92,17 @@ def test_fixed_map_acts_on_both_sides_of_each_spectator_coherence():
     assert_allclose(matrix(kraus_map(identity(a))), np.eye(4))
 
 
-def test_serialized_layout_derives_readonly_indices_and_requires_explicit_projection():
+def test_serialized_map_keeps_full_endpoints_after_a_sparse_input():
     a, b = HilbertSpace(Ket()), HilbertSpace(Ket())
-    layout = OperatorSpace(a | b, blocks=(a, b))
-    assert not layout.indices.flags.writeable
-    restored = pickle.loads(pickle.dumps(layout))
-    assert_allclose(restored.indices, [0, 3])
-    assert not restored.indices.flags.writeable
-    with pytest.raises(TypeError, match="check"):
-        restored.encode(identity(restored.space), check=0)
+    space = a | b
+    change = operator_map(np.diag([1, 2j, 3, 4]), source=space)
+    first = operator(np.diag([1, 0]), source=space)
+    assert_allclose(matrix(change @ first), matrix(first))
+    restored = pickle.loads(pickle.dumps(change))
+    assert restored.source == restored.target == space
+    x = operator([[2, 3j], [4, 5]], source=space)
+    assert_allclose(matrix(restored @ x), [[2, 9j], [8j, 20]])
+    assert_allclose(matrix(restored), np.diag([1, 2j, 3, 4]))
 
 
 def test_map_export_rejects_overflow_and_unused_coordinate_parameters():
@@ -110,7 +111,7 @@ def test_map_export_rejects_overflow_and_unused_coordinate_parameters():
     with pytest.raises(ValueError, match="non-finite"):
         matrix(huge * 1e308)
     mapping = identity_map(space)
-    for invalid in ("time", "source_basis", "target_basis"):
+    for invalid in ("time", "source_basis", "target_basis", "layout"):
         with pytest.raises(TypeError):
             matrix(mapping, **{invalid: None})
     for invalid in (1, "native"):

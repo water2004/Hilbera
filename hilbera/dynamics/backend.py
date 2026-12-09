@@ -11,7 +11,7 @@ from .model import Dynamics
 
 if TYPE_CHECKING:
     from .._core import Array
-    from ..numerics.operator_space import OperatorSpace
+    from ..numerics.density_coordinates import DensityCoordinates
 
 
 class DensityFlow(Protocol):
@@ -32,7 +32,7 @@ class Prepared(Protocol):
                  rtol: float, atol: float, max_step: float | None) -> Array: ...
     def once(self, state: Array, start: float, duration: float, *, rng, mixed: bool,
              rtol: float, atol: float, max_step: float | None) -> Array: ...
-    def operator_flow(self, layout: OperatorSpace, silent: tuple[int, ...]) -> DensityFlow:
+    def operator_flow(self, layout: DensityCoordinates, silent: tuple[int, ...]) -> DensityFlow:
         """Prepare density propagation, omitting recycling for selected channel indices.
 
         Full layouts are required. An adapter may reject blocked layouts.

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from hilbera import (
-    HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, dag, density,
+    HilbertSpace, Instrument, Ket, at_time, coherent, dag, density,
     dissipator, evolution_map, evolve, sample_evolution, harmonic, identity, identity_map, instrument_map, matrix,
     solve, time_coefficient, trace,
 )
@@ -29,7 +29,7 @@ def test_conditional_map_keeps_the_probability_until_explicit_normalization(back
     np.testing.assert_allclose(trace(both_quiet), exp(-1.4))
     with pytest.raises(ValueError, match="distinct collapse"):
         evolution_map(model, 0.7, no_jump=(g @ dag(e),)) @ initial
-    np.testing.assert_allclose(matrix(evolve(initial, model, 0.7, layout=OperatorSpace(space), backend=backend)),
+    np.testing.assert_allclose(matrix(evolve(initial, model, 0.7, backend=backend)),
                                matrix(total @ initial))
 
 
@@ -78,7 +78,7 @@ def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
     second = evolution_map(model, 0.3, start=0.8, no_jump=(L,), backend=backend)
     composed = second @ first
     assert composed.source is composed.target is space
-    assert composed.source_layout == composed.target_layout == OperatorSpace(space)
+    assert composed.source == composed.target == space
     assert not prepared_spaces and not evaluated_times
 
     def no_matrix(*args):
@@ -86,7 +86,7 @@ def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
 
     monkeypatch.setattr(map_execution, "coordinates", no_matrix)
     bound = composed
-    bound._bind(OperatorSpace(space))
+    bound._bind(bound._input_layout(space))
     assert not prepared_spaces and not evaluated_times
     remaining = exp(-(0.6**3 - 0.4**3 + 1.1**3 - 0.8**3) / 3)
     np.testing.assert_allclose(matrix(bound @ density(e)), matrix(remaining * density(e)), atol=2e-9)

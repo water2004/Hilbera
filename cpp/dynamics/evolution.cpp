@@ -229,7 +229,8 @@ std::optional<Array> Generator::density_matrix(const Options& options, const std
 }
 
 Array Generator::density_projected(const Array& state, const Options& options,
-                                   const std::vector<Index>& active, const std::vector<Index>& silent) const {
+                                   const std::vector<Index>& active, const std::vector<Index>& silent,
+                                   bool invariant) const {
     auto& impl = *evolution_;
     auto& kernel = impl.kernel;
     auto& rt = kernel.rt();
@@ -254,23 +255,24 @@ Array Generator::density_projected(const Array& state, const Options& options,
 
     constexpr std::size_t column_limit = 8;
     const bool restricted = size < full_size;
-    const std::size_t width = std::min(column_limit, std::max(state.cols, size));
-    auto index = rt.indices(active);
-    auto lifted = rt.empty(full_size, width), image = rt.empty(full_size, width);
+    const bool verify = restricted && !invariant;
     LindbladKernel::Action action(kernel, GeneratorMode::density, true, recycle);
     const bool constant = action.constant();
     // Proving a restricted layout already visits every retained basis
     // column. Saving their images costs no additional generator actions.
     const bool assemble = constant && (restricted || state.cols >= size) && fits_dense_exponential(rt, size, 1);
+    const std::size_t width = std::min(column_limit, (verify || assemble) ? std::max(state.cols, size) : state.cols);
+    auto index = rt.indices(active);
+    auto lifted = rt.empty(full_size, width), image = rt.empty(full_size, width);
 
     std::vector<Indices> basis;
     Array ones, zeros;
-    if (restricted || assemble) {
+    if (verify || assemble) {
         if (full_size > static_cast<std::size_t>(std::numeric_limits<Index>::max()) / width)
             throw std::invalid_argument("projected density basis exceeds runtime index range");
         ones = rt.empty(width, 1);
         rt.fill(ones, 1);
-        if (restricted)
+        if (verify)
             zeros = rt.zeros(size, 1);
         for (std::size_t first = 0; first < size; first += width) {
             std::vector<Index> columns;
@@ -297,10 +299,10 @@ Array Generator::density_projected(const Array& state, const Options& options,
                     auto target = compressed->view(size, 1, (first + j) * size);
                     rt.gather(target, column, index, false);
                 }
-                if (restricted)
+                if (verify)
                     rt.scatter(column, zeros, index);
             }
-            if (restricted && rt.max_abs(output) != 0)
+            if (verify && rt.max_abs(output) != 0)
                 throw std::invalid_argument("density coordinate layout is not invariant: generator leakage");
             first += count;
         }
@@ -318,7 +320,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
 
     double checked_time = std::numeric_limits<double>::quiet_NaN();
     const auto restricted_action = [&](Array& out, const Array& in, double time) {
-        if (restricted && (!std::isfinite(checked_time) || (!constant && time != checked_time))) {
+        if (verify && (!std::isfinite(checked_time) || (!constant && time != checked_time))) {
             prove(time, nullptr);
             checked_time = time;
         }
@@ -338,7 +340,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
         }
     };
     if (constant) {
-        if (restricted) {
+        if (verify) {
             prove(clock.left, nullptr);
             checked_time = clock.left;
         }

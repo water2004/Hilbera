@@ -9,7 +9,6 @@ from ..algebra.placement import common_space, place_amplitude
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
 from ..numerics.lowering import storage_owners
-from ..numerics.operator_space import OperatorSpace
 from .backend import Backend, Prepared
 from .model import Dynamics
 
@@ -18,13 +17,9 @@ def dynamics_space(model):
     return model.space or common_space(model._coherent_terms + model._collapse_terms)
 
 
-def target_space(space, layout):
+def target_space(space):
     if space is not None:
         require_space(space)
-    if layout is not None:
-        if not isinstance(layout, OperatorSpace) or (space is not None and space != layout.space):
-            raise SpaceError("the operator space must describe the full dynamical system")
-        return layout.space
     return space
 
 

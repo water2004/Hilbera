@@ -6,9 +6,11 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import solve_ivp
 
-from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, evolution_map
+from hilbera import HilbertSpace, Ket, coherent, dag, dissipator, evolution_map
 from hilbera import harmonic, matrix, operator, t, time_coefficient
 from hilbera.dynamics.preparation import operator_flow, prepare_dynamics
+from hilbera.algebra.spaces import inclusion_indices
+from hilbera.numerics.density_coordinates import DensityCoordinates
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.execution import _core_module, execution
 
@@ -26,9 +28,16 @@ def op(space, values):
     return operator(values, source=space, target=space)
 
 
+def block_coordinates(space, blocks):
+    positions = tuple(row + space.dim * col for block in blocks
+                      for col in inclusion_indices(block, space)
+                      for row in inclusion_indices(block, space))
+    return DensityCoordinates(space, positions)
+
+
 def blocks_of(*dims):
     blocks = tuple(space_of(dim) for dim in dims)
-    return OperatorSpace(reduce(or_, blocks), blocks=blocks)
+    return block_coordinates(reduce(or_, blocks), blocks)
 
 
 class HostFlow:
@@ -111,7 +120,7 @@ def test_static_complex_endpoint_on_permuted_full_coordinates():
     ))[:, 0]
     expected = direct_ivp(initial, 1.1, 0.73, lambda _: h, [(lambda _: c, True)], indices)
     assert_allclose(actual, expected, atol=2e-12)
-    full = HostFlow(model, OperatorSpace(space), ())
+    full = HostFlow(model, DensityCoordinates(space), ())
     endpoint = full.matrix(-5.6, 0.73, **OPTIONS)[np.ix_(indices, indices)]
     assert_allclose(full.matrix(3, 0.73, **{**OPTIONS, "max_step": 0.01})[np.ix_(indices, indices)], endpoint)
     assert_allclose(endpoint @ initial, expected, atol=2e-12)
@@ -125,10 +134,10 @@ def test_silent_channel_keeps_its_loss_but_no_recycling():
     first, second = op(space, c), op(space, c)
     model = dissipator(first) + dissipator(second)
     initial = op(space, unit(2, 1, 1))
-    selected = evolution_map(model, 0.7, start=1, layout=layout, no_jump=(first,), backend="native", **OPTIONS)
+    selected = evolution_map(model, 0.7, start=1, space=space, no_jump=(first,), backend="native", **OPTIONS)
     decay = np.exp(-1.4)
     assert_allclose(matrix(selected @ initial), np.diag([(1 - decay) / 2, decay]))
-    invalid = evolution_map(model, 0.7, layout=layout, no_jump=(op(space, c),), backend="native", **OPTIONS)
+    invalid = evolution_map(model, 0.7, space=space, no_jump=(op(space, c),), backend="native", **OPTIONS)
     with pytest.raises(ValueError, match="distinct collapse channel"):
         invalid @ initial
 
@@ -169,7 +178,7 @@ def test_harmonic_feed_endpoint_with_transitive_static_paths(backflow):
         jumps.append(0.7 * unit(dim, 3, 4))
     for jump in jumps:
         model += dissipator(op(space, jump))
-    indices = layout.indices
+    indices = np.asarray(layout._positions)
     initial = np.array([0.1, 0, 0, 0, 0.3, -0.13j, 0.13j, 0.5, 0.1])
     flow = HostFlow(model, layout, ())
     channels = [(lambda t: a + np.exp(1j * omega * t) * b, True)]
@@ -217,7 +226,7 @@ def test_prepared_constant_endpoint_is_reused_for_state_application(monkeypatch)
     space = space_of(11)
     h = unit(11, 1, 0) + unit(11, 0, 1)
     model = coherent(op(space, h)) + dissipator(op(space, unit(11, 0, 1)))
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     endpoint = flow.matrix(0, .375, **OPTIONS)
 
     def no_new_propagation(*args):
@@ -233,7 +242,7 @@ def test_invalid_fourier_hamiltonian_and_layout_are_rejected():
     space = layout.space
     a, b = op(space, unit(3, 0, 2)), op(space, unit(3, 1, 2))
     with pytest.raises(ValueError, match="total Hamiltonian must be Hermitian"):
-        HostFlow(coherent(harmonic(3) * a), OperatorSpace(space), ())
+        HostFlow(coherent(harmonic(3) * a), DensityCoordinates(space), ())
     with pytest.raises(ValueError, match="not invariant.*leakage"):
         HostFlow(dissipator(a + harmonic(3) * b), layout, ())
 
@@ -247,7 +256,7 @@ def test_fourier_cross_terms_in_hamiltonian_and_loss(recycle):
     jump = dissipator(harmonic(-4) * op(space, c0) + harmonic(3) * op(space, c1))
     model = coherent(drive) + coherent(dag(drive)) + jump
     indices = np.arange(4)
-    flow = HostFlow(model, OperatorSpace(space), () if recycle else (0,))
+    flow = HostFlow(model, DensityCoordinates(space), () if recycle else (0,))
     initial = np.array([0.6, 0.1j, -0.1j, 0.4])
     start, duration = 0.31, 0.81
 
@@ -293,7 +302,7 @@ def test_callable_endpoint_with_timed_loss_and_one_sided_clock():
     h = amplitude * op(space, h01)
     jump = dissipator(op(space, c01) + amplitude * op(space, c11))
     model = coherent(h) + coherent(dag(h)) + jump
-    flow = HostFlow(model, OperatorSpace(space), (0,))
+    flow = HostFlow(model, DensityCoordinates(space), (0,))
     assert seen == []
     initial = np.array([0.2, 0.15j, -0.15j, 0.8])
     assert_array_equal(flow.apply(initial, start, 0, **OPTIONS), initial)
@@ -333,11 +342,11 @@ def test_large_diagonal_action_preserves_block_support():
     dim = 60
     layout = blocks_of(30, 30)
     space = layout.space
-    indices = layout.indices
+    indices = np.asarray(layout._positions)
     h = np.arange(dim) * 277.0
     # A full layout above the dense Liouvillian limit exercises the action
     # without spending one projected invariance proof per adaptive stage.
-    flow = HostFlow(coherent(op(space, np.diag(h))), OperatorSpace(space), ())
+    flow = HostFlow(coherent(op(space, np.diag(h))), DensityCoordinates(space), ())
     full = np.zeros(dim**2)
     full[indices] = 1
     delta = h[indices % dim] - h[indices // dim]
@@ -356,7 +365,7 @@ def test_dense_full_generator_can_apply_without_kronecker_matrices():
     psi /= np.linalg.norm(psi)
     value = np.outer(psi, psi.conj()).ravel(order="F")
 
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     expected = direct_ivp(value, 0.2, 0.36, lambda _: h,
                           [(lambda _: collapse, True)], np.arange(dim**2))
     assert_allclose(flow.apply(value, 0.2, 0.36, **OPTIONS), expected, atol=7e-11)
@@ -389,7 +398,7 @@ def test_dense_recycling_uses_hilbert_action_and_explicit_matrix(monkeypatch):
     rng = np.random.default_rng(5284)
     c = 0.13 * (rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim)))
     model = dissipator(op(space, c))
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     # Every recycling entry couples one packed coordinate to every other.
     # A state action can apply the two small Hilbert matrices directly.
     assert flow.flow.linear is None
@@ -417,7 +426,7 @@ def test_many_population_blocks_use_the_retained_coordinate_space():
         layer = [layer[i] | layer[i+1] if i+1 < len(layer) else layer[i] for i in range(0, len(layer), 2)]
     space = layer[0]
     jump = csr_array(([1j], ([0], [space.dim-1])), shape=(space.dim, space.dim))
-    flow = HostFlow(dissipator(op(space, jump)), OperatorSpace(space, blocks=blocks), ())
+    flow = HostFlow(dissipator(op(space, jump)), block_coordinates(space, blocks), ())
     assert flow.flow.linear is not None
     initial = np.zeros(space.dim)
     initial[-1] = 1
@@ -437,7 +446,7 @@ def test_harmonic_pair_budget_keeps_original_time_dependent_channels(monkeypatch
     jump = sum((harmonic(w) * op(space, c) for w, c in zip(rates[1:], components[1:])),
                harmonic(rates[0]) * op(space, components[0]))
     monkeypatch.setattr(lindblad_structure, "_DRIFT_EXPRESSION_BYTES", 8 * 1024)
-    flow = HostFlow(dissipator(jump), OperatorSpace(space), ())
+    flow = HostFlow(dissipator(jump), DensityCoordinates(space), ())
     assert flow.flow.kernel.structure.drift_operators is None
     rho = np.array([0.6, -0.2j, 0.2j, 0.4])
 
@@ -467,7 +476,7 @@ def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembl
         pytest.fail("expanded a full unrecycled density generator")
 
     monkeypatch.setattr(structured_density, "density_generator_modes", no_liouvillian)
-    flow = HostFlow(model, OperatorSpace(space), (0,))
+    flow = HostFlow(model, DensityCoordinates(space), (0,))
     assert_allclose(flow.apply(rho.ravel(order="F"), 0, .51, **OPTIONS), expected.ravel(order="F"), atol=1e-12)
     assert_allclose(flow.matrix(0, .51, **OPTIONS), np.kron(amplitude.conj(), amplitude), atol=2e-12)
     # Ordinary density endpoints keep only the amplitude. The explicit
@@ -488,7 +497,7 @@ def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(m
     space = space_of(7)
     h = diags([np.arange(7.)**2 * 180], [0], format="csr")
     lowering = diags([np.ones(6)], [1], format="csr")
-    flow = HostFlow(coherent(op(space, h)) + dissipator(op(space, lowering)), OperatorSpace(space), ())
+    flow = HostFlow(coherent(op(space, h)) + dissipator(op(space, lowering)), DensityCoordinates(space), ())
     monkeypatch.setattr(core, "SpectralDensity", lambda *args: pytest.fail("defective eigensystem"))
     initial = np.zeros((7, 7))
     initial[-1, -1] = 1.
@@ -518,7 +527,7 @@ def test_first_spectrum_competes_with_the_requested_output(monkeypatch, duration
     h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
     c = np.diag(np.linspace(0, 1, 7))
     model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(c)))
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     drift = -1j*h - .5*c@c
     generator = np.kron(np.eye(7), drift) + np.kron(drift.conj(), np.eye(7)) + np.kron(c, c)
     reference = expm(duration * generator)
@@ -539,7 +548,7 @@ def test_unavailable_eigenbasis_is_remembered_across_requests(monkeypatch):
     space = space_of(7)
     h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
     model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     attempts = []
 
     class UnavailableBasis:
@@ -570,7 +579,7 @@ def test_spectrum_preparation_contention_keeps_the_direct_action_available():
     space = space_of(7)
     h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
     model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
-    flow = HostFlow(model, OperatorSpace(space), ())
+    flow = HostFlow(model, DensityCoordinates(space), ())
     stationary = np.eye(7).ravel(order="F")
     with ThreadPoolExecutor(1) as pool:
         with structured_density._spectrum_setup_lock(flow.exe):
@@ -595,7 +604,7 @@ def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatc
     # Reconstruct the native generator, layout and prepared flow around the
     # same mathematical model as happens when preparation LRUs evict them.
     def fresh():
-        return prepare(model, execution=exe).operator_flow(OperatorSpace(space), ())
+        return prepare(model, execution=exe).operator_flow(DensityCoordinates(space), ())
 
     coords = upload_array(exe, np.ones((space.dim**2, 1)) / space.dim)
     original = fresh()
@@ -647,7 +656,7 @@ def test_common_energy_preserves_density_splittings(coupling, precision, carrier
     h[0, 1] = h[1, 0] = coupling
     model = coherent(op(space, h + carrier*np.eye(d)))
     exe = execution("native", precision=precision)
-    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    flow = operator_flow(prepare_dynamics(model, space, exe), DensityCoordinates(space), ())
     rho = np.ones((d, d)) / d
     initial = upload_array(exe, rho.reshape(d*d, 1))
     u = expm(-1j*dt*h)
@@ -667,7 +676,7 @@ def test_fp32_separated_bands_keep_within_band_coherences():
     bands = [1e8] * (d//2) + [-1e8] * (d//2)
     model = coherent(op(space, h + np.diag(bands)))
     exe = execution("native", precision="fp32")
-    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    flow = operator_flow(prepare_dynamics(model, space, exe), DensityCoordinates(space), ())
     rho = np.zeros((d, d))
     rho[:d//2, :d//2] = 2/d
     initial = upload_array(exe, rho.reshape(d*d, 1))
@@ -687,7 +696,7 @@ def test_fp32_dense_hermitian_with_nearby_levels_uses_hilbert_action():
     h = (a + a.T) / (2*np.sqrt(d))
     model = coherent(op(space, h))
     exe = execution("native", precision="fp32")
-    flow = operator_flow(prepare_dynamics(model, space, exe), OperatorSpace(space), ())
+    flow = operator_flow(prepare_dynamics(model, space, exe), DensityCoordinates(space), ())
     assert flow.linear is None
     rho = np.zeros((d, d))
     rho[0, 0] = 1
@@ -713,7 +722,7 @@ def test_constant_payload_expires_with_a_model_operand():
     def populate():
         second = Expression("identity", (), space, space)
         model = Dynamics._from_terms(None, (retained, second), ())
-        key = structured_density._constant_key(model, OperatorSpace(space), ())
+        key = structured_density._constant_key(model, DensityCoordinates(space), ())
         structured_density._retain_for_model(pool, key, "prepared", 256)
         assert pool.get(key) == "prepared"
         return ref(second)

@@ -8,7 +8,6 @@ from hilbera import (
     Instrument, HilbertSpace, Ket, SpaceError, dag, density, expectation, harmonic, identity,
     instrument_map, kraus_map, matrix, measurement_outcomes, scalar_value,
 )
-from hilbera.maps import OperatorSpace
 from hilbera.algebra.placement import place
 
 
@@ -60,11 +59,11 @@ def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
         expected = a1 & c0 if state is psi else density(a1 & c0)
         assert_allclose(matrix(out[1].state), matrix(expected))
     assert scalar_value(measurement_outcomes(f0, read)[0].state) == 1
-    weighted = instrument_map(read, 1, source=OperatorSpace(psi.space)) @ density(psi)
+    weighted = instrument_map(read, 1, source=psi.space) @ density(psi)
     assert_allclose(matrix(weighted), matrix(0.5 * density(a1 & c0)))
 
 
-def test_linear_superoperator_lift_preserves_joint_coherences_without_completing_blocks():
+def test_linear_superoperator_lift_and_explicit_projection_preserve_declared_action():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     L = (a0 @ dag(a0) + (a1 @ dag(a1)) @ (c0 @ dag(c1))) @ identity(A & C)
@@ -81,9 +80,14 @@ def test_linear_superoperator_lift_preserves_joint_coherences_without_completing
     assert_allclose(matrix(rect), matrix(0.5 * density((a1 & d0) & c1)))
 
     excited = A | C
-    restricted = kraus_map((identity(excited),), source=OperatorSpace(excited, blocks=(A, C)))
-    with pytest.raises(SpaceError, match="block-restricted"):
-        restricted @ density((excited.inclusion(A) @ a0) & b0)
+    included_a, included_c = excited.inclusion(A), excited.inclusion(C)
+    projectors = (included_a @ dag(included_a), included_c @ dag(included_c))
+    projection = kraus_map(projectors, source=excited)
+    aa, cc = included_a @ a0, included_c @ c0
+    before = density((aa & b0) + (cc & b1))
+    after = projection @ before
+    assert after.source == after.target == excited & B
+    assert_allclose(matrix(after), matrix(density(aa & b0) + density(cc & b1)))
 
 
 def test_operator_algebra_uses_the_declared_sum_or_product():

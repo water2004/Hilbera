@@ -1,4 +1,4 @@
-"""Execute a layout-bound operator map without collapsing its stage settings."""
+"""Execute a finite operator map without collapsing its mathematical domain or stage settings."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from ..dynamics.preparation import dynamics_owners, operator_flow, prepare_dynam
 from ..measurement.channels import prepare_kraus
 from .execution import execution, execution_defaults, validate_selection
 from .lowering import lowerer, single_history, storage_owners
-from .operator_space import basis_batches, expand_layout, grouped_density, pack_columns, ungrouped_density, unpack
+from .density_coordinates import basis_batches, grouped_density, pack_columns, ungrouped_density, unpack
 from .retention import ByteLRU
 
 if TYPE_CHECKING:
@@ -97,7 +97,13 @@ class _MapExecution:
     def coordinate_bytes(self):
         return self.bound.source.dim * self.bound.target.dim * (8 if self.output.fp32 else 16)
 
-    def apply(self, read):
+    def apply(self, read, support=None):
+        """Apply to this input and return its proved output support separately.
+
+        The binding and all matrix/LU caches keep the map's full mathematical
+        endpoints. Only an evolution leaf chooses compressed coordinates for
+        this particular input; a later input can select a different closure.
+        """
         part, exe = self.bound, self.output
         kind, terms = part.kind, part.terms
         r = exe.runtime
@@ -106,22 +112,32 @@ class _MapExecution:
         # reuse of endpoints that are accurate over the whole operator space.
         if kind in ("add", "subtract", "compose") and self.homogeneous and not self.contains_evolution:
             if (matrix := _matrix_cache(exe).get(self)) is not None:
-                return r.matmul(matrix, read(exe))
+                return r.matmul(matrix, read(exe)), None
         if self.export:
             (child,) = self.children
-            return exe.import_array(child.output, child.apply(read))
+            values, proved = child.apply(read, support)
+            return exe.import_array(child.output, values), proved
         if kind == "compose":
             left, right = self.children
-            middle = right.apply(read)
-            return left.apply((lambda _: middle) if self.homogeneous else _resident(middle, right.output))
+            middle, proved = right.apply(read, support)
+            return left.apply((lambda _: middle) if self.homogeneous else _resident(middle, right.output), proved)
         if kind in ("add", "subtract"):
+            from .support import union_support
+
             left, right = self.children
-            a = exe.import_array(left.output, left.apply(read))
-            b = a if right is left and not self.has_callback else exe.import_array(right.output, right.apply(read))
-            return r.linear([a, b], [1, 1 if kind == "add" else -1])
+            a, support_a = left.apply(read, support)
+            a = exe.import_array(left.output, a)
+            if right is left and not self.has_callback:
+                b, support_b = a, support_a
+            else:
+                b, support_b = right.apply(read, support)
+                b = exe.import_array(right.output, b)
+            proved = union_support(support_a, support_b)
+            return r.linear([a, b], [1, 1 if kind == "add" else -1]), proved
         if kind == "scale":
             (child,) = self.children
-            return r.linear([child.apply(read)], [terms[1]])
+            values, proved = child.apply(read, support)
+            return r.linear([values], [terms[1]]), (frozenset() if terms[1] == 0 else proved)
         if kind == "local":
             (inner,) = self.children
             _, axes, output_axes = terms
@@ -132,42 +148,48 @@ class _MapExecution:
                 # different configurations of a common spectator space.
                 return grouped_density(lane, read(lane), part.source.space, axes)
 
-            acted = inner.apply(grouped)
+            acted, _ = inner.apply(grouped)
             batches = acted.cols // (part.target.space.dim // inner.bound.target.space.dim)**2
-            return ungrouped_density(exe, acted, part.target.space, output_axes, batches)
+            return ungrouped_density(exe, acted, part.target.space, output_axes, batches), None
 
         values = read(exe)
         if kind == "identity":
-            return values
-        if kind == "layout":
-            return expand_layout(part.source, part.target, values, exe)
+            return values, support
         if kind == "coordinates":
-            return r.matmul(coordinates(self), values)
+            return r.matmul(coordinates(self), values), None
         if kind == "evolution":
             interval = terms[0]
-            flow = _evolution_flow(part, exe)
+            if not interval.segments or support == frozenset():
+                return values, support
+            from .effective_space import effective_coordinates
+
+            actual = (part.source if exe.backend == "qutip" or interval.adapter is not None else
+                      effective_coordinates(interval.model._on(part.source.space), silent=terms[1], support=support))
+            flow = _evolution_flow(part, exe, actual)
             if flow is not None:
+                packed = pack_columns(actual, values, exe)
                 options = interval.options
                 for start, duration in interval.segments:
-                    values = flow.apply(values, start, duration, **options)
-            return values
+                    packed = flow.apply(packed, start, duration, **options)
+                values = unpack(actual, packed, exe).view(part.target.dim, values.cols)
+            return values, actual.support
 
         assert kind == "kraus"
         actions = _kraus_actions(exe)
         operators = actions.get(part)
         if operators is None:
-            operators = prepare_kraus(lowerer(exe), terms[0], source=part.source, target=part.target)
+            operators = prepare_kraus(lowerer(exe), terms[0])
             actions.put(part, operators, 0)
         _, placement = terms
+        from .support import kraus_support
+
+        proved = kraus_support(part.support_terms, support)
         if placement is not None:
             axes, output_axes = placement
             columns = grouped_density(exe, values, part.source.space, axes)
             acted = r.kraus_columns(operators, columns)
-            return ungrouped_density(exe, acted, part.target.space, output_axes, values.cols)
-        if not part.source.blocks and not part.target.blocks:
-            return r.kraus_columns(operators, values)
-        columns = unpack(part.source, values, exe).view(part.source.space.dim**2, values.cols)
-        return pack_columns(part.target, r.kraus_columns(operators, columns), exe)
+            return ungrouped_density(exe, acted, part.target.space, output_axes, values.cols), proved
+        return r.kraus_columns(operators, values), proved
 
 
 def _kraus_storage(bound):
@@ -197,13 +219,8 @@ def build_plan(binding, owners, defaults, backend, device, precision):
     options = defaults, backend, device, precision
     if kind == "compose":
         left, right = terms
-        if right.kind == "layout":
-            # A coordinate inclusion need not run on a different device from its consumer.
-            left = left.plan(owners, *options)
-            right = _MapExecution(ref(right), left.first)
-        else:
-            right = right.plan(owners, *options)
-            left = left.plan(frozenset((right.output,)), *options)
+        right = right.plan(owners, *options)
+        left = left.plan(frozenset((right.output,)), *options)
         return _MapExecution(binding, left.output, (left, right))
     if kind in ("add", "subtract"):
         left, right = (term.plan(owners, *options) for term in terms)
@@ -219,8 +236,6 @@ def build_plan(binding, owners, defaults, backend, device, precision):
             owners = owners | dynamics_owners(interval.model)
     elif kind == "kraus":
         owners = owners | _kraus_storage(bound)[0]
-    elif kind == "layout" and len(owners) == 1:
-        return _MapExecution(binding, next(iter(owners)))
     stage_backend, stage_device, stage_precision = bound.selection
     if stage_backend is not None:
         backend = stage_backend
@@ -229,12 +244,12 @@ def build_plan(binding, owners, defaults, backend, device, precision):
     return _MapExecution(binding, execution(backend, device=device, precision=precision, owners=owners, defaults=defaults))
 
 
-def _evolution_flow(bound, exe):
+def _evolution_flow(bound, exe, actual=None):
     interval, silent = bound.terms
     if not interval.duration:
         return None
     model = prepare_dynamics(interval.model, bound.source.space, exe, interval.adapter)
-    return operator_flow(model, bound.source, silent)
+    return operator_flow(model, bound.source if actual is None else actual, silent)
 
 
 @cache
@@ -312,7 +327,7 @@ class _Materialization:
             return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
         workspace = max(bound.source.space.dim**2, bound.target.space.dim**2)
         basis = basis_batches(part.first, bound.source.dim, workspace)
-        return exe.runtime.join_columns(bound.target.dim, [part.apply(_resident(batch, part.first)) for batch in basis])
+        return exe.runtime.join_columns(bound.target.dim, [part.apply(_resident(batch, part.first))[0] for batch in basis])
 
 
 def coordinates(plan):

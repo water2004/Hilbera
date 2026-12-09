@@ -19,8 +19,8 @@ def test_rectangular_transition_drives_in_the_declared_sum():
     transition = ey @ dag(g)
     # The sum is Hermitian even though neither contribution is on its own.
     dynamics = coherent(pi / 2 * transition) + coherent(pi / 2 * dag(transition))
-    with pytest.raises(SpaceError, match="source layout"):
-        _ = evolution_map(dynamics, 1.0).source_layout
+    with pytest.raises(SpaceError, match="source"):
+        _ = evolution_map(dynamics, 1.0).source
     result = evolve(O.inclusion(G) @ g, dynamics, 1.0)
     assert isinstance(result, Ket)
     assert result.space == O
