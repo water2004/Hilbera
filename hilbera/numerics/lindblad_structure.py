@@ -4,12 +4,14 @@ from collections import defaultdict
 from functools import cached_property, reduce
 from operator import add
 
-from ..algebra.expression import expression_timed, scalar_is_real
+from ..algebra.expression import UnsupportedScalarExpression, expression_timed, scalar_is_real, scalar_programs
 from ..algebra.linear import dag, from_node
 from .tensor_support import local_terms
 from ..algebra.spaces import TensorSpace
+from .exact_coefficients import exact
 from .fourier import coefficient_matrices, mode_terms, operator_terms
-from .sparse_coordinates import HOST_COORDINATE_BYTES, HOST_COORDINATE_CAPACITY, accumulate, sparse_reader
+from .sparse_coordinates import (HOST_COORDINATE_BYTES, HOST_COORDINATE_CAPACITY, _TooManyEntries,
+                                 accumulate, adjoint, multiply, sparse_reader)
 
 
 # Bound persistent symbolic L†L expansion separately from disposable density
@@ -109,8 +111,58 @@ class LindbladStructure:
                     drift[dw] = drift[dw] + loss if dw in drift else loss
         return drift
 
+    @cached_property
+    def exact_drift_modes(self):
+        """Bounded drift coefficients, with arithmetic exact from original leaves.
+
+        Independence, removal of a frequency and time-independence share this
+        certificate. Never re-interpret already rounded L†L coefficients as
+        exact, or let cancellation or underflow erase a physical cross term.
+        """
+        capacity = HOST_COORDINATE_CAPACITY // 4
+        read = sparse_reader(exact.constant, capacity, number=exact)
+        matrices, stored = [], 0
+        try:
+            for group in self.groups:
+                modes = mode_terms(group, arithmetic=exact)
+                if modes is None:
+                    return None
+                matrix = {}
+                for frequency, terms in modes.items():
+                    entries = {}
+                    for weight, expression in terms:
+                        source = read(expression)
+                        if source is None:
+                            return None
+                        accumulate(entries, source, weight)
+                    stored += len(entries)
+                    if stored > capacity:
+                        return None
+                    matrix[frequency] = entries
+                matrices.append(matrix)
+            h, *channels = matrices
+            values = {frequency: {key: -1j * value for key, value in entries.items()}
+                      for frequency, entries in h.items()}
+            if sum(len(channel)**2 for channel in channels) * 384 > _DRIFT_EXPRESSION_BYTES:
+                return None
+            for channel in channels:
+                for w, left in channel.items():
+                    for v, right in channel.items():
+                        loss = multiply(adjoint(right), left, capacity)
+                        accumulate(values.setdefault(w-v, {}), loss, -.5)
+                        if sum(map(len, values.values())) + stored > capacity:
+                            return None
+        except (UnsupportedScalarExpression, _TooManyEntries, OverflowError):
+            return None
+        return {w: entries for w, entries in values.items() if entries}
+
     def constant_sparse_drift(self):
         """Prove that the amplitude drift has only its zero-frequency mode."""
+        if self.timed:
+            modes = self.exact_drift_modes
+            if modes is None or any(modes):
+                return None
+            return {key: complex(value) for key, value in modes.get(0, {}).items()}
         if any(self.modes[0] or ()) or self.drift_operators is None:
             return None
         read = sparse_reader(self.lower.scalar)
@@ -197,11 +249,21 @@ class LindbladStructure:
         # nonperiodic envelopes. Group terms with the same coefficient first.
         lower = self.lower
         groups = {}
+        coefficients = tuple(coefficient for coefficient, _ in self.groups[0]
+                             if expression_timed(coefficient))
+        try:
+            # Placement can recreate the same scalar expression for H_ab and
+            # its adjoint. Shared VM roots prove their coefficient equality
+            # without depending on incidental expression-node identity.
+            _, roots = scalar_programs(coefficients)
+            shared = dict(zip(coefficients, roots))
+        except UnsupportedScalarExpression:
+            shared = {coefficient: coefficient for coefficient in coefficients}
         for coefficient, term in self.groups[0]:
             if not expression_timed(coefficient):
                 groups.setdefault(None, []).append((lower.scalar(coefficient), term))
             elif scalar_is_real(coefficient):
-                groups.setdefault(coefficient, []).append((1, term))
+                groups.setdefault(shared[coefficient], []).append((1, term))
             else:
                 return False
         if not self._dense_validation(groups):

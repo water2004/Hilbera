@@ -208,7 +208,7 @@ def _exact_branches(state, instrument, backend, device, precision):
 
 def _exact_condition(branch, target, exe, prepared, input_pure, factored, single):
     from ..numerics.factor_states import factor_normalized, product_terms, validate_products
-    from ..numerics.resident import (CoordinateData, dense, linear, projector, resident_data,
+    from ..numerics.resident import (CoordinateData, linear, projector, resident_data,
                                     scaled, validate_conditioned)
 
     probability, outputs = branch

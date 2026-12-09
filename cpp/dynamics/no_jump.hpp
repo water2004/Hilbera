@@ -10,6 +10,7 @@
 namespace hb {
 
 class OperatorAction;
+class Generator;
 using SurvivalWeight = std::function<double(const Array&)>;
 using WaitingAction = std::function<void(Array&, double, bool)>;
 
@@ -39,11 +40,15 @@ public:
     // local flow keeps its own time ordering, including noncommuting modes.
     using LocalFlow = std::tuple<std::shared_ptr<NoJumpFlow>, Indices, Indices>;
     NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension, std::vector<LocalFlow> factors);
+    // Non-Fourier local coefficients reuse the existing native scalar program
+    // and deterministic no-jump action, including opaque CPU callbacks.
+    NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension, std::shared_ptr<Generator> generator);
     ~NoJumpFlow();
 
     static bool fits(std::size_t dimension, std::size_t modes) noexcept;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     bool useful() const noexcept;
+    bool checks_hamiltonian() const noexcept;
     double fastest() const noexcept;
     Array propagate(const Array& state, const Options& options) const;
 

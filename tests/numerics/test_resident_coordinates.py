@@ -118,3 +118,96 @@ def test_local_measurement_preserves_compact_storage_and_rng(monkeypatch, pure):
     assert isinstance(selected._expression.args[1], CoordinateData)
     expected = 1j*hb.matrix(b) if pure else hb.matrix(hb.density(b))
     assert_allclose(hb.matrix(selected), expected, atol=2e-15)
+
+
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+def test_coefficient_roundoff_does_not_strengthen_coordinate_support(precision):
+    from hilbera.numerics.support import support
+
+    system = _space(4)
+    a, b = system.basis[:2]
+    transition = b @ hb.dag(a)
+    # Host coefficient accumulation can round this to zero. The declared
+    # Boolean relation still contains a -> b, independently of that rounding.
+    amplitude = (1e16 * transition + transition) - 1e16 * transition
+    value = amplitude @ a
+    exe = execution_for(value._expression, precision=precision)
+    compact = resident_data(value._expression, exe)
+    assert isinstance(compact, CoordinateData)
+    assert compact.support == support(value._expression) == frozenset({(1, 0)})
+
+    result = hb.apply(hb.kraus_map(amplitude), hb.density(a), precision=precision)
+    assert isinstance(result._expression.args[1], CoordinateData)
+    assert support(result._expression) == frozenset({(1, 1)})
+
+
+def test_fp32_underflow_and_migration_do_not_reprove_zero_support():
+    from hilbera.numerics.support import support
+
+    system = _space(4)
+    a, b = system.basis[:2]
+    result = hb.apply(hb.kraus_map(2.**-100 * (b @ hb.dag(a))), hb.density(a), precision="fp32")
+    assert isinstance(result._expression.args[1], CoordinateData)
+    assert_allclose(hb.matrix(result), 0, atol=0)
+    assert support(result._expression) == frozenset({(1, 1)})
+    moved = hb.transfer(result, precision="fp64")
+    assert support(moved._expression) == frozenset({(1, 1)})
+
+
+def test_reused_coordinate_action_depends_on_new_values_without_retaining_states():
+    import gc
+    from weakref import ref
+
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+    from hilbera.numerics.resident import apply_left, kraus_data
+
+    system = _space(7)
+    matrix = np.diag(np.exp(.17j * np.arange(system.dim)))
+    operator = hb.operator(matrix, source=system)
+    exe = execution("native")
+    positions = (0, 1, 7, 8)
+    first_values = np.array([.3, -.2j, .2j, .7])
+    first = CoordinateData(upload_array(exe, first_values[:, None]), positions, 7, 7)
+    first_ref = ref(first)
+    kraus_data((operator._expression,), first, exe)
+    apply_left(operator._expression, first, exe)
+    del first
+    gc.collect()
+    assert first_ref() is None
+
+    # Reuse the geometry with different complex entries, then with a fresh
+    # equal tuple. Coordinate identity affects only preparation reuse.
+    for indices in (positions, tuple(list(positions))):
+        values = np.array([.17j, 2 - .4j, .8j, -.3])
+        current = CoordinateData(upload_array(exe, values[:, None]), indices, 7, 7)
+        full = np.zeros((7, 7), complex)
+        for index, value in zip(indices, values, strict=True):
+            full[index % 7, index // 7] = value
+        selected = kraus_data((operator._expression,), current, exe)
+        acted = apply_left(operator._expression, current, exe)
+        assert_allclose(export_array(exe, selected.materialize(exe)), matrix @ full @ matrix.conj().T, atol=2e-15)
+        assert_allclose(export_array(exe, acted.materialize(exe)), matrix @ full, atol=2e-15)
+
+
+def test_compact_trace_reuses_geometry_without_caching_the_old_operator():
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+    from hilbera.numerics.resident import traced_data
+
+    matter, field = _space(5), _space(3)
+    space = matter & field
+    exe = execution("native")
+    positions = (0, 3, 45, 48, 16)
+    # CoordinateData uses canonical sorted positions. The last source entry
+    # traces the second field basis state into the same retained diagonal.
+    positions = tuple(sorted(positions))
+    for weight in (1., .37j):
+        coefficients = np.array([weight * (i + .2j) for i in range(len(positions))])
+        data = CoordinateData(upload_array(exe, coefficients[:, None]), positions, 15, 15)
+        reduced = traced_data(data, space, matter, field, exe)
+        full = np.zeros((15, 15), complex)
+        for index, value in zip(positions, coefficients, strict=True):
+            full[index % 15, index // 15] = value
+        expected = np.trace(full.reshape(5, 3, 5, 3), axis1=1, axis2=3)
+        assert_allclose(export_array(exe, reduced.materialize(exe)), expected, atol=2e-15)

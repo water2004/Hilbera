@@ -13,7 +13,7 @@ from ..algebra.states import DensityOperator
 from ..maps import EvolutionInterval, OperatorMap
 from ..numerics.execution import execution, validate_selection
 from ..numerics.lowering import numeric_value, storage_info
-from ..numerics.density_coordinates import DensityCoordinates, pack, unpack
+from ..numerics.density_coordinates import DensityCoordinates, pack
 from ..numerics.effective_space import amplitude_support, effective_coordinates, hermitian_support
 from ..numerics.support import projector_support, support
 from ..numerics.states import State, state_data

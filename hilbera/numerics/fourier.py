@@ -129,11 +129,11 @@ def linear_summands(expression):
         yield op if c is _ONE else Expression("scale", (c, op), op.source, op.target)
 
 
-def mode_terms(terms, *, resolve=None):
+def mode_terms(terms, *, resolve=None, arithmetic=None):
     """The exact frequencies and constant terms; never sample an unknown function."""
     by_frequency = {}
     for coefficient, operator in terms:
-        modes = scalar_modes(coefficient, resolve=resolve)
+        modes = scalar_modes(coefficient, resolve=resolve, arithmetic=arithmetic)
         if modes is None:
             return None
         for frequency, weight in modes.items():

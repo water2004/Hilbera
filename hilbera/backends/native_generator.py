@@ -8,6 +8,7 @@ from ..algebra.expression import expression_timed, scalar_programs
 from ..algebra.linear import dag, from_node
 from ..algebra.spaces import factors
 from ..dynamics.backend import interior_bounds
+from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
 from ..numerics.fourier import operator_terms, period
 from ..numerics.lindblad_structure import LindbladStructure
@@ -15,6 +16,7 @@ from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import native_actions, sparse_action
 from ..numerics.sparse_coordinates import number_bytes, sparse_reader
 from ..numerics.tensor_drift import factorized_drift, factorized_modes
+from ..numerics.tensor_support import independent_terms
 
 
 def solver_options(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
@@ -61,7 +63,7 @@ class NativeGenerator:
         # They never become a smaller mathematical endpoint or channel list.
         self.positions, self._operators = positions, operators
 
-    def restricted(self, positions):
+    def restricted(self, positions, *, byte_budget=None):
         """Prepare one invariant Hilbert selection without changing its model.
 
         The caller supplies the whole-interval reachability closure. Check
@@ -75,6 +77,8 @@ class NativeGenerator:
         index = {position: i for i, position in enumerate(positions)}
         read = sparse_reader(self.structure.lower.scalar)
         operators = {}
+        item_bytes = 8 if self.exe.fp32 else 16
+        retained_bytes = len(positions) * (item_bytes + 8)
         for group_index, group in enumerate(self.structure.groups):
             for _, expression in group:
                 if expression in operators:
@@ -96,11 +100,17 @@ class NativeGenerator:
                             return None
                         if row in index:
                             selected[index[row], index[col]] = value
-                operators[expression] = sparse_action(self.exe, len(positions), len(positions), selected)
+                operators[expression] = selected
+                retained_bytes += 2 * len(selected) * (item_bytes + 8) + 16 * (len(positions) + 1)
+                if byte_budget is not None and retained_bytes >= byte_budget:
+                    return None
+        operators = {expression: sparse_action(self.exe, len(positions), len(positions), entries)
+                     for expression, entries in operators.items()}
         result = NativeGenerator(self.model, self.exe, positions=positions, operators=operators)
         # Reuse the mathematical proof and scalar decomposition, not a second
         # support analysis over invented subspace identities.
         result.structure = self.structure
+        result.coordinate_bytes = retained_bytes
         return result
 
     @cached_property
@@ -132,8 +142,7 @@ class NativeGenerator:
             if constant:
                 local = tuple((group, {0: entries}) for group, entries in constant)
         if not local:
-            local = factorized_modes(self.model.space, self.structure.drift_operators,
-                                     self.structure.lower.scalar, self.model._coherent_terms)
+            local = factorized_modes(self.model.space, self.structure.exact_drift_modes, self.model._coherent_terms)
         if not local or not all(NoJumpFlow.fits(prod(axes[i].dim for i in group), len(modes))
                                 for group, modes in local):
             return ()
@@ -143,6 +152,22 @@ class NativeGenerator:
     def drift_factors(self):
         return tuple((modes, *ket_permutation(self.exe, self.model.space, group))
                      for group, modes in self.factor_modes)
+
+    @cached_property
+    def callback_factors(self):
+        if self.positions is not None or self.exe.fp32 or not self.structure.timed or self.factor_modes:
+            return ()
+        groups = independent_terms(self.model.space, self.model._coherent_terms, self.model._collapse_terms)
+        local = tuple((axes, NativeGenerator(Dynamics._from_terms(space, h, l), self.exe))
+                      for axes, space, h, l, _ in groups)
+        # Local validation cannot reject a valid imaginary-identity cancellation
+        # between factors. Retain the original full check when independent
+        # Hermitian Hamiltonians have not been established.
+        return local if local and all(kernel.structure.verified_hamiltonian for _, kernel in local) else ()
+
+    @property
+    def waiting_axes(self):
+        return tuple(axes for axes, _ in self.factor_modes or self.callback_factors)
 
     @cached_property
     def static_drift(self):
@@ -177,6 +202,10 @@ class NativeGenerator:
             arrays = [(float(w), runtime.upload(n, n, number_bytes(entries.get((i, j), 0j)
                        for j in range(n) for i in range(n)))) for w, entries in modes.items()]
             local.append((NoJumpFlow(runtime, arrays, period(modes)), gather, restore))
+        if not local:
+            for axes, kernel in self.callback_factors:
+                gather, restore, n, _ = ket_permutation(self.exe, self.model.space, axes)
+                local.append((NoJumpFlow(runtime, n, kernel.core), gather, restore))
         return tuple(local)
 
     @cached_property
@@ -189,19 +218,12 @@ class NativeGenerator:
         if self.static_drift is not None:
             return 0
         bound = self.structure.max_frequency
-        if not bound or self.structure.drift_operators is None:
-            return bound
-        # Exact sparse cancellation may remove the fastest cross terms of a
-        # channel. An unknown representation retains its full symbolic band.
-        modes = self.structure.drift_operators
-        read = sparse_reader(self.structure.lower.scalar)
-        for w in sorted(modes, key=abs, reverse=True):
-            if not w:
-                break
-            values = read(modes[w]._expression)
-            if values is None or values:
-                return abs(w)
-        return 0
+        if not self.structure.timed:
+            return 0
+        # The same leaf-exact certificate used for tensor independence also
+        # guards band contraction. Numerical cancellation is not a proof.
+        modes = self.structure.exact_drift_modes
+        return bound if modes is None else max(map(abs, modes), default=0)
 
     def waiting(self, duration, *, mixed=False):
         # The core already applies these rates directly to ket columns or
@@ -212,7 +234,7 @@ class NativeGenerator:
             # The existing Generator already applies the compact constant
             # drift, or integrates its original scalar program when timed.
             return None
-        if self.drift_factors:
+        if self.waiting_axes:
             return self.product_waiting
         if "waiting_flow" in self.__dict__:
             return self.waiting_flow

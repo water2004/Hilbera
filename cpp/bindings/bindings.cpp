@@ -241,6 +241,7 @@ NB_MODULE(_core, module) {
                       std::vector<NoJumpFlow::LocalDrift>>(), nogil())
         .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
                       std::vector<NoJumpFlow::LocalFlow>>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::size_t, std::shared_ptr<Generator>>(), nogil())
         .def("propagate", &NoJumpFlow::propagate, nogil())
         .def_static("fits", &NoJumpFlow::fits);
     nb::class_<Generator>(module, "Generator")
@@ -249,6 +250,7 @@ NB_MODULE(_core, module) {
                       std::optional<OperatorAction>>(), "runtime"_a, "code"_a, "groups"_a,
              "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(), nogil())
         .def("coherent", &Generator::coherent, nogil())
+        .def("amplitude", &Generator::amplitude, nogil())
         .def("density", &Generator::density, nogil())
         .def("density_matrix", &Generator::density_matrix, nogil())
         .def("density_projected", &Generator::density_projected, "state"_a, "options"_a,

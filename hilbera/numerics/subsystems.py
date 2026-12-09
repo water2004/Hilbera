@@ -11,7 +11,7 @@ from ..algebra.space_base import UNIT
 from ..algebra.spaces import Space, tensor_quotient
 from ..algebra.states import DensityOperator, density
 from .basis_order import combination_indices, invert_indices
-from .lowering import changed_precision, execution_for, lowerer, numeric_value, single_history
+from .lowering import changed_precision, execution_for, numeric_value, single_history
 from .states import validated_state_buffer
 from .support import traced_support
 
@@ -70,13 +70,14 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
     factored = factor_partial_trace(state, over, exe)
     if factored is not None:
         return factored
-    retained_support = traced_support(expr, kept, discarded, pure=pure)
     from .resident import dense, resident_data, traced_data
 
     coords = resident_data(expr, exe)
     r = exe.runtime
     reduced = traced_data(coords, space, kept, discarded, exe, pure=pure)
+    retained_support = None
     if reduced is None:
+        retained_support = traced_support(expr, kept, discarded, pure=pure)
         coords = dense(coords, exe)
         ix = _trace_indices(exe, kept, discarded, pure)
         if pure:

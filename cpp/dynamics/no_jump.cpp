@@ -1,4 +1,5 @@
 #include "no_jump.hpp"
+#include "generator.hpp"
 #include "operators/density_ops.hpp"
 #include "operators/operator_action.hpp"
 #include "propagation/exponential.hpp"
@@ -198,6 +199,7 @@ struct NoJumpFlow::Impl {
     };
 
     std::shared_ptr<Runtime> runtime;
+    std::shared_ptr<Generator> generator;
     std::size_t dim = 0, compact_size = 0;
     double period, fastest = 0, driven_fastest = 0;
     double scalar_loss = -1;
@@ -209,6 +211,13 @@ struct NoJumpFlow::Impl {
     std::vector<Block> blocks;
     std::vector<Factor> factors;
     std::vector<PeriodMap> period_cache;
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t dimension, std::shared_ptr<Generator> value)
+        : runtime(std::move(rt)), generator(std::move(value)), dim(dimension),
+          period(std::numeric_limits<double>::infinity()), useful(true) {
+        if (!runtime || !dim || !generator || !generator->matches(*runtime, dim))
+            throw std::invalid_argument("local no-jump generator and runtime disagree");
+    }
 
     Impl(std::shared_ptr<Runtime> rt, std::size_t dimension,
          std::vector<NoJumpFlow::LocalDrift> local)
@@ -587,6 +596,23 @@ struct NoJumpFlow::Impl {
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold, const SurvivalWeight& weight) {
         auto& rt = *runtime;
+        if (generator) {
+            Array out;
+            const auto apply = [&](Array& target, double duration, bool) {
+                const Options options{clock.start + elapsed, duration, clock.rtol / 16, clock.atol / 16, clock.max_step};
+                if (!mixed) {
+                    target = generator->amplitude(state, options);
+                } else {
+                    auto matrix = generator->amplitude(runtime_ops::identity(rt, dim), options);
+                    auto left = rt.empty(dim, dim);
+                    target = rt.empty(state.rows, state.cols);
+                    rt.gemm(left, matrix, state.view(dim, dim), false, false, 1, 0);
+                    auto square = target.view(dim, dim);
+                    rt.gemm(square, left, matrix, false, true, 1, 0);
+                }
+            };
+            return wait_on_propagator(rt, out, elapsed, clock, initial_weight, threshold, apply, weight);
+        }
         // Leave room for norm evaluation and, for density input, both sides
         // of the amplitude action. Tensor factors share the same budget.
         const double spectral_budget = clock.rtol / (mixed ? 32 : 16);
@@ -638,7 +664,7 @@ struct NoJumpFlow::Impl {
                 for (std::size_t i = 0; i < factors.size(); ++i) {
                     auto& factor = factors[i];
                     Array exponential;
-                    if (!factor.flow->fastest) {
+                    if (!factor.flow->fastest && !factor.flow->generator) {
                         exponential = local[i].propagator({}, 0, duration, retain && !known_jump);
                     } else {
                         auto local_clock = Clock({clock.start + elapsed, duration,
@@ -737,6 +763,10 @@ NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
                       std::vector<LocalFlow> factors)
     : impl_(std::make_shared<Impl>(std::move(runtime), dimension, std::move(factors))) {}
 
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
+                      std::shared_ptr<Generator> generator)
+    : impl_(std::make_shared<Impl>(std::move(runtime), dimension, std::move(generator))) {}
+
 NoJumpFlow::~NoJumpFlow() = default;
 
 bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
@@ -753,6 +783,10 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
 }
 
 bool NoJumpFlow::useful() const noexcept { return impl_->useful; }
+bool NoJumpFlow::checks_hamiltonian() const noexcept {
+    return bool(impl_->generator) || (!impl_->factors.empty() && std::all_of(
+        impl_->factors.begin(), impl_->factors.end(), [](const Impl::Factor& value) { return bool(value.flow->generator); }));
+}
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 
 Array NoJumpFlow::propagate(const Array& state, const Options& options) const {

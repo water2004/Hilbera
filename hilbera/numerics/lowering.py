@@ -13,7 +13,7 @@ from ..algebra.space_base import UNIT
 from ..algebra.linear import Operator, _Linear, from_expression, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
-from .basis_order import combination_permutations, permuted_indices, shape
+from .basis_order import combination_permutations, shape
 from .execution import execution
 from .operator_action import native_actions
 from .sparse_coordinates import number_bytes

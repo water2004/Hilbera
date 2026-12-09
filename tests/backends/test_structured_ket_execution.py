@@ -124,9 +124,10 @@ def test_collective_jump_retains_exact_relative_phase_and_gram_cross_terms():
     result = try_factor_trajectory(initial, prepared, ((0, .3),),
                                   dict(rtol=None, atol=None, max_step=None), stream,
                                   observe=lambda *event: events.append(event))
-    view = product_terms(result._expression)
-    assert len(view.terms) == 2
-    assert view.elements == 64 < initial.space.dim
+    # Once the local safe supports are combined, four joint coordinates are
+    # cheaper than two products of two two-component factors.
+    assert isinstance(result._expression.args[1], CoordinateData)
+    assert result._expression.args[1].size == 4 < initial.space.dim
     assert stream.count == 3
     assert events[0][0] == pytest.approx(.1, abs=3e-12)
     assert_allclose(events[0][1], [exp(-.2), exp(-.2)], atol=3e-12)
@@ -136,7 +137,7 @@ def test_collective_jump_retains_exact_relative_phase_and_gram_cross_terms():
                                 1j * np.exp(-.04j) * (ea & gb)) / sqrt(2)
     assert_allclose(hb.matrix(result), hb.matrix(expected), atol=3e-11)
     continued = hb.evolve(result, hb.coherent(.7 * (ea @ hb.dag(ea))), .2)
-    assert product_terms(continued._expression).elements < initial.space.dim
+    assert continued._expression.args[1].size == 4
     assert_allclose(hb.matrix(continued), hb.matrix(expected -
                     (1-np.exp(-.14j))*1j*np.exp(-.075j)*(ea & gb)/sqrt(2)), atol=3e-11)
     # After this first plus jump, the minus collective channel is dark only
@@ -231,3 +232,124 @@ def test_fp32_keeps_joint_event_precision_protection():
     actual = hb.sample_evolution(initial, model, .3, precision="fp32", rng=Draws((.7, .2, 1e-5)))
     reference = hb.sample_evolution(initial, model, .3, precision="fp64", rng=Draws((.7, .2, 1e-5)))
     assert_allclose(hb.matrix(actual), hb.matrix(reference), atol=3e-5)
+
+
+def test_product_trajectory_retains_compact_local_factors_and_exact_two_term_state():
+    a, b = _space(64), _space(64)
+    local = 16
+    coefficient = np.exp(.31j*np.arange(local)) / sqrt(local)
+    initial_local = np.zeros(64, complex)
+    initial_local[:local] = coefficient
+    initial = hb.ket(initial_local, space=a) & hb.ket(initial_local.conjugate(), space=b)
+    h = np.diag(np.linspace(0, .6, local))
+    l = np.zeros((local, local), complex)
+    l[0, 1:] = 1/sqrt(local-1)
+    full_h, full_l = np.zeros((64,64), complex), np.zeros((64,64), complex)
+    full_h[:local,:local], full_l[:local,:local] = h, l
+    ha, hb_local = hb.operator(full_h, source=a, target=a), hb.operator(.7*full_h, source=b, target=b)
+    la, lb = hb.operator(full_l, source=a, target=a), hb.operator(full_l, source=b, target=b)
+    model = hb.coherent(ha+hb_local) + hb.dissipator((la+1j*lb)/sqrt(2)) + hb.dissipator((la-1j*lb)/sqrt(2))
+    ga, gb = -1j*h-.5*l.conj().T@l, -.7j*h-.5*l.conj().T@l
+    delay, duration = .13, .4
+    ua, ub = expm(delay*ga)@coefficient, expm(delay*gb)@coefficient.conjugate()
+    threshold = np.vdot(ua,ua).real*np.vdot(ub,ub).real
+    before = np.kron(ua,ub)
+    jump = (np.kron(l,np.eye(local))+1j*np.kron(np.eye(local),l))/sqrt(2)
+    expected = jump@before
+    expected /= np.linalg.norm(expected)
+    expected = np.kron(expm((duration-delay)*ga),expm((duration-delay)*gb))@expected
+    expected /= np.linalg.norm(expected)
+    stream, events = Draws((threshold,0.,1e-8)), []
+    result = try_factor_trajectory(initial, prepare_dynamics(model,initial.space,execution()), ((0,duration),),
+                                  dict(rtol=None,atol=None,max_step=None),stream,
+                                  observe=lambda *event: events.append(event))
+    view = product_terms(result._expression)
+    assert len(view.terms) == 2
+    assert view.elements == 64
+    assert all(isinstance(part.args[1],CoordinateData) and part.args[1].values.rows == 16
+               for _,parts in view.terms for part in parts)
+    assert events[0][0] == pytest.approx(delay,abs=2e-10)
+    assert stream.count == 3
+    positions = [i*64+j for i in range(local) for j in range(local)]
+    assert_allclose(hb.matrix(result)[positions,0],expected,atol=3e-10)
+
+
+def test_factor_proof_does_not_use_rounded_cross_loss_cancellation_or_underflow():
+    a,b = _space(2),_space(2)
+    la,lb = a.basis[0]@hb.dag(a.basis[1]),b.basis[0]@hb.dag(b.basis[1])
+    model = hb.dissipator(1e8*(la+lb))+hb.dissipator(la+lb)+hb.dissipator(1e8*(la-lb))
+    kernel = prepare_dynamics(model,a&b,execution()).generator.full
+    # The three cross coefficients are 1e16 + 1 - 1e16. A floating
+    # accumulation loses the middle term, but the exact drift is coupled.
+    assert not kernel.factor_modes
+    tiny = prepare_dynamics(hb.dissipator(1e-200*(la+lb)),a&b,execution()).generator.full
+    assert not tiny.factor_modes
+
+
+def test_waiting_band_uses_the_same_exact_cross_loss_certificate():
+    space = _space(3)
+    ground, a, b = space.basis
+    left, right = ground@hb.dag(a), hb.harmonic(913)*(ground@hb.dag(b))
+    phase = hb.harmonic(913)
+    models = (
+        hb.dissipator(1e8*(left+right))+hb.dissipator(left+right)+hb.dissipator(1e8*(left-right)),
+        hb.dissipator(1e-200*(left+right)),
+        hb.dissipator(hb.exp(.1)*(left+right)),
+        hb.dissipator((1+(1e16*phase+phase-1e16*phase))*left),
+    )
+    for model in models:
+        kernel = prepare_dynamics(model, space, execution()).generator.full
+        # Floating loss construction either erases the nonzero fast cross
+        # coefficient or cannot certify it. Neither permits a constant wait.
+        assert kernel.static_drift is None
+        assert kernel.waiting_frequency == 913
+    balanced = hb.dissipator(left+right)+hb.dissipator(left-right)
+    kernel = prepare_dynamics(balanced, space, execution()).generator.full
+    assert kernel.static_drift is not None
+    assert kernel.waiting_frequency == 0
+    # Integer Fourier powers use the same exact domain on every supported
+    # Python version, including versions before Fraction.is_integer exists.
+    powered = prepare_dynamics(hb.dissipator((1+hb.harmonic(913))**2*left),
+                               space, execution()).generator.full
+    assert powered.structure.exact_drift_modes is not None
+    assert powered.waiting_frequency == 1826
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_independent_nonfourier_nojump_keeps_absolute_time_and_native_event(opaque):
+    a,b = _space(10),_space(10)
+    ga,ea = a.basis[:2]
+    gb,eb = b.basis[:2]
+    la,lb = ga@hb.dag(ea),gb@hb.dag(eb)
+    control = {"scale":1.}
+    envelope = (abs(hb.time_coefficient(lambda t: control["scale"]*(1+.2*t))) if opaque
+                else 1+.2*hb.t)
+    h = (.3*envelope*(la+hb.dag(la))+.2*hb.t**2*(ea@hb.dag(ea)) +
+         .4*(1-.1*hb.t)*(lb+hb.dag(lb))+.15*hb.t*(eb@hb.dag(eb)))
+    model = hb.coherent(h)+hb.dissipator((.7+.2*hb.t)*la)+hb.dissipator((.6+.1*hb.t**2)*lb)
+    initial = ea&eb
+    prepared = prepare_dynamics(model,initial.space,execution())
+    assert not prepared.generator.full.factor_modes
+    assert len(prepared.generator.full.callback_factors) == 2
+    l=np.array([[0,1],[0,0]],complex)
+    x,z,eye=l+l.conj().T,np.diag([0,1]),np.eye(2)
+
+    def h_reference(t):
+        return (np.kron(.3*control["scale"]*(1+.2*t)*x+.2*t*t*z,eye)+
+                np.kron(eye,.4*(1-.1*t)*x+.15*t*z))
+
+    def channels(t):
+        return ((.7+.2*t)*np.kron(l,eye),(.6+.1*t*t)*np.kron(eye,l))
+
+    for scale in ((1.,1.4) if opaque else (1.,)):
+        control["scale"]=scale
+        values=(.8,.25,1e-6)
+        expected,events=_reference(h_reference,channels,[0,0,0,1],.17,.6,Draws(values))
+        actual_events=[]
+        result=try_factor_trajectory(initial,prepared,((.17,.6),),
+                                     dict(rtol=1e-10,atol=1e-12,max_step=.05),Draws(values),
+                                     observe=lambda *event:actual_events.append(event))
+        assert result._expression.args[1].size == 4
+        assert_allclose(actual_events[0][0],events[0][0],atol=2e-9)
+        assert_allclose(actual_events[0][1],events[0][1],atol=2e-9)
+        assert_allclose(hb.matrix(result)[[0,1,10,11],0],expected,atol=2e-9)

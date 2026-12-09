@@ -10,29 +10,37 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
-from math import isfinite, sqrt
+from functools import cached_property
+from math import isfinite
+from weakref import ref
 
 from .sparse_coordinates import HOST_COORDINATE_CAPACITY, csr_entries, number_bytes, sparse_reader
 from .retention import ByteLRU
 
 
 _geometry = ByteLRU(16 * 2**20, 256)
+_actions = ByteLRU(16 * 2**20, 128)
+_NO_ACTION = object()
 
 
 def _coordinate_plan(function):
     """Share bounded coordinate plans without retaining numerical state arrays."""
     def cached(*args):
-        key = function, args
-        result = _geometry.get(key)
-        if result is not None:
-            return result
+        # Resident views reuse the same immutable coordinate tuple. Value
+        # hashing that tuple on every normalization/gather made a cache hit
+        # O(k), often several times per stage. Retain the arguments in the
+        # value so identities cannot be recycled while this entry is live.
+        key = function, tuple((tuple, id(arg)) if isinstance(arg, (tuple, frozenset)) else arg for arg in args)
+        known = _geometry.get(key)
+        if known is not None:
+            return known[1]
         result = function(*args)
         # Account conservatively for tuples, integer positions, pair support
         # sets and uploaded indices in one shared pool, rather than several
         # unrelated unbounded proofs of the same zeros.
         entries = sum(len(arg) for arg in args if isinstance(arg, (tuple, frozenset)))
-        return _geometry.put(key, result, 256 * max(1, entries))
+        _geometry.put(key, (args, result), 256 * max(1, entries))
+        return result
     return cached
 
 
@@ -338,16 +346,51 @@ def validate_conditioned(data, tolerance, exe, prepared):
             raise ValueError("conditional density must be positive semidefinite")
 
 
-def _apply_entries(data, entries, out_rows, out_cols, exe, *, positions=None):
-    """Apply a bounded sparse linear coordinate map using the existing SpMM."""
+def _action_key(kind, data, exe, expressions=(), geometry=()):
+    # An action depends on coordinates and immutable mathematical operands,
+    # never on the numerical entries of this particular state. Weak model
+    # keys release preparation when its expression owners disappear.
+    return kind, exe, data.rows, data.cols, id(data.indices), tuple(map(ref, expressions)), geometry
+
+
+def _known_action(key):
+    known = _actions.get(key)
+    return None if known is None else known[1]
+
+
+def _store_action(key, plan, data, exe, expressions=(), entries=0):
+    from ..algebra.expression import expression_has_callback
+
+    if any(expression_has_callback(expr) for expr in expressions):
+        return plan
+    output_size = 0 if plan is _NO_ACTION else len(plan[0])
+    # The source/output index tuples and possible validation/support plans
+    # have Python overhead; the uploaded CSR adds ordinary Runtime payload.
+    cost = 256 * max(1, len(data.indices) + output_size)
+    cost += entries * ((8 if exe.fp32 else 16) + 8) + 8 * (output_size + 1)
+    _actions.put(key, (data.indices, plan), cost, owners=expressions)
+    return plan
+
+
+def _run_action(data, plan, exe):
+    positions, rows, cols, action = plan
+    values = (exe.runtime.full(len(positions), 1, 0) if action is None else
+              exe.runtime.spmm(action, data.values))
+    return retained(values, positions, rows, cols, exe)
+
+
+def _apply_entries(data, entries, out_rows, out_cols, exe, *, positions=None, key=None, expressions=()):
+    """Prepare once, then apply the existing SpMM to each new state payload."""
     output = tuple(sorted({i for i, _ in entries})) if positions is None else positions
-    if not entries:
-        return retained(exe.runtime.full(len(output), 1, 0), output, out_rows, out_cols, exe)
-    lookup = {i: j for j, i in enumerate(output)}
-    mapped = {(lookup[i], j): z for (i, j), z in entries.items()}
-    action = exe.runtime.sparse(len(output), data.size, *csr_entries(len(output), mapped))
-    values = exe.runtime.spmm(action, data.values)
-    return retained(values, output, out_rows, out_cols, exe)
+    action = None
+    if entries:
+        lookup = {i: j for j, i in enumerate(output)}
+        mapped = {(lookup[i], j): z for (i, j), z in entries.items()}
+        action = exe.runtime.sparse(len(output), data.size, *csr_entries(len(output), mapped))
+    plan = output, out_rows, out_cols, action
+    if key is not None:
+        _store_action(key, plan, data, exe, expressions, len(entries))
+    return _run_action(data, plan, exe)
 
 
 def apply_left(expr, data, exe):
@@ -360,11 +403,18 @@ def apply_left(expr, data, exe):
         return lower.apply(expr, data)
     if expr.operation == "identity":
         return data
+    expressions = (expr,)
+    key = _action_key("left", data, exe, expressions)
+    known = _known_action(key)
+    if known is not None:
+        return lower.apply(expr, dense(data, exe)) if known is _NO_ACTION else _run_action(data, known, exe)
     proved = compose_support(support(expr), data.support, expr.target.dim, expr.source.dim, data.cols)
     if proved is None:
+        _store_action(key, _NO_ACTION, data, exe, expressions)
         return lower.apply(expr, dense(data, exe))
     coordinates = sparse_reader(lower.scalar)(expr)
     if coordinates is None:
+        _store_action(key, _NO_ACTION, data, exe, expressions)
         return lower.apply(expr, dense(data, exe))
     by_column = defaultdict(list)
     for (i, j), z in coordinates.items():
@@ -375,9 +425,11 @@ def apply_left(expr, data, exe):
         for i, z in by_column.get(row, ()):
             entries[i + expr.target.dim * col, k] = z
         if len(entries) > 4 * HOST_COORDINATE_CAPACITY:
+            _store_action(key, _NO_ACTION, data, exe, expressions)
             return lower.apply(expr, dense(data, exe))
     positions = tuple(sorted(i + expr.target.dim*j for i, j in proved))
-    return _apply_entries(data, entries, expr.target.dim, data.cols, exe, positions=positions)
+    return _apply_entries(data, entries, expr.target.dim, data.cols, exe, positions=positions,
+                          key=key, expressions=expressions)
 
 
 def kraus_data(expressions, data, exe):
@@ -392,8 +444,14 @@ def kraus_data(expressions, data, exe):
 
     if not isinstance(data, CoordinateData):
         return None
+    expressions = tuple(expressions)
+    key = _action_key("kraus", data, exe, expressions)
+    known = _known_action(key)
+    if known is not None:
+        return None if known is _NO_ACTION else _run_action(data, known, exe)
     proved = kraus_support(expressions, data.support)
     if proved is None:
+        _store_action(key, _NO_ACTION, data, exe, expressions)
         return None
     read = sparse_reader(lowerer(exe).scalar)
     entries = defaultdict(complex)
@@ -401,6 +459,7 @@ def kraus_data(expressions, data, exe):
     for expr in expressions:
         coords = read(expr)
         if coords is None:
+            _store_action(key, _NO_ACTION, data, exe, expressions)
             return None
         by_column = defaultdict(list)
         for (i, j), z in coords.items():
@@ -409,12 +468,13 @@ def kraus_data(expressions, data, exe):
             row, col = position % data.rows, position // data.rows
             left, right = by_column.get(row, ()), by_column.get(col, ())
             if len(left) * len(right) + len(entries) > 4 * HOST_COORDINATE_CAPACITY:
+                _store_action(key, _NO_ACTION, data, exe, expressions)
                 return None
             for i, a in left:
                 for j, b in right:
                     entries[i + target * j, k] += a * b.conjugate()
     positions = tuple(sorted(i + target*j for i, j in proved))
-    return _apply_entries(data, entries, target, target, exe, positions=positions)
+    return _apply_entries(data, entries, target, target, exe, positions=positions, key=key, expressions=expressions)
 
 
 def traced_data(data, space, kept, discarded, exe, *, pure=False):
@@ -426,6 +486,10 @@ def traced_data(data, space, kept, discarded, exe, *, pure=False):
         data = projector(data, exe)
         if not isinstance(data, CoordinateData):
             return None
+    key = _action_key("trace", data, exe, geometry=(space, kept, discarded))
+    known = _known_action(key)
+    if known is not None:
+        return _run_action(data, known, exe)
     cache = {}
 
     def split(index):
@@ -444,7 +508,7 @@ def traced_data(data, space, kept, discarded, exe, *, pure=False):
         j, b = split(position // data.rows)
         if a == b:
             entries[i + kept.dim * j, k] = 1
-    return _apply_entries(data, entries, kept.dim, kept.dim, exe)
+    return _apply_entries(data, entries, kept.dim, kept.dim, exe, key=key)
 
 
 def resident_data(expr, exe):

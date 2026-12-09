@@ -8,6 +8,7 @@ from math import isfinite, prod
 from ..algebra.expression import UnsupportedScalarExpression, expression_timed, scalar_program
 from ..algebra.placement import tensor_lift
 from ..algebra.spaces import factors, tensor_product
+from .exact_coefficients import exact
 from .sparse_coordinates import HOST_COORDINATE_CAPACITY, _TooManyEntries, accumulate, adjoint, multiply, sparse_reader
 from .tensor_support import local_terms, support_components
 
@@ -97,7 +98,7 @@ def factorized_drift(space, groups, scalar):
             raise _Unproven
         # Do not resolve coordinate-derived scalars by accessing a runtime.
         scalar_program(expr)
-        value = complex(scalar(expr))
+        value = exact.constant(expr)
         if not _finite(value):
             raise _Unproven
         return value
@@ -133,7 +134,7 @@ def factorized_drift(space, groups, scalar):
         return None
     component_of = {axis: i for i, axes in enumerate(components) for axis in axes}
     dims = tuple(prod(leaves[axis].dim for axis in axes) for axes in components)
-    read = sparse_reader(constant)
+    read = sparse_reader(constant, HOST_COORDINATE_CAPACITY // 4, number=exact)
 
     @cache
     def grouped(axes, term):
@@ -199,15 +200,16 @@ def factorized_drift(space, groups, scalar):
 
     if not all(_finite(value) for entries in drifts.values() for value in entries.values()):
         return None
-    return tuple((components[i], entries) for i, entries in sorted(drifts.items()) if entries)
+    return tuple((components[i], {key: complex(value) for key, value in entries.items()})
+                 for i, entries in sorted(drifts.items()) if entries)
 
 
-def factorized_modes(space, modes, scalar, coherent=()):
+def factorized_modes(space, values, coherent=()):
     """Prove a common tensor partition of every Fourier drift coefficient.
 
-    ``modes`` is the full -iH-sum(L†L)/2 expansion. In particular the caller
-    must retain *all* pairs of modes within one amplitude before combining
-    equal difference frequencies. This bounded fallback also detects exact
+    Each original amplitude retains *all* pairs of modes before combining
+    equal difference frequencies. The same sparse/Fourier readers perform
+    exact coefficient arithmetic from the declared leaves. This also detects
     cancellation between collective channels without sampling time.
 
     The proof compares actual declared sparse coefficients, including every
@@ -215,12 +217,14 @@ def factorized_modes(space, modes, scalar, coherent=()):
     numerical tolerance. Failure simply retains the general joint flow.
     """
     leaves = factors(space)
-    if len(leaves) < 2 or modes is None:
+    if len(leaves) < 2 or values is None:
         return None
     dims = tuple(leaf.dim for leaf in leaves)
     dimension = space.dim
-    read = sparse_reader(scalar)
-    values, stored = {}, 0
+    capacity = HOST_COORDINATE_CAPACITY // 4
+    if not values:
+        return ()
+    stored = 0
     supports = [(axis,) for axis in range(len(leaves))]
     for expression in coherent:
         local = local_terms(space, (expression,), ())
@@ -233,16 +237,12 @@ def factorized_modes(space, modes, scalar, coherent=()):
             coordinates[index] = _coordinates(index, dims)
         return coordinates[index]
 
-    for frequency, operator in modes.items():
-        entries = read(operator._expression)
-        if entries is None:
-            return None
+    for frequency, entries in values.items():
         stored += len(entries)
-        if stored + dimension * len(leaves) > HOST_COORDINATE_CAPACITY:
+        if stored + dimension * len(leaves) > capacity:
             return None
         if not entries:
             continue
-        values[frequency] = entries
         for row, col in entries:
             if row != col:
                 supports.append(tuple(i for i, (a, b) in enumerate(zip(digits(row), digits(col))) if a != b))
@@ -304,4 +304,6 @@ def factorized_modes(space, modes, scalar, coherent=()):
         for group, entries_local in enumerate(local):
             if entries_local:
                 result[group][frequency] = entries_local
-    return tuple((axes, group) for axes, group in zip(components, result) if group)
+    return tuple((axes, {w: {key: complex(value) for key, value in entries.items()}
+                         for w, entries in group.items()})
+                 for axes, group in zip(components, result) if group)

@@ -6,6 +6,7 @@ from ..numerics.tensor_support import independent_terms, local_terms
 from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution as select, uniform
+from ..numerics.sparse_coordinates import sparse_reader
 from .native_generator import NativeGenerator, solver_options
 from .structured_density import DensityFlow, tensor_density_flow
 
@@ -41,6 +42,29 @@ class _Prepared:
     def full(self):
         return NativeGenerator(self.model, self.exe)
 
+    @cached_property
+    def _tensor_bytes(self):
+        """Compare retained operands and permutation traffic with compact CSR.
+
+        A few deleted amplitudes do not justify repeating small factor
+        operators across all spectator coordinates. This cost is in bytes,
+        not a handwritten Hilbert-dimension threshold.
+        """
+        kernels = self.components or (((self.axes, self._kernel, ()),) if self.axes else ())
+        if not kernels:
+            return None
+        size, total = (8 if self.exe.fp32 else 16), 0
+        for axes, kernel, _ in kernels:
+            read = sparse_reader(kernel.structure.lower.scalar)
+            expressions = {expr for group in kernel.structure.groups for _, expr in group}
+            for expr in expressions:
+                entries = read(expr)
+                n = kernel.model.space.dim
+                total += (n*n*size if entries is None else
+                          min(n*n*size, 2*len(entries)*(size+8)+16*(n+1)))
+            total += 16*self.model.space.dim
+        return total + self.model.space.dim*size
+
     def compact(self, positions, *, sampled=False):
         """The same ket executor on a proved invariant coordinate selection."""
         if sampled and self.exe.fp32:
@@ -53,7 +77,7 @@ class _Prepared:
             return None
         saved = self.__dict__.setdefault("_compact", {})
         if positions not in saved:
-            kernel = self.full.restricted(positions)
+            kernel = self.full.restricted(positions, byte_budget=self._tensor_bytes)
             result = None
             if kernel is not None:
                 result = object.__new__(_Prepared)

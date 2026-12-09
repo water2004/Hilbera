@@ -34,6 +34,8 @@ public:
     // The members below lock the runtime. A callback must not restart the
     // same prepared generator while it is already executing.
     Array coherent(const Array& state, const Options& options) const;
+    Array amplitude(const Array& state, const Options& options) const;
+    bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     // Column-major vectorizations of d-by-d matrices, one per column.
     // Silent channels contribute loss but no recycling. No normalization.
     Array density(const Array& state, const Options& options,

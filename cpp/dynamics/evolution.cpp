@@ -176,6 +176,23 @@ Array Generator::coherent(const Array& state, const Options& options) const {
     return impl.deterministic(state, clock, GeneratorMode::coherent, {});
 }
 
+Array Generator::amplitude(const Array& state, const Options& options) const {
+    auto& impl = *evolution_;
+    auto& kernel = impl.kernel;
+    const Clock clock(options, kernel.rt());
+    if (!state.rows || (kernel.dimension() && state.rows != kernel.dimension()))
+        throw std::invalid_argument("amplitude propagation requires d-by-columns input");
+    std::lock_guard lock(kernel.rt().mutex);
+    kernel.begin_operation();
+    check_finite(kernel.rt(), state);
+    return impl.deterministic(state, clock, GeneratorMode::no_jump, {});
+}
+
+bool Generator::matches(const Runtime& runtime, std::size_t dimension) const noexcept {
+    const auto& kernel = evolution_->kernel;
+    return &kernel.rt() == &runtime && (!kernel.dimension() || kernel.dimension() == dimension);
+}
+
 Array Generator::density(const Array& state, const Options& options, const std::vector<Index>& silent) const {
     auto& impl = *evolution_;
     auto& kernel = impl.kernel;

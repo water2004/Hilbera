@@ -33,6 +33,15 @@ class DensityCoordinates:
                 raise ValueError("density coordinates must be distinct indices in End(H)")
             object.__setattr__(self, "positions", positions)
 
+    @cached_property
+    def _hash(self):
+        return hash((self.space, self.positions))
+
+    def __hash__(self):
+        # The immutable selection is reused by every stage. Hash its long
+        # coordinate tuple once while retaining ordinary value equality.
+        return self._hash
+
     @property
     def restricted(self):
         return self.positions is not None

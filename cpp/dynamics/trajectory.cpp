@@ -51,7 +51,8 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     const auto* prepared = waiting_flow;
     if (prepared && !prepared->matches(rt, d))
         throw std::invalid_argument("no-jump flow must use the trajectory runtime and amplitude dimension");
-    const bool structured = prepared && prepared->useful() && kernel.supports_prepared_wait();
+    const bool structured = prepared && prepared->useful() &&
+        (kernel.supports_prepared_wait() || prepared->checks_hamiltonian());
     if (structured)
         kernel.check_waiting_hamiltonian(clock.left);
     if (!structured && prepared && prepared->fastest())
@@ -309,7 +310,8 @@ Generator::ProductResult Generator::once_factored(
         if (term.size() != local_flows.size())
             throw std::invalid_argument("factored state and drift partition disagree");
         for (std::size_t k = 0; k < term.size(); ++k) {
-            if (term[k].cols != 1 || (local_flows[k] && !local_flows[k]->matches(rt, term[k].rows)))
+            if (term[k].cols != 1 || term[k].rows != terms.front()[k].rows ||
+                (local_flows[k] && !local_flows[k]->matches(rt, term[k].rows)))
                 throw std::invalid_argument("local ket and drift dimensions disagree");
             check_finite(rt, term[k]);
         }

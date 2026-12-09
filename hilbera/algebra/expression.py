@@ -311,11 +311,14 @@ def _inverse_modes(modes):
 
 def scalar_modes(
     expr: Expression, *, resolve: Callable[[Expression], ScalarModes | None] | None = None,
+    arithmetic=None,
 ) -> ScalarModes | None:
     """Find exact finite Fourier modes, or return None without sampling time.
 
-    Frequencies are exact fractions and coefficients use complex arithmetic.
+    Frequencies are exact fractions and coefficients normally use complex arithmetic.
     An optional resolver supplies already-analysed modes for bra-ket products.
+    Internal proofs may supply an exact coefficient domain. The same Fourier
+    decomposition then operates on those coefficients from the declared leaves.
     """
     if expr.source is not UNIT or expr.target is not UNIT:
         raise TypeError("scalar_modes requires a scalar expression")
@@ -374,16 +377,19 @@ def scalar_modes(
             return None if resolve is None else resolve(node)
         if not expression_timed(node, memo=timed):
             try:
-                return {_ZERO_FREQUENCY: evaluate_scalar(node, resolve=static_resolve)}
+                value = (evaluate_scalar(node, resolve=static_resolve) if arithmetic is None
+                         else arithmetic.constant(node))
+                return {_ZERO_FREQUENCY: value}
             except UnsupportedScalarExpression:
                 return None
         match node.operation, node.args:
             case "harmonic", (omega,):
-                return {Fraction(omega): 1 + 0j}
+                return {Fraction(omega): 1 + 0j if arithmetic is None else arithmetic(1)}
             case ("exp" | "cos" | "sin") as op, (operand,):
                 parts = affine(operand)
                 if parts is not None:
-                    return _phase_modes(op, *parts)
+                    return (_phase_modes(op, *parts) if arithmetic is None
+                            else arithmetic.phase(op, *parts))
             case ("dag" | "conj" | "neg" | "reciprocal") as op, (operand,):
                 modes = visit(operand)
                 if modes is not None:
@@ -410,12 +416,12 @@ def scalar_modes(
                     powers = visit(exponent)
                     if powers is not None:
                         value = powers.get(_ZERO_FREQUENCY, 0j)
-                        if value.imag == 0 and value.real.is_integer():
+                        if value.imag == 0 and value.real % 1 == 0:
                             n = int(value.real)
                             if n < 0:
                                 base = _inverse_modes(base)
                             if base is not None:
-                                result = {_ZERO_FREQUENCY: 1 + 0j}
+                                result = {_ZERO_FREQUENCY: 1 + 0j if arithmetic is None else arithmetic(1)}
                                 n = abs(n)
                                 while n:
                                     if n % 2:

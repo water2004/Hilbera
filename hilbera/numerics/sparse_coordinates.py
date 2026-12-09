@@ -86,12 +86,13 @@ def csr_entries(rows, entries):
     return offsets, columns, values
 
 
-def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
+def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY, *, number=None):
     """Return a per-preparation reader; None means use an operator action.
 
     Only incoming host coordinates may be scanned. In particular, a value
     computed on an accelerator is never read back to discover zeros.
     """
+    number = (lambda value: value) if number is None else number
     saved = {}
     remaining = min(limit, 32_768)
 
@@ -125,18 +126,18 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
                 return {}
             case "identity", _:
                 _fits(rows, limit)
-                return {(i, i): 1 for i in range(rows)}
+                return {(i, i): number(1) for i in range(rows)}
             case "basis", (_, i):
-                return {(i, 0): 1}
+                return {(i, 0): number(1)}
             case "include", (_, _, first):
                 _fits(cols, limit)
-                return {(first + i, i): 1 for i in range(cols)}
+                return {(first + i, i): number(1) for i in range(cols)}
             case "indices", (_, _, positions):
                 _fits(cols, limit)
-                return {(i, j): 1 for j, i in enumerate(positions)}
+                return {(i, j): number(1) for j, i in enumerate(positions)}
             case "csr", (values, indices, offsets, _):
                 _fits(len(values), limit)
-                return {(i, indices[k]): values[k] for i in range(rows)
+                return {(i, indices[k]): number(values[k]) for i in range(rows)
                         for k in range(offsets[i], offsets[i + 1])}
             case "array", (values,):
                 # The immutable source already exists. Limit scan traffic
@@ -145,13 +146,13 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
                 result = {}
                 for k, (re, im) in enumerate(iter_unpack("=dd", values)):
                     if re or im:
-                        result[k % rows, k // rows] = complex(re, im)
+                        result[k % rows, k // rows] = number(complex(re, im))
                         _fits(len(result), limit)
                 return result
             case "dag", (a,):
                 return adjoint(entries(a))
             case "scale", (c, a):
-                weight = scalar(c)
+                weight = number(scalar(c))
                 return {key: scaled for key, z in entries(a).items() if (scaled := weight * z)} if weight else {}
             case "add", (a, b):
                 # Accumulate a left-associated sum without copying every prefix.
@@ -190,7 +191,7 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
             case "power", (a, power):
                 if power == 0:
                     _fits(rows, limit)
-                    return {(i, i): 1 for i in range(rows)}
+                    return {(i, i): number(1) for i in range(rows)}
                 base, result = entries(a), None
                 while power:
                     if power & 1:
@@ -200,7 +201,7 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
                         base = multiply(base, base, limit)
                 return result
             case _, _ if expr.source is UNIT and expr.target is UNIT:
-                value = scalar(expr)
+                value = number(scalar(expr))
                 return {(0, 0): value} if value else {}
         raise _TooManyEntries
 
