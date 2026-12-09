@@ -72,3 +72,23 @@ def test_bases_follow_the_actual_endpoints_of_vectors_and_local_contractions():
         hb.matrix(hb.t)
     with pytest.raises(TypeError, match="scalar_value"):
         hb.at_time(hb.t, .2)
+
+
+def test_public_entry_point_and_map_operations_have_one_spelling():
+    removed = {
+        "Backend", "NATIVE", "CUDA", "QUTIP", "TensorSpace", "SumSpace", "abs", "conjugate", "evolve_once",
+    }
+    assert len(hb.__all__) == len(set(hb.__all__))
+    assert removed.isdisjoint(hb.__all__)
+    for name in removed:
+        assert not hasattr(hb, name)
+    for name in ("on", "apply", "matrix", "solve"):
+        assert callable(getattr(hb, name))
+        assert not hasattr(hb.OperatorMap, name)
+    space = hb.HilbertSpace(hb.Ket())
+    assert not hasattr(space, "with_basis")
+    assert not hasattr(space.basis[0], "expression")
+    assert not hasattr(hb.density(space.basis[0]), "positive_by_construction")
+    with pytest.raises(TypeError, match="operator_map"):
+        hb.OperatorMap()
+    assert repr(hb.identity_map()) == "OperatorMap()"

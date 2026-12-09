@@ -38,7 +38,9 @@ def test_conditioning_rejects_amplified_negative_population(precision, trusted_i
     if trusted_input:
         spectator = hb.Ket()
         space = hb.HilbertSpace(spectator)
-        rho = hb.partial_trace(hb.density(hb.on(rho @ hb.density(spectator), rho.space & space)), over=space)
+        joint = hb.density(hb.on(rho @ hb.density(spectator), rho.space & space))
+        stored = hb.evolve(joint, hb.coherent(hb.zero(joint.space)), 0)
+        rho = hb.partial_trace(stored, over=space)
         assert rho._positive_by_construction
 
     # The input passes the ordinary PSD tolerance, but the rare branch

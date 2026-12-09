@@ -129,7 +129,7 @@ def test_silent_channel_keeps_its_loss_but_no_recycling():
     decay = np.exp(-1.4)
     assert_allclose(matrix(selected @ initial), np.diag([(1 - decay) / 2, decay]))
     invalid = evolution_map(model, 0.7, layout=layout, no_jump=(op(space, c),), backend="native", **OPTIONS)
-    with pytest.raises(ValueError, match="collapse term in the model"):
+    with pytest.raises(ValueError, match="distinct collapse channel"):
         invalid @ initial
 
 
