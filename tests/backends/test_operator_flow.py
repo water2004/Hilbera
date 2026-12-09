@@ -20,6 +20,16 @@ core = _core_module()
 OPTIONS = dict(rtol=1e-10, atol=1e-12, max_step=None)
 
 
+@pytest.fixture
+def single_hilbera_thread():
+    previous=core.cpu_threads()
+    core.set_cpu_threads(1)
+    try:
+        yield
+    finally:
+        core.set_cpu_threads(previous)
+
+
 def space_of(dim):
     return HilbertSpace(*(Ket() for _ in range(dim)))
 
@@ -214,27 +224,24 @@ def test_harmonic_resonance_and_silent_recycling(spectators):
     # identical in both representations and the feed has been proved on all.
     assert_allclose(flow.apply(initial, start, duration, **OPTIONS), expected, atol=3e-12)
     if spectators:
-        assert flow.flow.linear.feed is not None
-        endpoint = flow.flow.linear.matrix(native_options(start, duration))
-        assert endpoint is not None
-        assert_allclose(export_array(flow.exe, endpoint) @ initial, expected, atol=3e-12)
+        assert flow.flow.diagnostics["feed_forward"] == 1
+        endpoint = flow.matrix(start, duration, **OPTIONS)
+        assert_allclose(endpoint @ initial, expected, atol=3e-12)
     silent = HostFlow(model, layout, (0,))
     assert_allclose(silent.apply(initial, start, duration, **OPTIONS), remaining * initial)
 
 
-def test_prepared_constant_endpoint_is_reused_for_state_application(monkeypatch):
+def test_prepared_constant_endpoint_is_reused_for_state_application():
     space = space_of(11)
     h = unit(11, 1, 0) + unit(11, 0, 1)
     model = coherent(op(space, h)) + dissipator(op(space, unit(11, 0, 1)))
     flow = HostFlow(model, DensityCoordinates(space), ())
     endpoint = flow.matrix(0, .375, **OPTIONS)
-
-    def no_new_propagation(*args):
-        pytest.fail("recomputed an explicitly materialized constant endpoint")
-
-    monkeypatch.setattr(flow.flow.linear, "_spectral_basis", no_new_propagation)
-    initial = np.eye(11**2)[:, 0]
-    assert_allclose(flow.apply(initial, 4, .375, **OPTIONS), endpoint @ initial)
+    before = flow.flow.diagnostics
+    assert_allclose(flow.apply(np.eye(121), 0, .375, **OPTIONS), endpoint, atol=1e-12)
+    after = flow.flow.diagnostics
+    assert after["endpoint_preparations"] == before["endpoint_preparations"] == 1
+    assert after["direct_actions"] == before["direct_actions"]
 
 
 def test_invalid_fourier_hamiltonian_and_layout_are_rejected():
@@ -269,20 +276,15 @@ def test_fourier_cross_terms_in_hamiltonian_and_loss(recycle):
     assert_allclose(flow.apply(initial, start, duration, **OPTIONS), expected, atol=3e-11)
 
 
-def test_sparse_preparation_limit_does_not_skip_layout_validation(monkeypatch):
-    from hilbera.numerics import lindblad_structure
-
+def test_native_preparation_rejects_noninvariant_coordinate_layout():
     layout = blocks_of(2, 1, 1)
-    # The input lives in a closed unitary block, but the two singleton
-    # sectors couple to each other, so the declared layout is not invariant.
+    # Even an input confined to the closed first block does not make the
+    # complete declared coordinate map invariant. Native preparation can
+    # now reject this before any numerical propagation is attempted.
     transitions = unit(4, 0, 1) + unit(4, 2, 3)
     model = coherent(op(layout.space, transitions + transitions.T))
-    monkeypatch.setattr(lindblad_structure, "_DENSITY_PREPARATION_BYTES", 1)
-    flow = HostFlow(model, layout, ())
     with pytest.raises(ValueError, match="not invariant.*leakage"):
-        flow.apply(np.eye(layout.dim)[:, 0], 0, 0.4, **OPTIONS)
-    with pytest.raises(ValueError, match="not invariant.*leakage"):
-        flow.matrix(0, 0.4, **OPTIONS)
+        HostFlow(model, layout, ())
 
 
 def test_callable_endpoint_with_timed_loss_and_one_sided_clock():
@@ -401,18 +403,16 @@ def test_dense_recycling_uses_hilbert_action_and_explicit_matrix(monkeypatch):
     flow = HostFlow(model, DensityCoordinates(space), ())
     # Every recycling entry couples one packed coordinate to every other.
     # A state action can apply the two small Hilbert matrices directly.
-    assert flow.flow.linear is None
+    assert flow.flow.strategy == "general"
     vector = (rng.normal(size=dim**2) + 1j * rng.normal(size=dim**2))
     dt = 0.42
     g = -0.5 * c.conj().T @ c
     reference = expm(dt * (np.kron(np.eye(dim), g) + np.kron(g.conj(), np.eye(dim)) + np.kron(c.conj(), c)))
     assert_allclose(flow.apply(vector, 0, dt, **OPTIONS), reference @ vector, atol=1e-11)
 
-    def no_column_integration(*args, **kwargs):
-        pytest.fail("integrated identity columns for a static full endpoint")
-
-    monkeypatch.setattr(flow.flow, "apply", no_column_integration)
+    before = flow.flow.diagnostics["direct_actions"]
     assert_allclose(flow.matrix(0, dt, **OPTIONS), reference, atol=1e-12)
+    assert flow.flow.diagnostics["direct_actions"] == before
 
 
 def test_many_population_blocks_use_the_retained_coordinate_space():
@@ -427,7 +427,7 @@ def test_many_population_blocks_use_the_retained_coordinate_space():
     space = layer[0]
     jump = csr_array(([1j], ([0], [space.dim-1])), shape=(space.dim, space.dim))
     flow = HostFlow(dissipator(op(space, jump)), block_coordinates(space, blocks), ())
-    assert flow.flow.linear is not None
+    assert flow.flow.strategy in ("sparse", "dense", "diagonal")
     initial = np.zeros(space.dim)
     initial[-1] = 1
     actual = flow.apply(initial, -3.1, .53, **OPTIONS)
@@ -437,30 +437,27 @@ def test_many_population_blocks_use_the_retained_coordinate_space():
     assert_allclose(actual, expected, atol=2e-12)
 
 
-def test_harmonic_pair_budget_keeps_original_time_dependent_channels(monkeypatch):
-    from hilbera.numerics import lindblad_structure
-
+def test_harmonic_pair_budget_keeps_original_time_dependent_channels():
     space = space_of(2)
-    rates = (0.5, 1.75, 3.25, 7.0)
-    components = [(0.25 + 0.09j*i) * unit(2, i % 2, i // 2) for i in range(4)]
-    jump = sum((harmonic(w) * op(space, c) for w, c in zip(rates[1:], components[1:])),
-               harmonic(rates[0]) * op(space, components[0]))
-    monkeypatch.setattr(lindblad_structure, "_DRIFT_EXPRESSION_BYTES", 8 * 1024)
+    # Exercise the actual bounded native proof, rather than modifying a
+    # removed Python constant. 92 original modes require 8464 loss pairs.
+    rates = tuple(.02*i for i in range(92))
+    components = [(1+.1j*(i % 4))/92 * unit(2, i % 2, (i // 2) % 2) for i in range(92)]
+    jump = sum((harmonic(w)*op(space,c) for w,c in zip(rates[1:],components[1:])),
+               harmonic(rates[0])*op(space,components[0]))
     flow = HostFlow(dissipator(jump), DensityCoordinates(space), ())
     assert flow.flow.kernel.structure.drift_operators is None
-    rho = np.array([0.6, -0.2j, 0.2j, 0.4])
+    rho = np.array([.6, -.2j, .2j, .4])
 
     def collapse(time):
-        return sum(np.exp(1j*w*time) * c for w, c in zip(rates, components))
+        return sum(np.exp(1j*w*time)*c for w,c in zip(rates,components))
 
-    ref = direct_ivp(rho, 0.3, 0.8, lambda _: np.zeros((2, 2)), [(collapse, True)], np.arange(4))
-    assert_allclose(flow.apply(rho, 0.3, 0.8, **OPTIONS), ref, atol=2e-10)
+    reference = direct_ivp(rho,.3,.08,lambda _:np.zeros((2,2)),[(collapse,True)],np.arange(4))
+    assert_allclose(flow.apply(rho,.3,.08,**OPTIONS),reference,atol=2e-10)
 
 
 def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembly(monkeypatch):
     from scipy.linalg import expm
-    from hilbera.backends import structured_density
-
     space = space_of(12)
     rng = np.random.default_rng(7781)
     a = rng.normal(size=(12, 12)) + 1j*rng.normal(size=(12, 12))
@@ -472,16 +469,13 @@ def test_dense_unrecycled_mixed_state_preserves_weight_without_liouville_assembl
     rho = np.diag(np.arange(1, 13) / 87)
     expected = amplitude @ rho @ amplitude.conj().T
 
-    def no_liouvillian(*args):
-        pytest.fail("expanded a full unrecycled density generator")
-
-    monkeypatch.setattr(structured_density, "density_generator_modes", no_liouvillian)
     flow = HostFlow(model, DensityCoordinates(space), (0,))
     assert_allclose(flow.apply(rho.ravel(order="F"), 0, .51, **OPTIONS), expected.ravel(order="F"), atol=1e-12)
     assert_allclose(flow.matrix(0, .51, **OPTIONS), np.kron(amplitude.conj(), amplitude), atol=2e-12)
     # Ordinary density endpoints keep only the amplitude. The explicit
     # map's own cache can retain its full matrix when the user requests it.
-    assert structured_density._endpoints(flow.exe).get(flow.flow.endpoint_key) is None
+    assert flow.flow.strategy == "general"
+    assert flow.flow.diagnostics["endpoint_bytes"] == 0
 
 
 def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(monkeypatch):
@@ -498,7 +492,6 @@ def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(m
     h = diags([np.arange(7.)**2 * 180], [0], format="csr")
     lowering = diags([np.ones(6)], [1], format="csr")
     flow = HostFlow(coherent(op(space, h)) + dissipator(op(space, lowering)), DensityCoordinates(space), ())
-    monkeypatch.setattr(core, "SpectralDensity", lambda *args: pytest.fail("defective eigensystem"))
     initial = np.zeros((7, 7))
     initial[-1, -1] = 1.
     coords = initial.ravel(order="F")
@@ -508,6 +501,7 @@ def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(m
         assert populations[-1] == pytest.approx(np.exp(-duration), abs=2e-11)
         assert populations[-2] == pytest.approx(duration * np.exp(-duration), abs=2e-11)
     assert_allclose(flow.matrix(0., duration, **OPTIONS) @ coords, out, atol=2e-11)
+    assert flow.flow.diagnostics["spectral_attempts"] == 0
 
 
 @pytest.mark.parametrize("duration,columns,materialize,expect_basis", [
@@ -515,14 +509,10 @@ def test_triangular_cascade_skips_defective_spectrum_and_keeps_explicit_matrix(m
     (.005, 1, False, False), (.005, 8, False, True),
     (1e-6, 49, True, False), (.4, 49, True, True),
 ])
-def test_first_spectrum_competes_with_the_requested_output(monkeypatch, duration, columns, materialize, expect_basis):
+def test_first_spectrum_competes_with_the_requested_output(single_hilbera_thread, duration, columns, materialize, expect_basis):
     from scipy.linalg import expm
     from scipy.sparse import csr_array
-    from hilbera.backends import structured_density
-
-    # Fix the pricing of the blocked BLAS stages, independently of machine
-    # affinity. Execute a new physical flow for each first-use comparison.
-    monkeypatch.setattr(structured_density, "cpu_threads", lambda: 1)
+    # Execute each independent first-use model with one Hilbera BLAS worker.
     space = space_of(7)
     h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
     c = np.diag(np.linspace(0, 1, 7))
@@ -538,104 +528,91 @@ def test_first_spectrum_competes_with_the_requested_output(monkeypatch, duration
         actual = flow.apply(x, 0, duration, **OPTIONS)
         reference = reference @ x
     assert_allclose(actual, reference, atol=1e-10, rtol=1e-10)
-    cached = structured_density._spectra(flow.exe).get(flow.flow.linear.key)
-    assert (cached is not None) == expect_basis
+    assert bool(flow.flow.diagnostics["spectral_attempts"]) == expect_basis
 
 
-def test_unavailable_eigenbasis_is_remembered_across_requests(monkeypatch):
+def test_unavailable_eigenbasis_is_remembered_across_requests(single_hilbera_thread):
     from scipy.sparse import csr_array
 
     space = space_of(7)
-    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
-    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
-    flow = HostFlow(model, DensityCoordinates(space), ())
-    attempts = []
-
-    class UnavailableBasis:
-        storage_bytes = 0
-
-        def __init__(self, *args):
-            attempts.append(None)
-
-        def apply(self, *args):
-            return None
-
-        def matrix(self, *args):
-            return None
-
-    monkeypatch.setattr(core, "SpectralDensity", UnavailableBasis)
-    # Identity is stationary under a commutator and the identity jump.
-    stationary = np.eye(7).ravel(order="F")
-    assert_allclose(flow.apply(stationary, 0, .4, **OPTIONS), stationary, atol=1e-12)
-    assert_allclose(flow.matrix(0, .41, **OPTIONS) @ stationary, stationary, atol=2e-11)
-    assert len(attempts) == 1
+    permutation = np.array([0, 2, 4, 6, 1, 3, 5])
+    h = np.diag(np.arange(7.)**2 * 180)[np.ix_(permutation,permutation)]
+    lowering = np.diag(np.ones(6),1)[np.ix_(permutation,permutation)]
+    model = coherent(op(space,csr_array(h))) + dissipator(op(space,csr_array(lowering)))
+    flow = HostFlow(model,DensityCoordinates(space),())
+    stationary = np.zeros((7,7));stationary[0,0]=1
+    stationary = stationary.ravel(order="F")
+    # A basis permutation hides the triangular pattern but cannot remove
+    # its defective population Jordan block. Exercise the real native
+    # failed decomposition and remember it across both kinds of request.
+    assert_allclose(flow.apply(stationary,0,.4,**OPTIONS),stationary,atol=1e-12)
+    before = flow.flow.diagnostics
+    assert before["spectral_attempts"] == 1
+    assert before["spectral_bytes"] == 0
+    assert_allclose(flow.matrix(0,.41,**OPTIONS)@stationary,stationary,atol=2e-11)
+    assert flow.flow.diagnostics["spectral_attempts"] == 1
 
 
-def test_spectrum_preparation_contention_keeps_the_direct_action_available():
+def test_concurrent_native_preparation_and_actions_share_one_safe_plan(single_hilbera_thread):
     from concurrent.futures import ThreadPoolExecutor
     from scipy.sparse import csr_array
-    from hilbera.backends import structured_density
+    from hilbera.backends.native import prepare
 
-    space = space_of(7)
-    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
-    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(np.eye(7))))
-    flow = HostFlow(model, DensityCoordinates(space), ())
-    stationary = np.eye(7).ravel(order="F")
-    with ThreadPoolExecutor(1) as pool:
-        with structured_density._spectrum_setup_lock(flow.exe):
-            future = pool.submit(flow.apply, stationary, 0, .4, **OPTIONS)
-            assert_allclose(future.result(timeout=5), stationary, atol=1e-12)
-    assert structured_density._spectra(flow.exe).get(flow.flow.linear.key) is None
-    assert_allclose(flow.apply(stationary, 0, .4, **OPTIONS), stationary, atol=1e-12)
-    assert structured_density._spectra(flow.exe).get(flow.flow.linear.key) is not None
+    space=space_of(7)
+    h=np.diag(np.arange(7.)**2*180)+np.diag(np.ones(6),1)+np.diag(np.ones(6),-1)
+    model=coherent(op(space,csr_array(h)))+dissipator(op(space,csr_array(np.eye(7))))
+    exe=execution("native")
+    stationary=np.eye(7).ravel(order="F")
+
+    def run(duration):
+        flow=prepare(model,execution=exe).operator_flow(DensityCoordinates(space),())
+        values=upload_array(exe,stationary[:,None])
+        result=flow.apply(values,0,duration,**OPTIONS)
+        return flow,export_array(exe,result)[:,0]
+
+    with ThreadPoolExecutor(2) as pool:
+        first=pool.submit(run,.4);second=pool.submit(run,.41)
+        a,x=first.result(timeout=5);b,y=second.result(timeout=5)
+    assert_allclose(x,stationary,atol=2e-11)
+    assert_allclose(y,stationary,atol=2e-11)
+    assert a._native is b._native
+    assert a.diagnostics["spectral_attempts"] == 1
 
 
-def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(monkeypatch):
+def test_constant_preparation_recreation_reuses_spectrum_and_endpoint(single_hilbera_thread):
     from scipy.sparse import csr_array
     from hilbera.backends.native import prepare
-    from hilbera.backends.structured_density import _spectra
 
-    exe = execution("native", precision="fp64")
-    space = space_of(7)
-    h = np.diag(np.arange(7.)**2 * 180) + np.diag(np.ones(6), 1) + np.diag(np.ones(6), -1)
-    collapse = np.diag(np.linspace(0, 1, 7))
-    model = coherent(op(space, csr_array(h))) + dissipator(op(space, csr_array(collapse)))
-
-    # Reconstruct the native generator, layout and prepared flow around the
-    # same mathematical model as happens when preparation LRUs evict them.
+    exe=execution("native",precision="fp64")
+    space=space_of(7)
+    h=np.diag(np.arange(7.)**2*180)+np.diag(np.ones(6),1)+np.diag(np.ones(6),-1)
+    collapse=np.diag(np.linspace(0,1,7))
+    model=coherent(op(space,csr_array(h)))+dissipator(op(space,csr_array(collapse)))
     def fresh():
-        return prepare(model, execution=exe).operator_flow(DensityCoordinates(space), ())
-
-    coords = upload_array(exe, np.ones((space.dim**2, 1)) / space.dim)
-    original = fresh()
-    options = dict(rtol=1e-9, atol=1e-11, max_step=np.inf)
-    for duration in (0.4, 0.41):
-        original.apply(coords, 0., duration, **options)
-    spectrum = _spectra(exe).get(original.linear.key)
-    assert spectrum is not None and spectrum.storage_bytes > 0
-    matrix = original.matrix(0., 0.42, **options)
-
-    def no_decomposition(*args):
-        pytest.fail("recreated flow recomputed its eigensystem")
-
-    monkeypatch.setattr(core, "SpectralDensity", no_decomposition)
-    recreated = fresh()
-    assert _spectra(exe).get(recreated.linear.key) is spectrum
-    for duration in (0.39, 0.43):
-        a = recreated.apply(coords, 0., duration, **options)
-        b = original.apply(coords, 0., duration, **options)
-        assert_allclose(export_array(exe, a), export_array(exe, b))
-    assert recreated.matrix(0., 0.42, **options) is matrix
+        return prepare(model,execution=exe).operator_flow(DensityCoordinates(space),())
+    coords=upload_array(exe,np.ones((49,1))/7)
+    original=fresh()
+    for duration in (.4,.41):original.apply(coords,0,duration,**OPTIONS)
+    assert original.diagnostics["spectral_bytes"] > 0
+    endpoint=original.matrix(0,.42,**OPTIONS)
+    before=original.diagnostics
+    recreated=fresh()
+    assert recreated._native is original._native
+    for duration in (.39,.43):
+        assert_allclose(export_array(exe,recreated.apply(coords,0,duration,**OPTIONS)),
+                        export_array(exe,original.apply(coords,0,duration,**OPTIONS)))
+    assert_allclose(export_array(exe,recreated.matrix(0,.42,**OPTIONS)),export_array(exe,endpoint))
+    assert recreated.diagnostics["spectral_attempts"] == before["spectral_attempts"] == 1
+    assert recreated.diagnostics["endpoint_preparations"] == before["endpoint_preparations"] == 1
 
 
 def test_unrepresentable_fp32_feed_shift_preserves_finite_harmonic_action():
-    from hilbera.backends.structured_density import _feed_forward
     from hilbera.numerics.sparse_coordinates import csr_entries
 
     exe = execution("native", precision="fp32")
     omega, dt = 1e39, 1e-39
     modes = {omega: {(0, 1): 1}}
-    assert _feed_forward(exe, 2, modes) is None
+    assert core.prepare_density_feed(exe.runtime, 2, modes) is None
     m = exe.runtime.sparse(2, 2, *csr_entries(2, modes[omega]))
     flow = core.SparseFlow(exe.runtime, [(omega, m)])
     x = upload_array(exe, [[0], [1]])
@@ -697,7 +674,7 @@ def test_fp32_dense_hermitian_with_nearby_levels_uses_hilbert_action():
     model = coherent(op(space, h))
     exe = execution("native", precision="fp32")
     flow = operator_flow(prepare_dynamics(model, space, exe), DensityCoordinates(space), ())
-    assert flow.linear is None
+    assert flow.strategy == "general"
     rho = np.zeros((d, d))
     rho[0, 0] = 1
     coords = upload_array(exe, rho.reshape(d*d, 1))
@@ -707,27 +684,23 @@ def test_fp32_dense_hermitian_with_nearby_levels_uses_hilbert_action():
     assert_allclose(export_array(exe, actual)[:, 0], expected, rtol=0, atol=2e-6)
 
 
-def test_constant_payload_expires_with_a_model_operand():
+def test_native_density_cache_is_bounded_and_does_not_retain_python_wrappers():
     import gc
     from weakref import ref
-    from hilbera.algebra.expression import Expression
-    from hilbera.backends import structured_density
-    from hilbera.dynamics.model import Dynamics
-    from hilbera.numerics.retention import ByteLRU
 
-    space = space_of(2)
-    pool = ByteLRU(1024, 8)
-    retained = Expression("identity", (), space, space)
-
-    def populate():
-        second = Expression("identity", (), space, space)
-        model = Dynamics._from_terms(None, (retained, second), ())
-        key = structured_density._constant_key(model, DensityCoordinates(space), ())
-        structured_density._retain_for_model(pool, key, "prepared", 256)
-        assert pool.get(key) == "prepared"
-        return ref(second)
-
-    expired = populate()
+    exe=execution("native",precision="fp64")
+    exe._native.clear()
+    space=space_of(2)
+    def populate(index):
+        operand=op(space,np.diag([0.,1.+index/100]))
+        model=coherent(operand)
+        prepared=core.prepare_native(exe._native,model._native)
+        plan=core.prepare_density(prepared,DensityCoordinates(space)._native,())
+        return ref(operand),ref(operand._expression),ref(plan)
+    wrappers=[populate(i) for i in range(40)]
     gc.collect()
-    assert expired() is None
-    assert pool.bytes == 0
+    assert all(reference() is None for row in wrappers for reference in row)
+    count,stored=core.density_cache_info(exe._native)
+    assert 0 < count <= 32 and stored <= 256*2**20
+    exe._native.clear()
+    assert core.density_cache_info(exe._native) == (0,0)

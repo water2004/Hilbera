@@ -201,9 +201,12 @@ std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, boo
 }
 
 void Measurement::validate_mixed(const Array& state, double tolerance) const {
+    validate_conditional_density(*runtime_,state,tolerance);
+}
+
+void validate_conditional_density(Runtime& r,const Array& state,double tolerance) {
     if (!state.rows || state.rows != state.cols || !std::isfinite(tolerance) || tolerance < 0)
         throw std::invalid_argument("invalid conditional density validation");
-    auto& r = *runtime_;
     std::lock_guard lock(r.mutex);
     validate_state(r, state, false, false, tolerance);
     if (state.rows == 1)

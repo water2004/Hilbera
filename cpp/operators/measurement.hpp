@@ -13,6 +13,8 @@ Array kraus_action(Runtime& runtime, const std::vector<OperatorAction>& kraus, c
 // runtime.mutex; preparing or checking probabilities consumes no random draw.
 std::size_t sample_outcome(Runtime& runtime, const std::vector<double>& weights,
                            double draw, double tolerance);
+// Shared physical check after a rare mixed branch has been normalized.
+void validate_conditional_density(Runtime& runtime, const Array& state, double tolerance);
 
 class Measurement {
 public:

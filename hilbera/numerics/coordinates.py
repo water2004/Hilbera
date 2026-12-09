@@ -8,7 +8,7 @@ from math import isfinite
 from numbers import Number
 from typing import TYPE_CHECKING, overload
 
-from ..algebra.expression import Expression, evaluate_scalar, expression_timed, number
+from ..algebra.expression import Expression, evaluate_scalar, expression_timed, freeze_expression, number
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
 from ..algebra.placement import place, resolve_ambient
 from ..algebra.spaces import UNIT, Basis, Space, require_space
@@ -159,22 +159,7 @@ def operator(entries, *, source: Space, target: Space | None = None,
 
 
 def _freeze_at_time(time, resolve):
-    timed = {}
-
-    @cache
-    def freeze(expr):
-        if not expression_timed(expr, memo=timed):
-            return expr
-        if time is None:
-            raise ValueError("supply time to evaluate a time-dependent expression")
-        args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
-        fixed = Expression(expr.operation, args, expr.source, expr.target, expr.scoped)
-        if expr.source is UNIT and expr.target is UNIT:
-            value = evaluate_scalar(fixed, time, resolve=resolve)
-            return Expression("scalar", (value,), UNIT, UNIT)
-        return fixed
-
-    return freeze
+    return lambda expr: freeze_expression(expr, time, resolve=resolve)
 
 
 def _basis_expressions(basis, space):

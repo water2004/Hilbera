@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/transaction.hpp"
+
 #include <complex>
 #include <cstdint>
 #include <memory>
@@ -67,12 +69,12 @@ struct Eigenbasis {
 
 enum class DecayPart { stationary, remaining, lost };
 
-class Runtime {
+class Runtime : public std::enable_shared_from_this<Runtime> {
 public:
     const bool fp32;
     const int device; // -1 for CPU
     // An opaque CPU coefficient may inspect another operator on the same runtime.
-    std::recursive_mutex mutex;
+    RuntimeMutex mutex;
 
     Runtime(bool single, int ordinal) : fp32(single), device(ordinal) {}
     virtual ~Runtime() = default;

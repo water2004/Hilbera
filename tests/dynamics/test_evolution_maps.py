@@ -104,7 +104,7 @@ def test_harmonic_coefficient_can_be_sampled_as_an_ordinary_operator():
 
 
 def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(monkeypatch):
-    from hilbera.numerics.lowering import DeviceLowerer
+    from hilbera.numerics.execution import execution
 
     a, b, x, y = (Ket() for _ in range(4))
     A, B = HilbertSpace(a, b), HilbertSpace(x, y)
@@ -116,15 +116,12 @@ def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(m
 
     wave = time_coefficient(coefficient)
     timed = wave * (a @ dag(b)) + wave * (y @ dag(x))
-    evaluate = DeviceLowerer._evaluate
-
-    def scalar_only(lower, expr):
-        assert expr.source == expr.target == UNIT
-        return evaluate(lower, expr)
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(DeviceLowerer, "_evaluate", scalar_only)
-        fixed = at_time(timed, .3)
+    context = execution("native")._native
+    context.clear()
+    fixed = at_time(timed, .3)
+    # Freezing is a mathematical DAG operation; no coordinate preparation.
+    assert context.cache_bytes == 0
+    assert not fixed._expression._native.timed
     assert seen == [.3]
     expected = (0.4 + .6j) * (np.kron(matrix(a @ dag(b)), np.eye(2)) + np.kron(np.eye(2), matrix(y @ dag(x))))
     np.testing.assert_allclose(matrix(fixed, space=A & B), expected, atol=1e-13)
@@ -175,26 +172,22 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
     assert trace(second).real > trace(first).real
 
 
-def test_explicit_adaptive_columns_do_not_replace_a_later_state_action(monkeypatch):
+def test_explicit_adaptive_columns_do_not_replace_a_later_state_action():
     from hilbera import t
-    from hilbera.backends.structured_density import DensityFlow
+    from hilbera.dynamics.preparation import prepare_dynamics, operator_flow
+    from hilbera.numerics.density_coordinates import DensityCoordinates
+    from hilbera.numerics.execution import execution
 
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
     transition = e @ dag(g)
-    step = evolution_map(coherent(t * (transition + dag(transition))), .8, space=space)
+    model = coherent(t * (transition + dag(transition)))
+    step = evolution_map(model, .8, space=space)
     composite = step @ step
     matrix(composite)
-
-    calls = []
-    direct = DensityFlow.apply
-
-    def count(self, coords, *args, **kwargs):
-        calls.append(coords.cols)
-        return direct(self, coords, *args, **kwargs)
-
-    monkeypatch.setattr(DensityFlow, "apply", count)
+    flow = operator_flow(prepare_dynamics(model, space, execution("native")), DensityCoordinates(space), ())
+    before = flow.diagnostics["direct_actions"]
     result = composite @ density(g)
     expected = density(np.cos(.8**2) * g - 1j * np.sin(.8**2) * e)
     np.testing.assert_allclose(matrix(result), matrix(expected), atol=2e-9)
-    assert calls == [1, 1]
+    assert flow.diagnostics["direct_actions"] - before == 2

@@ -1,7 +1,6 @@
 """Exact support proofs never infer zeros from computed amplitudes."""
 
 from math import sqrt
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -73,9 +72,17 @@ def test_single_coherent_kraus_and_independent_channels_have_different_support()
 
 
 def test_opaque_resident_values_need_an_explicit_proof_and_are_never_scanned():
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+
     system = _space(3)
-    owner = SimpleNamespace(fp32=True)
-    value = object()  # No array inspection protocol is even available.
+    owner = execution("native", precision="fp32")
+    values = np.zeros((3, 3), complex)
+    values[0, 2] = values[2, 0] = 1e-300
+    value = upload_array(owner, values)
+    # FP32 storage has lost both amplitudes. The numerical buffer is opaque
+    # to mathematical support: zero storage cannot establish a zero map.
+    assert not export_array(owner, value).any()
     unknown = numeric_value(value, owner, system, system)
     assert support(unknown._expression) is None
     proof = frozenset(((0, 2), (2, 0)))

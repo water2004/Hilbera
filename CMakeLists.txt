@@ -21,8 +21,11 @@ find_package(nanobind 3 CONFIG REQUIRED HINTS "${HILBERA_NANOBIND_DIR}")
 
 set(HILBERA_BINDING_ABI BACKEND_MODULE nanobind_backend STABLE_ABI_VERSION 3.11)
 set(HILBERA_RUNTIME_HEADER_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cpp/runtime/runtime.hpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HILBERA_RUNTIME_HEADER_PATH}")
+set(HILBERA_TRANSACTION_HEADER_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cpp/runtime/transaction.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HILBERA_RUNTIME_HEADER_PATH}" "${HILBERA_TRANSACTION_HEADER_PATH}")
 file(READ "${HILBERA_RUNTIME_HEADER_PATH}" HILBERA_RUNTIME_HEADER)
+file(READ "${HILBERA_TRANSACTION_HEADER_PATH}" HILBERA_TRANSACTION_HEADER)
+string(APPEND HILBERA_RUNTIME_HEADER "\n${HILBERA_TRANSACTION_HEADER}")
 string(REPLACE "\r\n" "\n" HILBERA_RUNTIME_HEADER "${HILBERA_RUNTIME_HEADER}")
 string(SHA256 HILBERA_RUNTIME_ABI "${HILBERA_RUNTIME_HEADER}")
 
@@ -34,12 +37,32 @@ if(NOT HILBERA_CUDA_WHEEL)
         ERROR_QUIET
     )
     find_package(Eigen3 3.4 REQUIRED NO_MODULE HINTS "${HILBERA_EIGEN_PREFIX}")
+    # Only Multiprecision headers are used. Symbolic dimensions and exact
+    # coefficients must not be limited by Runtime or BLAS integer widths.
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -c "from importlib.metadata import distribution; print(distribution('cmeel-boost').locate_file('cmeel.prefix'))"
+        OUTPUT_VARIABLE HILBERA_BOOST_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    find_path(HILBERA_BOOST_INCLUDE_DIR boost/multiprecision/cpp_int.hpp
+        HINTS "${HILBERA_BOOST_PREFIX}/include" REQUIRED)
     set(BLA_VENDOR OpenBLAS)
     set(BLA_SIZEOF_INTEGER 4)
     set(BLA_PREFER_PKGCONFIG OFF)
     find_package(LAPACK MODULE REQUIRED)
     nanobind_add_module(_core NOMINSIZE ${HILBERA_BINDING_ABI}
         cpp/bindings/bindings.cpp
+        cpp/bindings/algebra_spaces.cpp cpp/bindings/algebra_expressions.cpp cpp/bindings/algebra_models.cpp
+        cpp/bindings/structure.cpp cpp/bindings/execution.cpp cpp/bindings/foreign.cpp
+        cpp/bindings/plans.cpp cpp/bindings/products.cpp cpp/bindings/density.cpp cpp/bindings/maps.cpp
+        cpp/bindings/operations.cpp
+        cpp/algebra/configurations.cpp cpp/algebra/spaces.cpp
+        cpp/algebra/expression.cpp cpp/algebra/placement.cpp cpp/algebra/models.cpp
+        cpp/structure/relations.cpp cpp/structure/sparse.cpp cpp/structure/scalar_proof.cpp
+        cpp/structure/operator_analysis.cpp cpp/structure/lindblad.cpp
+        cpp/execution/coordinates.cpp cpp/execution/context.cpp cpp/execution/model_plan.cpp
+        cpp/execution/products.cpp cpp/execution/density_coordinates.cpp cpp/execution/density_plan.cpp
+        cpp/execution/evolution.cpp cpp/execution/operations.cpp cpp/execution/maps.cpp
         cpp/runtime/host_blas.cpp cpp/runtime/cpu_runtime.cpp cpp/runtime/cpu_linalg.cpp
         cpp/runtime/cpu_eigenbasis.cpp cpp/runtime/runtime_ops.cpp
         cpp/operators/operator_action.cpp cpp/operators/density_ops.cpp cpp/operators/measurement.cpp
@@ -48,7 +71,7 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/propagation/linear_flow.cpp cpp/propagation/harmonic_flow.cpp cpp/propagation/periodic.cpp
         cpp/propagation/chebyshev.cpp cpp/propagation/exponential.cpp
         cpp/propagation/sparse_exponential.cpp cpp/propagation/spectral.cpp)
-    target_include_directories(_core PRIVATE cpp)
+    target_include_directories(_core PRIVATE cpp "${HILBERA_BOOST_INCLUDE_DIR}")
     target_link_libraries(_core PRIVATE Eigen3::Eigen LAPACK::LAPACK ${CMAKE_DL_LIBS})
     target_compile_definitions(_core PRIVATE
         HILBERA_RUNTIME_ABI="${HILBERA_RUNTIME_ABI}" EIGEN_DONT_PARALLELIZE EIGEN_MPL2_ONLY EIGEN_USE_BLAS)

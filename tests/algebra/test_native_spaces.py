@@ -1,0 +1,68 @@
+"""Native ownership and symbolic capacity at the public space boundary."""
+
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import pickle
+import weakref
+
+import pytest
+
+import hilbera as hb
+from hilbera import _core
+from hilbera.algebra import configurations as cfg
+from hilbera.algebra.spaces import coordinate_at, coordinate_index, family, tensor_product
+
+
+def primitive(dim=1):
+    return hb.HilbertSpace(*(hb.Ket() for _ in range(dim)))
+
+
+def test_symbolic_dimensions_survive_native_addressability_limits():
+    left = [primitive() for _ in range(128)]
+    right = [primitive() for _ in range(128)]
+    space = tensor_product(*(a | b for a, b in zip(left, right)))
+    assert space.dim == cfg.count(family(space)) == 2**128
+    assert cfg.node_count(family(space)) == 257
+    last = space.dim - 1
+    assert coordinate_index(space, coordinate_at(space, last)) == last
+    with pytest.raises(OverflowError, match="addressable native index range"):
+        space._native.numeric_dim()
+    restored = pickle.loads(pickle.dumps(space))
+    assert restored == space and restored.dim == 2**128
+
+
+def test_native_space_handles_outlive_python_views_without_a_registry():
+    original = primitive(3)
+    native = original._native
+    reference = weakref.ref(original)
+    del original
+    gc.collect()
+    assert reference() is None
+    from hilbera.algebra.spaces import wrap_space
+    recreated = wrap_space(native)
+    assert recreated.dim == 3
+    assert coordinate_index(recreated, coordinate_at(recreated, 2)) == 2
+    assert recreated.basis[2].space == recreated
+
+
+def test_restore_rejects_conflicting_metadata_for_one_live_identity():
+    original = primitive(2)
+    with pytest.raises(hb.SpaceError, match="inconsistent primitive dimensions"):
+        _core.MathSpace.restore_primitive(original._identity, 3)
+
+
+def test_concurrent_native_set_and_context_operations_share_immutable_inputs():
+    a, b, n = primitive(2), primitive(3), primitive(2)
+    left, right = (a | b) & n, (a & n) | (b & n)
+    def compute(_):
+        before = _core.space_tensor_quotient(left._native, n._native)
+        after = _core.space_intersection(left._native, right._native)
+        return before == (a | b)._native, after == left._native, after.dim
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        assert list(workers.map(compute, range(32))) == [(True, True, 10)] * 32
+
+
+def test_old_native_space_schema_is_explicitly_rejected():
+    from hilbera.algebra.spaces import _restore_primitive
+    with pytest.raises(ValueError, match="serialized Hilbert-space schema"):
+        _restore_primitive("hilbera.physical-space", 2, ("old", 0), 2)

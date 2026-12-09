@@ -10,7 +10,7 @@ from hilbera.numerics.execution import execution
 from hilbera.numerics.factor_states import (
     factor_action, factor_normalized, inner_products, product_terms,
 )
-from hilbera.numerics.lowering import DeviceLowerer, storage_owners
+from hilbera.numerics.lowering import storage_owners
 
 
 def space(n):
@@ -23,7 +23,7 @@ def coupling(system, strength):
 
 
 @pytest.mark.parametrize("precision,atol", [("fp64", 2e-11), ("fp32", 2e-5)])
-def test_public_product_evolution_never_builds_joint_ket(monkeypatch, precision, atol):
+def test_public_product_evolution_never_builds_joint_ket(precision, atol):
     A, B = space(64), space(64)
     rng = np.random.default_rng(673)
     a, b = (rng.normal(size=64) + 1j * rng.normal(size=64) for _ in range(2))
@@ -32,16 +32,12 @@ def test_public_product_evolution_never_builds_joint_ket(monkeypatch, precision,
     hb_ = np.diag(np.linspace(.6, -.2, 64)) + np.diag(np.full(63, .3), 1) + np.diag(np.full(63, .3), -1)
     model = hb.coherent(hb.operator(ha, source=A) + hb.operator(hb_, source=B))
     psi = hb.ket(b, space=B) & hb.ket(a, space=A)
-    evaluate = DeviceLowerer._evaluate
-
-    def observed(self, expr):
-        assert not (expr.operation == "tensor" and expr.target.dim == 4096), "joint ket materialized"
-        return evaluate(self, expr)
-
-    with monkeypatch.context() as context:
-        context.setattr(DeviceLowerer, "_evaluate", observed)
-        out = hb.evolve(psi, model, .3, precision=precision)
-        out = hb.evolve(out, model, .2)
+    context = execution("native", precision=precision)._native
+    context.clear()
+    out = hb.evolve(psi, model, .3, precision=precision)
+    out = hb.evolve(out, model, .2)
+    assert context.materializations.get((4096, 1), 0) == 0
+    assert context.materializations.get((4096, 4096), 0) == 0
     view = product_terms(out._expression)
     assert view is not None and len(view.terms) == 1 and view.elements == 128
     reference = np.kron(expm(-.5j * ha) @ a, expm(-.5j * hb_) @ b)
@@ -64,7 +60,7 @@ def test_three_factors_survive_construction_order_and_joined_active_group():
     assert_allclose(hb.matrix(out), reference, atol=2e-11)
 
 
-def test_opaque_entangled_factor_coarsens_independent_generators_without_joint_array(monkeypatch):
+def test_opaque_entangled_factor_coarsens_independent_generators_without_joint_array():
     A, B, C = space(4), space(5), space(32)
     AB, joint = A & B, A & B & C
     rng = np.random.default_rng(731)
@@ -78,16 +74,12 @@ def test_opaque_entangled_factor_coarsens_independent_generators_without_joint_a
     initial = opaque & hb.ket(spectator, space=C)
     model = pair_model + hb.coherent(hc)
     mapping = hb.evolution_map(model, .27, space=joint)
-    evaluate = DeviceLowerer._evaluate
-
-    def observed(self, expr):
-        assert expr.target != joint, "complete ABC state materialized"
-        return evaluate(self, expr)
-
-    with monkeypatch.context() as context:
-        context.setattr(DeviceLowerer, "_evaluate", observed)
-        out = hb.evolve(initial, model, .27)
-        mapped = mapping @ hb.density(initial)
+    context = execution()._native
+    context.clear()
+    out = hb.evolve(initial, model, .27)
+    mapped = mapping @ hb.density(initial)
+    assert context.materializations.get((joint.dim, 1), 0) == 0
+    assert context.materializations.get((joint.dim, joint.dim), 0) == 0
     for result in (out, mapped):
         view = product_terms(result._expression)
         assert view is not None and len(view.terms) == 1

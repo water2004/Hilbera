@@ -16,7 +16,7 @@ struct Options;
 class NoJumpFlow;
 class LindbladEvolution;
 
-class Generator {
+class Generator : public std::enable_shared_from_this<Generator> {
 public:
     // Groups are the Hamiltonian followed by collapse channels in model order.
     // A callback instruction's a operand is an index into callbacks.

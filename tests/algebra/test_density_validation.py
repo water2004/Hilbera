@@ -8,7 +8,7 @@ from hilbera import (
 from hilbera.numerics.execution import execution
 
 
-def test_external_density_checked_once_but_diagnostics_can_inspect_again(monkeypatch):
+def test_native_state_validation_and_diagnostics_avoid_python_runtime_dispatch(monkeypatch):
     a, b, c, d = (Ket() for _ in range(4))
     A, B = HilbertSpace(a, b), HilbertSpace(c, d)
     space = A & B
@@ -34,8 +34,10 @@ def test_external_density_checked_once_but_diagnostics_can_inspect_again(monkeyp
     reduced = partial_trace(post, over=B)
     final = evolve(reduced, coherent(zero(A)), 0.25, backend="native")
     assert expectation(final, identity(A)) == pytest.approx(1)
-    assert calls == [(4, 4)]
+    # Coarse Native operations own validation, its cache and numerical calls.
+    # The Python Runtime adapter remains available only to external consumers.
+    assert calls == []
     assert density_diagnostics(final)["minimum_eigenvalue"] == pytest.approx(0.5)
-    assert calls == [(4, 4), (2, 2)]
+    assert calls == []
     with pytest.raises(ValueError, match="positive semidefinite"):
         expectation(invalid, identity(space))

@@ -1,107 +1,121 @@
-"""A generator represented by coherent terms and an explicit Lindblad decomposition."""
+"""Public generator views; Native Dynamics owns ordered mathematical amplitudes."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import reduce
 from math import pi
-from operator import add
+from weakref import WeakValueDictionary
 
-from ..algebra.expression import OPEN, Expression, is_endomorphism
+from .. import _core
+from ..algebra.expression import OPEN, wrap_expression
 from ..algebra.linear import Operator, Scalar, SpaceError, from_node, real
-from ..algebra.placement import _named_binding, place_amplitude, place_square
-from ..algebra.spaces import Space, require_space
+from ..algebra.spaces import require_space, wrap_space
+
+_views = WeakValueDictionary()
 
 
-@dataclass(frozen=True, slots=True, init=False, repr=False)
 class Dynamics:
-    """A Hamiltonian and ordered Lindblad amplitudes, built with coherent and dissipator."""
-
-    space: Space | None
-    _coherent_terms: tuple[Expression, ...]
-    _collapse_terms: tuple[Expression, ...]
+    __slots__ = ("_native", "__weakref__")
 
     def __init__(self):
         raise TypeError("construct Dynamics with coherent(H), dissipator(L), and addition")
 
+    def __setattr__(self, name, value):
+        raise AttributeError("Dynamics objects are immutable")
+
     @classmethod
-    def _from_terms(cls, space, coherent, collapse) -> Dynamics:
+    def _from_terms(cls, space, coherent, collapse):
         if space is not None:
             require_space(space)
-            coherent = tuple(place_square(expr, space) for expr in coherent)
-            collapse = tuple(place_amplitude(expr, space) for expr in collapse)
-        model = object.__new__(cls)
-        object.__setattr__(model, "space", space)
-        object.__setattr__(model, "_coherent_terms", tuple(coherent))
-        object.__setattr__(model, "_collapse_terms", tuple(collapse))
-        return model
+        native = _core.make_dynamics(_core.MathSpace() if space is None else space._native,
+                                     tuple(term._native for term in coherent),
+                                     tuple(term._native for term in collapse))
+        return wrap_dynamics(native)
 
     @property
-    def hamiltonian(self) -> Operator | None:
-        """Sum of the coherent contributions, in rad/µs, or None for pure dissipation."""
-        if not self._coherent_terms:
-            return None
-        return reduce(add, map(from_node, self._coherent_terms))
+    def space(self):
+        return wrap_space(self._native.space)
 
     @property
-    def channels(self) -> tuple[Operator, ...]:
-        """Collapse amplitudes in declaration order, including repeated declarations."""
-        return tuple(map(from_node, self._collapse_terms))
+    def _coherent_terms(self):
+        return tuple(wrap_expression(term) for term in self._native.coherent)
 
-    def __repr__(self):
-        return f"Dynamics(hamiltonian={bool(self._coherent_terms)}, channels={len(self._collapse_terms)})"
+    @property
+    def _collapse_terms(self):
+        return tuple(wrap_expression(term) for term in self._native.collapse)
 
-    def __setstate__(self, state):
-        space, coherent, collapse, *legacy = state
-        if legacy:
-            # Previous symbolic pickles stored separate, unbound origins.
-            origins, = legacy
-            originals = (item._expression if isinstance(item, Operator) else item for item in origins)
-            collapse = tuple(term if term is original else _named_binding(original, term)
-                             for original, term in zip(originals, collapse, strict=True))
-        object.__setattr__(self, "space", space)
-        object.__setattr__(self, "_coherent_terms", coherent)
-        object.__setattr__(self, "_collapse_terms", collapse)
+    @property
+    def hamiltonian(self):
+        native = self._native.hamiltonian()
+        return None if native is None else from_node(wrap_expression(native))
 
-    def _on(self, space: Space) -> Dynamics:
-        if self.space == space:
-            return self
-        return Dynamics._from_terms(space, self._coherent_terms, self._collapse_terms)
+    @property
+    def channels(self):
+        return tuple(from_node(wrap_expression(term)) for term in self._native.collapse)
 
-    def __add__(self, other: Dynamics) -> Dynamics:
+    def _on(self, space):
+        require_space(space)
+        return wrap_dynamics(self._native.on(space._native))
+
+    def __add__(self, other):
         if not isinstance(other, Dynamics):
             return NotImplemented
-        coherent = self._coherent_terms + other._coherent_terms
-        collapse = self._collapse_terms + other._collapse_terms
-        space = self.space if self.space == other.space else None
-        return Dynamics._from_terms(space, coherent, collapse)
+        return wrap_dynamics(self._native.add(other._native))
+
+    def __eq__(self, other):
+        return self is other or isinstance(other, Dynamics) and self._native == other._native
+
+    def __hash__(self):
+        return hash(self._native)
+
+    def __repr__(self):
+        return f"Dynamics(hamiltonian={bool(self._native.coherent)}, channels={len(self._native.collapse)})"
+
+    def __reduce__(self):
+        return _restore_dynamics, (1, self.space, self._coherent_terms, self._collapse_terms)
+
+    def __setstate__(self, state):
+        raise ValueError("unsupported serialized Dynamics schema; recreate the model with this version")
 
 
-def _operator_term(op: Operator):
+def wrap_dynamics(native):
+    known = _views.get(native.id)
+    if known is not None:
+        return known
+    result = object.__new__(Dynamics)
+    object.__setattr__(result, "_native", native)
+    _views[native.id] = result
+    return result
+
+
+def _restore_dynamics(version, space, coherent, collapse):
+    if version != 1:
+        raise ValueError("unsupported serialized Dynamics schema; recreate the model with this version")
+    return Dynamics._from_terms(space, coherent, collapse)
+
+
+def _operator_term(op):
     if not isinstance(op, Operator):
         raise SpaceError("an evolution term must be an operator")
     expr = op._expression
-    space = expr.source if expr.source is not OPEN and is_endomorphism(expr) else None
+    space = expr.source if expr.source is not OPEN and expr.source == expr.target else None
     return space, expr
 
 
-def coherent(H: Operator) -> Dynamics:
+def coherent(H):
     """Add a Hamiltonian contribution, in rad/us."""
     space, expr = _operator_term(H)
     return Dynamics._from_terms(space, (expr,), ())
 
 
-def dissipator(L: Operator) -> Dynamics:
+def dissipator(L):
     """Add D[L]; L includes the square root of the rate in inverse microseconds."""
     space, expr = _operator_term(L)
     return Dynamics._from_terms(space, (), (expr,))
 
 
-def ns(value: float) -> float:
-    """Convert nanoseconds to the evolution time unit, microseconds."""
+def ns(value):
     return real(value, "nanoseconds") / 1000
 
 
 def MHz(value):
-    """Convert H/h in MHz to H/hbar in radians per microsecond."""
     return (2 * pi) * (value if isinstance(value, (Operator, Scalar)) else real(value, "MHz"))

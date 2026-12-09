@@ -25,7 +25,7 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
                                           double elapsed, const Clock& clock, double initial_weight,
                                           double threshold, const SurvivalWeight& weight = {});
 
-class NoJumpFlow {
+class NoJumpFlow : public std::enable_shared_from_this<NoJumpFlow> {
 public:
     // Modes must equal -i H - sum(L^dagger L)/2 on the same runtime and in
     // the same basis as the Generator. Supply a finite period only if proved.

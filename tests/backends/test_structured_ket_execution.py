@@ -98,7 +98,7 @@ def test_compact_trajectory_retains_jump_outside_current_waiting_support():
     assert stream.count == 3
     assert_allclose(hb.matrix(out), hb.matrix(g), atol=2e-10)
     prepared = prepare_dynamics(model, space, execution())
-    assert prepared.generator.compact((4, 8)) is None
+    assert prepared.generator.full.restricted((4, 8)) is None
 
 
 def _emitters(n=16, *, timed=False, imbalance=1):
@@ -213,7 +213,7 @@ def test_general_entangled_input_uses_timed_product_wait_without_factor_state_as
     assert len(kernel.factor_modes) == 2
     native = kernel.core.once(lowerer(exe)(state._expression),
                              solver_options(exe, .23, .31, None, None, None, timed=True), False,
-                             stream.random, kernel.product_waiting, lambda *event: events.append(event))
+                             stream.random, kernel.waiting(.31), lambda *event: events.append(event))
     dense_reference = kernel.core.once(lowerer(exe)(state._expression),
                                       solver_options(exe, .23, .31, None, None, .01, timed=True), False,
                                       Draws((.9, .2, 1e-5)).random, None)

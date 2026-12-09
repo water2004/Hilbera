@@ -123,8 +123,6 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
 
 
 def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypatch):
-    from hilbera.measurement import operations
-
     a, m, k, s, n = (hb.HilbertSpace(hb.Ket(), hb.Ket()) for _ in range(5))
     amplitude = np.arange(1, 33).reshape(2, 2, 2, 2, 2) + 0.25j
     amplitude /= np.linalg.norm(amplitude)
@@ -137,12 +135,12 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     column = amplitude[0, :, 1, :].ravel()
     assert result.source == result.target == surviving
     assert_allclose(hb.matrix(result), np.outer(column, column.conj()))
-    compile_measurement = operations._compile
-    def check_local(instrument, exe, spectators=1):
-        assert instrument.source == a & k and spectators == surviving.dim
-        return compile_measurement(instrument, exe, spectators)
+    # Instrument groups and local completeness preparation now stay Native.
+    # Accessing the Python inspection mapping must not drive the execution.
+    def inspect_groups(_):
+        raise AssertionError("measurement must consume its existing Native Instrument")
 
-    monkeypatch.setattr(operations, "_compile", check_local)
+    monkeypatch.setattr(hb.Instrument, "outcomes", property(inspect_groups))
     instrument = hb.Instrument({(i, j): hb.dag(x & y) for i, x in enumerate(a.basis) for j, y in enumerate(k.basis)})
     branch = hb.measurement_outcomes(psi, instrument)[1]
     assert branch.outcome == (0, 1) and branch.state.space == surviving

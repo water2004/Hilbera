@@ -1,20 +1,17 @@
-"""Bind dynamics and reuse numerical preparations across endpoint operations."""
+"""Language adapters for external Backend implementations and inspection."""
 
 import atexit
 from functools import cache, lru_cache
-from numbers import Integral
-
-from ..algebra.linear import Operator, SpaceError
-from ..algebra.placement import common_space, place_amplitude
+from .. import _core
 from ..algebra.spaces import require_space
 from ..backends import BUILTINS
-from ..numerics.lowering import storage_owners
 from .backend import Backend, Prepared
 from .model import Dynamics
 
 
 def dynamics_space(model):
-    return model.space or common_space(model._coherent_terms + model._collapse_terms)
+    from ..algebra.spaces import wrap_space
+    return wrap_space(model._native.inferred_space())
 
 
 def target_space(space):
@@ -28,9 +25,8 @@ def require_dynamics(model):
         raise TypeError("expected a Dynamics model")
 
 
-@lru_cache(maxsize=128)
 def dynamics_owners(model):
-    return storage_owners(*model._coherent_terms, *model._collapse_terms)
+    return frozenset(_core.model_storage_info(model._native)[0])
 
 
 def adapter_and_backend(backend):
@@ -66,6 +62,10 @@ atexit.register(_preparer.cache_clear)
 
 
 def prepare_dynamics(model, space, exe, adapter=None):
+    if adapter is None and exe.backend in ("native", "cuda"):
+        # Native plans already own their bounded cache. This compatibility
+        # view is used by Backend protocol clients and internal diagnostics.
+        return _PreparedDynamics(BUILTINS[exe.backend].prepare(model._on(space), execution=exe))
     return _preparer(exe)(model, space, adapter or BUILTINS[exe.backend])
 
 
@@ -73,25 +73,3 @@ def operator_flow(prepared, layout, silent):
     return prepared.flow(layout, silent)
 
 
-def silent_channels(model, no_jump):
-    selected = []
-    for collapse in no_jump:
-        matches = []
-        if isinstance(collapse, Integral) and not isinstance(collapse, bool):
-            if 0 <= collapse < len(model._collapse_terms):
-                matches = [int(collapse)]
-        elif isinstance(collapse, Operator):
-            try:
-                operand = place_amplitude(collapse._expression, model.space).operand
-            except SpaceError:
-                pass
-            else:
-                matches = [i for i, term in enumerate(model._collapse_terms) if term.operand == operand]
-        if not matches:
-            raise ValueError("select a distinct collapse channel with a declared amplitude or its zero-based index")
-        if len(matches) > 1:
-            raise ValueError(f"amplitude occurs in channels {matches}; select a distinct collapse channel by index")
-        if matches[0] in selected:
-            raise ValueError(f"channel {matches[0]} was selected twice; no_jump requires distinct collapse channels")
-        selected.append(matches[0])
-    return tuple(sorted(selected))

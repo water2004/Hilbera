@@ -13,11 +13,9 @@ from ..algebra.states import DensityOperator
 from ..maps import EvolutionInterval, OperatorMap
 from ..numerics.execution import execution, validate_selection
 from ..numerics.lowering import numeric_value, storage_info
-from ..numerics.density_coordinates import DensityCoordinates, pack
-from ..numerics.effective_space import amplitude_support, effective_coordinates, hermitian_support
-from ..numerics.support import projector_support, support
+from ..numerics.density_coordinates import DensityCoordinates
 from ..numerics.states import State, state_data
-from ..numerics.resident import CoordinateData, dense, normalized, projector, retained
+from ..numerics.resident import normalized, projector
 from .backend import Backend
 from .model import Dynamics
 from .preparation import (
@@ -94,96 +92,59 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
            sample, rng):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
-    _, _, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
+    start, duration, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
-    space = state.space
     adapter, backend = adapter_and_backend(backend)
     owners, single = storage_info(state._expression)
     exe = execution(backend, device=device, precision=precision, owners=owners | dynamics_owners(model))
-    bound = model._on(space)
-    default_rtol, default_atol = exe.tolerances
-    options["rtol"] = rtol = default_rtol if options["rtol"] is None else options["rtol"]
-    options["atol"] = atol = default_atol if options["atol"] is None else options["atol"]
-    if adapter is None and exe.backend in ("native", "cuda"):
-        from ..numerics.factor_states import try_factor_evolution
-
-        factored = try_factor_evolution(state, bound, exe, segments, options, sample=sample, rng=rng)
-        if factored is not None:
-            return factored
-    initial_support = support(state._expression)
+    defaults = exe.tolerances
+    rtol = defaults[0] if options["rtol"] is None else options["rtol"]
+    atol = defaults[1] if options["atol"] is None else options["atol"]
+    options.update(rtol=rtol, atol=atol)
     pure = isinstance(state, Ket)
-    sampled = sample and bool(model._collapse_terms)
-    density_evolution = not pure or (not sample and bool(model._collapse_terms))
-    # Discover the input's structure before evaluating joint density arrays.
-    # A proof attaches to this result, never to the generator's mathematical
-    # domain. The next stage can have a larger reachability closure.
-    if segments and density_evolution:
-        initial_density = projector_support(initial_support, space.dim) if pure else initial_support
-        # State normalization corrects Hermitian roundoff by (X+X†)/2. A
-        # tolerance-valid external density may have one-sided tiny entries.
-        # Include their partners before choosing coordinates for all segments.
-        selected = effective_coordinates(bound, support=hermitian_support(initial_density))
-        proved = selected.support
-    elif segments:
-        selected = None
-        proved = amplitude_support(bound, initial_support)
-    else:
-        selected, proved = None, initial_support
+    if adapter is None and exe.backend in ("native", "cuda"):
+        from .. import _core
+        from ..algebra.expression import wrap_expression
+        from ..algebra.linear import from_node
+        from ..algebra.states import density_expression
+        from ..numerics.execution import uniform
+
+        native_options = _core.EvolutionOptions()
+        native_options.start, native_options.duration = start, duration
+        native_options.segments = segments
+        native_options.rtol, native_options.atol = rtol, atol
+        native_options.max_step = float("inf") if max_step is None else max_step
+        draw = None if rng is None else lambda: uniform(rng)
+        native = _core.evolve_native(exe._native, state._expression._native, model._native,
+            native_options, pure, getattr(state, "_positive_by_construction", False), sample, draw)
+        expression = wrap_expression(native)
+        if pure and (sample or not model._collapse_terms):
+            return from_node(expression)
+        return density_expression(expression, positive_by_construction=True)
+
+    # External Python backends receive complete canonical arrays. Their own
+    # callbacks and solver methods are the language boundary, not a duplicate
+    # Hilbera mathematical representation or native planning engine.
+    space = state.space
     prepared = prepare_dynamics(model, space, exe, adapter)
-    r = exe.runtime
-    coords = state_data(state, exe, preserve=True)
-    if density_evolution and pure:
-        coords = projector(coords, exe)
-        pure = False
-        if not segments:
-            proved = projector_support(initial_support, space.dim)
-
-    def normalize(end):
-        if (end.rows, end.cols) != (coords.rows, coords.cols):
+    values = state_data(state, exe)
+    if pure and not sample and model._collapse_terms:
+        values, pure = projector(values, exe), False
+    flow = operator_flow(prepared, DensityCoordinates(space), ()) if not pure and not sample else None
+    for left, interval in segments:
+        if sample and model._collapse_terms:
+            result = prepared.generator.once(values, left, interval, rng=rng, mixed=not pure, **options)
+        elif flow is not None:
+            result = flow.apply(values.view(space.dim**2, 1), left, interval, **options).view(space.dim, space.dim)
+        else:
+            result = prepared.generator.coherent(values, left, interval, **options)
+        if (result.rows, result.cols) != (values.rows, values.cols):
             raise RuntimeError("backend returned an invalid state shape")
-        budget = min(0.05, max(exe.state_tolerance(space.dim, single_history=single),
-                               32 * (rtol + sqrt(end.size) * atol)))
-        return normalized(end, pure, budget, exe)
-
-    native = exe.backend in ("native", "cuda") and adapter is None
-    compact = None
-    if pure and segments and native and proved:
-        positions = tuple(sorted(i for i, _ in proved))
-        compact = prepared.generator.compact(positions, sampled=sampled)
-    if compact is not None:
-        values = (coords.gather(exe, positions) if isinstance(coords, CoordinateData) else
-                  r.gather(coords, r.indices(positions), len(positions), 1))
-        for left, interval in segments:
-            if sampled:
-                values = compact.once(values, left, interval, rng=rng, mixed=False, **options)
-            else:
-                values = compact.coherent(values, left, interval, **options)
-            end = normalize(retained(values, positions, space.dim, 1, exe))
-            values = (end.values if isinstance(end, CoordinateData) else
-                      r.gather(end, r.indices(positions), len(positions), 1))
-        coords = end
-
-    elif sampled:
-        for left, interval in segments:
-            coords = normalize(prepared.generator.once(dense(coords, exe), left, interval, rng=rng, mixed=not pure, **options))
-        proved = None
-    elif density_evolution:
-        if segments:
-            actual = selected if native else DensityCoordinates(space)
-            flow = operator_flow(prepared, actual, ())
-            for left, interval in segments:
-                packed = pack(actual, coords, exe, check=False)
-                values = flow.apply(packed, left, interval, **options)
-                end = retained(values, actual.positions, space.dim, space.dim, exe)
-                coords = normalize(end)
-            proved = actual.support
-    else:
-        for left, interval in segments:
-            coords = normalize(prepared.generator.coherent(dense(coords, exe), left, interval, **options))
-        if segments:
-            proved = None
-    return numeric_value(coords, exe, UNIT if pure else space, space, positive=not pure, normalized=True,
-                         single_history=single, support=proved)
+        budget = min(.05, max(exe.state_tolerance(space.dim, single_history=single),
+                              32 * (rtol + sqrt(result.size) * atol)))
+        values = normalized(result, pure, budget, exe)
+    return numeric_value(values, exe, UNIT if pure else space, space, positive=not pure,
+                         normalized=True, single_history=single)
 
 
 def evolve(state: State, model: Dynamics, duration: float, *, start: float = 0,

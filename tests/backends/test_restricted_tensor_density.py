@@ -8,7 +8,7 @@ from scipy.sparse.linalg import expm_multiply
 from scipy.integrate import solve_ivp
 
 import hilbera as hb
-from hilbera.backends.structured_density import DensityFlow, _TensorDensityChoice
+from hilbera.backends.structured_density import DensityFlow
 from hilbera.dynamics.preparation import operator_flow, prepare_dynamics
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.density_coordinates import DensityCoordinates
@@ -86,10 +86,8 @@ def test_local_restrictions_preserve_all_spectator_coherences(precision, toleran
         value[1, b.dim] = -2 + 3j
     flow, coordinates, results = _run(model, value, space, precision=precision, columns=3)
     assert coordinates.dim == 81
-    assert isinstance(flow, _TensorDensityChoice)
-    assert flow.selected == "tensor-restricted"
+    assert flow.strategy == "tensor-restricted"
     assert flow.propagation_dimensions == (9, 9)
-    assert all(spec[4].size == 81 for spec in flow.specifications)
     h = np.kron(ha, np.eye(b.dim)) + np.kron(np.eye(a.dim), hb_)
     channels = (np.kron(la, np.eye(b.dim)), np.kron(np.eye(a.dim), lb))
     expected = _reference(value, h, channels, .37)
@@ -108,8 +106,9 @@ def test_noncartesian_correlations_and_silent_channel_keep_exact_operator():
     value[3 * b.dim + 3, 4 * b.dim + 4] = -.4j
     flow, coordinates, (actual,) = _run(model, value, space, silent=(1,))
     assert coordinates.dim == 32
-    if isinstance(flow, _TensorDensityChoice):
-        assert all(spec[4].size == 64 for spec in flow.specifications)
+    # The native plan may price this small non-Cartesian input as a single
+    # restricted flow or as local slices; both must retain its coherences.
+    assert flow.strategy in ("restricted", "tensor-restricted", "tensor-full")
     h = np.kron(ha, np.eye(b.dim)) + np.kron(np.eye(a.dim), hb_)
     channels = (np.kron(la, np.eye(b.dim)), np.kron(np.eye(a.dim), lb))
     assert_allclose(actual, _reference(value, h, channels, .37, (1,)), atol=2e-10)
@@ -126,9 +125,7 @@ def test_nearly_full_selection_retains_original_tensor_propagation():
     value[-1, -1] = 0
     flow, coordinates, (actual,) = _run(model, value, space)
     assert coordinates.dim == space.dim**2 - 1
-    assert isinstance(flow, _TensorDensityChoice)
-    assert not flow.compact
-    assert flow.selected == "tensor-full"
+    assert flow.strategy == "tensor-full"
     h = np.kron(ha, np.eye(b.dim)) + np.kron(np.eye(a.dim), hb_)
     assert_allclose(actual, _reference(value, h, (), .37), atol=2e-9)
 
@@ -176,10 +173,9 @@ def test_local_time_evolution_keeps_absolute_time_and_complex_slices(opaque):
     if opaque:
         # An opaque H coefficient is not proved real. Preserve the original
         # joint Hermiticity check instead of assigning unchecked local flows.
-        assert isinstance(flow, DensityFlow)
+        assert flow.strategy not in ("tensor-restricted", "tensor-full")
     else:
-        assert isinstance(flow, _TensorDensityChoice)
-        assert flow.selected == "tensor-restricted"
+        assert flow.strategy == "tensor-restricted"
     left = np.kron(ha, np.eye(b.dim))
     right = np.kron(np.eye(a.dim), hb_)
     channels = (np.kron(la, np.eye(b.dim)), np.kron(np.eye(a.dim), lb))
@@ -209,9 +205,8 @@ def test_restricted_grouped_nonadjacent_axes_preserve_complex_input():
     value[0, (1 * b.dim + 2) * c.dim + 1] = 2 - .7j
     flow, coordinates, (actual,) = _run(model, value, space)
     assert coordinates.dim == 144
-    assert isinstance(flow, _TensorDensityChoice)
-    assert flow.selected == "tensor-restricted"
-    assert any(spec[0] == (0, 2) for spec in flow.specifications)
+    assert flow.strategy == "tensor-restricted"
+    assert flow.propagation_dimensions == (16, 9)
     h = np.einsum("acAC,bB->abcABC", hac.reshape(3, 3, 3, 3), np.eye(4)).reshape(36, 36)
     h += np.kron(np.eye(3), np.kron(hb_, np.eye(3)))
     channels = (np.einsum("acAC,bB->abcABC", lac.reshape(3, 3, 3, 3), np.eye(4)).reshape(36, 36),

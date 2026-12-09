@@ -1,126 +1,30 @@
-"""Recover proved tensor supports from concrete Hilbert-space maps for execution."""
-
-from collections.abc import Iterable
-from functools import lru_cache, reduce
-from operator import and_
-
-from ..algebra.expression import Expression, is_endomorphism
-from ..algebra.linear import _tensor
-from ..algebra.placement import tensor_lift
-from ..algebra.spaces import UNIT, Space, TensorSpace, factors, identity
-from .fourier import linear_summands
+"""Language views of native tensor-support certificates."""
+from .. import _core
+from ..algebra.expression import wrap_expression
+from ..algebra.spaces import wrap_space
 
 
-def _axis_union(actions):
-    return tuple(sorted({axis for axes, _ in actions for axis in axes}))
-
-
-def _on_axes(action, space, axes):
-    support, expr = action
-    if not support:
-        return identity(space)._expression
-    return tensor_lift(expr, space, tuple(axes.index(axis) for axis in support))
-
-
-@lru_cache(maxsize=512)
 def _tensor_action(expr):
-    """Factor out proven identity spectators from a bound endomorphism."""
-    space = expr.source
-    leaves = factors(space)
-    match expr.operation, expr.args:
-        case "identity", _:
-            return (), expr
-        case "lift", (inner, axes):
-            support, local = _tensor_action(inner)
-            return tuple(axes[i] for i in support), local
-        case "tensor", (left, right) if is_endomorphism(left) and is_endomorphism(right):
-            a, local_left = _tensor_action(left)
-            b, local_right = _tensor_action(right)
-            a = tuple(leaves.index(factors(left.source)[i]) for i in a)
-            b = tuple(leaves.index(factors(right.source)[i]) for i in b)
-            if not a:
-                return b, local_right
-            if not b:
-                return a, local_left
-            if local_left is left and local_right is right:
-                return tuple(sorted(a + b)), expr
-            return tuple(sorted(a + b)), _tensor(local_left, local_right)
-        case operation, args if operation in ("add", "compose", "scale", "dag", "power"):
-            operands = tuple((i, arg) for i, arg in enumerate(args)
-                             if isinstance(arg, Expression) and arg.source is not UNIT)
-            if all(arg.source == arg.target == space for _, arg in operands):
-                actions = tuple(_tensor_action(arg) for _, arg in operands)
-                # Nontrivial combinations of identities may still carry scalar values.
-                axes = _axis_union(actions) or (0,)
-                if len(axes) < len(leaves):
-                    local_space = reduce(and_, (leaves[i] for i in axes))
-                    local_args = list(args)
-                    for (i, _), action in zip(operands, actions, strict=True):
-                        local_args[i] = _on_axes(action, local_space, axes)
-                    return axes, Expression(operation, tuple(local_args), local_space, local_space)
-    return tuple(range(len(leaves))), expr
+    axes, local = _core.tensor_action(expr._native)
+    return tuple(axes), wrap_expression(local)
 
 
-def local_terms(
-    space: Space, coherent_terms: Iterable[Expression], collapse_terms: Iterable[Expression],
-) -> tuple[tuple[int, ...], Space, tuple[Expression, ...], tuple[Expression, ...]] | None:
-    """Find the common support of terms already bound to the input space.
-
-    Each collapse expression remains one channel. Physical identities locate
-    canonical numerical axes; opaque joint operations are not factored.
-    """
-    if not isinstance(space, TensorSpace):
+def local_terms(space, coherent_terms, collapse_terms):
+    result = _core.local_terms(space._native, tuple(e._native for e in coherent_terms),
+                              tuple(e._native for e in collapse_terms))
+    if result is None:
         return None
-    coherent, collapse = (tuple(_tensor_action(expr) for expr in terms)
-                          for terms in (coherent_terms, collapse_terms))
-    if not (coherent or collapse):
-        return None
-    axes = _axis_union(coherent + collapse) or (0,)
-    leaves = factors(space)
-    if len(axes) == len(leaves):
-        return None
-    active_space = reduce(and_, (leaves[i] for i in axes))
-    return (axes, active_space, tuple(_on_axes(action, active_space, axes) for action in coherent),
-            tuple(_on_axes(action, active_space, axes) for action in collapse))
+    axes, local, coherent, channels = result
+    return (tuple(axes), wrap_space(local), tuple(map(wrap_expression, coherent)),
+            tuple(map(wrap_expression, channels)))
 
 
 def support_components(supports):
-    """Connect overlapping tensor supports without joining independent ones."""
-    groups = []
-    for support in supports:
-        if not support:
-            continue
-        current = set(support)
-        keep = []
-        for group in groups:
-            if current & group:
-                current |= group
-            else:
-                keep.append(group)
-        groups = [*keep, current]
-    return tuple(tuple(sorted(group)) for group in groups)
+    return tuple(map(tuple, _core.support_components(tuple(tuple(s) for s in supports))))
 
 
 def independent_terms(space, coherent, collapse):
-    """Partition a bound generator into strictly disjoint tensor supports."""
-    if not isinstance(space, TensorSpace):
-        return ()
-
-    H = tuple(_tensor_action(part) for term in coherent for part in linear_summands(term))
-    L = tuple(_tensor_action(term) for term in collapse)
-    groups = support_components(support for support, _ in H + L)
-    if len(groups) < 2:
-        return ()
-
-    leaves = factors(space)
-    result = []
-    for index, axes in enumerate(groups):
-        def contains(action):
-            support = action[0]
-            return set(support).issubset(axes) if support else index == 0
-
-        active = reduce(and_, (leaves[i] for i in axes))
-        channel_ids = tuple(i for i, action in enumerate(L) if contains(action))
-        amplitudes = tuple(_on_axes(action, active, axes) for action in H if contains(action))
-        result.append((axes, active, amplitudes, tuple(_on_axes(L[i], active, axes) for i in channel_ids), channel_ids))
-    return tuple(result)
+    result = _core.independent_terms(space._native, tuple(e._native for e in coherent),
+                                    tuple(e._native for e in collapse))
+    return tuple((tuple(axes), wrap_space(local), tuple(map(wrap_expression, h)),
+                  tuple(map(wrap_expression, l)), tuple(ids)) for axes, local, h, l, ids in result)

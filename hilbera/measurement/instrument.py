@@ -1,60 +1,76 @@
-"""Typed Kraus groupings for quantum instruments."""
+"""Native ordered Kraus instruments with arbitrary Python outcome labels."""
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
-from itertools import islice
 from numbers import Number
 from types import MappingProxyType
+from weakref import WeakValueDictionary
 
-from ..algebra.expression import OPEN
+from .. import _core
+from ..algebra.expression import wrap_expression
 from ..algebra.linear import SpaceError, _Linear, _scalar, from_node
 from ..algebra.occurrences import section_layout
-from ..algebra.placement import common_space, map_occurrence, place_group
-from ..algebra.spaces import Space
+from ..algebra.placement import map_occurrence, place_group
+from ..algebra.spaces import wrap_space
+
+_views = WeakValueDictionary()
 
 
-@dataclass(frozen=True, slots=True, init=False, eq=False)
 class Instrument:
-    """Each outcome accepts one Kraus operator or an iterable of operators.
+    __slots__ = ("_native", "_labels", "_lookup", "__weakref__")
 
-    Completeness is checked on numerical application.
-    """
-
-    source: Space | None
-    target: Space | None
-    outcomes: Mapping[Hashable, tuple[_Linear, ...]]
-
-    def __init__(self, outcomes: Mapping[Hashable, _Linear | Number | Iterable[_Linear | Number]]):
+    def __init__(self, outcomes):
         if not isinstance(outcomes, Mapping):
             raise TypeError("Instrument requires a mapping from outcome labels to Kraus operators")
         if not outcomes:
             raise ValueError("an instrument needs at least one outcome")
-        ops = {key: kraus_group(value) for key, value in outcomes.items()}
-        kraus = tuple(k for group in ops.values() for k in group)
-        endpoints = kraus_endpoints(kraus)
-        source, target = (None, None) if endpoints is None else endpoints
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "target", target)
-        object.__setattr__(self, "outcomes", MappingProxyType(ops))
+        labels = tuple(outcomes)
+        groups = tuple(tuple(k._expression._native for k in kraus_group(outcomes[label])) for label in labels)
+        object.__setattr__(self, "_native", _core.make_instrument(groups))
+        object.__setattr__(self, "_labels", labels)
+        object.__setattr__(self, "_lookup", {label: index for index, label in enumerate(labels)})
+        _views[self._native.id] = self
+
+    def __setattr__(self, name, value):
+        raise AttributeError("Instruments are immutable")
+
+    @property
+    def source(self):
+        return wrap_space(self._native.source)
+
+    @property
+    def target(self):
+        return wrap_space(self._native.target)
+
+    @property
+    def outcomes(self):
+        return MappingProxyType({label: tuple(from_node(wrap_expression(term)) for term in group)
+                                 for label, group in zip(self._labels, self._native.groups, strict=True)})
 
     def __reduce__(self):
-        # The mathematical record is the ordered Kraus grouping. Recreate
-        # the read-only view and derive its endpoints when loading a model.
         return Instrument, (dict(self.outcomes),)
 
-    def refine(self) -> Instrument:
-        """Resolve each Kraus term as its own outcome, labeled (label, zero-based index)."""
-        return Instrument({
-            (label, index): k
-            for label, group in self.outcomes.items()
-            for index, k in enumerate(group)
-        })
+    def refine(self):
+        return Instrument({(label, index): k for label, group in self.outcomes.items()
+                           for index, k in enumerate(group)})
 
 
-def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_Linear, ...]:
+def wrap_instrument(native, labels=None):
+    known = _views.get(native.id)
+    if known is not None and (labels is None or known._labels == tuple(labels)):
+        return known
+    value = object.__new__(Instrument)
+    labels = tuple(range(len(native.groups))) if labels is None else tuple(labels)
+    object.__setattr__(value, "_native", native)
+    object.__setattr__(value, "_labels", labels)
+    object.__setattr__(value, "_lookup", {label: index for index, label in enumerate(labels)})
+    _views[native.id] = value
+    return value
+
+
+def kraus_group(value):
     if isinstance(value, _Linear):
         return (value,)
     if isinstance(value, Number):
@@ -76,19 +92,12 @@ def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_
 
 
 def kraus_endpoints(operators):
-    expressions = tuple(k._expression for k in operators)
-    endpoints = expressions[0].source, expressions[0].target
-    if endpoints[0] is not OPEN and endpoints[1] is not OPEN and all(
-            (k.source, k.target) == endpoints for k in expressions):
-        return endpoints
-    return None
+    source, target = _core.kraus_endpoints(tuple(k._expression._native for k in operators))
+    return None if source.is_empty() else (wrap_space(source), wrap_space(target))
 
 
 def kraus_source(operators):
-    endpoints = kraus_endpoints(operators)
-    if endpoints is not None:
-        return endpoints[0]
-    return common_space(tuple(k._expression for k in operators))
+    return wrap_space(_core.kraus_source(tuple(k._expression._native for k in operators)))
 
 
 def place_kraus(operators, space, target=None):
@@ -99,11 +108,8 @@ def place_kraus(operators, space, target=None):
 
 @lru_cache(maxsize=128)
 def kraus_tensor_factors(source, target, joint, output):
-    """Use one batched local action when its support exhausts both endpoints.
-
-    The common spectator may itself be a family of exclusive configurations;
-    the batch includes every pair of its coordinates, preserving coherences.
-    """
+    # Compatibility view for external Python backends; native execution reads
+    # the exact spectator directly from its mathematical map preparation.
     if source is None or source == joint:
         return None
     try:
@@ -115,11 +121,6 @@ def kraus_tensor_factors(source, target, joint, output):
     return (inputs, outputs) if support_in == joint and support_out == output else None
 
 
-@lru_cache(maxsize=128)
-def place_instrument(instrument: Instrument, space: Space, target: Space | None = None) -> Instrument:
-    if instrument.source == space and (target is None or target == instrument.target):
-        return instrument
-    operators = tuple(k for group in instrument.outcomes.values() for k in group)
-    bound, _ = place_kraus(operators, space, target)
-    ordered = iter(bound)
-    return Instrument({outcome: tuple(islice(ordered, len(group))) for outcome, group in instrument.outcomes.items()})
+def place_instrument(instrument, space, target=None):
+    native = instrument._native.on(space._native, _core.MathSpace() if target is None else target._native)
+    return wrap_instrument(native, instrument._labels)

@@ -1,0 +1,63 @@
+#pragma once
+#include "execution/context.hpp"
+#include "structure/lindblad.hpp"
+#include "dynamics/generator.hpp"
+#include <functional>
+#include <variant>
+
+namespace hb::execution {
+struct ProductTerm { algebra::Expr coefficient; std::vector<algebra::Expr> parts; };
+using ProductPartition = std::vector<std::pair<algebra::Space,algebra::Space>>;
+struct ProductView : std::enable_shared_from_this<ProductView> {
+    algebra::Space source,target;
+    ProductPartition groups;
+    std::vector<ProductTerm> terms;
+    ProductView(algebra::Space source,algebra::Space target,ProductPartition groups,std::vector<ProductTerm> terms)
+        :source(std::move(source)),target(std::move(target)),groups(std::move(groups)),terms(std::move(terms)){}
+    algebra::BigInt elements() const;
+    algebra::BigInt full_elements() const;
+    algebra::BigInt gram_work() const;
+    bool profitable(bool gram = true,bool dispatch = false) const;
+};
+using ProductPtr = std::shared_ptr<const ProductView>;
+ProductPtr product_terms(const algebra::Expr&,const ProductPartition& partition = {});
+ProductPtr align_products(const ProductView&,const ProductPartition&);
+algebra::Expr product_expression(const ProductView&);
+algebra::Expr product_coefficient(const algebra::Expr&,const algebra::Expr&);
+algebra::Expr resident_products(Context&,const ProductView&);
+Complex inner_products(Context&,const ProductView&,const ProductView&,bool same = false);
+Complex trace_products(Context&,const ProductView&);
+std::optional<Complex> factor_inner(Context&,const algebra::Expr&,const algebra::Expr&);
+std::optional<Complex> factor_trace(Context&,const algebra::Expr&);
+std::optional<Complex> factor_scalar(Context&,const algebra::Expr&);
+algebra::Expr factor_action(Context&,const algebra::Expr& operation,const algebra::Expr& state);
+algebra::Expr factor_kraus(Context&,const algebra::Expr& state,const std::vector<algebra::Expr>& amplitudes,bool keep_pure = false);
+algebra::Expr factor_normalized(Context&,const algebra::Expr& state,double weight,bool pure);
+algebra::Expr factor_partial_trace(Context&,const algebra::Expr& state,const algebra::Space& over,bool pure);
+ProductPtr imported_products(Context&,const ProductView&);
+ProductPtr scaled_products(const ProductView&,Complex coefficient);
+ProductPtr linear_products(const std::vector<ProductPtr>&,const std::vector<Complex>& coefficients);
+using ProductValue = std::variant<ProductPtr,Resident>;
+ProductValue combine_products(Context&,const std::vector<ProductValue>&,const std::vector<Complex>& coefficients);
+bool validate_products(Context&,const ProductView&,const algebra::Expr& original,bool pure,bool positive = false);
+
+struct EvolutionOptions;
+class Kernel;
+class ProductTrajectory {
+public:
+    explicit ProductTrajectory(const std::shared_ptr<Kernel>&);
+    ~ProductTrajectory();
+    algebra::Expr apply(const algebra::Expr& state, const EvolutionOptions&,
+                        UniformCallback uniform = {}, JumpObserver observe = {});
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+algebra::Expr try_product_evolution(std::shared_ptr<Context> context,
+    const algebra::Expr& state, bool pure, bool positive,
+    const algebra::Space& space, const std::vector<algebra::Expr>& coherent,
+    const std::vector<algebra::Expr>& channels, const EvolutionOptions& options,
+    bool sampled = false, const std::vector<Index>& silent = {},
+    UniformCallback uniform = {},
+    JumpObserver observe = {}, bool normalize = true);
+}

@@ -1,56 +1,51 @@
-"""Complete local endpoint sections selected by physical configurations.
+"""Language views of complete native local endpoint sections."""
 
-A section contains a local endpoint and the entire family of admissible
-spectators. It is a coherent tensor subspace, never a list of alternative
-placements or independent quantum channels. No construction-tree path enters
-the mathematical selection.
-"""
-
-from dataclasses import dataclass
-from functools import lru_cache
-
-from .space_base import Space
-from .spaces import common_contexts, factors, identities, intersection_space, tensor_product
+from .. import _core
+from .spaces import wrap_space
 
 
-@dataclass(frozen=True, slots=True)
 class Section:
-    local: Space
-    spectator: Space
+    __slots__ = ("_native",)
+
+    def __init__(self, local, spectator):
+        self._native = _core.NativeSection(local._native, spectator._native)
+
+    @property
+    def local(self):
+        return wrap_space(self._native.local)
+
+    @property
+    def spectator(self):
+        return wrap_space(self._native.spectator)
 
     @property
     def space(self):
-        return tensor_product(self.local, self.spectator)
+        return wrap_space(self._native.space)
+
+    def __hash__(self):
+        return hash(self._native)
+
+    def __eq__(self, other):
+        return isinstance(other, Section) and self._native == other._native
 
 
-@lru_cache(maxsize=512)
-def selected_section(local, space):
-    """All complete local endpoints, with every compatible spectator at once."""
-    spectator = common_contexts(local, space, identities(local))
-    return None if spectator is None else Section(local, spectator)
-
-
-@lru_cache(maxsize=512)
-def section_layout(space, section):
-    """One coherent support and its numerical local axes, after selection."""
-    support = section.space
-    leaves = factors(support)
-    axes = tuple(leaves.index(factor) for factor in factors(section.local))
-    return support, axes, section.spectator
-
-
-@lru_cache(maxsize=512)
-def map_sections(source, target, ambient_source, ambient_target):
-    """Match exact active configurations and preserve identical spectators.
-
-    A partially present composite endpoint is an error. Complete unmatched
-    spectator contexts are outside this map's support; the ambient extension
-    is zero there. Every matching context participates in the same amplitude.
-    """
-    active = identities(source) | identities(target)
-    before = common_contexts(source, ambient_source, active)
-    after = common_contexts(target, ambient_target, active)
-    if before is None or after is None:
+def _section(native):
+    if native is None:
         return None
-    spectator = intersection_space(before, after)
-    return None if spectator is None else (Section(source, spectator), Section(target, spectator))
+    value = object.__new__(Section)
+    value._native = native
+    return value
+
+
+def selected_section(local, space):
+    return _section(_core.selected_section(local._native, space._native))
+
+
+def section_layout(space, section):
+    support, axes, spectator = _core.section_layout(space._native, section._native)
+    return wrap_space(support), axes, wrap_space(spectator)
+
+
+def map_sections(source, target, ambient_source, ambient_target):
+    sections = _core.map_sections(source._native, target._native, ambient_source._native, ambient_target._native)
+    return None if sections is None else tuple(_section(section) for section in sections)

@@ -100,7 +100,7 @@ def test_coordinate_basis_permutation_preserves_physical_active_factors():
     assert_allclose(matrix(lifted), matrix(value))
 
 
-def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices(monkeypatch):
+def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices():
     A, S, F = _space(2), _space(19), _space(3)
     joint = A & (S & F)
     rng = np.random.default_rng(17)
@@ -111,17 +111,11 @@ def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices(mon
     columns = rng.standard_normal((joint.dim, 2)) + 1j * rng.standard_normal((joint.dim, 2))
     expected = matrix(combo, time=0.35) @ columns
 
-    evaluate = DeviceLowerer._evaluate
-
-    def no_lift(self, expr):
-        if expr.operation == "lift":
-            pytest.fail("applying to narrow columns materialized a spectator matrix")
-        return evaluate(self, expr)
-
-    monkeypatch.setattr(DeviceLowerer, "_evaluate", no_lift)
     exe = execution()
+    exe._native.clear()
     fixed = at_time(combo, 0.35)
     result = DeviceLowerer(exe).apply(fixed._expression, upload_array(exe, columns))
+    assert exe._native.materializations.get((joint.dim, joint.dim), 0) == 0
     assert_allclose(export_array(exe, result), expected, atol=1e-10)
 
 

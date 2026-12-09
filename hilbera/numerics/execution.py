@@ -33,6 +33,7 @@ class Execution:
                 except ImportError as error:
                     raise RuntimeError("QuTiP is unavailable; install Hilbera[qutip]") from error
             self.runtime = core.cpu_runtime(self.fp32, seed)
+        self._native = core.ExecutionContext(self.runtime, backend)
 
     @property
     def tolerances(self):

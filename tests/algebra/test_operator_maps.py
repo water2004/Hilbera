@@ -87,64 +87,49 @@ def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
     assert trace((composed - composed) @ x) == 0
 
 
-def test_materialization_reuses_shared_operands_without_persistent_cache(monkeypatch):
+def test_materialization_reuses_shared_operands_without_persistent_cache():
     from hilbera import coherent, evolution_map
-    from hilbera.numerics import map_execution
-    from hilbera.backends.structured_density import DensityFlow
+    from hilbera.numerics.execution import execution
 
+    context = execution("native", precision="fp64")._native
+    context.clear()
+    context.map_cache_limits(0, 0)
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
     step = evolution_map(coherent(e @ dag(e)), .3, space=space)
-    original = DensityFlow.matrix
-    calls = []
-
-    def count(self, *args, **kwargs):
-        calls.append(1)
-        return original(self, *args, **kwargs)
-
-    disabled = map_execution.ByteLRU(0, 0)
-    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: disabled)
-    monkeypatch.setattr(DensityFlow, "matrix", count)
     phase = np.exp(-.3j)
     expected = np.diag([2, phase**2 + phase, phase.conjugate()**2 + phase.conjugate(), 2])
-    assert_allclose(matrix(step @ step + step), expected)
-    assert len(calls) == 1
+    try:
+        assert_allclose(matrix(step @ step + step), expected)
+        info = context.map_cache_info
+        assert info["materializations"]["evolution"] == 1
+        assert info["bytes"] == info["entries"] == 0
+    finally:
+        context.map_cache_limits(256 * 1024**2, 64)
 
 
-def test_cached_subtree_releases_an_oversize_operand_at_last_use(monkeypatch):
-    import gc
-    from weakref import ref
-    from hilbera.numerics import map_execution
+def test_cached_subtree_releases_an_oversize_operand_at_last_use():
+    from hilbera.numerics.execution import execution
 
+    context = execution("native", precision="fp64")._native
+    context.clear()
+    context.map_cache_limits(32, 2)
     small = HilbertSpace(Ket())
     wide = HilbertSpace(Ket(), Ket())
     column = operator_map([[1], [2], [3], [4]], source=small, target=wide)
     left = operator_map([[1, 0, 0, 0]], source=wide, target=small)
     right = operator_map([[0, 1, 0, 0]], source=wide, target=small)
-
-    # The pool retains two scalar results. The shared four-entry input
-    # column is too large. Only one branch needs its value on the next call.
-    pool = map_execution.ByteLRU(32, 2)
-    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
     cached = right @ column
-    assert_array_equal(matrix(cached), [[2]])
-    refs = []
-    put = pool.put
-
-    def record(plan, value, nbytes):
-        if plan.bound.kind == "coordinates" and plan.bound.target.space == wide:
-            refs.append(ref(value))
-        return put(plan, value, nbytes)
-
-    monkeypatch.setattr(pool, "put", record)
-    enabled = gc.isenabled()
-    gc.disable()
     try:
+        assert_array_equal(matrix(cached), [[2]])
         assert_array_equal(matrix(left @ column + cached), [[3]])
-        assert len(refs) == 1 and refs[0]() is None
+        # The 64-byte shared column cannot remain in a 32-byte Native pool.
+        info = context.map_cache_info
+        assert info["bytes"] <= 32 and info["entries"] <= 2
+        del column, left, right, cached
+        assert context.map_cache_info["bytes"] == 0
     finally:
-        if enabled:
-            gc.enable()
+        context.map_cache_limits(256 * 1024**2, 64)
 
 
 def test_map_compatibility_is_not_inferred_from_coordinate_dimension():
@@ -247,94 +232,75 @@ def test_instrument_map_keeps_each_outcomes_weight_without_conditioning():
         instrument_map(instrument, "unknown")
 
 
-def test_explicit_map_retention_is_bounded_per_runtime(monkeypatch):
+def test_explicit_map_retention_is_bounded_per_runtime():
     from hilbera import coherent, evolution_map
-    from hilbera.backends.structured_density import DensityFlow
-    from hilbera.numerics import map_execution
+    from hilbera.numerics.execution import execution
 
+    contexts = {p: execution("native", precision=p)._native for p in ("fp32", "fp64")}
+    for context in contexts.values():
+        context.clear()
+        context.map_cache_limits(256, 10)
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
     drive = coherent(e @ dag(e))
-    a, b = (evolution_map(drive, duration, space=space) for duration in (0.2, 0.7))
-    pools = {}
-    calls = []
-
-    def pool(exe):
-        if exe not in pools:
-            pools[exe] = map_execution.ByteLRU(256, 10)
-        return pools[exe]
-
-    original = DensityFlow.matrix
-
-    def count(self, *args, **kwargs):
-        calls.append(self.kernel.exe.precision)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(map_execution, "_matrix_cache", pool)
-    monkeypatch.setattr(DensityFlow, "matrix", count)
-    matrix(a, precision="fp64")
-    matrix(b, precision="fp32")
-    matrix(a, precision="fp64")
-    matrix(b, precision="fp64")
-    matrix(a, precision="fp64")
-    matrix(b, precision="fp32")
-    assert calls == ["fp64", "fp32", "fp64", "fp64"]
-    assert sorted(p.bytes for p in pools.values()) == [128, 256]
+    a, b = (evolution_map(drive, duration, space=space) for duration in (.2, .7))
+    try:
+        for mapping, precision in ((a,"fp64"),(b,"fp32"),(a,"fp64"),(b,"fp64"),(a,"fp64"),(b,"fp32")):
+            matrix(mapping, precision=precision)
+        assert contexts["fp64"].map_cache_info["materializations"]["evolution"] == 3
+        assert contexts["fp32"].map_cache_info["materializations"]["evolution"] == 1
+        assert sorted(c.map_cache_info["bytes"] for c in contexts.values()) == [128, 256]
+    finally:
+        for context in contexts.values():
+            context.map_cache_limits(256 * 1024**2, 64)
 
 
-def test_solve_only_caches_lu_and_uses_an_existing_matrix(monkeypatch):
-    from hilbera._core import Runtime
-    from hilbera.numerics import map_execution
+def test_solve_only_caches_lu_and_uses_an_existing_matrix():
+    from hilbera.numerics.execution import execution
 
+    context = execution("native", precision="fp64")._native
+    context.clear()
     space = HilbertSpace(Ket(), Ket())
     a, b = (operator_map(np.eye(4) * k, source=space) for k in (2, 3))
     rhs = operator(np.diag([5, 2]), source=space)
-    pool = map_execution.ByteLRU(1024, 8)
-    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
-    calls = []
-    factor = Runtime.factor
-
-    def record(runtime, value):
-        calls.append(value)
-        return factor(runtime, value)
-
-    monkeypatch.setattr(Runtime, "factor", record)
     for _ in range(2):
         assert_allclose(matrix(solve(a, rhs)), np.diag([2.5, 1]))
-    assert len(calls) == 1 and pool.bytes == 0
+    info = context.map_cache_info
+    assert info["factorizations"] == 1 and info["matrices"] == 0
     matrix(b)
+    built = context.map_cache_info["materializations"]["coordinates"]
     assert_allclose(matrix(solve(b, rhs)), np.diag([5/3, 2/3]))
-    assert len(calls) == 2 and calls[-1] is next(iter(pool.entries.values()))[0]
+    info = context.map_cache_info
+    assert info["factorizations"] == 2 and info["matrices"] == 1
+    assert info["materializations"]["coordinates"] == built
 
 
-def test_discarded_map_releases_bindings_matrices_and_lu(monkeypatch):
+def test_discarded_map_releases_bindings_matrices_and_lu():
     import gc
     import pickle
     from weakref import ref
-    from hilbera.numerics import map_execution
+    from hilbera.numerics.execution import execution
 
+    context = execution("native", precision="fp64")._native
+    context.clear()
     space = HilbertSpace(Ket(), Ket())
-    matrices = map_execution.ByteLRU(1024, 8, weak_keys=True)
-    factors = map_execution.ByteLRU(1024, 8, weak_keys=True)
-    monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: matrices)
-    monkeypatch.setattr(map_execution, "_factor_cache", lambda exe: factors)
 
     def evaluate():
         expression = operator_map(np.eye(4) * 3, source=space)
         assert_allclose(matrix(expression), np.eye(4) * 3)
         solve(expression, identity(space))
-        assert matrices.bytes == 256 and factors.bytes > 256
-        # An already bound and evaluated map serializes its mathematics.
+        info = context.map_cache_info
+        assert info["matrices"] == info["factors"] == 1 and info["bytes"] > 512
         restored = pickle.loads(pickle.dumps(expression))
         assert_allclose(matrix(restored), np.eye(4) * 3)
-        return ref(expression._bind(expression._input_layout(space)))
+        return ref(expression._native)
 
     enabled = gc.isenabled()
     gc.disable()
     try:
         binding = evaluate()
         assert binding() is None
-        assert matrices.bytes == factors.bytes == 0
+        assert context.map_cache_info["bytes"] == 0
     finally:
         if enabled:
             gc.enable()

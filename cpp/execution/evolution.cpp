@@ -1,0 +1,126 @@
+#include "execution/model_plan.hpp"
+#include "execution/density_plan.hpp"
+#include "execution/products.hpp"
+#include "execution/operations.hpp"
+#include "structure/relations.hpp"
+#include "runtime/runtime_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace hb::execution {
+using algebra::Expr;
+using algebra::Space;
+namespace {
+std::vector<std::pair<double,double>> intervals(const EvolutionOptions& options) {
+    if(!options.segments.empty()) return options.segments;
+    return options.duration?std::vector<std::pair<double,double>>{{options.start,options.duration}}:
+                            std::vector<std::pair<double,double>>{};
+}
+Options solver(const EvolutionOptions& options,double start,double duration) {
+    return {start,duration,options.rtol,options.atol,options.max_step};
+}
+double normalization_budget(Context& context,const Space& space,bool single,std::size_t size,const EvolutionOptions& options) {
+    const auto epsilon=std::ldexp(1.,single||context.runtime->fp32?-23:-52);
+    auto basic=std::max(1e-8,16*epsilon*std::max(1.,algebra::integer_bits(space.dim())/4.));
+    return std::min(.05,std::max(basic,32*(options.rtol+std::sqrt(double(size))*options.atol)));
+}
+std::vector<Index> amplitude_positions(const algebra::CoordinateRelationPtr& relation) {
+    std::vector<Index> positions;
+    if(relation&&!relation->unknown) for(const auto& ij:relation->entries) {
+        if(ij.second) throw std::invalid_argument("ket support has more than one column");
+        positions.push_back(ij.first);
+    }
+    std::sort(positions.begin(),positions.end());return positions;
+}
+std::size_t compact_budget(const PreparedModel& model) {
+    const auto item=model.full->context->runtime->fp32?8u:16u;
+    if(model.components.empty()) return std::numeric_limits<std::size_t>::max();
+    long double bytes=model.full->space.numeric_dim()*item;
+    for(const auto& component:model.components) {
+        for(const auto& group:component.kernel->analysis->groups) for(const auto& term:group) {
+            auto entries=structure::sparse_coordinates(term.action,[&](const Expr& expr){return model.full->context->scalar(expr);});
+            const auto dimension=component.kernel->space.numeric_dim();
+            auto full=static_cast<long double>(dimension)*dimension*item;
+            bytes+=entries?std::min(full,2.L*entries->size()*(item+8)+16.L*(dimension+1)):full;
+        }
+        bytes+=16.L*model.full->space.numeric_dim();
+    }
+    return bytes>=std::numeric_limits<std::size_t>::max()?std::numeric_limits<std::size_t>::max():std::size_t(bytes);
+}
+}
+Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool positive,const Space& space,
+            const std::vector<Expr>& h,const std::vector<Expr>& l,const EvolutionOptions& options,
+            bool sampled,UniformCallback uniform,JumpObserver observe) {
+    ContextTransaction transaction(*context,h,l,state);
+    auto model=prepare_model(context,space,h,l);
+    const auto& bound_h=model->full->coherent;const auto& bound_l=model->full->channels;
+    if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe)) return result;
+    auto stages=intervals(options);auto proof=structure::expression_support(state);
+    const bool single=storage_info(state).single_history;
+    validate_expression(*context,state,pure,positive);
+    auto data=context->resident(state);
+    auto& rt=*context->runtime;
+    std::lock_guard lock(rt.mutex);
+    const bool sample=sampled&&!bound_l.empty();
+    const bool density=!pure||(!sampled&&!bound_l.empty());
+    if(density&&pure) {data=projector(rt,data);proof=structure::projector_relation(proof,space.numeric_dim());pure=false;}
+    auto normalize=[&](Resident value) {
+        if(value.rows!=data.rows||value.cols!=data.cols) throw std::runtime_error("backend returned an invalid state shape");
+        return normalized(rt,value,pure,normalization_budget(*context,space,single,value.size(),options));
+    };
+    if(stages.empty()) return context->buffer(data,pure?Space::unit():space,space,true,!pure,single,proof);
+    if(pure) {
+        auto relations=structure::generator_relations(bound_h,bound_l);
+        proof=structure::amplitude_closure(relations,space.numeric_dim(),proof);
+        auto positions=amplitude_positions(proof);
+        auto compact=(!sample||!rt.fp32)&&!positions.empty()&&positions.size()<space.numeric_dim()
+            ?model->full->restricted(positions,compact_budget(*model)):std::shared_ptr<Kernel>{};
+        if(compact) {
+            auto values=gather(rt,data,positions,positions.size());
+            for(const auto& stage:stages) {
+                auto opts=solver(options,stage.first,stage.second);
+                values=sample?compact->sampled_state(values,opts,false,uniform,observe):compact->coherent_state(values,opts);
+                data=normalize(retained(rt,values,positions,space.numeric_dim(),1));
+                values=gather(rt,data,positions,positions.size());
+            }
+        } else {
+            for(const auto& stage:stages) {
+                auto opts=solver(options,stage.first,stage.second);auto values=materialize(rt,data);
+                data=normalize(Resident(sample?model->sample(values,opts,false,uniform,observe):model->coherent(values,opts)));
+            }
+            proof={};
+        }
+    } else if(sample) {
+        for(const auto& stage:stages) data=normalize(Resident(model->sample(materialize(rt,data),solver(options,stage.first,stage.second),true,uniform,observe)));
+        proof={};
+    } else {
+        proof=structure::union_relation(proof,structure::adjoint_relation(proof));
+        auto coordinates=effective_density_coordinates(space,bound_h,bound_l,proof);
+        auto plan=prepare_density(model,coordinates);
+        for(const auto& stage:stages) {
+            auto values=coordinates->pack(rt,data,false);
+            auto result=plan->apply(values,solver(options,stage.first,stage.second));
+            data=normalize(retained(rt,result,coordinates->selection,space.numeric_dim(),space.numeric_dim()));
+        }
+        proof=coordinates->support();
+    }
+    return context->buffer(data,pure?Space::unit():space,space,true,!pure,single,proof);
+}
+Expr evolve_linear(std::shared_ptr<Context> context,const Expr& state,const Space& space,
+            const std::vector<Expr>& h,const std::vector<Expr>& l,const EvolutionOptions& options,const std::vector<Index>& silent) {
+    const auto stages=intervals(options);
+    if(stages.empty()) return context->transfer(state);
+    ContextTransaction transaction(*context,h,l,state);
+    auto model=prepare_model(context,space,h,l);
+    if(auto result=try_product_evolution(context,state,false,false,space,model->full->coherent,model->full->channels,options,false,silent,{},{},false)) return result;
+    auto proof=structure::expression_support(state);
+    auto coordinates=effective_density_coordinates(space,model->full->coherent,model->full->channels,proof,silent);
+    auto plan=prepare_density(model,coordinates,silent);
+    auto data=context->resident(state);auto& rt=*context->runtime;std::lock_guard lock(rt.mutex);
+    auto values=coordinates->pack(rt,data,false);
+    for(const auto& stage:stages) values=plan->apply(values,solver(options,stage.first,stage.second));
+    data=retained(rt,values,coordinates->selection,space.numeric_dim(),space.numeric_dim());
+    return context->buffer(data,space,space,false,false,storage_info(state).single_history,coordinates->support());
+}
+} // namespace hb::execution

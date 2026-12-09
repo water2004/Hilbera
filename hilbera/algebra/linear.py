@@ -7,19 +7,21 @@ from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral, Number, Real
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
-from .expression import OPEN, Expression, is_endomorphism, number
+from .. import _core
+from .expression import OPEN, Expression, is_endomorphism, number, wrap_expression
 from .space_base import UNIT
 
 if TYPE_CHECKING:
     from .spaces import Space
 
 
-class SpaceError(TypeError):
-    """The operands do not have the required Hilbert spaces."""
+SpaceError = _core.SpaceError
+_typed_views = WeakValueDictionary()
 
 
-@dataclass(frozen=True, slots=True, eq=False, init=False, repr=False)
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, init=False, repr=False)
 class _Linear:
     __array_ufunc__ = None
     _node: Expression | None
@@ -80,16 +82,8 @@ class _Linear:
 
 
 def _tensor(left: Expression, right: Expression) -> Expression:
-    """Tensor two concrete maps, omitting scalar endpoints in the product."""
-    from .spaces import factors
-
-    source, target = left.source & right.source, left.target & right.target
-    # Whole independent operands have no preferred written order. Choose the
-    # order already used by both canonical endpoints before numerical lowering.
-    if (factors(right.source) + factors(left.source) == factors(source)
-            and factors(right.target) + factors(left.target) == factors(target)):
-        left, right = right, left
-    return Expression("tensor", (left, right), source, target)
+    """Tensor existing native maps and retain their canonical endpoints."""
+    return wrap_expression(_core.expression_tensor(left._native, right._native))
 
 
 class _Vector(_Linear):
@@ -147,18 +141,8 @@ class Operator(_Linear):
     def __pow__(self, exponent: int) -> Operator:
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
             raise ValueError("operator powers require a nonnegative integer")
-        expr = self._expression
-        if expr.source is OPEN:
-            from .placement import ContextRequired, _square_only, resolve_ambient
+        return from_node(wrap_expression(_core.expression_power(self._expression._native, int(exponent))))
 
-            try:
-                expr = resolve_ambient(expr)
-            except ContextRequired:
-                if not _square_only(expr):
-                    raise SpaceError("operator powers require a declared common source and target") from None
-        elif not is_endomorphism(expr):
-            raise SpaceError("operator powers require the same source and target space")
-        return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), scoped=expr.scoped)
 
 
 class Scalar(_Linear):
@@ -226,8 +210,13 @@ def from_node(expr: Expression):
         cls = Scalar if expr.target is UNIT else Ket
     else:
         cls = Bra if expr.target is UNIT else Operator
+    key = cls, expr._native.id
+    known = _typed_views.get(key)
+    if known is not None:
+        return known
     value = object.__new__(cls)
     object.__setattr__(value, "_node", expr)
+    _typed_views[key] = value
     return value
 
 
@@ -240,30 +229,7 @@ def _resolve(expr):
 
 
 def _binary(operation, left, right):
-    from .placement import _bound_binary, contextual_binary
-
-    if operation == "compose":
-        if left.source is UNIT and left.target is UNIT:
-            op = "mul" if right.source is UNIT and right.target is UNIT else "scale"
-            return from_expression(right.source, right.target, op, (left, right), scoped=right.scoped)
-        if right.source is UNIT and right.target is UNIT:
-            return from_expression(left.source, left.target, "scale", (right, left), scoped=left.scoped)
-    if operation == "add":
-        same = (left.source, left.target) == (right.source, right.target)
-        source, target = left.source, left.target
-    else:
-        same = left.source == right.target
-        source, target = right.source, left.target
-    if same and left.source is not OPEN and right.source is not OPEN:
-        if left.operation == right.operation and left.operation in ("lift", "sum"):
-            node = _bound_binary(operation, left, right)
-        else:
-            node = Expression(operation, (left, right), source, target)
-    else:
-        node = contextual_binary(operation, left, right)
-    if node.source is not OPEN and (left.scoped or right.scoped):
-        node = node.with_scope()
-    return from_node(node)
+    return from_node(wrap_expression(_core.expression_binary(operation, left._native, right._native)))
 
 
 def is_unbound(vector: Ket) -> bool:
@@ -274,6 +240,7 @@ def bind_basis_vector(vector: Ket, space: Space, index: int) -> None:
     if not is_unbound(vector):
         raise SpaceError("ket already belongs to a space; choose an explicit coordinate basis")
     object.__setattr__(vector, "_node", Expression("basis", (space.dim, index), UNIT, space))
+    _typed_views[Ket, vector._node._native.id] = vector
 
 
 def real(value, what: str) -> float:
@@ -354,7 +321,5 @@ def dag(value: _Linear) -> _Linear:
         raise TypeError("dag requires a quantum expression")
     expr = value._expression
     if expr.source is OPEN:
-        from .placement import _adjoint
-
-        return from_node(_adjoint(expr))
+        return from_node(wrap_expression(_core.expression_adjoint(expr._native)))
     return from_expression(expr.target, expr.source, "dag", (expr,), scoped=expr.scoped)

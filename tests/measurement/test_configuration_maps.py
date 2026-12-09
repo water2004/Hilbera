@@ -85,7 +85,7 @@ def test_rectangular_general_map_keeps_coherence_between_distinct_spectator_conf
 
 @pytest.mark.parametrize("precision,tolerance", [("fp32", 4e-6), ("fp64", 4e-13)])
 def test_one_kraus_amplitude_is_not_split_into_independent_configuration_channels(precision, tolerance, monkeypatch):
-    from hilbera.numerics import map_execution
+    from hilbera.numerics.lowering import DeviceLowerer
 
     ground = hb.HilbertSpace(hb.Ket())
     excited = hb.HilbertSpace(hb.Ket())
@@ -100,17 +100,12 @@ def test_one_kraus_amplitude_is_not_split_into_independent_configuration_channel
     complete = np.kron(np.eye(2), local_array)
     expected = complete @ x @ complete.conj().T
     value = _in_basis(x, space, basis)
-    prepare = map_execution.prepare_kraus
-    prepared = []
-
-    def record(lower, operators, **layouts):
-        prepared.append(tuple((term.source, term.target) for term in operators))
-        return prepare(lower, operators, **layouts)
+    def no_python_action(*args, **kwargs):
+        raise AssertionError("the native Kraus plan must consume existing mathematical handles")
 
     with monkeypatch.context() as guard:
-        guard.setattr(map_execution, "prepare_kraus", record)
+        guard.setattr(DeviceLowerer, "action", no_python_action)
         one = hb.apply(hb.kraus_map(local), value, precision=precision)
-    assert prepared == [((nucleus, nucleus),)]
     assert_allclose(_coordinates(one, basis), expected, atol=tolerance, rtol=tolerance)
     independent = hb.kraus_map((hb.identity(ground) @ local, hb.identity(excited) @ local))
     two = hb.apply(independent, value, precision=precision)

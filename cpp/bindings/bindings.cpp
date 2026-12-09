@@ -9,6 +9,16 @@
 #include "runtime/runtime.hpp"
 #include "runtime/runtime_ops.hpp"
 #include "runtime_abi.hpp"
+#include "bindings/algebra_spaces.hpp"
+#include "bindings/algebra_expressions.hpp"
+#include "bindings/execution_leaf.hpp"
+#include "bindings/algebra_models.hpp"
+#include "bindings/structure.hpp"
+#include "bindings/plans.hpp"
+#include "bindings/products.hpp"
+#include "bindings/density.hpp"
+#include "bindings/maps.hpp"
+#include "bindings/operations.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/complex.h>
@@ -135,7 +145,7 @@ NB_MODULE(_core, module) {
         })
         .def("copy_from", [](Runtime& r, Runtime& source, const Array& a) {
             if (&r == &source) return a;
-            std::scoped_lock lock(r.mutex, source.mutex);
+            RuntimeTransaction lock({&r.mutex, &source.mutex});
             return r.copy_from(source, a);
         }, nogil())
         .def("indices", [](Runtime& r, const std::vector<Index>& ix) {
@@ -235,19 +245,27 @@ NB_MODULE(_core, module) {
         std::lock_guard lock(runtime.mutex);
         return sample_outcome(runtime, weights, draw, tolerance);
     }, nogil());
-    nb::class_<NoJumpFlow>(module, "NoJumpFlow")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
-        .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
-                      std::vector<NoJumpFlow::LocalDrift>>(), nogil())
-        .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
-                      std::vector<NoJumpFlow::LocalFlow>>(), nogil())
-        .def(nb::init<std::shared_ptr<Runtime>, std::size_t, std::shared_ptr<Generator>>(), nogil())
+    nb::class_<NoJumpFlow>(module, "NoJumpFlow", nb::dynamic_attr())
+        .def(nb::new_([](std::shared_ptr<Runtime> rt,std::vector<std::pair<double,Array>> modes,double period){
+            return std::make_shared<NoJumpFlow>(std::move(rt),std::move(modes),period);
+        }),nogil())
+        .def(nb::new_([](std::shared_ptr<Runtime> rt,std::size_t n,std::vector<NoJumpFlow::LocalDrift> factors){
+            return std::make_shared<NoJumpFlow>(std::move(rt),n,std::move(factors));
+        }),nogil())
+        .def(nb::new_([](std::shared_ptr<Runtime> rt,std::size_t n,std::vector<NoJumpFlow::LocalFlow> factors){
+            return std::make_shared<NoJumpFlow>(std::move(rt),n,std::move(factors));
+        }),nogil())
+        .def(nb::new_([](std::shared_ptr<Runtime> rt,std::size_t n,std::shared_ptr<Generator> generator){
+            return std::make_shared<NoJumpFlow>(std::move(rt),n,std::move(generator));
+        }),nogil())
         .def("propagate", &NoJumpFlow::propagate, nogil())
         .def_static("fits", &NoJumpFlow::fits);
-    nb::class_<Generator>(module, "Generator")
-        .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,
-                      std::vector<std::vector<OperatorTerm>>, std::vector<ScalarCallback>, bool,
-                      std::optional<OperatorAction>>(), "runtime"_a, "code"_a, "groups"_a,
+    nb::class_<Generator>(module, "Generator", nb::dynamic_attr())
+        .def(nb::new_([](std::shared_ptr<Runtime> rt,std::vector<Instruction> code,
+                      std::vector<std::vector<OperatorTerm>> groups,std::vector<ScalarCallback> callbacks,
+                      bool verified,std::optional<OperatorAction> drift){
+            return std::make_shared<Generator>(std::move(rt),std::move(code),std::move(groups),std::move(callbacks),verified,std::move(drift));
+        }), "runtime"_a, "code"_a, "groups"_a,
              "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(), nogil())
         .def("coherent", &Generator::coherent, nogil())
         .def("amplitude", &Generator::amplitude, nogil())
@@ -288,4 +306,14 @@ NB_MODULE(_core, module) {
     module.def("device_runtime", [](nb::capsule capsule) {
         return *static_cast<std::shared_ptr<Runtime>*>(capsule.data(runtime_abi));
     });
+    bind_algebra_spaces(module);
+    hb::bindings::bind_algebra_expressions(module);
+    hb::bindings::bind_algebra_models(module);
+    hb::bindings::bind_structure(module);
+    hb::bindings::bind_execution(module);
+    hb::bindings::bind_plans(module);
+    hb::bindings::bind_products(module);
+    hb::bindings::bind_density(module);
+    hb::bindings::bind_maps(module);
+    hb::bindings::bind_operations(module);
 }

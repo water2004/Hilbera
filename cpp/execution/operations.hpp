@@ -1,0 +1,42 @@
+#pragma once
+
+#include "algebra/models.hpp"
+#include "execution/context.hpp"
+#include "dynamics/generator.hpp"
+
+namespace hb::execution {
+
+// One coarse operation keeps all native handles alive while holding the
+// Runtime transaction. Mathematical preparation never crosses into Python.
+double operation_tolerance(const Context&, const algebra::Space&, bool single_history = false);
+bool validated_buffer(const Context&, const algebra::Expr&);
+void validate_expression(Context&, const algebra::Expr&, bool pure, bool positive = false);
+Resident state_resident(Context&, const algebra::Expr&, bool pure, bool positive = false);
+
+struct DensityDiagnostics {
+    Complex trace;
+    double hermiticity_error, minimum_eigenvalue;
+};
+DensityDiagnostics density_diagnostics(Context&, const algebra::Expr&);
+Complex trace_expression(Context&, const algebra::Expr&, const algebra::Space& space = {});
+Complex expectation_expression(Context&, const algebra::Expr& state, const algebra::Expr& operation,
+                               bool pure, bool positive = false);
+
+struct OperationValue {
+    algebra::Expr expression;
+    bool pure = false, positive = false, normalized = false;
+};
+OperationValue partial_trace_expression(Context&, const algebra::Expr&, const algebra::Space& discarded,
+                                       bool pure, bool density = false, bool positive = false);
+
+StorageInfo instrument_storage_info(const algebra::InstrumentPtr&);
+struct MeasurementOutcome {
+    double probability = 0;
+    OperationValue value;
+};
+std::vector<MeasurementOutcome> measurement_outcomes(Context&, const algebra::Expr& state,
+    const algebra::InstrumentPtr&, bool pure, bool positive = false);
+std::pair<std::size_t, OperationValue> measure(Context&, const algebra::Expr& state,
+    const algebra::InstrumentPtr&, bool pure, bool positive = false, UniformCallback uniform = {});
+
+} // namespace hb::execution

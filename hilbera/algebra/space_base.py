@@ -1,15 +1,11 @@
-"""Physical space protocol and the scalar tensor unit.
-
-The unit is the complex scalar field, not a declared one-dimensional physical
-system. Composite construction is lazy here so expression endpoints can use
-UNIT without importing linear algebra or numerical code.
-"""
+"""Python protocol for native physical spaces and the scalar tensor unit."""
 
 from abc import ABC, abstractmethod
+from .. import _core
 
 
 class Space(ABC):
-    __slots__ = ()
+    __slots__ = ("__weakref__",)
 
     @property
     @abstractmethod
@@ -17,35 +13,32 @@ class Space(ABC):
         raise NotImplementedError
 
     def inclusion(self, subspace):
-        """Canonical inclusion of an explicitly identified configuration subspace."""
         from .spaces import inclusion
-
         return inclusion(self, subspace)
 
     def __and__(self, other):
         if not isinstance(other, Space):
             return NotImplemented
         from .spaces import tensor_product
-
         return tensor_product(self, other)
 
     def __or__(self, other):
         if not isinstance(other, Space):
             return NotImplemented
         from .spaces import SumSpace
-
         return SumSpace(self, other)
 
 
 class _UnitSpace(Space):
     __slots__ = ()
+    _native = _core.MathSpace.unit()
 
     @property
     def dim(self):
         return 1
 
     def __hash__(self):
-        return hash(1)
+        return hash(self._native)
 
     def __repr__(self):
         return "UNIT"

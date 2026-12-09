@@ -74,14 +74,15 @@ def test_exact_factor_recovery_agrees_with_expanded_cartesian_reference():
 
 
 def test_hash_collision_cannot_replace_exact_configuration_equality():
-    a, b, c = (("collision-reference", i) for i in range(3))
-    first = cfg.Decision(a, cfg.atom(b), cfg.ONE)
-    second = cfg.Decision(a, cfg.atom(c), cfg.ONE)
-    # Deliberately bypass immutability only on uncached test nodes to exercise
-    # the structural equality path behind a coincident hash.
-    object.__setattr__(second, "_hash", hash(first))
+    # These distinct persistent identities deliberately collide in the native
+    # 64-bit digest. Read-only native nodes still compare their exact structure.
+    first = cfg.atom(("collision-reference-a", 0))
+    second = cfg.atom(("collision-reference-b", 18446674529599067390))
     assert hash(first) == hash(second)
     assert first != second
+    assert cfg.count(cfg.union(first, second)) == 2
+    assert cfg.intersection(first, second) == cfg.ZERO
+
 
 def test_distributivity_is_one_identity_with_canonical_factored_coordinates():
     A, B, C, D = (primitive(n) for n in (2, 3, 2, 1))

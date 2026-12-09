@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 class DensityOperator(Operator):
     """A candidate density on one space; physical state operations check unit trace and positivity."""
 
-    __slots__ = ("_positive_by_construction", "__weakref__")
+    __slots__ = ("_positive_by_construction",)
 
     def __init__(self):
         raise TypeError("construct a density with density(ket_or_operator)")
