@@ -427,12 +427,23 @@ Expr bound_binary(const std::string& operation,const Expr& left,const Expr& righ
 }
 bool square_only(const Expr& expr) {
     if (!expr->open()) return expr->endomorphism();
-    const auto& op=expr->operation;
-    if (op=="power") return true;
-    if (op=="compose" || op=="add") return square_only(expr->children[0]) && square_only(expr->children[1]);
-    if (op=="scale") return square_only(expr->children[1]);
-    if (op=="dag") return square_only(expr->children[0]);
-    throw AlgebraError("unsupported contextual operation: " + op);
+    std::unordered_map<std::uint64_t,bool> memo;
+    std::function<bool(const Expr&)> visit = [&](const Expr& node) {
+        if (!node->open()) return node->endomorphism();
+        if (auto found=memo.find(node->id);found!=memo.end()) return found->second;
+        const auto& op=node->operation;
+        bool result;
+        if (op=="power") result=true;
+        else if (op=="compose" || op=="add") result=visit(node->children[0]) && visit(node->children[1]);
+        else if (op=="scale") result=visit(node->children[1]);
+        else if (op=="dag") result=visit(node->children[0]);
+        else throw AlgebraError("unsupported contextual operation: " + op);
+        // Cache the endpoint property, not expression occurrences. Shared
+        // operands still retain both edges and their numerical multiplicity.
+        memo.emplace(node->id,result);
+        return result;
+    };
+    return visit(expr);
 }
 Identities operand_identities(const Expr& expr) {
     if (!expr->open()) return unite(expr->source.identities(),expr->target.identities());
