@@ -63,7 +63,7 @@ class _MapExecution:
 
     @cached_property
     def first(self):
-        if self.export or self.bound.kind == "local":
+        if self.export or self.bound.kind in ("local", "scale"):
             return self.children[0].first
         if self.bound.kind == "compose":
             return self.children[1].first
@@ -90,7 +90,7 @@ class _MapExecution:
             return False
         interval = self.bound.terms[0]
         return bool(interval.duration) and any(
-            expression_has_callback(term) for term in interval.model.coherent_terms + interval.model.collapse_terms
+            expression_has_callback(term) for term in interval.model._coherent_terms + interval.model._collapse_terms
         )
 
     @property
@@ -119,6 +119,9 @@ class _MapExecution:
             a = exe.import_array(left.output, left.apply(read))
             b = a if right is left and not self.has_callback else exe.import_array(right.output, right.apply(read))
             return r.linear([a, b], [1, 1 if kind == "add" else -1])
+        if kind == "scale":
+            (child,) = self.children
+            return r.linear([child.apply(read)], [terms[1]])
         if kind == "local":
             (inner,) = self.children
             _, axes, output_axes = terms
@@ -141,7 +144,11 @@ class _MapExecution:
         if kind == "evolution":
             interval = terms[0]
             flow = _evolution_flow(part, exe)
-            return values if flow is None else flow.apply(values, interval.start, interval.duration, **interval.options)
+            if flow is not None:
+                options = interval.options
+                for start, duration in interval.segments:
+                    values = flow.apply(values, start, duration, **options)
+            return values
 
         assert kind == "kraus"
         actions = _kraus_actions(exe)
@@ -201,7 +208,7 @@ def build_plan(binding, owners, defaults, backend, device, precision):
         output = execution(backend, device=device, precision=precision,
                            owners=(left.output, right.output), defaults=defaults)
         return _MapExecution(binding, output, (left, right))
-    if kind == "local":
+    if kind in ("local", "scale"):
         inner = terms[0].plan(owners, *options)
         return _MapExecution(binding, inner.output, (inner,))
     if kind == "evolution":
@@ -243,7 +250,7 @@ class _Materialization:
         pending = [root]
         while pending:
             parent = pending.pop()
-            if parent.export or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
+            if parent.export or parent.bound.kind == "scale" or (parent.homogeneous and parent.bound.kind in ("compose", "add", "subtract")):
                 for child in parent.children:
                     if not child.has_callback:
                         self.references[child] += 1
@@ -277,6 +284,9 @@ class _Materialization:
         if part.export:
             (child,) = part.children
             return exe.import_array(child.output, self.operand(child))
+        if kind == "scale":
+            (child,) = part.children
+            return exe.runtime.linear([self.operand(child)], [bound.terms[1]])
         if kind == "coordinates":
             return exe.runtime.upload(bound.target.dim, bound.source.dim, bound.terms[0])
         if kind == "identity":
@@ -284,8 +294,14 @@ class _Materialization:
         if kind == "evolution":
             interval = bound.terms[0]
             flow = _evolution_flow(bound, exe)
-            return lowerer(exe).identity(bound.source.dim) if flow is None else flow.matrix(
-                interval.start, interval.duration, **interval.options)
+            if flow is None:
+                return lowerer(exe).identity(bound.source.dim)
+            options = interval.options
+            start, duration = interval.segments[0]
+            matrix = flow.matrix(start, duration, **options)
+            for start, duration in interval.segments[1:]:
+                matrix = flow.apply(matrix, start, duration, **options)
+            return matrix
         if part.homogeneous and kind in ("compose", "add", "subtract"):
             left, right = (self.operand(term) for term in part.children)
             if kind == "compose":

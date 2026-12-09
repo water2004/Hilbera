@@ -98,7 +98,7 @@ def verify(wheel):
         model = hb.dissipator(g @ hb.dag(e))
         rho = hb.evolve(e, model, 0.4)
         assert abs(hb.measurement_outcomes(rho, instrument)[1].probability - math.exp(-0.4)) < atol
-        label, state = hb.measure(hb.evolve_once(e, model, 0.4), instrument)
+        label, state = hb.measure(hb.sample_evolution(e, model, 0.4), instrument)
         assert label in ("ground", "excited") and state is not None
         X = g @ hb.dag(e) + e @ hb.dag(g)
         psi = hb.evolve(g, hb.coherent(hb.cos(hb.t) * X), 0.5)

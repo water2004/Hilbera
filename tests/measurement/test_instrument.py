@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     DensityOperator, HilbertSpace, Instrument, Ket, SpaceError, coherent, dag,
-    density, evolve_once, identity, matrix, measure, measurement_outcomes,
+    density, sample_evolution, identity, matrix, measure, measurement_outcomes,
 )
 
 
@@ -91,7 +91,7 @@ def test_refinement_recovers_coarse_density_and_samples_kets_for_evolution():
     assert label == ("group", 0)
     assert isinstance(sampled, Ket)
     model = coherent(low @ dag(high) + high @ dag(low))
-    evolved = evolve_once(sampled, model, pi / 2, rng=rng)
+    evolved = sample_evolution(sampled, model, pi / 2, rng=rng)
     assert isinstance(evolved, Ket)
     assert_allclose(matrix(evolved), matrix(-1j * high), atol=2e-9)
 

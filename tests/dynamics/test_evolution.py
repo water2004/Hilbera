@@ -5,8 +5,8 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, DensityOperator, HilbertSpace, Ket, SpaceError, coherent, dag, density,
-    dissipator, evolution_map, evolve, evolve_once, expectation, matrix, on, partial_trace,
+    DensityOperator, HilbertSpace, Ket, SpaceError, coherent, dag, density,
+    dissipator, evolution_map, evolve, sample_evolution, expectation, matrix, on, partial_trace,
     time_coefficient, trace,
 )
 
@@ -72,7 +72,8 @@ def test_timed_hamiltonian_and_collapse_use_absolute_solver_time():
     H = L + dag(L)
     model = coherent(H) + dissipator(L)
     assert not calls
-    assert len(model.coherent_terms) == len(model.collapse_terms) == 1
+    assert model.hamiltonian is not None
+    assert len(model.channels) == 1
 
     start, duration = 0.6, 0.7
     end = start + duration
@@ -98,7 +99,7 @@ def test_sampled_decay_endpoints_agree_with_analytic_and_lindblad_survival():
     survived = 0
 
     for _ in range(shots):
-        endpoint = evolve_once(e, model, duration, rng=rng)
+        endpoint = sample_evolution(e, model, duration, rng=rng)
         assert isinstance(endpoint, Ket)
         assert endpoint.space is S
         p = expectation(endpoint, excited)
@@ -123,7 +124,7 @@ def test_single_shot_can_carry_multiple_transitions_during_coherent_drive():
     excited = e @ dag(e)
     model = coherent(pi / 2 * x) + dissipator(sqrt(3) * x)
     rng = np.random.default_rng(204)
-    observed = np.mean([expectation(evolve_once(g, model, 1, rng=rng), excited).real
+    observed = np.mean([expectation(sample_evolution(g, model, 1, rng=rng), excited).real
                         for _ in range(192)])
 
     # The drive flips g to e. Collapse events commute with the drive, so e
@@ -144,8 +145,8 @@ def test_timed_single_shot_uses_the_conditional_no_jump_state():
     # phase is 2 rad. One seed survives; the other crosses the norm threshold.
     amplitude = np.exp(-13 / 24 - 2j)
     expected = (g + amplitude * e) / sqrt(1 + abs(amplitude)**2)
-    no_jump = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(0), backend=NATIVE)
-    decay = evolve_once(psi, model, 1, start=0.5, rng=np.random.default_rng(4), backend=NATIVE)
+    no_jump = sample_evolution(psi, model, 1, start=0.5, rng=np.random.default_rng(0), backend="native")
+    decay = sample_evolution(psi, model, 1, start=0.5, rng=np.random.default_rng(4), backend="native")
     assert_allclose(matrix(no_jump), matrix(expected), atol=2e-9)
     assert abs(expectation(decay, g @ dag(g)) - 1) < 2e-9
 

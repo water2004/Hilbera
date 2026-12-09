@@ -138,7 +138,7 @@ def test_trajectory_and_measurement_share_a_continuing_stream(environment):
     def outcomes():
         values = []
         for _ in range(14):
-            state = hb.evolve_once(e, model, 0.16)
+            state = hb.sample_evolution(e, model, 0.16)
             values.append((hb.measure(state, instrument)[0], hb.measure(plus, instrument)[0]))
         return values
 
@@ -166,7 +166,7 @@ def test_jump_time_on_a_long_dark_state_plateau(environment):
 
     jump = -math.log(2 * threshold - 1) / rate
     expected = (f0 + np.exp(-1j * omega * jump) * f1) / math.sqrt(2)
-    state = hb.evolve_once(initial, dynamics, 1, rng=Draws())
+    state = hb.sample_evolution(initial, dynamics, 1, rng=Draws())
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=3e-5 if precision == "fp32" else 2e-11)
 
 
@@ -190,7 +190,7 @@ def test_diagonal_wait_resolves_probability_and_fast_relative_phase(environment,
     class Draws:
         random = staticmethod(iter([threshold, .3, .1]).__next__)
 
-    actual = hb.matrix(hb.evolve_once(state, model, 1024., rng=Draws()))
+    actual = hb.matrix(hb.sample_evolution(state, model, 1024., rng=Draws()))
     expected = np.zeros_like(rho)
     if threshold == dark:
         expected[0, 0] = 1
@@ -204,7 +204,7 @@ def test_diagonal_wait_resolves_probability_and_fast_relative_phase(environment,
         class KetDraws:
             random = staticmethod(iter([threshold, .3, .1]).__next__)
 
-        ket = hb.evolve_once((e0 + e1) / math.sqrt(2), model, 1024., rng=KetDraws())
+        ket = hb.sample_evolution((e0 + e1) / math.sqrt(2), model, 1024., rng=KetDraws())
         assert_allclose(hb.matrix(ket)[3:, 0], [1 / math.sqrt(2), np.exp(-1j * omega * delay) / math.sqrt(2)],
                         rtol=0, atol=tol)
 
@@ -222,7 +222,7 @@ def test_diagonal_jump_preserves_tiny_survival_with_a_weak_channel(environment):
         class Draws:
             random = staticmethod(iter((threshold, .3, .1)).__next__)
 
-        actual = hb.evolve_once(source, model, duration, rng=Draws())
+        actual = hb.sample_evolution(source, model, duration, rng=Draws())
         assert_allclose(hb.matrix(actual), hb.matrix(expected), rtol=0, atol=4 * np.finfo(dtype).eps)
 
 
@@ -250,7 +250,7 @@ def test_constant_trajectory_with_medium_dense_operators(environment):
     H = 180 * (g @ hb.dag(e) + e @ hb.dag(g))
     model = hb.coherent(H) + hb.dissipator(e @ hb.dag(unused))
     duration = .31
-    state = hb.evolve_once(g, model, duration)
+    state = hb.sample_evolution(g, model, duration)
     expected = hb.matrix(math.cos(180 * duration) * g - 1j * math.sin(180 * duration) * e)
     assert_allclose(hb.matrix(state), expected, rtol=0, atol=2e-5 if precision == "fp32" else 2e-10)
 
@@ -280,7 +280,7 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
         class Draws:
             random = staticmethod(iter((threshold, .4, .5)).__next__)
 
-        final = hb.evolve_once(initial, model, duration, rng=Draws(), rtol=rtol)
+        final = hb.sample_evolution(initial, model, duration, rng=Draws(), rtol=rtol)
         assert_allclose(hb.matrix(final).reshape(expected.shape), expected, rtol=0,
                         atol=2e-5 if precision == "fp32" else 3e-11)
 
@@ -312,7 +312,7 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)
 
-    state = hb.evolve_once(e & up, hb.coherent(H) + hb.dissipator(L), duration,
+    state = hb.sample_evolution(e & up, hb.coherent(H) + hb.dissipator(L), duration,
                            start=start, max_step=.05, rtol=1e-11 if precision == "fp64" else None, rng=Draws())
     matter = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
     theta = amplitude / beat * (math.sin(beat * (start + duration)) - math.sin(beat * start))
@@ -355,7 +355,7 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     class Draws:
         random = staticmethod(iter((math.exp(-gamma * jump_time), .68, .31)).__next__)
 
-    state = hb.evolve_once(initial, model, .4, rng=Draws())
+    state = hb.sample_evolution(initial, model, .4, rng=Draws())
     expected = state_from_paths(
         np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0),
         np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1),
@@ -381,7 +381,7 @@ def test_continuation_does_not_download_state(environment, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(Runtime, "download", forbidden)
-        state = hb.evolve_once(e, stage, 0.1)
+        state = hb.sample_evolution(e, stage, 0.1)
         joint = (U @ state) & vac
         unconditional = hb.evolve(joint, emit, 0.3)
         weighted = click @ unconditional
@@ -389,7 +389,7 @@ def test_continuation_does_not_download_state(environment, monkeypatch):
         assert 0.2 < p.real < 0.3
         measured, state = hb.measure(joint, instrument)
         assert measured == 0 and state.space == matter
-        final = hb.evolve_once(state, stage, 0.1, start=0.4)
+        final = hb.sample_evolution(state, stage, 0.1, start=0.4)
         reduced = hb.partial_trace(unconditional, over=field)
         assert hb.trace(reduced).real == pytest.approx(1, abs=2e-6)
         hb.synchronize()
@@ -429,7 +429,7 @@ def test_weighted_map_solve_and_refinement_use_the_active_device(environment):
     evolve_map = hb.evolution_map(hb.dissipator(g @ hb.dag(e)), 0.4)
     equation = hb.identity_map() - (weighted @ evolve_map)
     rhs = 0.3 * hb.density(e)
-    solution = equation.solve(rhs)
+    solution = hb.solve(equation, rhs)
     eps = 3e-6 if precision == "fp32" else 2e-10
     assert hb.trace(solution).real == pytest.approx(0.3 / 0.8, abs=eps)
     assert_allclose(hb.matrix(equation @ solution), hb.matrix(rhs), atol=eps)
@@ -598,7 +598,7 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
         def random(self):
             return next(self.draws)
 
-    end = hb.evolve_once(initial, model, 0.52, start=start, rng=Draws())
+    end = hb.sample_evolution(initial, model, 0.52, start=start, rng=Draws())
     bright, dark, empty = hb.measurement_outcomes(end, instrument)
     expected = (1 + math.cos(omega * (start + jump_at))) / 2
     tol = 3e-5 if precision == "fp32" else 2e-9
@@ -762,7 +762,7 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
         def random(self):
             return next(self.draws)
 
-    end = hb.evolve_once(g, hb.coherent(H) + hb.dissipator(L), 0.13, rng=Draws())
+    end = hb.sample_evolution(g, hb.coherent(H) + hb.dissipator(L), 0.13, rng=Draws())
     after = np.sqrt(rates) * before
     after /= np.linalg.norm(after)
     expected = after[0] * sink_g + after[1] * sink_e
@@ -792,7 +792,7 @@ def test_fast_phase_at_a_jump_from_a_proper_krylov_subspace(environment):
         random = staticmethod(iter([np.vdot(before, before).real, .25, .01]).__next__)
 
     psi = hb.ket(np.pad(y, (0, dim-n)), space=space)
-    end = hb.matrix(hb.evolve_once(psi, model, .027, rng=Draws())).ravel()
+    end = hb.matrix(hb.sample_evolution(psi, model, .027, rng=Draws())).ravel()
     expected = np.zeros(dim, complex)
     expected[n:2*n] = np.sqrt(rates) * before
     expected /= np.linalg.norm(expected)
@@ -892,7 +892,7 @@ def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
         random = staticmethod(iter([u for h in intervals for u in (math.exp(-h), .25)] + [.1]).__next__)
 
     psi = np.array([1., 1j]) / math.sqrt(2)
-    result = hb.evolve_once(hb.ket(psi, space=space), model, sum(intervals) + tail, start=start, rng=Draws(),
+    result = hb.sample_evolution(hb.ket(psi, space=space), model, sum(intervals) + tail, start=start, rng=Draws(),
                             rtol=1e-11, atol=1e-13, backend="native", precision="fp64")
     t = start
     for index, h in enumerate((*intervals, tail)):
@@ -969,7 +969,7 @@ def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environmen
     class Draws:
         random = staticmethod(iter([math.exp(-delay), .25, .1]).__next__)
 
-    final = hb.evolve_once(initial, model, .6, rng=Draws())
+    final = hb.sample_evolution(initial, model, .6, rng=Draws())
     expected = np.zeros_like(rho)
     phase = np.diag([1., np.exp(-1j * omega * delay)])
     expected[:2, :2] = phase @ rho[2:, 2:] @ phase.conj().T
@@ -989,7 +989,7 @@ def test_stationary_diagonal_keeps_source_frequencies_until_phase_evaluation(env
 
     # A uniform loss leaves the relative phases of the surviving ket intact.
     model += hb.dissipator(0.1 * hb.identity(space))
-    survivor = hb.evolve_once(psi, model, dt, rng=np.random.default_rng(324))
+    survivor = hb.sample_evolution(psi, model, dt, rng=np.random.default_rng(324))
     assert_allclose(hb.matrix(survivor).ravel(), expected, rtol=0, atol=tolerance)
 
 

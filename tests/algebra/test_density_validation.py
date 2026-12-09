@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from hilbera import (
-    NATIVE, HilbertSpace, Instrument, Ket, coherent, density, density_diagnostics, evolve,
+    HilbertSpace, Instrument, Ket, coherent, density, density_diagnostics, evolve,
     expectation, identity, measurement_outcomes, operator, partial_trace, zero,
 )
 from hilbera.numerics.execution import execution
@@ -32,7 +32,7 @@ def test_external_density_checked_once_but_diagnostics_can_inspect_again(monkeyp
     assert expectation(rho, identity(space)) == pytest.approx(1)
     post = measurement_outcomes(rho, Instrument({0: (identity(space),)}))[0].state
     reduced = partial_trace(post, over=B)
-    final = evolve(reduced, coherent(zero(A)), 0.25, backend=NATIVE)
+    final = evolve(reduced, coherent(zero(A)), 0.25, backend="native")
     assert expectation(final, identity(A)) == pytest.approx(1)
     assert calls == [(4, 4)]
     assert density_diagnostics(final)["minimum_eigenvalue"] == pytest.approx(0.5)

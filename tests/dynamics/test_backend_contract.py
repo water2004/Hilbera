@@ -5,12 +5,12 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, QUTIP, DensityOperator, HilbertSpace, Instrument, Ket, coherent,
-    dag, density, dissipator, evolve, evolve_once, identity, matrix, measure, time_coefficient,
+    DensityOperator, HilbertSpace, Instrument, Ket, coherent,
+    dag, density, dissipator, evolve, sample_evolution, identity, matrix, measure, time_coefficient,
 )
 
 
-@pytest.fixture(params=(QUTIP, NATIVE), ids=lambda backend: backend.name)
+@pytest.fixture(params=("qutip", "native"))
 def backend(request):
     return request.param
 
@@ -25,7 +25,7 @@ def test_known_breakpoints_resolve_a_two_ns_pulse(backend):
     end = evolve(g, model, 1.0, start=start, breakpoints=(on, off), backend=backend)
     assert_allclose(matrix(end), matrix(density(e)), atol=2e-9)
 
-    shot = evolve_once(g, model, 1.0, start=start, breakpoints=(on, off), rng=np.random.default_rng(42), backend=backend)
+    shot = sample_evolution(g, model, 1.0, start=start, breakpoints=(on, off), rng=np.random.default_rng(42), backend=backend)
     assert_allclose(matrix(density(shot)), matrix(density(e)), atol=2e-9)
 
 
@@ -59,10 +59,10 @@ def test_sampled_coarse_measurement_can_continue_as_mixed(backend):
     _, state = measure((g + e) / sqrt(2), coarse, rng=rng)
     assert isinstance(state, DensityOperator)
     model = dissipator(G - E)
-    sampled = evolve_once(state, model, 1.0, rng=rng, backend=backend)
+    sampled = sample_evolution(state, model, 1.0, rng=rng, backend=backend)
     assert isinstance(sampled, DensityOperator)
     assert sampled.space is S
     assert_allclose(matrix(sampled), np.eye(2) / 2, atol=1e-10)
 
-    continued = evolve(sampled, model, 1.0, backend=QUTIP if backend is NATIVE else NATIVE)
+    continued = evolve(sampled, model, 1.0, backend="qutip" if backend == "native" else "native")
     assert_allclose(matrix(continued), np.eye(2) / 2, atol=1e-10)

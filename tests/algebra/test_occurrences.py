@@ -108,7 +108,7 @@ def test_kraus_arms_share_the_output_before_resolving_a_selected_axis():
         on(read, source, axes=(0,))
     second = np.array([[0, 0, 1j, 0], [0, 0, 0, 1]])
     k = operator(second, source=source, target=A)
-    channel = kraus_map((read, k)).on(source, axes=(0,))
+    channel = on(kraus_map((read, k)), source, axes=(0,))
     coordinates = np.arange(16).reshape(4, 4) + 1j * np.eye(4)
     output = channel @ operator(coordinates, source=source, target=source)
     assert output.source == output.target == A

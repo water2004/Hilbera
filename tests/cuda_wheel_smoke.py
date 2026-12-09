@@ -82,7 +82,7 @@ def verify(no_device):
         assert abs(hb.expectation(psi, P_e) - sin(sin(0.5))**2) < tolerance
         rho = hb.evolve(e, decay, 0.4)
         assert abs(hb.expectation(rho, P_e) - exp(-0.4)) < tolerance
-        label, state = hb.measure(hb.evolve_once(e, decay, 0.4), read)
+        label, state = hb.measure(hb.sample_evolution(e, decay, 0.4), read)
         assert isinstance(state, hb.Ket) and label in ("g", "e")
         entangled = ((g & vacuum) + (e & photon)) / sqrt(2)
         click = hb.instrument_map(read_field, 1) @ hb.density(entangled)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from math import isfinite, sqrt
+from numbers import Integral
 
 from ..algebra.linear import Ket, Operator, real
 from ..algebra.spaces import Space
@@ -36,26 +37,37 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
     if any(not 0 < t - start < duration for t in breaks):
         raise ValueError("breakpoints must be absolute times strictly inside the interval")
 
-    return start, duration, breaks, dict(rtol=rtol, atol=atol, max_step=max_step)
+    if breaks:
+        starts = (start, *breaks)
+        segments = tuple((a, b - a) for a, b in zip(starts, breaks))
+        # Subtract elapsed time first to preserve a short final duration at a large start.
+        segments += ((starts[-1], duration - (starts[-1] - start)),)
+    else:
+        segments = ((start, duration),) if duration else ()
+    return start, duration, segments, dict(rtol=rtol, atol=atol, max_step=max_step)
 
 
 def evolution_map(model: Dynamics, duration: float, *, start: float = 0,
                   space: Space | None = None, layout: OperatorSpace | None = None,
-                  no_jump: Iterable[int | Operator] = (), max_step: float | None = None,
+                  no_jump: int | Operator | Iterable[int | Operator] = (), breakpoints: Iterable[float] = (),
+                  max_step: float | None = None,
                   rtol: float | None = None, atol: float | None = None, backend: Backend | str | None = None,
                   device: int | None = None, precision: str | None = None) -> OperatorMap:
     """The linear density map for one continuous interval, without normalization.
 
     With no_jump, omit recycling in the selected collapse terms and keep their
     loss. Select by a uniquely identifying operator or a zero-based index in
-    collapse declaration order. Specify a space or layout to bind the input, or supply it at use.
+    collapse declaration order. Multiple selectors suppress several distinct channels.
+    The input operator supplies the system space. Absolute breakpoints split a
+    piecewise drive at the same times as evolve().
     """
-    start, duration, _, options = _time_options(duration, start, (), max_step, rtol, atol)
+    start, duration, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
     space = target_space(space, layout)
     adapter, name = adapter_and_backend(backend)
     name = validate_selection(name, device, precision)
-    interval = EvolutionInterval(model, start, duration, tuple(no_jump), adapter, **options)
+    selectors = (no_jump,) if isinstance(no_jump, (Integral, Operator)) else tuple(no_jump)
+    interval = EvolutionInterval(model, start, duration, selectors, adapter, segments=segments, **options)
     source = layout or (OperatorSpace(space) if space is not None else None)
     return OperatorMap._from_terms("evolution", (interval,), source=source, selection=(name, device, precision))
 
@@ -64,13 +76,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
            sample, rng, layout):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
-    start, duration, boundaries, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
-    if boundaries:
-        starts = (start, *boundaries)
-        segments = [(left, right - left) for left, right in zip(starts, boundaries)]
-        segments.append((starts[-1], duration - (starts[-1] - start)))
-    else:
-        segments = ((start, duration),) if duration else ()
+    _, _, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
     space = target_space(state.space, layout)
     adapter, backend = adapter_and_backend(backend)
@@ -83,8 +89,8 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     options["atol"] = atol = default_atol if options["atol"] is None else options["atol"]
     coords = state_data(state, exe)
     pure = isinstance(state, Ket)
-    sampled = sample and bool(model.collapse_terms)
-    density_evolution = not pure or (not sample and (layout is not None or bool(model.collapse_terms)))
+    sampled = sample and bool(model._collapse_terms)
+    density_evolution = not pure or (not sample and (layout is not None or bool(model._collapse_terms)))
     if density_evolution and pure:
         coords = r.matmul(coords, coords, False, True)
         pure = False
@@ -126,7 +132,7 @@ def evolve(state: State, model: Dynamics, duration: float, *, start: float = 0,
                   False, None, layout)
 
 
-def evolve_once(state: State, model: Dynamics, duration: float, *,
+def sample_evolution(state: State, model: Dynamics, duration: float, *,
                 rng=None, start: float = 0, breakpoints: Iterable[float] = (),
                 max_step: float | None = None, rtol: float | None = None, atol: float | None = None,
                 backend: Backend | str | None = None, device: int | None = None,

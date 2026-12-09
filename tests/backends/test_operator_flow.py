@@ -6,7 +6,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import solve_ivp
 
-from hilbera import CUDA, NATIVE, HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, evolution_map
+from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, evolution_map
 from hilbera import harmonic, matrix, operator, t, time_coefficient
 from hilbera.dynamics.preparation import operator_flow, prepare_dynamics
 from hilbera.numerics.coordinates import export_array, upload_array
@@ -33,7 +33,7 @@ def blocks_of(*dims):
 
 class HostFlow:
     def __init__(self, model, layout, silent):
-        self.exe = execution(NATIVE)
+        self.exe = execution("native")
         self.flow = operator_flow(prepare_dynamics(model, layout.space, self.exe), layout, silent)
 
     def apply(self, columns, start, duration, **options):
@@ -125,10 +125,10 @@ def test_silent_channel_keeps_its_loss_but_no_recycling():
     first, second = op(space, c), op(space, c)
     model = dissipator(first) + dissipator(second)
     initial = op(space, unit(2, 1, 1))
-    selected = evolution_map(model, 0.7, start=1, layout=layout, no_jump=(first,), backend=NATIVE, **OPTIONS)
+    selected = evolution_map(model, 0.7, start=1, layout=layout, no_jump=(first,), backend="native", **OPTIONS)
     decay = np.exp(-1.4)
     assert_allclose(matrix(selected @ initial), np.diag([(1 - decay) / 2, decay]))
-    invalid = evolution_map(model, 0.7, layout=layout, no_jump=(op(space, c),), backend=NATIVE, **OPTIONS)
+    invalid = evolution_map(model, 0.7, layout=layout, no_jump=(op(space, c),), backend="native", **OPTIONS)
     with pytest.raises(ValueError, match="collapse term in the model"):
         invalid @ initial
 
@@ -376,7 +376,7 @@ def test_cuda_compiles_symbolic_source_when_device_is_available():
     projector = e @ dag(e)
     model = coherent(0.9 * t**2 * projector)
     start, duration = 0.2, 0.4
-    value = evolution_map(model, duration, space=space, backend=CUDA, start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
+    value = evolution_map(model, duration, space=space, backend="cuda", start=start, **OPTIONS) @ ((g + e) @ dag(g + e))
     expected = np.exp(0.3j * ((start + duration)**3 - start**3))
     assert_allclose(matrix(value), [[1, expected], [expected.conjugate(), 1]], atol=2e-10)
 
@@ -712,7 +712,7 @@ def test_constant_payload_expires_with_a_model_operand():
 
     def populate():
         second = Expression("identity", (), space, space)
-        model = Dynamics(None, (retained, second), ())
+        model = Dynamics._from_terms(None, (retained, second), ())
         key = structured_density._constant_key(model, OperatorSpace(space), ())
         structured_density._retain_for_model(pool, key, "prepared", 256)
         assert pool.get(key) == "prepared"

@@ -2,6 +2,8 @@
 
 from ..dynamics.backend import Backend
 
+__all__ = ["Backend"]
+
 
 def _prepare_qutip(model, *, execution=None):
     from .qutip import prepare
@@ -22,7 +24,8 @@ def _prepare_cuda(model, *, execution=None):
     return prepare(model, execution=execution or select("cuda"))
 
 
-QUTIP = Backend("qutip", _prepare_qutip)
-NATIVE = Backend("native", _prepare_native)
-CUDA = Backend("cuda", _prepare_cuda)
-BUILTINS = {backend.name: backend for backend in (NATIVE, CUDA, QUTIP)}
+BUILTINS = {
+    "qutip": Backend("qutip", _prepare_qutip),
+    "native": Backend("native", _prepare_native),
+    "cuda": Backend("cuda", _prepare_cuda),
+}

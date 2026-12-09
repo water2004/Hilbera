@@ -32,7 +32,7 @@ def test_partial_configuration_and_runtime_random_streams():
         hb.configure(cpu_threads=hb.cpu_threads())
         assert execution() is single
         with pytest.raises(ValueError, match="device is only specified for the CUDA backend"):
-            hb.configure(backend=hb.NATIVE, device=0)
+            hb.configure(backend="native", device=0)
         with pytest.raises(ValueError, match="CUDA device must be a nonnegative ordinal"):
             hb.configure(device=-1)
         assert execution() is single
@@ -47,7 +47,7 @@ def test_partial_configuration_and_runtime_random_streams():
         hb.configure(precision="fp64", seed=73)
         assert hb.measure(psi, measurement)[0] == separate
         with pytest.raises(ValueError, match="QuTiP supports fp64 only"):
-            hb.evolve(psi, hb.coherent(hb.identity(a.space)), 0.1, backend=hb.QUTIP, precision="fp32")
+            hb.evolve(psi, hb.coherent(hb.identity(a.space)), 0.1, backend="qutip", precision="fp32")
     finally:
         hb.configure(backend="native", precision="fp64")
 
@@ -80,7 +80,7 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeyp
     matter, field = hb.HilbertSpace(a, b), hb.HilbertSpace(vac, photon)
     drive = hb.coherent(a @ hb.dag(b) + b @ hb.dag(a))
     probe = hb.Instrument({0: hb.dag(vac), 1: hb.dag(photon)})
-    cpu = hb.evolve(a, drive, .1, backend=hb.NATIVE, precision="fp64")
+    cpu = hb.evolve(a, drive, .1, backend="native", precision="fp64")
     copy_from = Runtime.copy_from
     copies = []
 
@@ -92,26 +92,26 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeyp
         pytest.fail("device-resident continuation exported a full array")
 
     try:
-        hb.configure(backend=hb.NATIVE, precision="fp32")
+        hb.configure(backend="native", precision="fp32")
         hb.configure(device=0)
         hb.configure(cpu_threads=hb.cpu_threads())
         assert execution() is execution(device=0) is cuda
-        hb.configure(backend=hb.NATIVE, precision="fp64")
+        hb.configure(backend="native", precision="fp64")
         with monkeypatch.context() as m:
             m.setattr(Runtime, "copy_from", count)
             m.setattr(Runtime, "download", no_export)
-            psi = hb.evolve_once(cpu, drive, .2, device=0, precision="fp32")
-            psi = hb.evolve_once(psi, drive, .2)
+            psi = hb.sample_evolution(cpu, drive, .2, device=0, precision="fp32")
+            psi = hb.sample_evolution(psi, drive, .2)
             joint = psi & vac
             outcome, psi = hb.measure(joint, probe, precision="fp64")
             assert outcome == 0 and psi.space is matter
-            assert storage_owners(psi._expression) == {execution(hb.CUDA, device=0, precision="fp64")}
+            assert storage_owners(psi._expression) == {execution("cuda", device=0, precision="fp64")}
             reduced = hb.partial_trace(joint, over=field)
             assert storage_owners(reduced._expression) == {cuda}
             assert hb.expectation(psi, b @ hb.dag(b)).real == pytest.approx(sin(.5)**2, abs=2e-7)
             continued = hb.evolve(psi, drive, .2)
             assert copies == [(-1, False, 0, True), (0, True, 0, False)]
-        cpu_again = hb.evolve(continued, drive, .1, backend=hb.NATIVE)
+        cpu_again = hb.evolve(continued, drive, .1, backend="native")
         assert hb.matrix(cpu_again).dtype == np.complex128
         assert_allclose(hb.matrix(cpu_again), [[cos(.8)], [-1j * sin(.8)]], atol=2e-7)
     finally:
@@ -128,10 +128,10 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
     excited = space.right @ e
     L = g @ hb.dag(e)
     decay = hb.dissipator(L)
-    quiet = hb.evolution_map(decay, .2, no_jump=(L,), layout=layout, backend=hb.NATIVE, precision="fp64")
+    quiet = hb.evolution_map(decay, .2, no_jump=(L,), layout=layout, backend="native", precision="fp64")
     total = hb.evolution_map(decay, .4, space=space, device=0, precision="fp32")
     K = (n0 @ hb.dag(space.left @ g) + n1 @ hb.dag(excited)) / sqrt(2)
-    output = hb.kraus_map([K], backend=hb.CUDA, precision="fp64")
+    output = hb.kraus_map([K], backend="cuda", precision="fp64")
     chain = output @ total @ quiet
     weight = .37 * exp(-.2) / 2
     expected = weight * np.diag([1 - exp(-.4), exp(-.4), 0])
@@ -144,10 +144,10 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
         m.setattr(map_execution, "coordinates", no_matrix)
         actual = chain @ rho
         assert actual.source is actual.target is target
-        assert storage_owners(actual._expression) == {execution(hb.CUDA, device=0, precision="fp64")}
+        assert storage_owners(actual._expression) == {execution("cuda", device=0, precision="fp64")}
         assert hb.trace(actual) == pytest.approx(weight, abs=1e-7)
     assert_allclose(hb.matrix(actual), expected, atol=1e-7)
-    assert_allclose(chain.matrix() @ layout.encode(rho), expected.ravel(order="F"), atol=1e-7)
+    assert_allclose(hb.matrix(chain) @ layout.encode(rho), expected.ravel(order="F"), atol=1e-7)
 
 
 def test_map_arithmetic_and_solve_resolve_conflicting_executions(cuda):
@@ -155,22 +155,22 @@ def test_map_arithmetic_and_solve_resolve_conflicting_executions(cuda):
     space = hb.HilbertSpace(g, e)
     L = g @ hb.dag(e)
     decay = hb.dissipator(L)
-    quiet = hb.evolution_map(decay, .2, no_jump=(L,), backend=hb.NATIVE, precision="fp64")
-    total = hb.evolution_map(decay, .2, backend=hb.CUDA, precision="fp32")
+    quiet = hb.evolution_map(decay, .2, no_jump=(L,), backend="native", precision="fp64")
+    total = hb.evolution_map(decay, .2, backend="cuda", precision="fp32")
     click = total - quiet
     rho = .37 * hb.density(e)
     with pytest.raises(ValueError, match="conflicting numerical backend"):
         click @ rho
     with pytest.raises(ValueError, match="conflicting numerical precision"):
-        click.apply(rho, backend=hb.NATIVE)
-    settings = dict(backend=hb.NATIVE, precision="fp64")
-    result = click.apply(rho, **settings)
+        hb.apply(click, rho, backend="native")
+    settings = dict(backend="native", precision="fp64")
+    result = hb.apply(click, rho, **settings)
     assert_allclose(hb.matrix(result), np.diag([.37 * (1 - exp(-.2)), 0]), atol=1e-7)
     M = hb.identity_map(hb.OperatorSpace(space)) - click
-    solution = M.solve(rho, **settings)
+    solution = hb.solve(M, rho, **settings)
     assert hb.matrix(solution).dtype == np.complex128
     assert hb.trace(solution) == pytest.approx(.37 * (2 - exp(-.2)), abs=2e-7)
-    assert_allclose(hb.matrix(M.apply(solution, **settings)), hb.matrix(rho), atol=2e-7)
+    assert_allclose(hb.matrix(hb.apply(M, solution, **settings)), hb.matrix(rho), atol=2e-7)
 
 
 def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypatch):
@@ -180,7 +180,7 @@ def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypa
     hb.HilbertSpace(g, e)
     decay = hb.dissipator(g @ hb.dag(e))
     step = hb.evolution_map(decay, .2)
-    pinned = hb.evolution_map(decay, .2, backend=hb.NATIVE, precision="fp64")
+    pinned = hb.evolution_map(decay, .2, backend="native", precision="fp64")
     rhs = hb.density(e)
     factor = Runtime.factor
     calls = []
@@ -193,11 +193,11 @@ def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypa
     try:
         hb.configure(precision="fp32")
         result = step @ rhs
-        first = pinned.solve(rhs)
+        first = hb.solve(pinned, rhs)
         hb.configure(precision="fp64")
         assert hb.matrix(step @ result).dtype == np.complex64
         assert hb.matrix(step @ rhs).dtype == np.complex128
-        assert_allclose(hb.matrix(pinned.solve(rhs)), hb.matrix(first))
+        assert_allclose(hb.matrix(hb.solve(pinned, rhs)), hb.matrix(first))
         assert len(calls) == 1
     finally:
         hb.configure(backend="native", precision="fp64")

@@ -5,15 +5,15 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    NATIVE, QUTIP, HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, dag,
-    density, dissipator, evolution_map, evolve, evolve_once, matrix, on, reorder, trace,
+    HilbertSpace, Ket, OperatorSpace, SpaceError, coherent, dag,
+    density, dissipator, evolution_map, evolve, sample_evolution, matrix, on, reorder, trace,
 )
-from hilbera.dynamics.backend import Backend
+from hilbera.backends import BUILTINS, Backend
 from hilbera.dynamics.preparation import prepare_dynamics
 from hilbera.numerics.execution import execution
 
 
-@pytest.fixture(params=(NATIVE, QUTIP), ids=lambda backend: backend.name)
+@pytest.fixture(params=("native", "qutip"))
 def backend(request):
     return request.param
 
@@ -37,7 +37,7 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
     with pytest.raises(SpaceError, match="source layout"):
         _ = evolution_map(model, 1).source_layout
     for endpoint in (evolve(psi, model, 1, backend=backend),
-                     evolve_once(psi, model, 1, backend=backend, rng=np.random.default_rng(42))):
+                     sample_evolution(psi, model, 1, backend=backend, rng=np.random.default_rng(42))):
         assert isinstance(endpoint, Ket)
         assert endpoint.space == psi.space
         assert_allclose(matrix(endpoint), matrix(expected), rtol=0, atol=2e-9)
@@ -58,7 +58,7 @@ def test_contextual_decay_channels_remain_independent(backend):
     expected = np.diag([decay**2, decay * survival, survival * decay, survival**2])
 
     assert model.space is None
-    assert len(model.collapse_terms) == 2
+    assert len(model.channels) == 2
     assert_allclose(matrix(evolve(initial, model, duration, backend=backend)), expected, atol=2e-9)
     assert_allclose(matrix(evolution_map(model, duration, space=A & B, backend=backend)
                            @ density(initial)), expected, atol=2e-9)
@@ -71,10 +71,10 @@ def test_contextual_decay_channels_remain_independent(backend):
         assert trace(quiet) == pytest.approx(survival)
     for selectors in ((a0 @ dag(a1),), (l_a, bound_a)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            evolution_map(model, 0, no_jump=selectors).on(A & B)
+            on(evolution_map(model, 0, no_jump=selectors), A & B)
     duplicate = dissipator(l_a) + dissipator(bound_a)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(duplicate, 0, no_jump=(l_a,)).on(A & B)
+        on(evolution_map(duplicate, 0, no_jump=(l_a,)), A & B)
 
 
 def test_local_trajectory_preserves_spectator_coherence(backend):
@@ -86,8 +86,8 @@ def test_local_trajectory_preserves_spectator_coherence(backend):
     model = dissipator(l_a)
     explicit = dissipator(on(l_a, initial.space))
     kwargs = dict(backend=backend, start=0.35)
-    result = evolve_once(initial, model, 0.7, rng=np.random.default_rng(97), **kwargs)
-    reference = evolve_once(initial, explicit, 0.7, rng=np.random.default_rng(97), **kwargs)
+    result = sample_evolution(initial, model, 0.7, rng=np.random.default_rng(97), **kwargs)
+    reference = sample_evolution(initial, explicit, 0.7, rng=np.random.default_rng(97), **kwargs)
     assert isinstance(result, Ket)
     assert result.space == spectator.space & A
     assert_allclose(matrix(result), matrix(reference), atol=2e-9)
@@ -102,9 +102,9 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
         with pytest.raises(SpaceError):
             evolve(state, model, 0, backend=backend)
         with pytest.raises(SpaceError):
-            evolve_once(state, model, 0, backend=backend, rng=np.random.default_rng(0))
+            sample_evolution(state, model, 0, backend=backend, rng=np.random.default_rng(0))
     with pytest.raises(SpaceError):
-        evolution_map(coherent(on(h_a, A & B)), 0).on(B & A)
+        on(evolution_map(coherent(on(h_a, A & B)), 0), B & A)
     with pytest.raises(SpaceError):
         evolution_map(model, 0, space=A, layout=OperatorSpace(B), backend=backend)
     for factory in (coherent, dissipator):
@@ -137,18 +137,18 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
     preparations = []
 
     def prepare(bound, *, execution):
-        term, = bound.coherent_terms
+        term, = bound._coherent_terms
         assert term.source == term.target == bound.space
-        result = NATIVE.prepare(bound, execution=execution)
+        result = BUILTINS["native"].prepare(bound, execution=execution)
         assert result._kernel.model.space == h.source
         preparations.append((bound.space, execution.precision))
         return result
 
     backend = Backend("recorded Native", prepare)
     evolve(a0 & b0, model, 0.2, backend=backend)
-    bound_map = evolution_map(model, 0.2, backend=backend).on(a0.space & B)
+    bound_map = on(evolution_map(model, 0.2, backend=backend), a0.space & B)
     bound_map @ density(a0 & b0)
-    evolve_once(a1 & b0, model, 0.2, backend=backend, rng=np.random.default_rng(0))
+    sample_evolution(a1 & b0, model, 0.2, backend=backend, rng=np.random.default_rng(0))
     evolve(a0 & c0, model, 0.2, backend=backend)
     evolve(a0 & b0, model, 0.2, backend=backend, precision="fp32")
     evolve(a0 & b0, model, 0.2, backend=backend, precision="fp64")
@@ -162,14 +162,14 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     optical = G | E
     D = g @ dag(e)
     model = coherent(D + dag(D)) + dissipator(D @ (photon @ dag(vacuum)))
-    full = prepare_dynamics(model, (optical & S) & F, execution(NATIVE))
+    full = prepare_dynamics(model, (optical & S) & F, execution("native"))
     assert full.generator._kernel.model.space == optical & F
 
     # The same trajectory on matter and field leaves the spectator's phase intact.
     gg = optical.left @ g
     spectator = (s0 + 1j * s1) / sqrt(2)
-    run = evolve_once((gg & spectator) & vacuum, model, 0.7, rng=np.random.default_rng(17), backend=NATIVE)
-    local = evolve_once(gg & vacuum, model, 0.7, backend=NATIVE, rng=np.random.default_rng(17))
+    run = sample_evolution((gg & spectator) & vacuum, model, 0.7, rng=np.random.default_rng(17), backend="native")
+    local = sample_evolution(gg & vacuum, model, 0.7, backend="native", rng=np.random.default_rng(17))
     lift = reorder((optical & F) & S, (optical & S) & F, order=(0, 2, 1))
     assert_allclose(matrix(run), matrix(lift @ (local & spectator)), atol=2e-9)
 
@@ -197,7 +197,7 @@ def test_layout_is_shared_by_deterministic_evolution_and_maps(backend, monkeypat
     assert_allclose(matrix(evolve(initial, model, 0.4, layout=layout, backend=backend)),
                     matrix(op_map @ density(initial)), atol=2e-9)
     assert built == [generator]
-    assert isinstance(evolve_once(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
+    assert isinstance(sample_evolution(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
 
 
 def test_block_layout_checks_state_and_generator_without_projecting():
@@ -215,7 +215,7 @@ def test_block_layout_checks_state_and_generator_without_projecting():
     with pytest.raises(ValueError, match="off-block"):
         evolve((a + b) / sqrt(2), model, 0.2, layout=layout)
     with pytest.raises(SpaceError, match="discard coordinates"):
-        op_map.on(layout=OperatorSpace(space))
+        on(op_map, OperatorSpace(space))
 
     coupled = coherent(a @ dag(b) + b @ dag(a))
     with pytest.raises(ValueError, match="not invariant"):
@@ -229,7 +229,7 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
     h_f = -0.3 * (f0 @ dag(f1) + f1 @ dag(f0))
     c = dissipator(a0 @ dag(a1))
     psi = ((a0 & b0 & f0) + 1j * (a1 & b1 & f1)) / sqrt(2)
-    expected = matrix(evolve(density(psi), coherent(h_a + h_f) + c, 0.4, backend=QUTIP))
+    expected = matrix(evolve(density(psi), coherent(h_a + h_f) + c, 0.4, backend="qutip"))
 
     from hilbera.backends import structured_density
 
@@ -244,8 +244,8 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
 
     monkeypatch.setattr(structured_density, "DensityFlow", only_active)
     for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c, coherent(dag(h_a + h_f)) + c):
-        assert_allclose(matrix(evolve(density(psi), model, .4, backend=NATIVE)), expected, atol=2e-9)
-        assert_allclose(matrix(evolution_map(model, .4, backend=NATIVE) @ density(psi)), expected, atol=2e-9)
+        assert_allclose(matrix(evolve(density(psi), model, .4, backend="native")), expected, atol=2e-9)
+        assert_allclose(matrix(evolution_map(model, .4, backend="native") @ density(psi)), expected, atol=2e-9)
     assert set(prepared_spaces) == active_spaces
 
 
@@ -271,7 +271,7 @@ def test_repeated_channel_scopes_survive_cache_eviction():
     quiet = evolution_map(model, 0.5, no_jump=(selected,))
     assert_allclose(matrix(quiet @ initial), expected, atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(model, 0, no_jump=(decay,)).on(space)
+        on(evolution_map(model, 0, no_jump=(decay,)), space)
 
 
 def test_duplicate_declarations_can_be_selected_by_slot():
@@ -284,7 +284,7 @@ def test_duplicate_declarations_can_be_selected_by_slot():
         assert_allclose(matrix(quiet), np.diag([(1 - survival) / 2, survival]), atol=1e-12)
     for selectors in ((decay,), (True,), (-1,), (2,), (0, 0)):
         with pytest.raises(ValueError, match="distinct collapse"):
-            evolution_map(model, 0, no_jump=selectors).on(spin)
+            on(evolution_map(model, 0, no_jump=selectors), spin)
 
 
 def test_channel_occurrences_survive_regrouping_and_serialization():
@@ -326,18 +326,18 @@ def test_channel_scope_freezing_and_resident_transfer():
     # Explicit axes declare a local context for the polynomial before lifting it.
     tensor_local = on(amplitude, A & B)
     tensor_whole = (A & B) & A
-    evolution_map(dissipator(tensor_local), 0,
-                  no_jump=(on(amplitude, tensor_whole, axes=(0, 1)),)).on(tensor_whole)
+    on(evolution_map(dissipator(tensor_local), 0,
+                  no_jump=(on(amplitude, tensor_whole, axes=(0, 1)),)), tensor_whole)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(model, 0, no_jump=(full,)).on(extended)
-    evolution_map(model, 0, no_jump=(on(local, extended),)).on(extended)
+        on(evolution_map(model, 0, no_jump=(full,)), extended)
+    on(evolution_map(model, 0, no_jump=(on(local, extended),)), extended)
 
     resident = evolve(density(a), coherent(identity(A)), 0)
     moved = transfer(resident, precision="fp32")
     timed = (1 + t) * resident
     fixed = at_time(timed, 0)
-    for declared in (dissipator(resident), Dynamics(A, (), (resident._expression,))):
-        evolution_map(declared, 0, no_jump=(moved,)).on(A)
+    for declared in (dissipator(resident), Dynamics._from_terms(A, (), (resident._expression,))):
+        on(evolution_map(declared, 0, no_jump=(moved,)), A)
     with pytest.raises(ValueError, match="distinct collapse"):
-        evolution_map(dissipator(timed), 0, no_jump=(fixed,)).on(A)
-    evolution_map(dissipator(timed), 0, no_jump=(on(timed, A),)).on(A)
+        on(evolution_map(dissipator(timed), 0, no_jump=(fixed,)), A)
+    on(evolution_map(dissipator(timed), 0, no_jump=(on(timed, A),)), A)

@@ -148,10 +148,7 @@ def _backend_name(backend, device):
         return "cuda" if device is not None else None
     if isinstance(backend, str) and backend in BUILTINS:
         return backend
-    for name, builtin in BUILTINS.items():
-        if backend is builtin:
-            return name
-    raise ValueError("backend must be 'native', 'cuda', or 'qutip' (or its backend constant)")
+    raise ValueError("backend must be 'native', 'cuda', or 'qutip'")
 
 
 def validate_selection(backend, device, precision):
@@ -168,7 +165,8 @@ def validate_selection(backend, device, precision):
     return name
 
 
-def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threads=None):
+def configure(*, backend: str | None = None, device: int | None = None, precision: str | None = None,
+              seed: int | None = None, cpu_threads: int | None = None) -> None:
     """Update supplied defaults; a device ordinal alone selects CUDA.
 
     Previously evaluated objects retain their environment. cpu_threads limits
@@ -188,17 +186,18 @@ def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threa
             precision = precision or _defaults[2]
             validate_selection(name, device, precision)
             ordinal = _defaults[1] if device is None else int(device)
+            # An unavailable environment must not change the current thread limit.
+            chosen = _execution(name, ordinal if name == "cuda" else None, precision)
         if cpu_threads is not None:
             _initialize_cpu_blas(cpu_threads)
         if update:
-            chosen = _execution(name, ordinal if name == "cuda" else None, precision)
             _defaults = name, ordinal, precision
     if seed is not None:
         # A CPU solver callback may inspect the current defaults while running.
         chosen.runtime.seed(int(seed))
 
 
-def cpu_threads():
+def cpu_threads() -> int:
     """Return Hilbera's current BLAS thread limit, not an active worker count."""
     with _lock:
         _initialize_cpu_blas()
@@ -236,7 +235,8 @@ def execution(backend=None, *, device=None, precision=None, owners=(), defaults=
         return _execution(name, None if device is None else int(device), precision)
 
 
-def synchronize(*, backend=None, device=None, precision=None):
+def synchronize(*, backend: str | None = None, device: int | None = None,
+                precision: str | None = None) -> None:
     """Wait for queued numerical work in the selected environment."""
     execution(backend, device=device, precision=precision).runtime.synchronize()
 

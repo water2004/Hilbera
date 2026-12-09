@@ -21,6 +21,10 @@ from .instrument import Instrument, kraus_tensor_factors, place_instrument
 
 @dataclass(frozen=True, slots=True)
 class MeasurementOutcome:
+    """An instrument label, Born probability, and normalized surviving state.
+
+    Zero probability or destruction of the entire input leaves no state.
+    """
     outcome: Hashable
     probability: float
     state: State | None

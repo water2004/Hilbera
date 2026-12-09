@@ -13,20 +13,20 @@ from .structured_density import DensityFlow, LocalDensityFlow, ProductDensityFlo
 class _Prepared:
     def __init__(self, model, exe):
         self.model, self.exe = model, exe
-        action = local_terms(model.space, model.coherent_terms, model.collapse_terms)
+        action = local_terms(model.space, model._coherent_terms, model._collapse_terms)
         if action is None:
             self.axes, self._kernel = (), self.full
         else:
             self.axes, active, H, L = action
-            self._kernel = NativeGenerator(Dynamics(active, H, L), exe)
+            self._kernel = NativeGenerator(Dynamics._from_terms(active, H, L), exe)
         self.components = self._independent()
         # Materialize the chosen numerical representation, not an endpoint.
         for kernel in ([item[1] for item in self.components] or [self._kernel]):
             _ = kernel.core
 
     def _independent(self):
-        parts = independent_terms(self.model.space, self.model.coherent_terms, self.model.collapse_terms)
-        kernels = [(axes, NativeGenerator(Dynamics(space, H, L), self.exe), ids) for axes, space, H, L, ids in parts]
+        parts = independent_terms(self.model.space, self.model._coherent_terms, self.model._collapse_terms)
+        kernels = [(axes, NativeGenerator(Dynamics._from_terms(space, H, L), self.exe), ids) for axes, space, H, L, ids in parts]
         try:
             valid = all(kernel.structure.verified_hamiltonian for _, kernel, _ in kernels)
         except ValueError as error:

@@ -36,11 +36,11 @@ class _Prepared:
         self._dim = model.space.dim
         # QuTiP treats 1x1 objects as scalars, not as Liouvillian inputs.
         self._size = max(2, self._dim)
-        H = tuple(term for expr in model.coherent_terms for term in operator_terms(expr))
+        H = tuple(term for expr in model._coherent_terms for term in operator_terms(expr))
         self._zero = self._operator(np.zeros((self._dim, self._dim), dtype=complex))
         self._terms = {}
         self._h = self._group(H, hermitian=True)
-        self._c_ops = [self._group(operator_terms(expr)) for expr in model.collapse_terms]
+        self._c_ops = [self._group(operator_terms(expr)) for expr in model._collapse_terms]
         self._timed = isinstance(self._h, qt.QobjEvo) or any(isinstance(c, qt.QobjEvo) for c in self._c_ops)
         self._solvers = {}
         self._lock = Lock()

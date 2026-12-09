@@ -119,7 +119,7 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
     output = weighted @ hb.operator(x, source=source, target=source)
     assert output.source == output.target == target
     assert_allclose(hb.matrix(output), expected @ x @ expected.conj().T)
-    assert_allclose(weighted.matrix(), np.kron(expected.conj(), expected))
+    assert_allclose(hb.matrix(weighted), np.kron(expected.conj(), expected))
 
 
 def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypatch):

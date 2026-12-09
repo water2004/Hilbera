@@ -27,16 +27,16 @@ def max_real(request):
 def test_coordinate_solve_rejects_nonfinite_solution(max_real, pivot, phase):
     space = hb.HilbertSpace(hb.Ket())
     layout = hb.OperatorSpace(space)
-    mapping = hb.OperatorMap(layout, layout, [[pivot]])
+    mapping = hb.operator_map([[pivot]], source=layout)
     rhs = hb.operator([[phase * (max_real / 2)]], source=space, target=space)
     with pytest.raises(RuntimeError, match=r"nonfinite (CPU|CUDA) LU solution"):
-        mapping.solve(rhs)
+        hb.solve(mapping, rhs)
 
 
 def test_coordinate_solve_accepts_finite_complex_components(max_real):
     space = hb.HilbertSpace(hb.Ket())
     layout = hb.OperatorSpace(space)
-    mapping = hb.OperatorMap(layout, layout, [[0.5]])
+    mapping = hb.operator_map([[0.5]], source=layout)
     rhs = hb.operator([[(0.4 + 0.4j) * max_real]], source=space, target=space)
-    result = hb.trace(mapping.solve(rhs))
+    result = hb.trace(hb.solve(mapping, rhs))
     assert_allclose([result.real / max_real, result.imag / max_real], [0.8, 0.8], rtol=2e-7)

@@ -3,16 +3,13 @@
 from .algebra.linear import (
     Bra, Ket, Operator, Scalar, SpaceError, cos, dag, exp, harmonic, log, sin, sqrt, t, time_coefficient,
 )
-from .algebra.placement import on
 from .algebra.spaces import Basis, HilbertSpace, Space, identity, reorder, swap, zero
 from .algebra.states import DensityOperator, density
-from .backends import CUDA, NATIVE, QUTIP
-from .dynamics.backend import Backend
-from .dynamics.evolution import evolution_map, evolve, evolve_once
+from .dynamics.evolution import evolution_map, evolve, sample_evolution
 from .dynamics.model import Dynamics, MHz, coherent, dissipator, ns
 from .measurement.instrument import Instrument
 from .measurement.operations import MeasurementOutcome, measure, measurement_outcomes
-from .maps import OperatorMap, identity_map, instrument_map, kraus_map
+from .maps import OperatorMap, apply, identity_map, instrument_map, kraus_map, on, operator_map, solve
 from .numerics.coordinates import at_time, ket, matrix, operator, scalar_value
 from .numerics.execution import configure, cpu_threads, synchronize
 from .numerics.lowering import transfer
@@ -21,12 +18,11 @@ from .numerics.states import density_diagnostics, expectation, trace
 from .numerics.subsystems import partial_trace
 
 __all__ = [
-    "Backend", "Basis", "Bra", "CUDA", "DensityOperator", "Dynamics", "HilbertSpace",
-    "Instrument", "Ket", "MHz", "MeasurementOutcome", "NATIVE", "Operator", "OperatorMap", "OperatorSpace",
-    "QUTIP", "Scalar", "Space", "SpaceError", "at_time", "coherent",
-    "configure", "cos", "cpu_threads", "dag", "density", "density_diagnostics", "dissipator", "evolution_map", "evolve",
-    "evolve_once", "exp", "expectation", "harmonic",
-    "identity", "identity_map", "instrument_map", "ket", "kraus_map", "matrix", "measure", "measurement_outcomes",
-    "log", "ns", "on", "operator", "partial_trace", "reorder", "scalar_value", "sin", "sqrt", "swap",
-    "synchronize", "t", "time_coefficient", "trace", "transfer", "zero",
+    "Basis", "Bra", "DensityOperator", "Dynamics", "HilbertSpace", "Instrument", "Ket", "MHz",
+    "MeasurementOutcome", "Operator", "OperatorMap", "OperatorSpace", "Scalar", "Space", "SpaceError",
+    "apply", "at_time", "coherent", "configure", "cos", "cpu_threads", "dag", "density", "density_diagnostics",
+    "dissipator", "evolution_map", "evolve", "exp", "expectation", "harmonic", "identity", "identity_map",
+    "instrument_map", "ket", "kraus_map", "log", "matrix", "measure", "measurement_outcomes", "ns", "on",
+    "operator", "operator_map", "partial_trace", "reorder", "sample_evolution", "scalar_value", "sin",
+    "solve", "sqrt", "swap", "synchronize", "t", "time_coefficient", "trace", "transfer", "zero",
 ]

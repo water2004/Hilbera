@@ -2,10 +2,11 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
+from hilbera import on, operator_map, solve
 from hilbera.algebra.linear import Ket, Operator, SpaceError, dag
 from hilbera.algebra.spaces import HilbertSpace, identity
 from hilbera.algebra.states import density
-from hilbera.maps import OperatorMap, OperatorSpace, identity_map, instrument_map, kraus_map
+from hilbera.maps import OperatorSpace, identity_map, instrument_map, kraus_map
 from hilbera.measurement.instrument import Instrument
 from hilbera.numerics.coordinates import matrix, operator
 from hilbera.numerics.states import trace
@@ -93,12 +94,12 @@ def test_map_orientation_composition_arithmetic_and_immutable_coefficients():
     a, b, c = (HilbertSpace(Ket()) for _ in range(3))
     s, t, u = OperatorSpace(a | b), OperatorSpace(b | c, blocks=(b, c)), OperatorSpace(c)
     coeffs = np.array([[1, 2j, 0, 3], [0, 0, -1, 2]])
-    f = OperatorMap(s, t, coeffs)
-    g = OperatorMap(OperatorSpace(t.space, blocks=t.blocks), u, [[2, -1]])
+    f = operator_map(coeffs, source=s, target=t)
+    g = operator_map([[2, -1]], source=OperatorSpace(t.space, blocks=t.blocks), target=u)
     coeffs[:] = 0
-    materialized = f.matrix()
+    materialized = matrix(f)
     materialized[:] = 17
-    assert_array_equal(f.matrix(), [[1, 2j, 0, 3], [0, 0, -1, 2]])
+    assert_array_equal(matrix(f), [[1, 2j, 0, 3], [0, 0, -1, 2]])
 
     x = s.decode([2, 3, 5, 7])
     assert_array_equal(matrix(f @ x), np.diag([23 + 6j, 9]))
@@ -130,7 +131,7 @@ def test_materialization_reuses_shared_operands_without_persistent_cache(monkeyp
     monkeypatch.setattr(DensityFlow, "matrix", count)
     phase = np.exp(-.3j)
     expected = np.diag([2, phase**2 + phase, phase.conjugate()**2 + phase.conjugate(), 2])
-    assert_allclose((step @ step + step).matrix(), expected)
+    assert_allclose(matrix(step @ step + step), expected)
     assert len(calls) == 1
 
 
@@ -141,16 +142,16 @@ def test_cached_subtree_releases_an_oversize_operand_at_last_use(monkeypatch):
 
     small = OperatorSpace(HilbertSpace(Ket()))
     wide = OperatorSpace(HilbertSpace(Ket(), Ket()))
-    column = OperatorMap(small, wide, [[1], [2], [3], [4]])
-    left = OperatorMap(wide, small, [[1, 0, 0, 0]])
-    right = OperatorMap(wide, small, [[0, 1, 0, 0]])
+    column = operator_map([[1], [2], [3], [4]], source=small, target=wide)
+    left = operator_map([[1, 0, 0, 0]], source=wide, target=small)
+    right = operator_map([[0, 1, 0, 0]], source=wide, target=small)
 
     # The pool retains two scalar results. The shared four-entry input
     # column is too large. Only one branch needs its value on the next call.
     pool = map_execution.ByteLRU(32, 2)
     monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
     cached = right @ column
-    assert_array_equal(cached.matrix(), [[2]])
+    assert_array_equal(matrix(cached), [[2]])
     refs = []
     put = pool.put
 
@@ -163,7 +164,7 @@ def test_cached_subtree_releases_an_oversize_operand_at_last_use(monkeypatch):
     enabled = gc.isenabled()
     gc.disable()
     try:
-        assert_array_equal((left @ column + cached).matrix(), [[3]])
+        assert_array_equal(matrix(left @ column + cached), [[3]])
         assert len(refs) == 1 and refs[0]() is None
     finally:
         if enabled:
@@ -184,32 +185,32 @@ def test_map_compatibility_is_not_inferred_from_coordinate_dimension():
         f + g
     with pytest.raises(SpaceError, match="subtraction"):
         f - g
-    with pytest.raises(TypeError, match="OperatorSpace"):
-        OperatorMap(space, block, np.eye(2))
+    with pytest.raises(TypeError, match="Space"):
+        operator_map(np.eye(2), source=object(), target=block)
     with pytest.raises(ValueError, match="shape"):
-        OperatorMap(block, full, np.zeros((2, 4)))
+        operator_map(np.zeros((2, 4)), source=block, target=full)
     with pytest.raises(ValueError, match="finite"):
-        OperatorMap(block, block, [[1, np.inf], [0, 1]])
+        operator_map([[1, np.inf], [0, 1]], source=block)
 
 
 def test_solve_uses_target_rhs_and_returns_an_unnormalized_source_operator():
     a, b, c = (HilbertSpace(Ket()) for _ in range(3))
     source = OperatorSpace(a | b, blocks=(a, b))
     target = OperatorSpace(b | c, blocks=(b, c))
-    f = OperatorMap(source, target, [[2, 1j], [0, 3]])
+    f = operator_map([[2, 1j], [0, 3]], source=source, target=target)
     rhs = target.decode([4 - 3j, -9])
-    result = f.solve(rhs)
+    result = solve(f, rhs)
     assert result.source is result.target is source.space
     assert_allclose(source.encode(result), [2, -3])
     assert_allclose(matrix(f @ result), matrix(rhs))
     with pytest.raises(SpaceError, match="space"):
-        f.solve(source.decode([4, -9]))
+        solve(f, source.decode([4, -9]))
     with pytest.raises(ValueError, match="off-block"):
-        f.solve(operator([[1, 1], [0, 1]], source=target.space, target=target.space))
+        solve(f, operator([[1, 1], [0, 1]], source=target.space, target=target.space))
     with pytest.raises(RuntimeError, match="singular"):
-        OperatorMap(source, target, np.zeros((2, 2))).solve(rhs)
+        solve(operator_map(np.zeros((2, 2)), source=source, target=target), rhs)
     with pytest.raises(ValueError, match="square"):
-        OperatorMap(source, OperatorSpace(c), [[1, 0]]).solve(identity(c))
+        solve(operator_map([[1, 0]], source=source, target=OperatorSpace(c)), identity(c))
 
 
 def test_rectangular_complex_kraus_map_matches_operator_algebra():
@@ -242,9 +243,9 @@ def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates(monke
     with pytest.raises(ValueError, match="off-block"):
         kraus_map([identity(space)], target=layout) @ layout.decode([2, 3])
     with pytest.raises(SpaceError, match="source layout"):
-        kraus_map([k], source=OperatorSpace(b | a)).on()
+        _ = kraus_map([k], source=OperatorSpace(b | a)).source_layout
     with pytest.raises(SpaceError, match="target layout"):
-        kraus_map([k], target=OperatorSpace(b | a)).on()
+        _ = kraus_map([k], target=OperatorSpace(b | a)).source_layout
     unbound = kraus_map([k, identity(b | a)])
     with pytest.raises(SpaceError, match="joint source layout"):
         _ = unbound.source_layout
@@ -310,12 +311,12 @@ def test_explicit_map_retention_is_bounded_per_runtime(monkeypatch):
 
     monkeypatch.setattr(map_execution, "_matrix_cache", pool)
     monkeypatch.setattr(DensityFlow, "matrix", count)
-    a.matrix(precision="fp64")
-    b.matrix(precision="fp32")
-    a.matrix(precision="fp64")
-    b.matrix(precision="fp64")
-    a.matrix(precision="fp64")
-    b.matrix(precision="fp32")
+    matrix(a, precision="fp64")
+    matrix(b, precision="fp32")
+    matrix(a, precision="fp64")
+    matrix(b, precision="fp64")
+    matrix(a, precision="fp64")
+    matrix(b, precision="fp32")
     assert calls == ["fp64", "fp32", "fp64", "fp64"]
     assert sorted(p.bytes for p in pools.values()) == [128, 256]
 
@@ -325,7 +326,7 @@ def test_solve_only_caches_lu_and_uses_an_existing_matrix(monkeypatch):
     from hilbera.numerics import map_execution
 
     layout = OperatorSpace(HilbertSpace(Ket(), Ket()))
-    a, b = (OperatorMap(layout, layout, np.eye(4) * k) for k in (2, 3))
+    a, b = (operator_map(np.eye(4) * k, source=layout) for k in (2, 3))
     rhs = layout.decode([5, 0, 0, 2])
     pool = map_execution.ByteLRU(1024, 8)
     monkeypatch.setattr(map_execution, "_matrix_cache", lambda exe: pool)
@@ -338,10 +339,10 @@ def test_solve_only_caches_lu_and_uses_an_existing_matrix(monkeypatch):
 
     monkeypatch.setattr(Runtime, "factor", record)
     for _ in range(2):
-        assert_allclose(matrix(a.solve(rhs)), np.diag([2.5, 1]))
+        assert_allclose(matrix(solve(a, rhs)), np.diag([2.5, 1]))
     assert len(calls) == 1 and pool.bytes == 0
-    b.matrix()
-    assert_allclose(matrix(b.solve(rhs)), np.diag([5/3, 2/3]))
+    matrix(b)
+    assert_allclose(matrix(solve(b, rhs)), np.diag([5/3, 2/3]))
     assert len(calls) == 2 and calls[-1] is next(iter(pool.entries.values()))[0]
 
 
@@ -358,13 +359,13 @@ def test_discarded_map_releases_bindings_matrices_and_lu(monkeypatch):
     monkeypatch.setattr(map_execution, "_factor_cache", lambda exe: factors)
 
     def evaluate():
-        expression = OperatorMap(layout, layout, np.eye(4) * 3).on(layout=layout)
-        assert_allclose(expression.matrix(), np.eye(4) * 3)
-        expression.solve(layout.decode([1, 0, 0, 1]))
+        expression = on(operator_map(np.eye(4) * 3, source=layout), layout)
+        assert_allclose(matrix(expression), np.eye(4) * 3)
+        solve(expression, layout.decode([1, 0, 0, 1]))
         assert matrices.bytes == 256 and factors.bytes > 256
         # An already bound and evaluated map serializes its mathematics.
         restored = pickle.loads(pickle.dumps(expression))
-        assert_allclose(restored.matrix(), np.eye(4) * 3)
+        assert_allclose(matrix(restored), np.eye(4) * 3)
         return ref(expression._bound)
 
     enabled = gc.isenabled()

@@ -5,7 +5,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     HilbertSpace, Instrument, Ket, Operator, OperatorSpace, SpaceError,
-    dag, density, identity, identity_map, instrument_map, kraus_map, matrix, operator, trace,
+    dag, density, identity, identity_map, instrument_map, kraus_map, matrix, on, operator, operator_map, solve, trace,
 )
 from hilbera.numerics import map_execution
 
@@ -36,7 +36,7 @@ def test_destructive_map_composes_on_surviving_space_in_either_tensor_order(monk
         assert weighted.source == surviving.space
         assert_allclose(matrix(weighted), matrix(4 * density(surviving)))
 
-        for expr in (chain, regrouped, chain.on(psi.space)):
+        for expr in (chain, regrouped, on(chain, psi.space)):
             result = expr @ density(psi)
             assert result.source == result.target == expected.space
             assert_allclose(matrix(result), matrix(4 * density(expected)))
@@ -114,22 +114,22 @@ def test_solve_resolves_the_joint_rhs_instead_of_using_the_local_default():
     residual = kraus_map([2 * identity(a)]) - identity_map()
     assert residual.source is a
     weighted = 3j * density((a0 & f0) + (a1 & f1))
-    result = residual.solve(weighted)
+    result = solve(residual, weighted)
     assert result.source == result.target == a & f
     assert_allclose(matrix(result), matrix(weighted) / 3)
     rhs = 2 * identity(a) + identity(f)
-    assert_allclose(matrix(residual.solve(rhs, space=a & f)), matrix(rhs, space=a & f) / 3)
+    assert_allclose(matrix(solve(residual, rhs, space=a & f)), matrix(rhs, space=a & f) / 3)
 
 
 def test_solve_with_a_bound_rectangular_kraus_map_recovers_the_input_factor():
     a0, a1, b0, b1, f0, f1 = (Ket() for _ in range(6))
     a, b, f = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(f0, f1)
     change = b1 @ dag(a0) + 1j * (b0 @ dag(a1))
-    channel = kraus_map([change]).on()
+    channel = on(kraus_map(change), a)
     rho = density((f0 & a0) + 2j * (f1 & a1))
     rhs = channel @ rho
     assert rhs.source == f & b
-    recovered = channel.solve(rhs)
+    recovered = solve(channel, rhs)
     assert recovered.source == f & a
     assert_allclose(matrix(recovered), matrix(rho))
 
@@ -139,12 +139,12 @@ def test_bound_local_maps_can_compose_after_receiving_a_joint_context():
     a, b = HilbertSpace(a0, a1), HilbertSpace(b0, b1)
     za = a0 @ dag(a0) - a1 @ dag(a1)
     xb = b1 @ dag(b0) + b0 @ dag(b1)
-    flip, phase = kraus_map([xb]).on(), kraus_map([za]).on()
+    flip, phase = on(kraus_map(xb), b), on(kraus_map(za), a)
     chain = flip @ phase
     psi = (a0 & b0) + 2j * (a1 & b1)
     expected = (a0 & b1) - 2j * (a1 & b0)
     assert_allclose(matrix(chain @ density(psi)), matrix(density(expected)))
-    assert_allclose(matrix(chain.on(a & b) @ density(psi)), matrix(density(expected)))
+    assert_allclose(matrix(on(chain, a & b) @ density(psi)), matrix(density(expected)))
     summed = (flip + phase) @ density(psi)
     assert_allclose(matrix(summed), matrix(density(za @ psi) + density(xb @ psi)))
 
@@ -155,8 +155,8 @@ def test_destructive_solve_does_not_guess_the_missing_factor_position():
     discard = kraus_map([dag(f0)])
     rhs = 2 * density(a1)
     with pytest.raises(SpaceError, match="explicit joint source"):
-        discard.solve(rhs)
-    restored = discard.solve(rhs, space=f & a)
+        solve(discard, rhs)
+    restored = solve(discard, rhs, space=f & a)
     assert restored.source == f & a
     assert_allclose(matrix(restored), matrix(2 * density(f0 & a1)))
 
@@ -173,7 +173,7 @@ def test_block_layouts_are_propagated_but_not_inferred_from_values():
     assert_allclose(matrix(chain @ x), matrix(x))
     keep_layout = identity_map(blocked) @ identity_map()
     assert keep_layout.source_layout is keep_layout.target_layout is blocked
-    assert_allclose(matrix(keep_layout.solve(x)), matrix(x))
+    assert_allclose(matrix(solve(keep_layout, x)), matrix(x))
     with pytest.raises(ValueError, match="off-block"):
         chain @ operator([[2, 1], [0, 3]], source=joint, target=joint)
     with pytest.raises(SpaceError, match="intermediate"):
@@ -184,7 +184,6 @@ def test_block_layouts_are_propagated_but_not_inferred_from_values():
 
 def test_bound_rectangular_map_selects_an_ordered_occurrence():
     import numpy as np
-    from hilbera import OperatorMap
 
     a, k, b = (HilbertSpace(Ket(), Ket()) for _ in range(3))
     local_in, local_out = a & k, b & k
@@ -192,10 +191,10 @@ def test_bound_rectangular_map_selects_an_ordered_occurrence():
     rng = np.random.default_rng(721)
     # A general linear map on operators preserves every off-diagonal spectator block.
     coefficients = rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16))
-    channel = OperatorMap(OperatorSpace(local_in), OperatorSpace(local_out), coefficients)
+    channel = operator_map(coefficients, source=OperatorSpace(local_in), target=OperatorSpace(local_out))
     x = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
     with pytest.raises(SpaceError, match="ambiguous"):
-        channel.on(joint)
+        on(channel, joint)
     for axes in ((0, 1), (0, 2)):
         remaining = next(i for i in range(3) if i not in axes)
         permutation = np.arange(8).reshape(2, 2, 2).transpose(*axes, remaining).reshape(4, 2)
@@ -204,14 +203,13 @@ def test_bound_rectangular_map_selects_an_ordered_occurrence():
             for q in permutation.T:
                 block = x[np.ix_(p, q)]
                 expected[np.ix_(p, q)] = (coefficients @ block.ravel(order="F")).reshape(4, 4, order="F")
-        actual = channel.on(joint, axes=axes) @ operator(x, source=joint, target=joint)
+        actual = on(channel, joint, axes=axes) @ operator(x, source=joint, target=joint)
         assert actual.source == actual.target == output
         assert_allclose(matrix(actual), expected)
 
 
 def test_destructive_kraus_arms_constrain_each_others_output():
     import numpy as np
-    from hilbera import on
 
     a, b = (HilbertSpace(Ket(), Ket()) for _ in range(2))
     joint = (a & b) & a
@@ -229,14 +227,13 @@ def test_destructive_kraus_arms_constrain_each_others_output():
     assert_allclose(matrix(instrument_map(read, 0) @ rho), x[:4, :4])
     # Selecting the last A keeps the off-diagonal spectator entries in A ⊗ B.
     for readout in (kraus_map((zero,)), instrument_map(Instrument({0: zero, 1: one}), 0)):
-        result = readout.on(joint, axes=(2,)) @ rho
+        result = on(readout, joint, axes=(2,)) @ rho
         assert result.source == result.target == a & b
         assert_allclose(matrix(result), x[::2, ::2])
 
 
 def test_coordinate_map_between_sectors_preserves_all_spectator_blocks():
     import numpy as np
-    from hilbera import OperatorMap
 
     a, b, s = (HilbertSpace(Ket(), Ket()) for _ in range(3))
     joint = (s & a) | (s & b)
@@ -246,14 +243,14 @@ def test_coordinate_map_between_sectors_preserves_all_spectator_blocks():
     # Column vectorization: an arbitrary linear map, including non-CP maps,
     # acts independently on each ordered spectator pair.
     coeff = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
-    channel = OperatorMap(OperatorSpace(a), OperatorSpace(b), coeff)
+    channel = operator_map(coeff, source=OperatorSpace(a), target=OperatorSpace(b))
     expected = np.zeros_like(x)
     for i in range(2):
         for j in range(2):
             row, col = 2 * i, 2 * j
             block = x[row:row + 2, col:col + 2].reshape(-1, order="F")
             expected[4 + row:6 + row, 4 + col:6 + col] = (coeff @ block).reshape((2, 2), order="F")
-    for bound in (channel, channel.on(joint)):
+    for bound in (channel, on(channel, joint)):
         assert_allclose(matrix(bound @ rho), expected, atol=2e-14)
     with pytest.raises(SpaceError, match="ambiguous"):
-        channel.on(joint | (s & a))
+        on(channel, joint | (s & a))

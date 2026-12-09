@@ -27,19 +27,22 @@ class Instrument:
     outcomes: Mapping[Hashable, tuple[Operator | Bra, ...]]
 
     def __init__(self, outcomes: Mapping[Hashable, Operator | Bra | Iterable[Operator | Bra]]):
-        ops = {
-            key: (value,) if isinstance(value, (Operator, Bra)) else tuple(value)
-            for key, value in outcomes.items()
-        }
-        if not ops or any(not group for group in ops.values()):
-            raise ValueError("each instrument outcome must have at least one Kraus operator")
+        if not isinstance(outcomes, Mapping):
+            raise TypeError("Instrument requires a mapping from outcome labels to Kraus operators")
+        if not outcomes:
+            raise ValueError("an instrument needs at least one outcome")
+        ops = {key: kraus_group(value) for key, value in outcomes.items()}
         kraus = tuple(k for group in ops.values() for k in group)
-        validate_kraus(kraus)
         endpoints = kraus_endpoints(kraus)
         source, target = (None, None) if endpoints is None else endpoints
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "outcomes", MappingProxyType(ops))
+
+    def __reduce__(self):
+        # The mathematical record is the ordered Kraus grouping. Recreate
+        # the read-only view and derive its endpoints when loading a model.
+        return Instrument, (dict(self.outcomes),)
 
     def refine(self) -> Instrument:
         """Resolve each Kraus term as its own outcome, labeled (label, zero-based index)."""
@@ -50,11 +53,18 @@ class Instrument:
         })
 
 
-def validate_kraus(operators):
+def kraus_group(value: Operator | Bra | Iterable[Operator | Bra]) -> tuple[Operator | Bra, ...]:
+    if isinstance(value, (Operator, Bra)):
+        return (value,)
+    try:
+        operators = tuple(value)
+    except TypeError as error:
+        raise TypeError("expected one Kraus operator or an iterable of Kraus operators") from error
     if not operators:
         raise ValueError("a Kraus group needs at least one operator")
     if any(not isinstance(k, (Operator, Bra)) for k in operators):
         raise TypeError("Kraus operators must be operators or destructive bras")
+    return operators
 
 
 def kraus_endpoints(operators):

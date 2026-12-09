@@ -15,7 +15,7 @@ from .model import Dynamics
 
 
 def dynamics_space(model):
-    return model.space or common_space(model.coherent_terms + model.collapse_terms)
+    return model.space or common_space(model._coherent_terms + model._collapse_terms)
 
 
 def target_space(space, layout):
@@ -35,11 +35,13 @@ def require_dynamics(model):
 
 @lru_cache(maxsize=128)
 def dynamics_owners(model):
-    return storage_owners(*model.coherent_terms, *model.collapse_terms)
+    return storage_owners(*model._coherent_terms, *model._collapse_terms)
 
 
 def adapter_and_backend(backend):
-    if isinstance(backend, Backend) and backend not in BUILTINS.values():
+    if isinstance(backend, Backend):
+        if backend is BUILTINS.get(backend.name):
+            return None, backend.name
         return backend, None
     return None, backend
 
@@ -80,7 +82,7 @@ def silent_channels(model, no_jump):
     for collapse in no_jump:
         matches = []
         if isinstance(collapse, Integral) and not isinstance(collapse, bool):
-            if 0 <= collapse < len(model.collapse_terms):
+            if 0 <= collapse < len(model._collapse_terms):
                 matches = [int(collapse)]
         elif isinstance(collapse, Operator):
             try:
@@ -88,7 +90,7 @@ def silent_channels(model, no_jump):
             except SpaceError:
                 pass
             else:
-                matches = [i for i, term in enumerate(model.collapse_terms) if term.operand == operand]
+                matches = [i for i, term in enumerate(model._collapse_terms) if term.operand == operand]
         if len(matches) != 1 or matches[0] in selected:
             raise ValueError("each no-jump selector must identify one distinct collapse term in the model")
         selected.append(matches[0])

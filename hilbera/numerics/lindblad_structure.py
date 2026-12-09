@@ -22,10 +22,10 @@ class LindbladStructure:
         self.space, self.lower = model.space, lower
         split = isinstance(self.space, TensorSpace)
         # Coherent contributions sum to one H. Each collapse group stays one L.
-        h = tuple(term for expr in model.coherent_terms
+        h = tuple(term for expr in model._coherent_terms
                   for term in operator_terms(expr, separate_summands=split))
         self.groups = (h, *(operator_terms(expr, separate_summands=split)
-                            for expr in model.collapse_terms))
+                            for expr in model._collapse_terms))
         self.timed = any(expression_timed(coeff) for group in self.groups for coeff, _ in group)
 
     @cached_property

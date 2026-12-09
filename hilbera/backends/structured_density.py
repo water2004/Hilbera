@@ -38,8 +38,8 @@ def _endpoints(exe):
 def _constant_key(model, layout, silent):
     # Expression nodes are immutable and compare by identity. Weak keys keep
     # uploaded inputs and closed-over model data out of the retention budget.
-    return (layout.space, layout.blocks, tuple(map(ref, model.coherent_terms)),
-            tuple(map(ref, model.collapse_terms)), tuple(silent))
+    return (layout.space, layout.blocks, tuple(map(ref, model._coherent_terms)),
+            tuple(map(ref, model._collapse_terms)), tuple(silent))
 
 
 def _retain_for_model(pool, key, value, nbytes):
@@ -189,7 +189,7 @@ def _amplitude_kernel(kernel, groups):
             shifted.pop((i, i), None)
     offsets, columns, values = csr_entries(d, shifted)
     expression = Expression("csr", (tuple(values), tuple(columns), tuple(offsets), (d, d)), space, space)
-    model = Dynamics(space, (expression,), kernel.model.collapse_terms)
+    model = Dynamics._from_terms(space, (expression,), kernel.model._collapse_terms)
     return NativeGenerator(model, exe)
 
 
@@ -428,7 +428,7 @@ class DensityFlow:
         self.endpoint_key = _constant_key(kernel.model, layout, silent)
         structure = kernel.structure
         groups = structure.sparse_modes() if structure.verified_hamiltonian else None
-        self.unrecycled = len(silent) == len(kernel.model.collapse_terms)
+        self.unrecycled = len(silent) == len(kernel.model._collapse_terms)
         self.static_endpoint = not structure.timed or (
             self.unrecycled and groups is not None and not any(groups[0]))
         amplitude = (self.unrecycled and not layout.blocks and groups is not None and not any(groups[0])

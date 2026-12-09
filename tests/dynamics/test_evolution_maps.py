@@ -4,13 +4,15 @@ import numpy as np
 import pytest
 
 from hilbera import (
-    NATIVE, QUTIP, Backend, HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, dag, density,
-    dissipator, evolution_map, evolve, evolve_once, harmonic, identity, identity_map, instrument_map, matrix,
-    time_coefficient, trace,
+    HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, dag, density,
+    dissipator, evolution_map, evolve, sample_evolution, harmonic, identity, identity_map, instrument_map, matrix,
+    on, solve, time_coefficient, trace,
 )
 
+from hilbera.backends import BUILTINS, Backend
 
-@pytest.mark.parametrize("backend", (NATIVE, QUTIP), ids=lambda backend: backend.name)
+
+@pytest.mark.parametrize("backend", ("native", "qutip"))
 def test_conditional_map_keeps_the_probability_until_explicit_normalization(backend):
     g, e = Ket(), Ket()
     space = HilbertSpace(g, e)
@@ -30,7 +32,7 @@ def test_conditional_map_keeps_the_probability_until_explicit_normalization(back
                                matrix(total @ initial))
 
 
-@pytest.mark.parametrize("backend", (NATIVE, QUTIP), ids=lambda backend: backend.name)
+@pytest.mark.parametrize("backend", ("native", "qutip"))
 def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     g, e, vacuum, photon = (Ket() for _ in range(4))
     G, E = HilbertSpace(g), HilbertSpace(e)
@@ -44,7 +46,7 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     expected = (exp(-0.7) * density(ee) + (1 - exp(-0.7)) * density(gg)) / 2
     assert chain.source == chain.target == optical
     np.testing.assert_allclose(matrix(chain), matrix(expected), atol=2e-9)
-    bound = (decay @ click).on(joint.space)
+    bound = on(decay @ click, joint.space)
     np.testing.assert_allclose(matrix(bound @ density(joint)), matrix(expected), atol=2e-9)
 
     # The same evolution map is linear even on an unnormalized coherence.
@@ -62,7 +64,7 @@ def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
 
     def prepare(bound, *, execution):
         prepared_spaces.append(bound.space)
-        return NATIVE.prepare(bound, execution=execution)
+        return BUILTINS["native"].prepare(bound, execution=execution)
 
     def coefficient(t):
         evaluated_times.append(t)
@@ -82,7 +84,7 @@ def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
         pytest.fail("binding or application materialized the endpoint matrix")
 
     monkeypatch.setattr(map_execution, "coordinates", no_matrix)
-    bound = composed.on()
+    bound = on(composed, space)
     assert not prepared_spaces and not evaluated_times
     remaining = exp(-(0.6**3 - 0.4**3 + 1.1**3 - 0.8**3) / 3)
     np.testing.assert_allclose(matrix(bound @ density(e)), matrix(remaining * density(e)), atol=2e-9)
@@ -139,8 +141,8 @@ def test_harmonic_native_trajectory_matches_time_dependent_reference():
     for drive in drives:
         term = 3 * drive * exchange
         dynamics = coherent(h_fast + term + dag(term)) + dissipator(radiative)
-        results.append(evolve_once(initial, dynamics, 0.12, start=0.31,
-                                   rng=np.random.default_rng(93), backend=NATIVE))
+        results.append(sample_evolution(initial, dynamics, 0.12, start=0.31,
+                                   rng=np.random.default_rng(93), backend="native"))
     np.testing.assert_allclose(matrix(results[0]), matrix(results[1]), atol=1e-8, rtol=0)
 
 
@@ -158,16 +160,16 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
 
     channel = time_coefficient(amplitude) * (g @ dag(e))
     quiet = evolution_map(dissipator(channel), 0.3, no_jump=(channel,))
-    fixed = quiet.on(space)
-    before = fixed.matrix()
+    fixed = on(quiet, space)
+    before = matrix(fixed)
     assert trace(fixed @ density(e)).real == pytest.approx(exp(-.3))
     rhs = operator([[.1, 0], [0, .4]], source=space, target=space)
-    first = fixed.solve(rhs)
+    first = solve(fixed, rhs)
     rate[0] = 2.
-    after = fixed.matrix()
+    after = matrix(fixed)
     assert not np.allclose(before, after)
     assert trace(fixed @ density(e)).real == pytest.approx(exp(-1.2))
-    second = fixed.solve(rhs)
+    second = solve(fixed, rhs)
     assert trace(second).real > trace(first).real
 
 
@@ -180,7 +182,7 @@ def test_explicit_adaptive_columns_do_not_replace_a_later_state_action(monkeypat
     transition = e @ dag(g)
     step = evolution_map(coherent(t * (transition + dag(transition))), .8, space=space)
     composite = step @ step
-    composite.matrix()
+    matrix(composite)
 
     calls = []
     direct = DensityFlow.apply
