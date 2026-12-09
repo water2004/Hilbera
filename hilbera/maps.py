@@ -22,9 +22,9 @@ from .measurement.instrument import (
 )
 from .numerics.coordinates import _numpy, export_array, frozen_matrix
 from .numerics.execution import validate_selection
-from .numerics.lowering import lowerer, numeric_value, storage_info
+from .numerics.lowering import numeric_value, storage_info
 from .numerics.map_execution import build_plan, coordinates, export_plan, factor, select_plan
-from .numerics.density_coordinates import DensityCoordinates, pack, unpack
+from .numerics.density_coordinates import DensityCoordinates
 
 _UNPINNED = (None, None, None)
 
@@ -528,7 +528,6 @@ def _encode(layout, op, exe):
         raise SpaceError("operator must act on the map's declared space")
     view = product_terms(op._expression)
     if view is not None and view.profitable(gram=False):
-        from .numerics.factor_states import imported_products
         from .numerics.lowering import storage_owners
 
         owners = storage_owners(op._expression)

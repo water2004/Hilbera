@@ -13,7 +13,7 @@ from functools import cached_property, lru_cache
 from math import exp, fsum, isfinite, log, prod, sqrt
 
 from ..algebra.expression import Expression, expression_timed
-from ..algebra.linear import Ket, _tensor, dag, from_node
+from ..algebra.linear import Ket, dag, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.space_base import UNIT
 from ..algebra.spaces import factors, identities, identity, tensor_product
@@ -22,9 +22,9 @@ from .retention import ByteLRU
 
 
 _ONE = Expression("scalar", (1 + 0j,), UNIT, UNIT)
-_ZERO = Expression("scalar", (0j,), UNIT, UNIT)
 _VIEWS = ByteLRU(16 * 2**20, 256, weak_keys=True)
 _ALIGNMENTS = ByteLRU(16 * 2**20, 128, weak_keys=True)
+_VALIDATED = ByteLRU(2**20, 256, weak_keys=True)
 # This bounds expression references, not a particular Hilbert dimension.
 _REFERENCE_BUDGET = 16 * 2**20 // 256
 
@@ -47,11 +47,21 @@ def _dual(expr):
     return dag(from_node(expr))._expression
 
 
+@lru_cache(maxsize=256)
+def _tensor_contract(left_source, left_target, right_source, right_target):
+    source, target = left_source & right_source, left_target & right_target
+    swap = (factors(right_source) + factors(left_source) == factors(source) and
+            factors(right_target) + factors(left_target) == factors(target))
+    return source, target, swap
+
+
 def _product(terms):
     terms = iter(terms)
     result = next(terms, _ONE)
     for term in terms:
-        result = _tensor(result, term)
+        source, target, swap = _tensor_contract(result.source, result.target, term.source, term.target)
+        args = (term, result) if swap else (result, term)
+        result = Expression("tensor", args, source, target)
     return result
 
 
@@ -190,13 +200,28 @@ class ProductTerms:
     def full_elements(self):
         return self.source.dim * self.target.dim
 
-    @property
+    @cached_property
     def gram_work(self):
-        return len(self.terms)**2 * sum(a.dim * b.dim for a, b in self.groups)
+        from .support import support
 
-    def profitable(self, *, gram=True):
+        def coordinates(part):
+            if part.operation == "buffer":
+                return _stored_elements(part)
+            proved = support(part)
+            return part.source.dim * part.target.dim if proved is None else len(proved)
+
+        sizes = [max(coordinates(parts[k]) for _, parts in self.terms) for k in range(len(self.groups))]
+        return len(self.terms)**2 * sum(sizes)
+
+    def profitable(self, *, gram=True, dispatch=False):
+        # The product path also dispatches one action per term and factor and
+        # retains that many expression operands. Price those visits alongside
+        # the Gram contraction: fewer stored values alone is insufficient for
+        # a short call. All quantities follow the actual expression and proved
+        # coordinates; there is no fixed Hilbert-dimension cutoff.
+        visits = 1 + len(self.terms) * len(self.groups) if dispatch else 1
         return len(self.groups) > 1 and self.elements < self.full_elements and (
-            not gram or self.gram_work < self.full_elements)
+            not gram or self.gram_work * visits < self.full_elements)
 
     def expression(self):
         result = None
@@ -248,7 +273,28 @@ def _aligned(source, target, raw, partition=None):
     for coefficient, parts in rows:
         merged[parts] = (coefficient if parts not in merged else
                          Expression("add", (merged[parts], coefficient), UNIT, UNIT))
-    return ProductTerms(source, target, endpoints, tuple((c, p) for p, c in merged.items()))
+    rows = tuple((c, p) for p, c in merged.items())
+    for axis in range(len(endpoints)):
+        shared = {}
+        for coefficient, parts in rows:
+            key = parts[:axis] + parts[axis + 1:]
+            shared.setdefault(key, []).append((coefficient, parts))
+        combined = []
+        for items in shared.values():
+            if len(items) == 1 or any(expression_timed(c) for c, _ in items):
+                combined.extend(items)
+                continue
+            local = None
+            for coefficient, parts in items:
+                term = parts[axis]
+                if coefficient is not _ONE:
+                    term = Expression("scale", (coefficient, term), term.source, term.target)
+                local = term if local is None else Expression("add", (local, term), term.source, term.target)
+            parts = list(items[0][1])
+            parts[axis] = local
+            combined.append((_ONE, tuple(parts)))
+        rows = tuple(combined)
+    return ProductTerms(source, target, endpoints, rows)
 
 
 def product_terms(expr, partition=None):
@@ -309,7 +355,7 @@ def _values(view, exe, *, preserve=False):
     lower = lowerer(exe)
     values = {part: resident_data(part, exe) if preserve else lower(part)
               for _, parts in view.terms for part in parts}
-    coefficients = tuple(lower.scalar(c) for c, _ in view.terms)
+    coefficients = tuple(c.args[0] if c.operation == "scalar" else lower.scalar(c) for c, _ in view.terms)
     return coefficients, tuple(tuple(values[part] for part in parts) for _, parts in view.terms)
 
 
@@ -352,14 +398,23 @@ def inner_products(a, b, exe):
 
     terms = tuple(c.conjugate() * d * prod(overlap(x, y) for x, y in zip(u, v, strict=True))
                   for c, u in zip(ca, va, strict=True) for d, v in zip(cb, vb, strict=True))
-    value = _sum_complex(terms)
-    magnitude = fsum(abs(term) for term in terms)
+    def full_inner():
+        left = materialize_products(a, exe)
+        right = left if same else materialize_products(b, exe)
+        return exe.runtime.dot(left, right)
+
+    if any(not isfinite(term.real) or not isfinite(term.imag) for term in terms):
+        return full_inner()
+    try:
+        value = _sum_complex(terms)
+        magnitude = fsum(abs(term) for term in terms)
+    except (ValueError, OverflowError):
+        return full_inner()
     if same and magnitude and value.real <= 64 * exe.epsilon * magnitude:
         # A tiny residual of large Gram terms is an ill-conditioned way to
         # obtain a probability.  Sum the actual coordinates instead; this is
         # an exact representation change, never a rank or amplitude cutoff.
-        dense = materialize_products(a, exe)
-        return exe.runtime.dot(dense, dense)
+        return full_inner()
     return value
 
 
@@ -396,7 +451,7 @@ def factor_scalar(expr, exe):
 
 
 def _resident_expression(view, exe):
-    from .lowering import numeric_value, single_history
+    from .lowering import lowerer, numeric_value, single_history
     from .resident import resident_data
     from .support import support
 
@@ -410,6 +465,7 @@ def _resident_expression(view, exe):
                 prepared[part] = numeric_value(values, exe, part.source, part.target,
                     single_history=single_history(part), support=support(part))._expression
             local.append(prepared[part])
+        coefficient = Expression("scalar", (lowerer(exe).scalar(coefficient),), UNIT, UNIT)
         terms.append((coefficient, tuple(local)))
     return ProductTerms(view.source, view.target, view.groups, tuple(terms)).expression()
 
@@ -501,7 +557,7 @@ def factor_normalized(state, weight, exe, *, positive=False):
 
 def factor_partial_trace(state, over, exe):
     """Contract physical factors with all cross terms of a finite ket sum."""
-    from .lowering import lowerer
+    from .lowering import changed_precision
     from .resident import resident_data, trace_data
 
     expr = state._expression
@@ -552,8 +608,10 @@ def factor_partial_trace(state, over, exe):
     result = _aligned(source, target, tuple(output))
     if result is None:
         return None
-    expr = result.expression()
-    return (density_expression(expr, positive_by_construction=pure or state._positive_by_construction)
+    expr = _resident_expression(result, exe)
+    positive = pure or (isinstance(state, DensityOperator) and state._positive_by_construction
+                        and not changed_precision(state._expression, exe))
+    return (density_expression(expr, positive_by_construction=positive)
             if target is not UNIT and isinstance(state, (Ket, DensityOperator)) else from_node(expr))
 
 
@@ -617,13 +675,17 @@ def validate_products(view, state, exe):
     """Validate the full state; local normalization is never an independence assumption."""
     from .lowering import changed_precision, lowerer, single_history
 
+    if _VALIDATED.get(state._expression) is exe:
+        return True
     pure = isinstance(state, Ket)
     tolerance = exe.state_tolerance(state.space.dim, single_history=single_history(state._expression))
     if pure:
         _unit_weight(inner_products(view, view, exe), tolerance, True)
+        _VALIDATED.put(state._expression, exe, 64)
         return True
     _unit_weight(trace_products(view, exe), tolerance, False)
     if state._positive_by_construction and not changed_precision(state._expression, exe):
+        _VALIDATED.put(state._expression, exe, 64)
         return True
     if len(view.terms) != 1:
         return False
@@ -640,6 +702,7 @@ def validate_products(view, state, exe):
                        exe.state_tolerance(part.rows, single_history=single_history(state._expression)))
         except ValueError:
             return False
+    _VALIDATED.put(state._expression, exe, 64)
     return True
 
 
@@ -660,6 +723,38 @@ def _independent_models(bound):
     result = tuple((space, Dynamics._from_terms(space, h, l), ids) for _, space, h, l, ids in groups)
     active = set().union(*(identities(space) for space, _, _ in result))
     return result + tuple((part, None, ()) for part in factors(bound.space) if not identities(part) & active)
+
+
+@lru_cache(maxsize=128)
+def _coarsened_models(models, state_groups):
+    """Join independent generators only where a state factor cannot be split.
+
+    This uses complete physical endpoints, without inspecting numerical rank.
+    Original collapse-channel indices follow their amplitudes into each joined
+    model, so selected no-jump channels keep their existing meaning.
+    """
+    from ..dynamics.model import Dynamics
+
+    supports = tuple(identities(space) for space, _, _ in models)
+    groups = _components((*supports, *(identities(source) | identities(target)
+                                       for source, target in state_groups)))
+    if len(groups) == len(models):
+        return models
+    result = []
+    for group in groups:
+        members = tuple(item for item, support in zip(models, supports, strict=True) if support <= group)
+        if len(members) == 1:
+            result.append(members[0])
+            continue
+        space = tensor_product(*(part for part, _, _ in members))
+        coherent = tuple(term for _, model, _ in members if model is not None
+                         for term in model._coherent_terms)
+        channels = sorted((channel, term) for _, model, ids in members if model is not None
+                          for channel, term in zip(ids, model._collapse_terms, strict=True))
+        collapse = tuple(term for _, term in channels)
+        joined = Dynamics._from_terms(space, coherent, collapse) if coherent or collapse else None
+        result.append((space, joined, tuple(channel for channel, _ in channels)))
+    return tuple(result)
 
 
 def _local_evolution(expr, model, exe, segments, options, pure, silent=()):
@@ -731,11 +826,19 @@ def factor_linear_evolution(view, bound, exe, segments, options, silent=()):
     try:
         view = _aligned(view.source, view.target, view.terms, tuple(space for space, _, _ in models))
     except _Unfactored:
-        return None
+        models = _coarsened_models(models, view.groups)
+        if len(models) < 2:
+            return None
+        try:
+            view = _aligned(view.source, view.target, view.terms, tuple(space for space, _, _ in models))
+        except _Unfactored:
+            return None
     if view is None or not view.profitable(gram=False):
         return None
     if not _ready_models(models, exe):
         return None
+    from .lowering import lowerer
+
     memo, terms = {}, []
     for coefficient, parts in view.terms:
         evolved = []
@@ -745,6 +848,7 @@ def factor_linear_evolution(view, bound, exe, segments, options, silent=()):
             if key not in memo:
                 memo[key] = _local_evolution(part, model, exe, segments, options, False, local_silent)
             evolved.append(memo[key])
+        coefficient = Expression("scalar", (lowerer(exe).scalar(coefficient),), UNIT, UNIT)
         terms.append((coefficient, tuple(evolved)))
     return ProductTerms(view.source, view.target, view.groups, tuple(terms))
 
@@ -766,7 +870,15 @@ def try_factor_evolution(state, bound, exe, segments, options, *, sample=False, 
         return None
     pure = isinstance(state, Ket)
     view = product_terms(state._expression, tuple(space for space, _, _ in models))
-    if view is None or not view.profitable():
+    if view is None:
+        natural = product_terms(state._expression)
+        if natural is None:
+            return None
+        models = _coarsened_models(models, natural.groups)
+        if len(models) < 2:
+            return None
+        view = product_terms(state._expression, tuple(space for space, _, _ in models))
+    if view is None or not view.profitable(dispatch=True):
         return None
     if not _ready_models(models, exe):
         return None
@@ -778,6 +890,8 @@ def try_factor_evolution(state, bound, exe, segments, options, *, sample=False, 
         view = product_terms(projected, tuple(space for space, _, _ in models))
         if view is None or not view.profitable(gram=False):
             return None
+    from .lowering import lowerer
+
     memo = {}
     terms = []
     for coefficient, parts in view.terms:
@@ -787,6 +901,9 @@ def try_factor_evolution(state, bound, exe, segments, options, *, sample=False, 
             if key not in memo:
                 memo[key] = _local_evolution(part, model, exe, segments, options, not density_output)
             evolved.append(memo[key])
+        # This is a numerical result, so retain the evaluated coefficient
+        # rather than an ever-growing history of stage normalizations.
+        coefficient = Expression("scalar", (lowerer(exe).scalar(coefficient),), UNIT, UNIT)
         terms.append((coefficient, tuple(evolved)))
     output = ProductTerms(UNIT if not density_output else state.space, state.space,
                           tuple((part.source, part.target) for part in terms[0][1]), tuple(terms))
@@ -797,4 +914,5 @@ def try_factor_evolution(state, bound, exe, segments, options, *, sample=False, 
     weight = _unit_weight(weight, tolerance, not density_output)
     output = _rescale(output, 1 / weight if density_output else 1 / sqrt(weight))
     expr = output.expression()
+    _VALIDATED.put(expr, exe, 64)
     return density_expression(expr, positive_by_construction=True) if density_output else from_node(expr)

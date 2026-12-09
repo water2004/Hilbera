@@ -64,6 +64,41 @@ def test_three_factors_survive_construction_order_and_joined_active_group():
     assert_allclose(hb.matrix(out), reference, atol=2e-11)
 
 
+def test_opaque_entangled_factor_coarsens_independent_generators_without_joint_array(monkeypatch):
+    A, B, C = space(4), space(5), space(32)
+    AB, joint = A & B, A & B & C
+    rng = np.random.default_rng(731)
+    pair = rng.normal(size=AB.dim) + 1j * rng.normal(size=AB.dim)
+    spectator = rng.normal(size=C.dim) + 1j * rng.normal(size=C.dim)
+    pair, spectator = pair / np.linalg.norm(pair), spectator / np.linalg.norm(spectator)
+    ha, hb_, hc = coupling(A, .3), coupling(B, .4), coupling(C, .5)
+    pair_model = hb.coherent(ha + hb_)
+    opaque = hb.evolve(hb.ket(pair, space=AB), pair_model, .13)
+    assert opaque._expression.operation == "buffer"
+    initial = opaque & hb.ket(spectator, space=C)
+    model = pair_model + hb.coherent(hc)
+    mapping = hb.evolution_map(model, .27, space=joint)
+    evaluate = DeviceLowerer._evaluate
+
+    def observed(self, expr):
+        assert expr.target != joint, "complete ABC state materialized"
+        return evaluate(self, expr)
+
+    with monkeypatch.context() as context:
+        context.setattr(DeviceLowerer, "_evaluate", observed)
+        out = hb.evolve(initial, model, .27)
+        mapped = mapping @ hb.density(initial)
+    for result in (out, mapped):
+        view = product_terms(result._expression)
+        assert view is not None and len(view.terms) == 1
+        assert {target for _, target in view.groups} == {AB, C}
+    assert product_terms(out._expression).elements == AB.dim + C.dim
+    upair = np.kron(expm(-.4j * hb.matrix(ha)), expm(-.4j * hb.matrix(hb_)))
+    reference = np.kron(upair @ pair, expm(-.27j * hb.matrix(hc)) @ spectator)
+    assert_allclose(hb.matrix(out).ravel(), reference, atol=2e-11)
+    assert_allclose(hb.matrix(mapped), np.outer(reference, reference.conj()), atol=2e-11)
+
+
 def test_nonorthogonal_finite_sum_uses_full_complex_gram_and_relative_phase():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
@@ -172,6 +207,23 @@ def test_product_precision_transfer_and_tiny_branch_scale_preserve_weight():
     assert_allclose(hb.matrix(normalized), hb.matrix(a[0] & b[0]), atol=2e-7)
 
 
+def test_factor_partial_trace_migrates_kept_leaves_and_rechecks_positivity():
+    A, B = space(16), space(17)
+    initial = A.basis[0] & B.basis[1]
+    model = hb.coherent(coupling(A, .2) + coupling(B, .3))
+    state = hb.density(hb.evolve(initial, model, .2, precision="fp64"))
+    assert state._positive_by_construction
+    assert all(owner.precision == "fp64" for owner in storage_owners(state._expression))
+
+    same = hb.partial_trace(state, over=B)
+    moved = hb.partial_trace(state, over=B, precision="fp32")
+    assert same._positive_by_construction
+    assert not moved._positive_by_construction
+    owners = storage_owners(moved._expression)
+    assert owners and all(owner.precision == "fp32" for owner in owners)
+    assert_allclose(hb.matrix(moved), hb.matrix(same), atol=2e-7)
+
+
 def test_high_product_sum_cost_returns_to_full_execution_without_truncation():
     A, B = space(4), space(5)
     a, b = A.basis, B.basis
@@ -193,3 +245,30 @@ def test_heterogeneous_zero_map_materialization_keeps_full_columns():
     rhs = hb.density(system.basis[0])
     with pytest.raises((ValueError, RuntimeError)):
         hb.solve(mapping, rhs)
+
+
+def test_large_cancelling_gram_coefficients_use_exact_coordinate_fallback():
+    A, B = space(64), space(64)
+    a = np.eye(64, dtype=complex)[:, 0]
+    x = hb.ket(a, space=A) & hb.ket(a, space=B)
+    y = hb.ket(a.copy(), space=A) & hb.ket(a.copy(), space=B)
+    z = A.basis[1] & B.basis[1]
+    psi = 1e200 * x - 1e200 * y + z
+    view = product_terms(psi._expression)
+    assert view.profitable()
+    assert inner_products(view, view, execution()) == pytest.approx(1)
+    out = hb.evolve(psi, hb.coherent(hb.identity(A) + hb.identity(B)), .1)
+    assert_allclose(hb.matrix(out), np.exp(-.2j) * hb.matrix(z), atol=2e-11)
+
+
+def test_exact_shared_factor_is_retained_without_numeric_rank_detection():
+    A, B = space(16), space(17)
+    a, b = A.basis, B.basis
+    state = ((a[0] & b[0]) + 1j * (a[0] & b[1])) / np.sqrt(2)
+    view = product_terms(state._expression)
+    assert len(view.terms) == 1
+    out = hb.evolve(state, hb.coherent(coupling(A, .3) + coupling(B, .4)), .2)
+    assert len(product_terms(out._expression).terms) == 1
+    reference = np.kron(expm(-.2j * hb.matrix(coupling(A, .3))) @ hb.matrix(a[0]),
+                        expm(-.2j * hb.matrix(coupling(B, .4))) @ hb.matrix((b[0] + 1j*b[1])/np.sqrt(2)))
+    assert_allclose(hb.matrix(out), reference, atol=2e-11)

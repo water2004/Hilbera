@@ -70,14 +70,17 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
     factored = factor_partial_trace(state, over, exe)
     if factored is not None:
         return factored
-    from .resident import dense, resident_data, traced_data
+    from .resident import CoordinateData, dense, resident_data, traced_data
 
     coords = resident_data(expr, exe)
     r = exe.runtime
     reduced = traced_data(coords, space, kept, discarded, exe, pure=pure)
-    retained_support = None
+    # A compact contraction may choose a dense result for storage cost. Its
+    # coordinates can conservatively cover more than the input expression's
+    # proved support, so retain the shared expression proof at that boundary.
+    retained_support = (None if isinstance(reduced, CoordinateData) else
+                        traced_support(expr, kept, discarded, pure=pure))
     if reduced is None:
-        retained_support = traced_support(expr, kept, discarded, pure=pure)
         coords = dense(coords, exe)
         ix = _trace_indices(exe, kept, discarded, pure)
         if pure:

@@ -111,6 +111,9 @@ def test_explicit_coordinate_endpoints_supply_context_for_local_algebra(sparse):
 
 
 def test_completed_joint_states_and_resident_results_keep_their_endpoint_context():
+    from hilbera.algebra.expression import Expression
+    from hilbera.algebra.space_base import UNIT
+
     a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
     A, B = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
     local = a0 @ hb.dag(a1)
@@ -125,8 +128,24 @@ def test_completed_joint_states_and_resident_results_keep_their_endpoint_context
         assert_allclose(hb.matrix(joint + local), entries + lifted)
         assert_allclose(hb.matrix(local @ joint), lifted @ entries)
         resident = hb.kraus_map(hb.identity(joint.source)) @ joint
-        assert resident._expression.operation == "buffer"
+        assert resident.source == joint.source and resident.target == joint.target
+        assert resident._expression.scoped
+        pending, numerical_leaves = [resident._expression], []
+        while pending:
+            node = pending.pop()
+            if node.source is node.target is UNIT:
+                continue
+            if node.operation == "buffer":
+                assert node.scoped
+                assert (node.args[1].rows, node.args[1].cols) == (node.target.dim, node.source.dim)
+                numerical_leaves.append(node)
+            else:
+                children = [arg for arg in node.args if isinstance(arg, Expression)]
+                assert children, "completed state retains an unevaluated numerical leaf"
+                pending.extend(children)
+        assert numerical_leaves
         assert_allclose(hb.matrix(resident + local), entries + lifted)
+        assert_allclose(hb.matrix(local @ resident), lifted @ entries)
         assert_allclose(hb.matrix(hb.dag(resident + local)), (entries + lifted).conj().T)
     fixed = hb.at_time((1 + hb.t) * local, .2, space=A & B)
     assert_allclose(hb.matrix(fixed + local), 2.2 * np.kron(local_matrix, np.eye(2)))

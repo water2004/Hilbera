@@ -341,8 +341,15 @@ def validate_conditioned(data, tolerance, exe, prepared):
     validate(data, False, False, tolerance, exe)
     for rows in _density_blocks(data.indices, data.rows):
         block = data.gather(exe, tuple(i + data.rows*j for j in rows for i in rows), rows=len(rows), cols=len(rows))
-        hermitian = exe.runtime.linear([block, exe.runtime.transform(block, True, True)], [.5, .5])
-        if exe.runtime.lowest_eigenvalue(hermitian) < -tolerance:
+        # A scalar block's diagonal is its only eigenvalue.  Retain the
+        # conditional negativity check: even a validated mixed input may
+        # contain tolerance-sized defects that a rare branch amplifies.
+        if len(rows) == 1:
+            minimum = exe.runtime.trace(block).real
+        else:
+            hermitian = exe.runtime.linear([block, exe.runtime.transform(block, True, True)], [.5, .5])
+            minimum = exe.runtime.lowest_eigenvalue(hermitian)
+        if not minimum >= -tolerance:
             raise ValueError("conditional density must be positive semidefinite")
 
 

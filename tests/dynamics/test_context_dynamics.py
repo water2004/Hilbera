@@ -199,7 +199,18 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
     assert not built
     assert_allclose(matrix(evolve(initial, model, 0.4, backend=backend)),
                     matrix(op_map @ density(initial)), atol=2e-9)
-    assert len(built) == 1 and built[0][0] is generator
+    if backend == "native":
+        # A normalized tiny state can choose joint effective coordinates,
+        # while the linear map keeps the already-declared product. Both use
+        # the same density-flow contract on the two occupied populations.
+        assert {coordinates.dim for _, coordinates in built} == {2}
+        assert {coordinates.space for _, coordinates in built} <= {A, space}
+    else:
+        assert len(built) == 1 and built[0][0] is generator
+    prepared_count = len(built)
+    evolve(initial, model, 0.4, backend=backend)
+    op_map @ density(initial)
+    assert len(built) == prepared_count
     assert isinstance(sample_evolution(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
 
 

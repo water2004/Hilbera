@@ -6,14 +6,14 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import cache, cached_property
 from typing import TYPE_CHECKING
-from weakref import ReferenceType, ref
+from weakref import ReferenceType
 
 from ..algebra.expression import expression_has_callback
 from ..dynamics.preparation import dynamics_owners, operator_flow, prepare_dynamics
 from ..measurement.channels import prepare_kraus
 from .execution import execution, execution_defaults, validate_selection
 from .lowering import lowerer, single_history, storage_owners
-from .density_coordinates import basis_batches, grouped_density, pack_columns, ungrouped_density, unpack
+from .density_coordinates import basis_batches, grouped_density, pack_columns, ungrouped_density
 from .retention import ByteLRU
 from .resident import CoordinateData, dense, imported, kraus_data, linear, retained, scaled
 from .factor_states import ProductTerms, factor_kraus, factor_linear_evolution, product_terms
@@ -60,7 +60,6 @@ def _ordinary_products(values, exe):
 
 def _local_products(inner, values, exe):
     """Use the same child map on each complete local operator factor."""
-    from ..algebra.linear import _tensor
     from ..algebra.spaces import tensor_quotient
     from .lowering import numeric_value
     from .resident import resident_data
