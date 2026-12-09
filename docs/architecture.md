@@ -33,10 +33,11 @@ Numerical imports are `ket(entries, space=H, basis=...)`,
 `operator(entries, source=H, target=K, source_basis=..., target_basis=...)`,
 and `operator_map(entries, source=H, target=K)`. The omitted target is the
 source. `Basis(*vectors)` chooses explicit Hilbert coordinates. Operator maps
-use column-stacked coordinates or an explicitly declared `OperatorSpace`.
-Imports convert alternative Hilbert bases to canonical resident coordinates.
-`matrix` explicitly exports host coordinates, `scalar_value` evaluates scalars,
-and `OperatorSpace.encode/decode` handles operator-coordinate vectors.
+use full column-stacked coordinates on End(H) and End(K). Imports convert
+alternative Hilbert bases to canonical resident coordinates. `matrix` explicitly
+exports host coordinates and `scalar_value` evaluates scalars. Numerical
+coordinate compression is private; no public OperatorSpace or layout parameter
+is required or accepted.
 
 `coherent(H) + dissipator(L)` builds a generator. `evolve` returns an ensemble
 endpoint, `sample_evolution` returns one sampled endpoint, and `evolution_map`
@@ -63,11 +64,12 @@ operator spaces, not an ordinary Hilbert-space operator.
 | `algebra/states.py` | Density designation and construction-time positivity | Linear maps |
 | `numerics/basis_order.py`, `coordinates.py`, `lowering.py` | Canonical coordinates, explicit basis conversion, storage ownership and numerical evaluation | Algebra and execution |
 | `numerics/operator_action.py`, `sparse_coordinates.py`, `tensor_support.py` | Shared structured actions, sparse coordinates and physical support lowering | Concrete expressions and numerical basis order |
-| `numerics/operator_space.py` | Full or blocked operator coordinates and lossless layout conversions | Physical spaces and execution |
+| `numerics/density_coordinates.py` | Private full or arbitrary effective density coordinates, packing and tensor batches | Physical spaces and execution |
+| `numerics/support.py`, `effective_space.py` | Boolean expression support, input reachability and bounded proof reuse | Concrete expressions and existing coordinate budgets |
 | `numerics/fourier.py`, `lindblad_structure.py`, `tensor_drift.py` | Exact scalar modes, invariant structure and factored waiting drift | Concrete maps and bounded coordinates |
 | `maps.py`, `numerics/map_execution.py` | Operator-map algebra, endpoints, staged application, matrix/LU caches and solves | Algebra, instruments and numerical flows |
 | `measurement/` | Kraus grouping, completeness, branch probabilities and conditioning | Shared Hilbert actions and state validation |
-| `dynamics/` | Generators, preparation, ordered collapse selectors and public evolution | Algebra, layouts and backend contracts |
+| `dynamics/` | Generators, preparation, ordered collapse selectors and public evolution | Algebra, effective coordinates and backend contracts |
 | `backends/` | Native CPU/CUDA and optional QuTiP adapters | Shared numerical structures and native runtime |
 | `cpp/` | Existing structured actions, propagation, storage, BLAS and sampling | Eigen, nanobind, LP64 BLAS/LAPACK and optional CUDA |
 
@@ -192,16 +194,16 @@ Numerical coordinate permutations are not physical gates. The removed old
 paired basis vectors and their Dirac maps; equal dimension supplies no such
 correspondence by itself.
 
-`OperatorSpace(space, blocks=...)` describes a numerical operator-coordinate
-subspace. Blocks must partition the configuration family completely and without
-overlap, regardless of how the ambient space was written. Thus blocks
-`(G & N, E & N)` are valid in `(G | E) & N`. They can be noncontiguous in default
-Hilbert coordinates. Block-list order is a real coordinate choice; it is part
-of layout equality and cache keys, not part of Hilbert-space identity.
-`_block_rows` uses the same canonical configuration inclusion as Hilbert maps.
-Layout conversion never silently drops an existing coherence. `check=False`
-on explicit encode remains the caller's request for block projection. Propagation
-must still prove that the full generator preserves the requested layout.
+A `DensityCoordinates` selection is an internal execution object on the
+unchanged physical space. Its indices can describe block-diagonal matrices,
+unions of off-diagonal rectangles, or irregular coordinate sets. It does not
+supply an OperatorMap domain. Coordinate ordering belongs to its numerical
+cache key, and full selections use canonical column stacking. A recognized
+union of diagonal blocks can still use the existing closed-unitary shortcut.
+There is no user-directed projection during packing. A mathematical projection
+is an ordinary Kraus map, for example sum_i P_i X P_i with P_i = J_i J_i†.
+Old maps defined only on restricted operator subspaces are not automatically
+extended; the current general map import requires its complete matrix on End(H).
 
 `partial_trace(X, over=F)` first proves that the input Hilbert space equals
 `R & F`. It then contracts the full array in R/F coordinates,
@@ -231,9 +233,9 @@ documented in [physical configurations](physical-configurations.cn.md).
 
 An OperatorMap retains a Kraus group, an instrument outcome, an evolution
 interval, identity, a linear combination, a composition or explicit coordinates.
-Constructors already supply mathematical endpoints: `kraus_map(..., source=,
+Constructors supply mathematical Hilbert endpoints: `kraus_map(..., source=,
 target=)`, `instrument_map(..., source=, target=)`, `operator_map(..., source=,
-target=)` and `evolution_map(..., space=, layout=)`. Ordinary application takes
+target=)` and `evolution_map(..., space=)`. Ordinary application takes
 its context from the input operator. There is no additional public binding stage.
 
 All Kraus terms must reach the same physical output. `kraus_map(f) @ rho_M`
@@ -247,12 +249,14 @@ sector. Evolving a local Hamiltonian on the whole sum leaves its complementary
 sector evolving with the identity, including the appropriate cross-sector
 coherences. These are distinct mathematical operations and keep distinct
 constructor endpoints. A full local map applies to every pair of spectator
-coordinates, including off-diagonal pairs. Block-restricted maps only define
-their action on their explicitly retained coordinate subspace.
+coordinates, including off-diagonal pairs. The general map interface currently supports complete End(H) domains. An old
+restricted operator-subspace equation needs its original domain and constraints;
+a full-domain projection is not an equivalent invertible extension.
 
 Applications execute heterogeneous stages in order without materializing a
-superoperator. Composition and addition permit lossless layout expansion.
-Explicit `matrix(E)` and `solve(E,B)` can materialize coordinate matrices and
+superoperator. Composition carries input-specific support between stages, and
+addition takes a conservative support union. Explicit `matrix(E)` and
+`solve(E,B)` use the complete declared domains, can materialize matrices and
 reuse bounded matrix/LU caches. Stage settings, absolute evolution intervals,
 solver tolerances and callback-dependent cache restrictions remain unchanged.
 
@@ -315,7 +319,7 @@ order on the caller. These operations add no worker pool or thread setting.
 
 Ordinary calls bind and prepare automatically. Each runtime has a bounded
 model cache keyed by symbolic generator, space and adapter; density flows
-are cached separately by layout and selected collapse indices within that
+are cached separately by effective coordinates and selected collapse indices within that
 preparation. Switching defaults does not clear these caches. Lowered
 coordinates, native endpoints and explicit matrix or LU caches have their
 own size limits. A prepared generator supplies `coherent` for ket endpoints,
@@ -333,6 +337,77 @@ An explicit coordinate evaluation reuses shared submaps for the lifetime of
 that calculation, including matrices too large for the persistent cache.
 Explicitly computed constant endpoints are also reusable by later state
 applications, with a byte-limited cache; application alone does not populate it.
+
+### Automatic effective evolution coordinates
+
+The proof is separate from numerical propagation. For
+G = -i H - (1/2) sum_j L_j† L_j, a coordinate (i,j) can reach (k,j) through
+G[k,i], (i,l) through conj(G[l,j]), and (k,l) through one complete amplitude
+L_a[k,i] conj(L_a[l,j]). All loss terms remain when `no_jump` removes selected
+recycling terms. Shared output rows of a single L connect its input columns in
+L†L; summands or Fourier modes within that L are never separate channels.
+
+`support.py` follows the already resolved mathematical expression: basis
+vectors, inclusions, direct sums, tensor identities, local lifts, compositions,
+and coherent sums. Matrix products use boolean relational composition. No
+floating point product or cancellation is used to delete an edge. Immutable
+input host coordinates can provide exact zero information within a scan budget.
+Resident arrays are never inspected or downloaded to discover zeros. Unknown
+support and full support share one compact sentinel, so a fully occupied
+product state does not generate a redundant d²-element support table.
+
+`effective_space.py` caches the generator relations and separately closes each
+input support. It first groups the undirected support components of G; a
+Cartesian pair of such components is closed under the two drift actions.
+Recycling closes the reachable pairs in its original direction, independently
+for each complete L. Isolated Hilbert indices remain implicit singletons. The
+resulting rectangular coordinate count is checked before enumeration; a full
+result immediately uses the original executor. No full d²-by-d² Liouvillian
+or graph is constructed for this proof. G components are not independent
+Lindblad systems. This is a conservative coordinate-invariant subspace, not
+the smallest coordinate closure or minimal linear invariant space. Existing independent tensor-generator and one-way Fourier
+propagation proofs continue to select their own execution paths.
+
+The input and output of every numerical operation retain their actual Hilbert
+endpoints. Numerical buffers additionally carry a proved support upper bound.
+Evolution, ordinary symbolic algebra, Kraus maps, measurement, partial trace,
+map composition and transfers propagate that information where it can be
+proved. A new generator can expand the closure. Full matrix export and solves
+never bind to the support used in a previous application. General complex,
+non-Hermitian and unnormalized OperatorMap inputs remain linear; only direct
+state evolution performs its existing state normalization. Its proof includes
+transpose partners before the Hermitian roundoff correction, using a bounded
+cache. A previously validated buffer is not assumed to have exact symmetric
+support: zero-duration validation and measurement need not symmetrize it.
+
+For symbolic time programs, Fourier modes and scalar Python callbacks, support
+is the union of all possible terms, without sampling coefficients. Breakpoints
+retain the same conservative proof on every segment and the existing absolute
+time contract. No interval-local support is inferred from a coefficient which
+happens to vanish at an endpoint. Mutable callbacks continue to be evaluated on
+every numerical call and are excluded from endpoint and LU caches.
+
+Optional proof work uses the existing host-coordinate and product-work budgets.
+Expression-support retention is bounded by 16 MiB of estimated coordinate
+payload and 512 weakly referenced nodes. Generator relations and per-input
+closures each use a separate 16 MiB estimated budget, with 32 and 128 entry
+limits respectively. Expired generator expressions release their associated
+entries; pure-coordinate normalization proofs expire by their byte and entry
+budgets. Numerical
+preparation remains keyed by execution environment, model, retained coordinate
+order and silent-channel selection; no input-specific proof narrows a cached
+mathematical map. An unknown or over-budget proof uses the full existing action.
+QuTiP and custom adapters retain their full-coordinate execution contract.
+
+Numerical resident arrays currently remain full Hilbert vectors or density
+matrices. Metadata survives between calls, while propagation uses compressed
+coordinates where useful. The measured 72-dimensional pack/unpack overhead was
+about 2.2 percent of a warm call, insufficient to justify another resident
+array protocol in this change. Very large joint density arrays remain a storage
+boundary. Hilbert reachable support is retained on pure-state results, but this
+change does not add a compressed pure-state or finite-product-sum executor.
+Those representations and time-dependent factorized waiting flows are discussed
+in the [automatic-structure study](automatic-structure-study.cn.md).
 
 ### Native execution
 
@@ -372,13 +447,19 @@ $G\rho+\rho G^\dagger+\sum_{k\notin S}L_k\rho L_k^\dagger$.
 The selected silent channels $S$ still contribute to $G$.
 
 **Structure and representation.** The adapter resolves tensor support,
-Hermiticity, constant or finite Fourier modes, and the declared layout.
+Hermiticity, constant or finite Fourier modes, and the automatically proved input closure.
 A product waiting drift requires a proof about the full sum of losses.
 Its local propagators act on every amplitude of the joint ket, or on both axes of the complete mixed state. Spectator
-pairs form separate columns for density evolution. An invariant block proof
-sums all contributions to each retained input coordinate at each frequency
-and checks outgoing coefficients. The closed-unitary shortcut checks input
-occupancy only after establishing closure on the entire declared sector.
+pairs form separate columns for density evolution. Boolean reachability proves
+closure from all possible Hamiltonian and whole-channel amplitude entries.
+The existing coefficient assembly additionally verifies outgoing coefficients.
+For non-Fourier projected actions the native executor accepts a private boolean
+certificate from this proof, avoiding a repeated basis sweep at every RK stage;
+uncertified internal selections retain the numerical leakage checks. The
+non-Fourier projected fallback still scatters each RHS into a full d² workspace
+before calling the existing Hilbert actions; its solver vector is compressed,
+but that fallback's temporary arrays are not. The
+closed-unitary shortcut still checks occupancy after proving its sector closed.
 
 Hilbert-space actions preserve diagonal, sparse, direct-sum and local tensor
 structure. Where both CSR and dense storage are possible, preparation compares
@@ -461,10 +542,10 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 
 | Owner | Retention and workspace |
 | --- | --- |
-| Model and layout preparation | Each execution retains up to 32 prepared generators. Each prepared model retains eight layout/channel flows. Symbolic coefficients and native operators are reusable across intervals. Host coordinate and mode-pair budgets limit optional proof construction. |
+| Model and coordinate preparation | Each execution retains up to 32 prepared generators. Each prepared model retains eight effective-coordinate/channel flows. Symbolic coefficients and native operators are reusable across intervals. Host coordinate and mode-pair budgets limit optional proof construction. |
 | Native propagation | Integration stages, Arnoldi bases, polynomial terms and matrix batches are operation workspace. Speculative square exponentials have an 8 MiB working estimate that counts simultaneous matrices and element width. Explicit full requests separately own the output. Both sparse and factored recycling flows budget 256 MiB for dense exponential scratch on an explicit request. |
 | Waiting and harmonic flows | Fixed endpoints are kept within their flow's entry and byte limits. A contracting amplitude basis is prepared on demand when another uncached duration can use it. Root-search probes and random event delays have temporary endpoints. Coarse/fine period matrices are keyed by phase, cycle budget and solver options. Every new input still gets the endpoint check. |
-| Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, layout and silent channels across flow recreation without owning expired model operands. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |
+| Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, exact retained coordinate order and silent channels across flow recreation without owning expired model operands. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |
 | Operator maps | Per execution, matrix payloads share up to 192 MiB and LU payload estimates up to 256 MiB. Bindings and plans follow the lifetime of the expression. A solve-only request retains its LU. A byte admission failure still returns the computed result. A materialization retains repeated subexpressions through their last use in that evaluation even when they exceed a persistent budget. Heterogeneous applications retain stage ordering and rounding. |
 | Opaque Python coefficients | Cache mathematical binding and compiled evaluation machinery. Evaluate mutable coefficients on each new operation. Exclude callback-dependent endpoints and derived LU factors from persistent and single-evaluation result reuse. |
 

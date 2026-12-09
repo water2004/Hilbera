@@ -176,9 +176,21 @@ for absolute time, `breakpoints=` for known discontinuities, and
 default tolerances; use FP64 when small rates, detunings, or tight tolerances
 require it. Time and scalar phase remain double precision in both modes.
 
-Repeated calls automatically reuse numerical preparations. Pass
-`layout=` directly to `evolve` or `evolution_map` to use a verified
-invariant block layout.
+Repeated calls automatically reuse numerical preparations. Native density
+evolution uses the generator and this input's known support to select invariant
+coordinates automatically. Write `evolve(rho, dynamics, duration)` or apply an
+ordinary `evolution_map`; no layout or optimization switch is needed. The
+selection can include irregular coordinates and cross-sector coherences. A
+direct sum alone never implies a block-diagonal density operator.
+
+Proved support can pass through later evolution, Kraus operations, measurement
+and partial trace. A new generator can enlarge it. Numerical execution still
+returns a state on the complete physical space, and preserves branch weights
+and every possible coherent jump contribution. When a proof is unavailable or
+too expensive, execution uses the existing full representation. Time-dependent
+coefficients are considered throughout the interval, without inferring a
+permanent zero from one instant. See the [automatic structure study](docs/automatic-structure-study.cn.md)
+for the implemented paths, costs and remaining limits.
 
 ## Photon measurement and conditional state
 
@@ -218,9 +230,9 @@ rho_after_wait = read_then_wait @ density(joint)
 recovered = solve(wait, rho_after_wait)
 ~~~
 
-The product applies the click and decay stages in order, leaving `trace(rho_after_wait)` at $1/2$. Solving $\mathrm{wait}(X)=\rho_{\rm after}$ recovers the weighted input to the decay. For a general map, `solve(E, rhs)` requires a square, nonsingular matrix in the selected coordinates. Use `apply(E, rho, precision="fp64")` to choose the result environment. Explicit settings on individual stages continue to apply.
+The product applies the click and decay stages in order, leaving `trace(rho_after_wait)` at $1/2$. Solving $\mathrm{wait}(X)=\rho_{\rm after}$ recovers the weighted input to the decay. For a general map, `solve(E, rhs)` requires a square, nonsingular map on its complete mathematical operator domain. A sparse right-hand side does not restrict that domain. Use `apply(E, rho, precision="fp64")` to choose the result environment. Explicit settings on individual stages continue to apply.
 
-`matrix(read_then_wait, space=joint.space)` exports a $4 \times 16$ NumPy array. Its columns act on column-stacked operators on the four-dimensional input, and its rows describe operators on the two-dimensional electron. Applying the two stages directly avoids allocating this array. To import superoperator coordinates, use `hb.operator_map(entries, source=joint.space, target=electron)`. An `OperatorSpace` with `blocks=` selects a restricted set of density coordinates. Composition supports lossless expansion of these coordinates.
+`matrix(read_then_wait, space=joint.space)` exports a $4 \times 16$ NumPy array. Its columns act on all column-stacked operators on the four-dimensional input, and its rows describe operators on the two-dimensional electron. Applying the two stages directly avoids allocating this array. To import superoperator coordinates, use `hb.operator_map(entries, source=joint.space, target=electron)`. Its matrix must cover the complete declared input and output operator spaces. Applying a map to one specially supported input never changes later `matrix(E)`, `solve(E, rhs)` or other applications of that map.
 
 ## Optical driving across a direct sum
 
@@ -256,16 +268,32 @@ assert hash(shared) == hash((G | E) & nucleus)
 common_nuclear = matrix(Iz, space=shared)
 ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
 rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
-blocked = hb.OperatorSpace(shared, blocks=(G & nucleus, E & nucleus))
 ~~~
 
 `Iz` acts on the one physical nucleus in both configurations. `identity(G) @ Iz`
 restricts that action to the ground sector. The partial trace preserves the
-electronic ground/excited coherence. The explicit blocked layout instead selects
-block-diagonal operator coordinates; it rejects that coherence unless projection
-is explicitly requested, and evolution checks that its generator preserves the
-layout. `S.inclusion(A)` is available on any space containing A's configurations,
-even when S was written as a product.
+electronic ground/excited coherence. Automatic numerical reduction also keeps
+that coherence whenever present or reachable. `S.inclusion(A)` is available on
+any space containing A's configurations, even when S was written as a product.
+
+If the intended physical operation removes coherence between G and E, declare
+that operation with sector projectors:
+
+~~~python
+Jg, Je = shared.inclusion(G & nucleus), shared.inclusion(E & nucleus)
+Pg, Pe = Jg @ dag(Jg), Je @ dag(Je)
+dephase = hb.kraus_map((Pg, Pe))
+rho_dephased = dephase @ hb.density(psi_exciting & n0)
+~~~
+
+This map explicitly applies $\mathcal P(X)=P_gXP_g+P_eXP_e$. It retains
+within-sector coherence and trace, and is defined on all of End(shared).
+Its full matrix is singular, so it cannot be inverted by choosing a
+block-diagonal right-hand side. The former public `OperatorSpace`, layout
+arguments and encode/decode operations have been removed. Maps genuinely
+defined only on a restricted operator subspace need an explicit mathematical
+extension or the previous version; no zero extension is inferred. See the
+[migration table](docs/public-api.cn.md#旧手动布局接口迁移).
 
 ### Local maps and measurement records
 

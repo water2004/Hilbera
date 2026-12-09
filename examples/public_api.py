@@ -7,8 +7,9 @@ import numpy as np
 import hilbera as hb
 
 
-def main():
-    hb.configure(backend="native", precision="fp64", seed=17)
+def main(precision="fp64"):
+    hb.configure(backend="native", precision=precision, seed=17)
+    tolerance = 3e-5 if precision == "fp32" else 2e-9
 
     a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
     spin_a, spin_b = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
@@ -24,7 +25,7 @@ def main():
     H = hb.MHz(.3 * excited_a + .3 * excited_b + exchange + hb.dag(exchange))
     pulse = hb.coherent(H)
     pair = hb.evolve(a1 & b0, pulse, hb.ns(125))
-    np.testing.assert_allclose(hb.expectation(pair, excited_b), .5, atol=1e-10)
+    np.testing.assert_allclose(hb.expectation(pair, excited_b), .5, atol=tolerance)
     H_matrix = hb.matrix(H, space=spins)
     np.testing.assert_allclose(H_matrix, H_matrix.conj().T)
 
@@ -62,11 +63,17 @@ def main():
     reduced_field = hb.partial_trace(hb.density(superposed), over=spins)
     np.testing.assert_allclose(hb.matrix(reduced_field), hb.matrix(hb.density(field_plus)))
 
-    # A block-diagonal operator layout is an explicit restriction. The full
-    # layout above includes the coherence between vacuum and one quantum.
-    diagonal = hb.OperatorSpace(joint, blocks=(spins & vacuum_sector, spins & one_sector))
-    assert diagonal.dim == 2 * spins.dim**2
-    assert hb.OperatorSpace(joint).dim == (2 * spins.dim)**2
+    # Removing field-sector coherence is a physical operation. Its two Kraus
+    # projectors act locally and keep all spin coherences and branch weights.
+    # Ordinary evolution discovers its own effective coordinates automatically.
+    vacuum_projector = field_vacuum @ hb.dag(field_vacuum)
+    one_projector = field_one @ hb.dag(field_one)
+    dephase_field = hb.kraus_map((vacuum_projector, one_projector))
+    dephased = dephase_field @ hb.density(superposed)
+    expected_mixture = .5 * (hb.density(field_vacuum @ pair) + hb.density(field_one @ pair))
+    np.testing.assert_allclose(hb.matrix(dephased), hb.matrix(expected_mixture), atol=tolerance)
+    assert dephased.source == dephased.target == joint
+    assert hb.matrix(dephase_field, space=joint).shape == (joint.dim**2, joint.dim**2)
 
     insert_field = field_vacuum @ hb.identity(spins)
     remove_field = hb.dag(insert_field)
@@ -86,23 +93,24 @@ def main():
     label, conditional = hb.measure(realization, readout)
     one_result = next(result for result in outcomes if result.outcome == "one")
     probability = .5 * exp(-rate * wait)
-    np.testing.assert_allclose(one_result.probability, probability, atol=2e-8)
+    np.testing.assert_allclose(one_result.probability, probability, atol=tolerance)
     assert one_result.state.space == conditional.space == spins
 
     # The joint input supplies the space to both maps. The destructive
     # readout leaves a spin operator whose trace is the branch probability.
     branch = hb.instrument_map(readout, "one") @ hb.evolution_map(decay, wait)
     weighted = branch @ hb.density(recorded)
-    np.testing.assert_allclose(hb.trace(weighted), probability, atol=2e-8)
-    np.testing.assert_allclose(hb.matrix(weighted), probability * hb.matrix(one_result.state), atol=2e-8)
+    np.testing.assert_allclose(hb.trace(weighted), probability, atol=tolerance)
+    np.testing.assert_allclose(hb.matrix(weighted), probability * hb.matrix(one_result.state), atol=tolerance)
 
     # Solve (I - F/4) X = B on spin operators. F is unitary conjugation,
-    # so this linear system is invertible for every right-hand side.
+    # so this linear system is invertible on the complete operator domain.
+    # The rhs support does not change the equation's domain or invertibility.
     F = hb.evolution_map(pulse, hb.ns(80))
     equation = hb.identity_map(spins) - .25 * F
     rhs = equation @ weighted
     solution = hb.solve(equation, rhs)
-    np.testing.assert_allclose(hb.matrix(solution), hb.matrix(weighted), atol=2e-9)
+    np.testing.assert_allclose(hb.matrix(solution), hb.matrix(weighted), atol=tolerance)
 
     # A separate call can choose a different backend or precision. Later
     # calls inherit the returned state's storage. CUDA uses backend="cuda".

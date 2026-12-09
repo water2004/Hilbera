@@ -1,5 +1,72 @@
 # Native performance
 
+## Automatic effective density coordinates
+
+The [automatic structure study](automatic-structure-study.cn.md) compares
+`e25252e` with `790c849` on Linux, AMD EPYC 9V74, native FP64 and LP64
+OpenBLAS. It uses one pinned logical CPU and one BLAS thread. Three independent
+processes alternate version order; warm values are the median of nine calls
+per process, followed by the median across processes. Ordinary first calls
+include binding, support discovery, numerical preparation, propagation and
+coordinate conversion. Model construction and explicit host export are
+reported separately in the study.
+
+The reference has four configuration sectors of dimensions 18, 36, 6 and 12,
+intra-sector tridiagonal Hamiltonians and four directed rectangular collapse
+amplitudes. It is a generic mathematical model, not a migration or rerun of
+the private NV simulation. A full independently assembled SciPy Liouvillian
+provides the reference. The propagation interval is 0.15 µs, with
+`rtol=1e-9` and `atol=1e-11`.
+
+| Execution | Density coordinates | First public call (ms) | Warm public call (ms) | Peak process RSS (MiB) | Maximum entry error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous full execution | 5,184 | 57.29 | 2.062 | 66.48 | 1.11e−16 |
+| Previous explicit block layout | 1,800 | 35.68 | 0.9565 | 58.89 | 1.11e−16 |
+| Automatic execution | 1,800 | 37.89 | 1.0023 | 59.83 | 1.11e−16 |
+
+The automatic call spends 1.698 ms in effective-coordinate analysis on first
+use and 4.66 µs on warm reuse. Density-flow preparation takes 29.83 ms.
+Warm packing and unpacking together take 21.6 µs, about 2.2% of the public
+warm call. Results therefore retain the existing full resident arrays plus
+support proofs; this study does not justify a separate compressed resident
+storage system. Consecutive calls on each preceding resident result take
+1.160 ms, compared with 1.029 ms using the previous manual blocks.
+
+| Changed physical condition | Automatic coordinates | Previous full / automatic first (ms) | Previous full / automatic warm (ms) |
+| --- | ---: | ---: | ---: |
+| Coherent input across all four sectors | 5,184 | 55.65 / 58.96 | 2.136 / 2.113 |
+| Only the ground sector is reachable | 324 | 58.82 / 10.49 | 2.357 / 0.1116 |
+| Added ground/excited coherent drive | 3,096 | 61.79 / 46.33 | 2.035 / 1.433 |
+
+The full-coherence case preserves all coordinates. Its first structural
+decision takes 1.021 ms: analysis first closes drift components and then
+follows directed recycling between pairs of components, rather than visiting
+every density coordinate to discover a full result. A coherent sum of two
+decay amplitudes instead requires 2,016 coordinates; a later stage can expand
+a 324-coordinate input to 3,096. All of these endpoints agree with the full
+reference to within 5.56e−16.
+
+Existing independent-factor density propagation is preserved. A 4×5×6
+system still uses local density flows of dimensions 16, 25 and 36; its warm
+call changes from 1.245 to 1.275 ms. A joint collective-jump trajectory
+changes from 38.81 to 45.47 µs, while a short weighted evolution/measurement
+chain changes from 43.10 to 50.27 µs. These small tasks show the remaining
+support-management cost, not a universal speedup. The trajectory keeps the
+same event, channel weights and three random draws; the weighted chain keeps
+its branch trace. The study reports their independent references and memory.
+
+`OperatorSpace` and the public `layout=` parameters are removed. Mathematical
+map endpoints stay complete: `matrix(E)` and `solve(E, rhs)` retain their full
+domain, independent of the support used by a prior application. The study
+also records migration limits for genuinely restricted operator domains,
+callbacks, conservative fallbacks, exact-product-state research and retained
+FP32 waiting protections. Final local validation is **471 passed, 117 skipped**;
+CUDA has source compatibility review only, without device measurements.
+
+The following sections are earlier studies and retain their original versions,
+hardware and historical APIs. Their absolute times are not directly comparable
+with the automatic-structure measurements above.
+
 The [second-stage solver study](solver-study.cn.md) compares stiff, nonnormal actions, trajectory events and memory lifetimes against the first-stage branch at `642c9f0`. It includes first-use costs, SciPy results and measured endpoint errors.
 
 The [third-stage execution study](execution-study.cn.md) reports local-operator batch counts, first-use eigenbasis costs and independent NV readout and microwave comparisons across three revisions.

@@ -129,7 +129,17 @@ psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(
 
 原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
 
-模型首次计算时自动准备，后续同一空间与执行环境上的调用复用准备结果。需要指定不变分块时，直接向 `evolve` 或 `evolution_map` 传入 `layout=`。
+模型首次计算时自动准备，后续调用复用兼容的结构证明和数值准备。原生密度演化
+从生成元及当前输入的已知支撑自动选择不变坐标，直接写
+`evolve(rho, dynamics, duration)`，或作用一个普通 `evolution_map` 即可。
+不需要布局参数或优化开关。选出的坐标可以是不规则集合，也可以包含跨扇区相干；
+物理空间采用直和并不意味着密度算符是块对角的
+
+已证明的支撑可以随演化、Kraus 作用、测量和偏迹传到后续阶段。新生成元能够
+连接更多坐标时，执行范围会扩大，返回态始终属于完整的物理空间。无法证明或
+分析成本过高时沿用完整表示，不截断小振幅，也不因含时系数在某一时刻为零而
+删除整个区间的耦合。实现范围、性能和当前边界见
+[自动结构化执行研究](docs/automatic-structure-study.cn.md)
 
 在 `evolution_map` 中，`no_jump=L_e` 选择该振幅唯一对应的衰减通道。同一振幅若被声明为两个独立通道，可用从零开始的序号分别选择。例如，`no_jump=1` 仅去掉第二个通道的跃迁回收项，两个通道的损失项均保留。
 
@@ -171,9 +181,9 @@ rho_after_wait = read_then_wait @ density(joint)
 recovered = solve(wait, rho_after_wait)
 ```
 
-复合映射按顺序作用，`trace(rho_after_wait)` 仍为 $1/2$。解方程 $\mathrm{wait}(X)=\rho_{\rm after}$ 可以恢复衰减前的带权算符。`solve(E, rhs)` 要求映射在所选坐标下为非奇异方阵。若需显式选择结果的执行环境，可用 `apply(E, rho, precision="fp64")`。各阶段显式指定的设置仍然有效。
+复合映射按顺序作用，`trace(rho_after_wait)` 仍为 $1/2$。解方程 $\mathrm{wait}(X)=\rho_{\rm after}$ 可以恢复衰减前的带权算符。`solve(E, rhs)` 要求映射在完整数学定义域上为方形且可逆；右端只有部分非零坐标不会缩小这个定义域。若需显式选择结果的执行环境，可用 `apply(E, rho, precision="fp64")`。各阶段显式指定的设置仍然有效。
 
-`matrix(read_then_wait, space=joint.space)` 导出一个 $4 \times 16$ 的 NumPy 数组。四维输入空间上的算符按列堆叠后有 16 个坐标，二维电子输出空间上的算符有 4 个坐标。直接用 `@` 作用不需要构造这个矩阵。反过来，`hb.operator_map(entries, source=joint.space, target=electron)` 可以导入超算符坐标。需要只保留不变分块时，可用带 `blocks=` 的 `OperatorSpace` 指定坐标，映射复合允许无损扩展这些坐标。
+`matrix(read_then_wait, space=joint.space)` 导出一个 $4 \times 16$ 的 NumPy 数组。四维输入空间上的全部算符按列堆叠后有 16 个坐标，二维电子输出空间上的算符有 4 个坐标。直接用 `@` 作用不需要构造这个矩阵。反过来，`hb.operator_map(entries, source=joint.space, target=electron)` 可以导入覆盖完整输入、输出算符空间的超算符坐标。先作用于一个具有特殊支撑的输入，不会改变该映射以后的 `matrix(E)`、`solve(E, rhs)` 或其他输入的作用。
 
 ## 基态与激发态：直和中的光学跃迁
 
@@ -209,14 +219,27 @@ assert hash(shared) == hash((G | E) & nucleus)
 common_nuclear = matrix(Iz, space=shared)
 ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
 rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
-blocked = hb.OperatorSpace(shared, blocks=(G & nucleus, E & nucleus))
 ```
 
 `Iz` 在两个配置中的同一个核上作用，`identity(G) @ Iz` 将作用限定在基态扇区。
-这里的偏迹保留基态与激发态之间的相干。显式的 blocked 布局只选择分块对角
-算符坐标，因此默认拒绝这类块间相干；只有明确请求投影时才能丢弃它，演化还必须
-验证生成元保持该分块。任何空间都可使用 `S.inclusion(A)` 取得配置子空间 A 的
-包含映射，不要求 S 最初通过直和语法构造。
+这里的偏迹保留基态与激发态之间的相干，自动数值降维同样保留输入已有或生成元
+能够产生的相干。任何空间都可使用 `S.inclusion(A)` 取得配置子空间 A 的
+包含映射，不要求 S 最初通过直和语法构造
+
+如果模型需要一个确实消除 G/E 扇区间相干的操作，用扇区投影明确声明：
+
+```python
+Jg, Je = shared.inclusion(G & nucleus), shared.inclusion(E & nucleus)
+Pg, Pe = Jg @ dag(Jg), Je @ dag(Je)
+dephase = hb.kraus_map((Pg, Pe))
+rho_dephased = dephase @ hb.density(psi_exciting & n0)
+```
+
+这个映射执行 $\mathcal P(X)=P_gXP_g+P_eXP_e$，保留扇区内部的相干和迹，
+其定义域是完整的 End(shared)。它的完整矩阵是奇异的，不能因为某个右端恰好
+块对角就用 `solve` 将它反演。旧的 `OperatorSpace`、布局参数和 encode/decode
+已移除。真正只定义在受限算符子空间上的旧映射，需要明确的数学扩域或保留旧版
+处理，不会自动补零扩大定义域。具体迁移见[公共 API 迁移表](docs/public-api.cn.md#旧手动布局接口迁移)
 
 ### 局域跃迁与光子记录
 

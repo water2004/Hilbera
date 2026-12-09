@@ -2,7 +2,10 @@
 
 本轮从 `f595f913b939c79accf2d19c3517e4042ff2031c` 开始。实际远端检查确认
 `refactor/physical-space` 尚未合并到 `main`，因此继续在该分支开发；没有合并 main。
-本文是当前设计记录，上一轮的[物理空间身份记录](physical-space.cn.md)保留历史结论。
+本文保留配置族重构时的设计与测量记录；空间数学语义继续适用。后续
+[自动结构化执行](automatic-structure-study.cn.md) 已移除公共 `OperatorSpace` 和
+`layout=`；下文相关布局接口及当时的导出数属于历史记录，当前接口以
+[公共 API](public-api.cn.md)为准。上一轮的[物理空间身份记录](physical-space.cn.md)也保留历史结论。
 
 ## 1. 唯一的空间数学语义
 

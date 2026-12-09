@@ -1,9 +1,11 @@
 # 公共 API 参考
 
 Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量仪器描述有限维量子系统。
-数值计算自动准备。当前入口共 54 个导出名，本轮没有增加公共绑定或配置管理 API。
-当前空间契约及迁移说明见[物理配置重构](physical-configurations.cn.md)；上一轮删除
-旧接口的历史迁移表保存在[物理空间重构](physical-space.cn.md)。
+数值计算自动准备。当前入口共 53 个导出名，普通演化自动选择有效坐标，
+不提供公共布局对象或优化开关。本轮迁移见[旧手动布局接口迁移](#旧手动布局接口迁移)，
+数学依据和性能见[自动结构化执行研究](automatic-structure-study.cn.md)。空间表示
+见[物理配置重构](physical-configurations.cn.md)，更早的接口历史保存在
+[物理空间重构](physical-space.cn.md)
 
 ```python
 import hilbera as hb
@@ -39,8 +41,7 @@ H_coordinates = hb.matrix(H, space=A & B)
 | `Dynamics` | `coherent(H)`、`dissipator(L)` 和加法得到的生成元 | `hamiltonian`、按声明顺序的 `channels`、已知时的 `space` |
 | `Instrument` | 按可分辨结果分组的 Kraus 映射 | 只读 `outcomes`、自然 `source/target`、`refine()` |
 | `MeasurementOutcome` | 结果记录 | `outcome`、`probability`、归一化 `state` |
-| `OperatorMap` | 算符空间之间的线性映射 | `source/target`、`source_layout/target_layout` |
-| `OperatorSpace` | 完整 End(H) 或指定分块子空间的坐标 | `space`、`blocks`、`dim`、`indices`、`encode/decode` |
+| `OperatorMap` | 完整 End(H) 与 End(K) 之间的线性映射 | 物理端点 `source/target` |
 
 原始空间以持久的独立身份判等，维数相同不代表空间相同。整个空间由合法配置族
 决定，交换律、结合律和分配律均自然成立
@@ -126,9 +127,9 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 | --- | --- |
 | `ket(entries, space=H, basis=None)` | 导入 `(n,)` 或 `(n,1)` 幅度，保留范数 |
 | `operator(entries, source=H, target=K, source_basis=None, target_basis=None)` | 导入矩形密集或稀疏坐标；省略 K 使用 H |
-| `operator_map(entries, source=H, target=K)` | 导入列堆叠超算符坐标，端点可使用 OperatorSpace |
+| `operator_map(entries, source=H, target=K)` | 导入完整列堆叠超算符坐标，形状为 `(K.dim**2, H.dim**2)` |
 | `matrix(psi/bra/X)` | 导出独立二维 NumPy 数组，行对应输出、列对应输入 |
-| `matrix(E)` | 导出 OperatorMap 的算符坐标矩阵 |
+| `matrix(E)` | 导出完整定义域上的 OperatorMap 矩阵，与先前输入支撑无关 |
 | `scalar_value(z, time=...)` | 返回 Python complex，支持普通有限数值和 Scalar |
 | `trace(X, space=...)` | 方映射的迹，支持 Scalar，保留权重 |
 | `expectation(state, X)` | 归一化物理态的平均值，输入态提供局域观测量的系统 |
@@ -145,8 +146,9 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 
 `matrix` 对 Hilbert 线性映射接受 `space=`、`source_basis=`、`target_basis=` 和
 `time=`。例如 `matrix(vacuum, space=A)` 显式导出 A 到 A&field 的插入矩阵。
-对 OperatorMap 接受 `space=` 或 `layout=`；传播区间已保存在映射中，不能另传
-瞬时时间或 Hilbert Basis。Scalar 使用 scalar_value，不强制生成 1×1 矩阵。
+对 OperatorMap 可用 `space=` 提供实际输入系统，导出完整列堆叠坐标；传播区间
+已保存在映射中，不能另传瞬时时间、Hilbert Basis 或布局。
+Scalar 使用 scalar_value，不强制生成 1×1 矩阵
 
 数值导入复制输入并校验形状、类型和有限性。替代 Basis 校验正交归一性。
 导出数组精度为所选环境的 complex64 或 complex128。相等物理空间的默认坐标
@@ -158,16 +160,40 @@ G/E 非对角块的偏迹。若 N 只在部分配置中存在，则拒绝普通�
 投影或条件收缩。普通 Operator 输入返回普通 Operator；Ket 或密度输入返回密度
 候选，保留原权重。收缩全部自由度得到 Scalar；对 UNIT 偏迹保留原算符
 
-`OperatorSpace(H, blocks=(A | C, B))` 可以表达 H=A|B|C 的非连续分块。
-`OperatorSpace((G|E)&N, blocks=(G&N, E&N))` 与以分配形式构造总空间的布局
-完全相同。blocks 必须是全部配置的完备、互不重叠划分；分块列表顺序是算符
-坐标顺序，包含在布局及缓存身份中。encode 默认拒绝块外相干；`check=False`
-明确请求分块投影，decode 补零恢复普通方算符。演化还会验证所声明分块是否被
-生成元保持，不因空间具有直和结构而自动删去相干。完整布局使用列堆叠，维数 n²；
-分块布局维数为各块维数平方之和。UNIT 上的布局支持 Scalar 的 encode/decode
-
 显式 `matrix(E)` 或 `solve(E,B)` 会请求完整算符坐标矩阵。n 维系统的完整
 超算符有 n⁴ 个元素，常规 `E @ X` 继续使用分阶段、局域、稀疏及批量作用。
+对形状 `(n,n)` 的普通算符做列堆叠，可在显式导出后使用
+`matrix(X).ravel(order="F")`；导入反向使用 `operator` 及声明的 Hilbert 空间
+
+## 自动有效演化空间
+
+普通调用已经启用自动结构分析：
+
+```python
+rho1 = hb.evolve(rho0, model1, duration1)
+rho2 = hb.evolve(rho1, model2, duration2)
+E = hb.evolution_map(model1, duration1, space=rho0.space)
+weighted = E @ (0.3 * rho0)
+```
+
+原生密度传播从完整生成元和本次输入寻找封闭的坐标集合。既保留输入已有的坐标，
+也保留 Hamiltonian、所有损失项和实际保留的回收项能够产生的坐标。同一个跳跃
+振幅的各部分在分析中仍是一个整体。所得空间是包含真实轨迹的不变上界，不承诺
+为严格最小的线性不变子空间。坐标可以是不连续的，也可以包含非对角相干
+
+物理空间采用 `A | B` 不会自动把密度算符变成块对角。只有生成元保持相应算符
+子空间、输入也属于其中时，才会采用该范围。初态已有 A/B 相干或新增相干驱动，
+都会参与实际分析。返回对象始终保留完整物理空间身份，后续生成元可以扩大支撑
+
+支撑证明可以经过一般算符代数、Kraus 作用、测量、偏迹和数值迁移继续使用。
+传播表达式的加减、复数倍及复合保留带权线性作用，不要求输入具有正性、Hermitian
+性质或单位迹。无法证明的表达式、未知驻留数据、过大分析，以及不支持受限执行
+的后端使用完整表示。具体输入的执行选择不会改变 E 的数学端点或以后其他输入的作用
+
+含时分析保留所有可能作用的空间关系，不根据一个瞬时系数为零删除耦合。已知
+`breakpoints` 仍决定数值分段，`start` 仍是绝对时刻。Python 标量回调不能改变
+它所乘的固定算符端点；对其系数按整个区间可能非零处理，不采样未来值猜测支撑。
+自动优化不截断小非零项，不进行额外的物理近似，也不改变随机通道或联合等待阈值
 
 ## 动力学与测量
 
@@ -181,9 +207,9 @@ G/E 非对角块的偏迹。若 N 只在部分配置中存在，则拒绝普通�
 | `start`、`t`、`breakpoints` | 绝对时刻，单位 µs；breakpoints 严格位于区间内部 |
 | `max_step` | 正的最大积分步长 |
 | `rtol/atol` | FP64 默认 1e-9/1e-11，FP32 默认 3e-5/3e-7 |
-| `evolve(state, model, duration, ...)` | 确定性末态；纯态相干演化返回 Ket，耗散演化或显式 layout 返回密度 |
+| `evolve(state, model, duration, ...)` | 确定性末态；纯态相干演化返回 Ket，耗散演化或密度输入返回密度 |
 | `sample_evolution(state, model, duration, rng=..., ...)` | 单次随机末态，保留输入的纯态或密度表示 |
-| `evolution_map(model, duration, no_jump=..., space=..., layout=..., ...)` | 保留权重的一般线性作用，可从输入自动取得系统 |
+| `evolution_map(model, duration, no_jump=..., space=..., ...)` | 保留权重的一般线性作用，可从输入自动取得系统 |
 | `measure(state, instrument, rng=...)` | `(label, normalized_state)` |
 | `measurement_outcomes(state, instrument)` | 按结果声明顺序返回全部 MeasurementOutcome |
 
@@ -218,13 +244,13 @@ Ket 或 DensityOperator，不提供空系统动力学入口。
 | --- | --- |
 | `kraus_map(K, source=..., target=...)` | X → Σ KXK†，可插入或收缩自由度 |
 | `instrument_map(instrument, label, source=..., target=...)` | 指定结果的带权分支 |
-| `identity_map(H)`、`identity_map()` | 完整或指定布局的恒等映射，缺省由输入确定 |
+| `identity_map(H)`、`identity_map()` | 完整 End(H) 上的恒等映射，缺省由输入确定 |
 | `E2 @ E1` | 按先 E1 后 E2 的顺序复合 |
 | `E1 ± E2`、`c * E`、`E/c`、`-E` | 一般线性组合，c 为有限普通复数 |
 | `E @ X`、`apply(E, X, backend=..., device=..., precision=...)` | 普通算符或 Scalar 上的线性作用，保留权重 |
-| `solve(E, B, space=..., layout=..., ...)` | 求 E(X)=B，要求所选坐标矩阵方形且可逆 |
+| `solve(E, B, space=..., ...)` | 在完整数学定义域求 E(X)=B，要求完整坐标矩阵方形且可逆 |
 
-构造时可用 Space 或 OperatorSpace 声明端点。先在 A 上构造有限演化映射再扩展
+构造时用 Space 声明实际 Hilbert 端点。先在 A 上构造有限演化映射再扩展
 到 A|B，会只保留 A 扇区；在 A|B 上演化局域生成元则保留 B 的单位演化与相干。
 端点声明承担这个数学区别，不需要另一次空间绑定。
 
@@ -232,12 +258,51 @@ Ket 或 DensityOperator，不提供空系统动力学入口。
 跨配置非对角块。因此 N 上的一般线性映射在 `(G|E)&N` 与 `(G&N)|(E&N)` 上
 得到相同结果；差、复数倍和转置等作用也不需要转成 Kraus 分解
 
-已声明在受限分块 OperatorSpace 上的有限映射，不自动补全到额外旁观系统。
-需要相应分块计算时，在映射构造处明确提供总系统的分块布局。
+`matrix(E)` 导出全部输入算符基对应的列，`solve(E,B)` 检查完整问题的可逆性。
+右端的特殊支撑不会将一个奇异的完整映射变成可逆的受限映射，也不会删除完整
+方程中其余坐标的约束
 
 一般映射返回普通 Operator，完全收缩返回 Scalar；完整恒等映射在无环境覆盖时
 可原样返回输入。`density(X)` 不改变迹，归一化态计算在使用时验证正性和单位迹。
 从非零带权分支取得归一化密度可显式使用 `density(X / trace(X))`。
+
+## 旧手动布局接口迁移
+
+| 旧接口或用途 | 当前写法或边界 |
+| --- | --- |
+| `OperatorSpace(system, blocks=...)` 仅用于传播加速 | 移除声明，直接 `evolve(rho, model, duration)` |
+| `evolve(..., layout=layout)` | 移除 `layout`，由态确定完整物理系统 |
+| `evolution_map(..., layout=layout)` 仅用于数值优化 | 改用 `space=system` 声明原来的完整物理系统，或从输入取得系统 |
+| `operator_map`、`identity_map`、`kraus_map`、`instrument_map` 的布局端点 | 只传真实 Space；坐标导入必须覆盖完整 End(H) 与 End(K) |
+| `source_layout`、`target_layout` | 使用 `source`、`target` 查看物理端点 |
+| `matrix(E, layout=...)` | `matrix(E)`，返回完整定义域上的矩阵 |
+| `solve(E, rhs, layout=...)` | `solve(E, rhs)`，遵循完整方程与可逆性要求 |
+| `layout.encode(X, check=False)` 的分块投影 | 用各扇区投影作为一个 Kraus 组明确表达 |
+| `encode/decode` 仅用于完整坐标导入导出 | `matrix`、列堆叠与 `operator` |
+| 只在旧受限算符子空间上有定义的映射或方程 | 本轮没有等价公共受限域对象，不自动补零扩域或改成完整域求解 |
+
+例如用 A、B 两个正交扇区消除其间相干：
+
+```python
+system = A | B
+J_A, J_B = system.inclusion(A), system.inclusion(B)
+P_A, P_B = J_A @ hb.dag(J_A), J_B @ hb.dag(J_B)
+dephase = hb.kraus_map((P_A, P_B))
+rho = hb.density((J_A @ a0 + J_B @ b0) / 2**.5)
+projected = dephase @ rho
+```
+
+这里明确执行
+
+$$
+\mathcal P(X)=P_AXP_A+P_BXP_B
+$$
+
+它在完整 End(system) 上有定义，会消除 A/B 相干；这项物理操作与执行层保留
+已知零坐标是不同的数学问题。它的完整矩阵奇异，`solve(dephase, projected)`
+仍然报错。若旧映射确实只定义在受限算符子空间上，需要保留旧版处理，或自行
+明确整个定义域上的数学扩展及所需约束。不能把缺失列当作零列，也不能仅凭一个
+右端选择受限解。旧受限域数值矩阵在新构造器中会因形状不符合完整端点而报错
 
 ## 执行环境、保存和错误
 
