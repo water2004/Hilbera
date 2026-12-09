@@ -7,6 +7,7 @@ smallest linear invariant space. Physical spaces and reusable maps stay full.
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from weakref import ref
 
 from .density_coordinates import DensityCoordinates
@@ -36,6 +37,57 @@ class _Relations:
     drift: dict
     channels: tuple[dict, ...]
     entries: int
+
+    @cached_property
+    def components(self):
+        """Conservative G-components and directed relations for each whole L.
+
+        Every Cartesian pair of drift components is closed under G X + X G†.
+        Recycling still connects component pairs in its original direction;
+        these components are not independent Lindblad or stochastic systems.
+        Only vertices touched by G are grouped. All other basis indices stay
+        implicit singleton components, even for very large physical spaces.
+        """
+        edges = sum(map(len, self.drift.values()))
+        if not edges:
+            return {}, {}, self.channels
+        channel_edges = self.entries - edges
+        # At most two vertices per drift edge. Charge union-find parents and
+        # sizes, component membership/rows and the original/coarsened channel
+        # edges before building dictionaries. Reuse the existing host budget.
+        if 8 * edges + 2 * channel_edges > HOST_COORDINATE_CAPACITY:
+            return None
+        parents, sizes = {}, {}
+
+        def root(vertex):
+            if vertex not in parents:
+                parents[vertex], sizes[vertex] = vertex, 1
+            while parents[vertex] != vertex:
+                parents[vertex] = parents[parents[vertex]]
+                vertex = parents[vertex]
+            return vertex
+
+        for source, targets in self.drift.items():
+            for target in targets:
+                left, right = root(source), root(target)
+                if left != right:
+                    if sizes[left] < sizes[right]:
+                        left, right = right, left
+                    parents[right] = left
+                    sizes[left] += sizes.pop(right)
+        members = defaultdict(list)
+        for vertex in parents:
+            component = root(vertex)
+            parents[vertex] = component
+            members[component].append(vertex)
+        members = {component: tuple(sorted(rows)) for component, rows in members.items()}
+        channels = []
+        for channel in self.channels:
+            targets = defaultdict(set)
+            for source, rows in channel.items():
+                targets[parents.get(source, source)].update(parents.get(row, row) for row in rows)
+            channels.append({source: tuple(sorted(rows)) for source, rows in targets.items()})
+        return parents, members, tuple(channels)
 
 
 def generator_relations(model):
@@ -102,40 +154,49 @@ def generator_relations(model):
                     return abandon()
         channels.append({i: tuple(sorted(rows)) for i, rows in outputs.items()})
     result = _Relations({i: tuple(sorted(rows)) for i, rows in drift.items()}, tuple(channels), entries)
-    return _relations.put(key, result, max(1, entries) * HOST_COORDINATE_BYTES, owners=_owners(model))
+    # The lazy drift components and per-channel component relations also
+    # belong to this entry; count their retained dictionaries conservatively.
+    return _relations.put(key, result, max(1, 3 * entries) * HOST_COORDINATE_BYTES, owners=_owners(model))
 
 
 def _reachable(relations, initial, dimension, silent):
-    active = tuple(channel for i, channel in enumerate(relations.channels) if i not in silent)
-    reached = set(initial)
-    pending = list(initial)
+    grouped = relations.components
+    if grouped is None:
+        return None
+    component_of, members, channels = grouped
+    active = tuple(channel for i, channel in enumerate(channels) if i not in silent)
+    reached = {(component_of.get(i, i), component_of.get(j, j)) for i, j in initial}
+    pending = list(reached)
     full = dimension**2
-    work = 0
+    retained = sum(len(members.get(i, (i,))) * len(members.get(j, (j,))) for i, j in reached)
+    if retained >= full or retained > HOST_COORDINATE_CAPACITY:
+        return None
+    work = len(initial)
     while pending:
         i, j = pending.pop()
-        left, right = relations.drift.get(i, ()), relations.drift.get(j, ())
-        # Even a channel that vanishes on this coordinate costs a lookup.
-        # Count these checks to bound models with many distinct channels.
-        work += len(left) + len(right) + len(active)
+        # Empty channels still cost a lookup. Keep the same work cap as the
+        # coordinate reader without storing a graph of all density entries.
+        work += len(active)
         if work > _WORK_LIMIT:
             return None
-        if len(left) + len(right) > HOST_COORDINATE_CAPACITY:
-            return None
-        destinations = {(k, j) for k in left} | {(i, k) for k in right}
         for channel in active:
             a, b = channel.get(i, ()), channel.get(j, ())
             work += len(a) * len(b)
             if work > _WORK_LIMIT:
                 return None
-            if len(destinations) + len(a) * len(b) > HOST_COORDINATE_CAPACITY:
-                return None
-            destinations.update((k, l) for k in a for l in b)
-        new = destinations - reached
-        reached.update(new)
-        if len(reached) == full or len(reached) > HOST_COORDINATE_CAPACITY:
-            return None
-        pending.extend(new)
-    return frozenset(reached)
+            for k in a:
+                for l in b:
+                    pair = k, l
+                    if pair not in reached:
+                        retained += len(members.get(k, (k,))) * len(members.get(l, (l,)))
+                        if retained >= full or retained > HOST_COORDINATE_CAPACITY:
+                            return None
+                        reached.add(pair)
+                        pending.append(pair)
+    # Count complete component rectangles before enumerating any matrix
+    # coordinates. A full result takes the ordinary execution immediately.
+    return frozenset((row, col) for i, j in reached
+                     for row in members.get(i, (i,)) for col in members.get(j, (j,)))
 
 
 def effective_coordinates(model, expression=None, silent=(), *, support=None):
@@ -214,3 +275,25 @@ def amplitude_support(model, initial):
             return remember(None)
         pending.extend(new)
     return remember(frozenset((i, 0) for i in reached))
+
+
+def hermitian_support(coordinates):
+    """Include normalization's transpose partners, with bounded proof reuse.
+
+    A validated buffer need only be Hermitian within tolerance. In particular,
+    a zero-duration state call or a mixed measurement does not symmetrize it.
+    Its normalized flag therefore cannot certify symmetric exact support.
+    """
+    if coordinates is None:
+        return None
+    key = "hermitian", coordinates
+    known = _closures.get(key)
+    if known is not None:
+        return None if known is _UNKNOWN else known
+    symmetric = coordinates | frozenset((j, i) for i, j in coordinates)
+    result = symmetric if len(symmetric) <= HOST_COORDINATE_CAPACITY else None
+    if result == coordinates:
+        result = coordinates
+    cost = max(1, len(coordinates) + (len(result) if result is not None else 0)) * HOST_COORDINATE_BYTES
+    _closures.put(key, _UNKNOWN if result is None else result, cost)
+    return result

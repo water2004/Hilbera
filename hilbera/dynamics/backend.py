@@ -35,7 +35,8 @@ class Prepared(Protocol):
     def operator_flow(self, layout: DensityCoordinates, silent: tuple[int, ...]) -> DensityFlow:
         """Prepare density propagation, omitting recycling for selected channel indices.
 
-        Full layouts are required. An adapter may reject blocked layouts.
+        Custom adapters receive full coordinates. Native adapters may also
+        consume proved effective selections, without changing model.space.
         """
         ...
 

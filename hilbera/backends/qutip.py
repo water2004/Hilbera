@@ -123,7 +123,7 @@ class _Prepared:
 
     def operator_flow(self, layout, silent):
         if layout.restricted:
-            raise NotImplementedError("the QuTiP adapter evaluates full density maps; use Native for block layouts")
+            raise NotImplementedError("the QuTiP adapter evaluates full density coordinates")
         return _OperatorFlow(self, silent)
 
     def _run(self, mode, state, start, duration, rtol, atol, max_step, rng=None, *, solver=None):

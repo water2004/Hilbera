@@ -101,6 +101,12 @@ def test_host_literals_use_exact_zeros_and_analysis_has_a_budget():
         psi = psi & factor.basis[0]
     assert psi.space.dim == 2**28
     assert support(psi._expression) == frozenset(((1, 0),))
+    # A completely supported product density also has a cheap conservative
+    # answer; it must not enumerate the square of the joint dimension.
+    psi = factors[-1].basis[0] + factors[-1].basis[1]
+    for factor in reversed(factors[:-1]):
+        psi = psi & (factor.basis[0] + factor.basis[1])
+    assert support(hb.density(psi)._expression) is None
 
 
 @pytest.mark.parametrize("precision", ["fp32", "fp64"])
@@ -120,18 +126,18 @@ def test_lift_and_rectangular_tensor_support_match_independent_coordinates(preci
 
 @pytest.mark.parametrize("precision", ["fp32", "fp64"])
 def test_partial_trace_and_transfer_keep_proved_support(precision):
-    field, ground, excited = _space(2), _space(1), _space(1)
+    field, ground, excited = _space(2), _space(1), _space(2)
     electronic = ground | excited
     g = electronic.inclusion(ground) @ ground.basis[0]
     e = electronic.inclusion(excited) @ excited.basis[0]
     joint = (g & field.basis[0]) + 1j * (e & field.basis[0])
     reduced = hb.partial_trace(.3 * hb.density(joint), over=field, precision=precision)
-    expected = .3 * np.array([[1, -1j], [1j, 1]])
+    expected = .3 * np.array([[1, -1j, 0], [1j, 1, 0], [0, 0, 0]])
     assert_allclose(hb.matrix(reduced), expected, atol=1e-7)
-    # A full rectangle is stored as the compact all-coordinates upper bound.
-    assert support(reduced._expression) is None
+    proof = frozenset((i, j) for i in range(2) for j in range(2))
+    assert support(reduced._expression) == proof
     moved = hb.transfer(reduced, precision="fp64" if precision == "fp32" else "fp32")
-    assert support(moved._expression) is None
+    assert support(moved._expression) == proof
     assert moved.source == moved.target == electronic
 
 
@@ -151,3 +157,17 @@ def test_measurement_preserves_branch_support_and_normalization(precision):
     (branch,) = hb.measurement_outcomes(psi, coarse, precision=precision)
     assert support(branch.state._expression) == frozenset(((0, 0), (1, 1)))
     assert_allclose(hb.matrix(branch.state), np.diag([.5, .5, 0]), atol=1e-7)
+
+
+def test_tolerance_valid_resident_support_expands_before_hermitian_normalization():
+    # A zero-duration call validates a slightly non-Hermitian input but does
+    # not perform the endpoint correction. The next interval must include
+    # both partner coordinates, even when that buffer is marked normalized.
+    from hilbera.numerics.support import support
+    space = hb.HilbertSpace(hb.Ket(), hb.Ket())
+    initial = hb.density(hb.operator([[1, 2e-10], [0, 0]], source=space))
+    model = hb.coherent(hb.zero(space))
+    resident = hb.evolve(initial, model, 0)
+    endpoint = hb.evolve(resident, model, .2, breakpoints=[.1])
+    assert_allclose(hb.matrix(endpoint), [[1, 1e-10], [1e-10, 0]], rtol=2e-14, atol=0)
+    assert support(endpoint._expression) == frozenset(((0, 0), (0, 1), (1, 0)))

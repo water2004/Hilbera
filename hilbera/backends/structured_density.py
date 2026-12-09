@@ -1,4 +1,4 @@
-"""Select and reuse native density propagators for full and blocked layouts."""
+"""Reuse native density propagators on full or proved effective coordinates."""
 
 from array import array
 from cmath import exp

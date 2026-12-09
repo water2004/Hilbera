@@ -132,6 +132,16 @@ def support(expr, *, limit=HOST_COORDINATE_CAPACITY):
     """
     expr = resolve_ambient(expr)
     default_budget = limit == HOST_COORDINATE_CAPACITY
+    # Most repeated stages see either a resident proof or an already analyzed
+    # immutable root. Avoid constructing another recursive reader for a hit.
+    if expr.operation == "buffer":
+        coordinates = expr.args[4]
+        return None if coordinates is None or len(coordinates) > limit else coordinates
+    if default_budget:
+        with _cache_lock:
+            known = _cached.get(expr, _UNKNOWN)
+        if known is not _UNKNOWN:
+            return known
 
     @cache
     def read(node):

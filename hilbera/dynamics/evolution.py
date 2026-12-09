@@ -14,9 +14,9 @@ from ..maps import EvolutionInterval, OperatorMap
 from ..numerics.execution import execution, validate_selection
 from ..numerics.lowering import numeric_value, storage_info
 from ..numerics.density_coordinates import DensityCoordinates, pack, unpack
-from ..numerics.effective_space import amplitude_support, effective_coordinates
+from ..numerics.effective_space import amplitude_support, effective_coordinates, hermitian_support
 from ..numerics.support import projector_support, support
-from ..numerics.states import State, state_data, validated_state_buffer
+from ..numerics.states import State, state_data
 from .backend import Backend
 from .model import Dynamics
 from .preparation import (
@@ -112,9 +112,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
         # State normalization corrects Hermitian roundoff by (X+X†)/2. A
         # tolerance-valid external density may have one-sided tiny entries.
         # Include their partners before choosing coordinates for all segments.
-        if initial_density is not None and not validated_state_buffer(state._expression, exe):
-            initial_density |= frozenset((j, i) for i, j in initial_density)
-        selected = effective_coordinates(bound, support=initial_density)
+        selected = effective_coordinates(bound, support=hermitian_support(initial_density))
         proved = selected.support
     elif segments:
         selected = None

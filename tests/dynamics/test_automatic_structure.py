@@ -127,6 +127,23 @@ def test_each_map_application_uses_its_own_support_and_matrix_remains_full():
     assert_allclose(hb.matrix(endpoint @ solved), hb.matrix(rhs), atol=2e-11)
 
 
+def test_reachable_component_rectangle_does_not_add_hermitian_partner():
+    space = _space(4)
+    a, b, c, d = space.basis
+    h = .6*(a@hb.dag(b)+b@hb.dag(a)) + .9*(c@hb.dag(d)+d@hb.dag(c))
+    model = hb.coherent(h)
+    value = (2-3j)*(a@hb.dag(c))
+    from hilbera.numerics.effective_space import effective_coordinates
+
+    coordinates = effective_coordinates(model._on(space), value._expression)
+    assert set(coordinates._positions) == {8, 9, 12, 13}
+    h_array = .6*(_unit(4,0,1)+_unit(4,1,0)) + .9*(_unit(4,2,3)+_unit(4,3,2))
+    expected = _reference(_generator(h_array, ()), (2-3j)*_unit(4,0,2), .37)
+    actual = hb.matrix(hb.evolution_map(model,.37,space=space)@value)
+    assert_allclose(actual, expected, atol=2e-12)
+    assert_allclose(actual[2:, :2], 0, atol=0)
+
+
 def test_multistage_support_expands_after_new_coherent_connection():
     space = _space(4)
     a, b, c, sink = space.basis
