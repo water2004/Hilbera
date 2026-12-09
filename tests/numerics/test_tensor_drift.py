@@ -52,8 +52,23 @@ def test_path_records_prove_factorization_with_complementary_selectors():
     loss_a = emit_a + 1j * np.eye(a.dim)
     result = _drift(space, h, *channels, combined)
     assert result == (
-        (0, _entries(-1j * ha - (emit_a.conj().T @ emit_a + loss_a.conj().T @ loss_a) / 2)),
-        (1, _entries(-1j * hb - (emit_b.conj().T @ emit_b) / 2)),
+        ((0,), _entries(-1j * ha - (emit_a.conj().T @ emit_a + loss_a.conj().T @ loss_a) / 2)),
+        ((1,), _entries(-1j * hb - (emit_b.conj().T @ emit_b) / 2)),
+    )
+
+
+def test_path_record_factorization_groups_interacting_nonadjacent_axes():
+    space, a, b, _, emit_a, emit_b, channels = _path_model()
+    spin = _space(2)
+    local_a = a & spin
+    # The added axis interleaves the interacting subsystem with the other
+    # emitter and the two path records in the canonical coordinates.
+    ha = np.kron(np.array([[1, 2j], [-2j, 3]]), np.array([[0, 1], [1, 0]]))
+    H = operator(ha, source=local_a)
+    result = _drift(space & spin, H, *channels)
+    assert result == (
+        ((0, 4), _entries(-1j * ha - np.kron(emit_a.conj().T @ emit_a, np.eye(spin.dim)) / 2)),
+        ((1,), _entries(-(emit_b.conj().T @ emit_b) / 2)),
     )
 
 
@@ -62,7 +77,7 @@ def test_collective_local_collapse_retains_cross_terms():
     space = a & b
     la, lb = (node.basis[0] @ dag(node.basis[1]) for node in (a, b))
     separate = _drift(space, zero(space), la, lb)
-    assert separate == ((0, {(1, 1): -0.5}), (1, {(1, 1): -0.5}))
+    assert separate == (((0,), {(1, 1): -0.5}), ((1,), {(1, 1): -0.5}))
     assert _drift(space, zero(space), la + 2**-50 * lb) is None
 
 
@@ -75,7 +90,7 @@ def test_full_support_channels_can_have_a_spectator_in_the_drift():
     keep = release @ (hit_record @ dag(hit_record))
     space = matter & record
 
-    assert _drift(space, zero(space), write, keep) == ((0, {(1, 1): -0.5}),)
+    assert _drift(space, zero(space), write, keep) == (((0,), {(1, 1): -0.5}),)
     assert _drift(space, zero(space), write) is None
     assert _drift(space, zero(space), write + keep) is None
 

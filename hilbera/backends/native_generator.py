@@ -1,7 +1,7 @@
 """Lower a placed Lindblad generator to the shared native execution objects."""
 
 from functools import cached_property, reduce
-from math import inf, tau
+from math import inf, prod, tau
 
 from .._core import Generator, Instruction, NoJumpFlow, OperatorAction, OperatorTerm, Options, ScalarOp
 from ..algebra.expression import expression_timed, scalar_programs
@@ -78,9 +78,9 @@ class NativeGenerator:
         if len(axes) < 2:
             return ()
         local = factorized_drift(self.model.space, self.structure.groups, self.structure.lower.scalar)
-        if not local or not all(NoJumpFlow.fits(axes[i].dim, 1) for i, _ in local):
+        if not local or not all(NoJumpFlow.fits(prod(axes[i].dim for i in group), 1) for group, _ in local):
             return ()
-        return tuple((entries, *ket_permutation(self.exe, self.model.space, (i,))) for i, entries in local)
+        return tuple((entries, *ket_permutation(self.exe, self.model.space, group)) for group, entries in local)
 
     @cached_property
     def static_drift(self):

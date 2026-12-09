@@ -84,15 +84,10 @@ def local_terms(
             tuple(_on_axes(action, active_space, axes) for action in collapse))
 
 
-def independent_terms(space, coherent, collapse):
-    """Partition a bound generator into strictly disjoint tensor supports."""
-    if not isinstance(space, TensorSpace):
-        return ()
-
-    H = tuple(_tensor_action(part) for term in coherent for part in linear_summands(term))
-    L = tuple(_tensor_action(term) for term in collapse)
+def support_components(supports):
+    """Connect overlapping tensor supports without joining independent ones."""
     groups = []
-    for support, _ in H + L:
+    for support in supports:
         if not support:
             continue
         current = set(support)
@@ -103,17 +98,27 @@ def independent_terms(space, coherent, collapse):
             else:
                 keep.append(group)
         groups = [*keep, current]
+    return tuple(tuple(sorted(group)) for group in groups)
+
+
+def independent_terms(space, coherent, collapse):
+    """Partition a bound generator into strictly disjoint tensor supports."""
+    if not isinstance(space, TensorSpace):
+        return ()
+
+    H = tuple(_tensor_action(part) for term in coherent for part in linear_summands(term))
+    L = tuple(_tensor_action(term) for term in collapse)
+    groups = support_components(support for support, _ in H + L)
     if len(groups) < 2:
         return ()
 
     leaves = factors(space)
     result = []
-    for index, group in enumerate(groups):
+    for index, axes in enumerate(groups):
         def contains(action):
             support = action[0]
-            return set(support).issubset(group) if support else index == 0
+            return set(support).issubset(axes) if support else index == 0
 
-        axes = tuple(sorted(group))
         active = reduce(and_, (leaves[i] for i in axes))
         channel_ids = tuple(i for i, action in enumerate(L) if contains(action))
         amplitudes = tuple(_on_axes(action, active, axes) for action in H if contains(action))

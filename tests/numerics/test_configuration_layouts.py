@@ -221,7 +221,7 @@ def test_tensor_support_recovers_shared_factors_without_splitting_channels():
     assert channels[0] is lowering._expression
     groups = tuple(operator_terms(x, separate_summands=True) for x in (placed_h, placed_l))
     drift = factorized_drift(total, groups, evaluate_scalar)
-    assert drift == ((axes[0], {(0, 0): -1j, (1, 1): 1j - .5}),)
+    assert drift == ((axes, {(0, 0): -1j, (1, 1): 1j - .5}),)
 
     field_h = field.basis[0] @ hb.dag(field.basis[0])
     separate = independent_terms(total, (placed_h, place(field_h._expression, total)), (placed_l,))

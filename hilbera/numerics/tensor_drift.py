@@ -1,4 +1,4 @@
-"""Certify a constant no-jump generator on independent tensor axes."""
+"""Certify a constant no-jump generator on independent tensor factors."""
 
 from collections import defaultdict
 from functools import cache
@@ -6,9 +6,10 @@ from itertools import combinations, product
 from math import isfinite, prod
 
 from ..algebra.expression import UnsupportedScalarExpression, expression_timed, scalar_program
-from .tensor_support import local_terms
-from ..algebra.spaces import factors
+from ..algebra.placement import tensor_lift
+from ..algebra.spaces import factors, tensor_product
 from .sparse_coordinates import HOST_COORDINATE_CAPACITY, _TooManyEntries, accumulate, adjoint, multiply, sparse_reader
+from .tensor_support import local_terms, support_components
 
 
 class _Unproven(Exception):
@@ -76,17 +77,18 @@ def _finite(value):
     return isfinite(value.real) and isfinite(value.imag)
 
 
-def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, int], complex]], ...] | None:
-    """Return ordered (axis, sparse G_axis) pairs for G = -i H - sum(L^dag L)/2.
+def factorized_drift(space, groups, scalar):
+    """Return ordered (axes, sparse local G) pairs for G = -i H - sum(L^dag L)/2.
 
     Groups are placed (scalar expression, operator expression) pairs, one
     group for H then one per collapse channel. None means not proven.
+    Each returned axes tuple is a disjoint factor in canonical axis order.
     Omitted axes are spectators; an empty tuple denotes zero drift.
     """
-    dims = tuple(factor.dim for factor in factors(space))
-    if len(dims) < 2 or not groups:
+    leaves = factors(space)
+    if len(leaves) < 2 or not groups:
         return None
-    all_axes = tuple(range(len(dims)))
+    all_axes = tuple(range(len(leaves)))
     timed = {}
 
     @cache
@@ -100,44 +102,78 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
             raise _Unproven
         return value
 
-    read = sparse_reader(constant)
-
     @cache
-    def local(expr, *, single_axis=False):
+    def local(expr):
         if expr.source != space or expr.target != space or expression_timed(expr, memo=timed):
             raise _Unproven
-        if expr.operation == "zero":
-            return (), {}
         resolved = local_terms(space, (expr,), ())
         if resolved is None:
             # A full-support collapse can still have a local contribution to L^dagger L.
-            axes, term = all_axes, expr
-        else:
-            axes, _, (term,), _ = resolved
-        if single_axis and len(axes) != 1:
-            raise _Unproven
+            return all_axes, expr
+        axes, _, (term,), _ = resolved
+        return axes, term
+
+    h, *channels = groups
+    h_terms = []
+    try:
+        for coefficient, expr in h:
+            weight = constant(coefficient)
+            if weight and expr.operation != "zero":
+                h_terms.append((weight, *local(expr)))
+    except (_Unproven, UnsupportedScalarExpression):
+        return None
+
+    # The canonical space may split one interacting subsystem into several
+    # tensor axes. Reunite overlapping Hamiltonian supports for this proof;
+    # the channel loss checks below still decide whether those factors suffice.
+    components = sorted(support_components(
+        [(axis,) for axis in all_axes] + [axes for _, axes, _ in h_terms]
+    ))
+    if len(components) < 2:
+        return None
+    component_of = {axis: i for i, axes in enumerate(components) for axis in axes}
+    dims = tuple(prod(leaves[axis].dim for axis in axes) for axes in components)
+    read = sparse_reader(constant)
+
+    @cache
+    def grouped(axes, term):
+        support = tuple(sorted({component_of[axis] for axis in axes}))
+        ordered = tuple(axis for group in support for axis in components[group])
+        canonical = tuple(sorted(ordered))
+        if axes != canonical:
+            active = tensor_product(*(leaves[axis] for axis in canonical))
+            term = tensor_lift(term, active, tuple(canonical.index(axis) for axis in axes))
         entries = read(term)
         if entries is None or not all(map(_finite, entries.values())):
             raise _Unproven
-        return axes, entries
+        if entries and ordered != canonical:
+            shape = tuple(leaves[axis].dim for axis in canonical)
+            order = tuple(canonical.index(axis) for axis in ordered)
+            indices = {}
+            for old in {index for ij in entries for index in ij}:
+                digits = _coordinates(old, shape)
+                new = 0
+                for i in order:
+                    new = new * shape[i] + digits[i]
+                indices[old] = new
+            entries = {(indices[i], indices[j]): z for (i, j), z in entries.items()}
+        return support, entries
 
     drifts = defaultdict(dict)
     selectors = defaultdict(list)
     try:
-        h, *channels = groups
-        for coefficient, expr in h:
-            weight = constant(coefficient)
-            if weight:
-                axes, entries = local(expr, single_axis=True)
-                if entries:
-                    accumulate(drifts[axes[0]], entries, -1j * weight)
+        for weight, axes, term in h_terms:
+            support, entries = grouped(axes, term)
+            if entries:
+                (i,) = support
+                accumulate(drifts[i], entries, -1j * weight)
 
         for channel in channels:
             operators, outputs = defaultdict(dict), defaultdict(set)
             for coefficient, expr in channel:
                 weight = constant(coefficient)
-                if weight:
-                    axes, entries = local(expr)
+                if weight and expr.operation != "zero":
+                    axes, entries = grouped(*local(expr))
                     if entries:
                         accumulate(operators[axes], entries, weight)
                         # Keep term-wise supports: cancellation is not a cross-term proof.
@@ -163,4 +199,4 @@ def factorized_drift(space, groups, scalar) -> tuple[tuple[int, dict[tuple[int, 
 
     if not all(_finite(value) for entries in drifts.values() for value in entries.values()):
         return None
-    return tuple((axis, entries) for axis, entries in sorted(drifts.items()) if entries)
+    return tuple((components[i], entries) for i, entries in sorted(drifts.items()) if entries)
