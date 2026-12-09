@@ -53,3 +53,22 @@ def test_partial_trace_is_linear_on_weighted_and_general_operators(precision):
     assert_allclose(hb.matrix(reduced), x.reshape((2, 3, 2, 3)).trace(axis1=1, axis2=3))
     with pytest.raises(hb.SpaceError, match="square"):
         hb.partial_trace(hb.operator(np.zeros((2, 6)), source=joint, target=matter), over=field)
+
+
+
+def test_bases_follow_the_actual_endpoints_of_vectors_and_local_contractions():
+    a, b, f, g = (hb.Ket() for _ in range(4))
+    matter, field = hb.HilbertSpace(a, b), hb.HilbertSpace(f, g)
+    basis = hb.Basis(a, b)
+    with pytest.raises(hb.SpaceError, match="target_basis"):
+        hb.matrix(a, source_basis=basis)
+    for options in ({}, {"space": matter}, {"source_basis": basis}):
+        with pytest.raises(hb.SpaceError, match="use source_basis"):
+            hb.matrix(hb.dag(a), target_basis=basis, **options)
+    # A bra can acquire a Hilbert output by contracting a factor of a larger system.
+    expected = np.array([[0, 1, 0, 0], [0, 0, 0, 1]])
+    assert_allclose(hb.matrix(hb.dag(g), space=matter & field, target_basis=basis), expected)
+    with pytest.raises(TypeError, match="scalar_value"):
+        hb.matrix(hb.t)
+    with pytest.raises(TypeError, match="scalar_value"):
+        hb.at_time(hb.t, .2)

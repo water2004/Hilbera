@@ -33,7 +33,13 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
         max_step = real(max_step, "max_step")
     if any(value is not None and value <= 0 for value in (rtol, atol, max_step)):
         raise ValueError("solver tolerances and max_step must be positive")
-    breaks = tuple(sorted({real(t, "breakpoint") for t in breakpoints}))
+    if isinstance(breakpoints, (str, bytes)):
+        raise TypeError("breakpoints must be an iterable of absolute times")
+    try:
+        points = iter(breakpoints)
+    except TypeError as error:
+        raise TypeError("breakpoints must be an iterable of absolute times") from error
+    breaks = tuple(sorted({real(t, "breakpoint") for t in points}))
     if any(not 0 < t - start < duration for t in breaks):
         raise ValueError("breakpoints must be absolute times strictly inside the interval")
 
@@ -66,7 +72,15 @@ def evolution_map(model: Dynamics, duration: float, *, start: float = 0,
     space = target_space(space, layout)
     adapter, name = adapter_and_backend(backend)
     name = validate_selection(name, device, precision)
-    selectors = (no_jump,) if isinstance(no_jump, (Integral, Operator)) else tuple(no_jump)
+    if isinstance(no_jump, (str, bytes)):
+        raise TypeError("no_jump expects a channel index, amplitude, or iterable of selectors")
+    if isinstance(no_jump, (Integral, Operator)):
+        selectors = (no_jump,)
+    else:
+        try:
+            selectors = tuple(no_jump)
+        except TypeError as error:
+            raise TypeError("no_jump expects a channel index, amplitude, or iterable of selectors") from error
     interval = EvolutionInterval(model, start, duration, selectors, adapter, segments=segments, **options)
     source = layout or (OperatorSpace(space) if space is not None else None)
     return OperatorMap._from_terms("evolution", (interval,), source=source, selection=(name, device, precision))
@@ -127,17 +141,25 @@ def evolve(state: State, model: Dynamics, duration: float, *, start: float = 0,
            rtol: float | None = None, atol: float | None = None, backend: Backend | str | None = None,
            device: int | None = None, precision: str | None = None,
            layout: OperatorSpace | None = None) -> State:
-    """Deterministic endpoint; an explicit layout selects density evolution."""
+    """Evolve a normalized state for duration microseconds.
+
+    A ket stays a ket under coherent evolution. Dissipation or an explicit
+    operator layout yields a density operator. A density input stays a density.
+    Use evolution_map for a linear action on unnormalized inputs.
+    """
     return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, device, precision,
                   False, None, layout)
 
 
-def sample_evolution(state: State, model: Dynamics, duration: float, *,
-                rng=None, start: float = 0, breakpoints: Iterable[float] = (),
-                max_step: float | None = None, rtol: float | None = None, atol: float | None = None,
-                backend: Backend | str | None = None, device: int | None = None,
-                precision: str | None = None) -> State:
-    """Sample one endpoint under the declared decomposition, preserving the input representation."""
+def sample_evolution(state: State, model: Dynamics, duration: float, *, rng=None, start: float = 0,
+                     breakpoints: Iterable[float] = (), max_step: float | None = None,
+                     rtol: float | None = None, atol: float | None = None, backend: Backend | str | None = None,
+                     device: int | None = None, precision: str | None = None) -> State:
+    """Return the normalized endpoint of one realization of the declared jump channels.
+
+    A ket stays a ket. A mixed input evolves as a density operator conditioned
+    on the sampled jumps. An explicit rng must provide random() in [0, 1).
+    """
     if rng is not None and not callable(getattr(rng, "random", None)):
         raise TypeError("rng must provide random()")
     return _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, backend, device, precision,

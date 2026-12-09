@@ -107,3 +107,19 @@ def test_serialized_layout_derives_readonly_indices_and_requires_explicit_projec
     assert not restored.indices.flags.writeable
     with pytest.raises(TypeError, match="check"):
         restored.encode(identity(restored.space), check=0)
+
+
+def test_map_export_rejects_overflow_and_unused_coordinate_parameters():
+    space = HilbertSpace(Ket())
+    huge = operator_map([[1e308]], source=space)
+    with pytest.raises(ValueError, match="non-finite"):
+        matrix(huge * 1e308)
+    mapping = identity_map(space)
+    for invalid in ("time", "source_basis", "target_basis"):
+        with pytest.raises(TypeError):
+            matrix(mapping, **{invalid: None})
+    with pytest.raises(TypeError):
+        on(mapping, space, target=None)
+    for invalid in (None, 1, "native"):
+        with pytest.raises(TypeError):
+            on(mapping, invalid)

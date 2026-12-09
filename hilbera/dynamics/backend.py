@@ -47,6 +47,12 @@ class Backend:
     name: str
     prepare: Callable[..., Prepared] = field(repr=False)
 
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("a backend adapter needs a nonempty name")
+        if not callable(self.prepare):
+            raise TypeError("a backend adapter needs a callable prepare(model, *, execution)")
+
 
 def interior_bounds(start, stop):
     """Evaluate a discontinuous coefficient from within the current interval."""

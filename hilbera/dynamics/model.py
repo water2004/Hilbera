@@ -49,7 +49,7 @@ class Dynamics:
         return tuple(map(from_node, self._collapse_terms))
 
     def __repr__(self):
-        return f"Dynamics(coherent_terms={len(self._coherent_terms)}, channels={len(self._collapse_terms)})"
+        return f"Dynamics(hamiltonian={bool(self._coherent_terms)}, channels={len(self._collapse_terms)})"
 
     def __setstate__(self, state):
         space, coherent, collapse, *legacy = state

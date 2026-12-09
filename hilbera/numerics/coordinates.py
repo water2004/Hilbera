@@ -195,11 +195,19 @@ def matrix(value, *, space=None, backend=None, device=None, precision=None, **co
     density-coordinate layout and exports its full matrix in those coordinates.
     """
     if isinstance(value, (Ket, Bra, Operator)):
+        if coordinates and (invalid := coordinates.keys() - {"time", "source_basis", "target_basis"}):
+            raise TypeError(f"Hilbert-space matrix export does not accept {', '.join(sorted(invalid))}. "
+                            "Use source_basis or target_basis to choose coordinates.")
         return _hilbert_matrix(value, space, backend, device, precision, **coordinates)
     from ..maps import OperatorMap
 
     if isinstance(value, OperatorMap):
+        if coordinates and (invalid := coordinates.keys() - {"layout"}):
+            raise TypeError(f"Operator-map matrix export does not accept {', '.join(sorted(invalid))}. "
+                            "Use layout to choose operator coordinates. Evolution maps already carry their interval.")
         return value._matrix(space=space, backend=backend, device=device, precision=precision, **coordinates)
+    if isinstance(value, Scalar):
+        raise TypeError("a scalar has one complex value; use scalar_value(value, time=...)")
     raise TypeError("matrix requires a ket, bra, operator, or operator map")
 
 
@@ -210,6 +218,8 @@ def _hilbert_matrix(value, space, backend, device, precision, *, source_basis=No
         if space is not None and space != source_basis.space:
             raise SpaceError("source basis does not belong to the declared input space")
         space = source_basis.space
+    if isinstance(value, Bra) and target_basis is not None and (space is None or space == value.space):
+        raise SpaceError("a bra on its own space has scalar output; use source_basis to choose its coordinates")
     if space is None:
         expr = resolve_ambient(value._expression)
     else:
@@ -262,9 +272,13 @@ def scalar_value(value: Number | Scalar, *, time: float | None = None, backend=N
 
 def at_time(value: Operator, time: float, *, space: Space | None = None, backend=None, device=None,
             precision=None) -> Operator:
-    """Fix the time of scalar coefficients without expanding the operator."""
+    """Return an operator with its coefficients fixed at time, in microseconds.
+
+    The operator structure is preserved. Inspect a scalar coefficient directly
+    with scalar_value(coefficient, time=...) or coordinates with matrix(..., time=...).
+    """
     if not isinstance(value, Operator):
-        raise TypeError("at_time requires an Operator")
+        raise TypeError("at_time requires an Operator; inspect scalar coefficients with scalar_value(value, time=...)")
     time = real(time, "time")
     if space is not None:
         value = on(value, space)

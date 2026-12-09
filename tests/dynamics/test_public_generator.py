@@ -68,3 +68,49 @@ def test_failed_backend_selection_preserves_thread_limit(monkeypatch):
             hb.configure(backend="cuda", precision="fp32", cpu_threads=2 if before == 1 else 1)
     assert hb.cpu_threads() == before
     assert execution.execution_defaults() == settings
+
+
+@pytest.mark.parametrize("backend", ["native", "qutip"])
+def test_sampling_operations_require_finite_real_rng_draws(backend):
+    from types import SimpleNamespace
+
+    if backend == "qutip":
+        pytest.importorskip("qutip")
+    g, e = hb.Ket(), hb.Ket()
+    space = hb.HilbertSpace(g, e)
+    model = hb.dissipator(hb.identity(space))
+    instrument = hb.Instrument({0: hb.identity(space)})
+    operations = (
+        lambda rng: hb.measure(g, instrument, backend=backend, rng=rng),
+        lambda rng: hb.sample_evolution(g, model, .1, backend=backend, rng=rng),
+    )
+    for value in (False, "0.5", .5 + 0j, np.nan, -1., 1.):
+        rng = SimpleNamespace(random=lambda: value)
+        for operation in operations:
+            with pytest.raises((TypeError, ValueError), match="random stream"):
+                operation(rng)
+
+
+def test_serialized_builtin_backend_keeps_its_storage_selection():
+    from hilbera.backends import BUILTINS
+    from hilbera.dynamics.preparation import adapter_and_backend
+
+    for name, builtin in BUILTINS.items():
+        restored = pickle.loads(pickle.dumps(builtin))
+        assert adapter_and_backend(restored) == (None, name)
+
+
+def test_no_jump_scalar_errors_explain_supported_selectors():
+    g, e = hb.Ket(), hb.Ket()
+    hb.HilbertSpace(g, e)
+    model = hb.dissipator(g @ hb.dag(e))
+    for selector in (.5, "", b""):
+        with pytest.raises(TypeError, match="channel index, amplitude"):
+            hb.evolution_map(model, .1, no_jump=selector)
+
+    for breaks in (3, "", b""):
+        for operation in (hb.evolve, hb.sample_evolution):
+            with pytest.raises(TypeError, match="iterable of absolute times"):
+                operation(g, model, .1, breakpoints=breaks)
+        with pytest.raises(TypeError, match="iterable of absolute times"):
+            hb.evolution_map(model, .1, breakpoints=breaks)

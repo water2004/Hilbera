@@ -21,7 +21,7 @@ from .dynamics.preparation import dynamics_space, silent_channels, target_space
 from .measurement.instrument import (
     Instrument, kraus_endpoints, kraus_group, kraus_source, kraus_tensor_factors, place_instrument, place_kraus,
 )
-from .numerics.coordinates import export_array, frozen_matrix
+from .numerics.coordinates import _numpy, export_array, frozen_matrix
 from .numerics.execution import validate_selection
 from .numerics.lowering import lowerer, numeric_value, storage_info
 from .numerics.map_execution import build_plan, coordinates, export_plan, factor, select_plan
@@ -58,7 +58,7 @@ class EvolutionInterval:
         return dict(rtol=self.rtol, atol=self.atol, max_step=self.max_step)
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, init=False)
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, init=False, repr=False)
 class OperatorMap:
     """An immutable expression for a linear map on operators.
 
@@ -77,6 +77,9 @@ class OperatorMap:
 
     def __init__(self):
         raise TypeError("construct an OperatorMap with operator_map, evolution_map, kraus_map, instrument_map or identity_map")
+
+    def __repr__(self) -> str:
+        return "OperatorMap()"
 
     def _set(self, kind, terms, source, target, bound, selection):
         object.__setattr__(self, "_kind", kind)
@@ -305,7 +308,10 @@ class OperatorMap:
         """Materialize coordinates, respecting stage settings and the requested export environment."""
         bound = self._bind(self._input_layout(space, layout))
         plan = select_plan(bound, (), backend, device, precision)
-        return export_array(plan.output, coordinates(plan))
+        result = export_array(plan.output, coordinates(plan))
+        if not _numpy().isfinite(result).all():
+            raise ValueError("non-finite operator map coordinates")
+        return result
 
     def _combine(self, kind, other):
         if not isinstance(other, OperatorMap):

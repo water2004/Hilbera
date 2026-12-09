@@ -6,7 +6,7 @@ from functools import cache
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, distribution
 from math import isfinite
-from numbers import Integral
+from numbers import Integral, Real
 from os import environ, name
 from pathlib import Path
 from secrets import randbits
@@ -242,7 +242,10 @@ def synchronize(*, backend: str | None = None, device: int | None = None,
 
 
 def uniform(rng):
-    draw = float(rng.random())
+    draw = rng.random()
+    if isinstance(draw, bool) or not isinstance(draw, Real):
+        raise TypeError("random stream must return a real scalar in [0, 1)")
+    draw = float(draw)
     if not isfinite(draw) or not 0 <= draw < 1:
         raise ValueError("random stream must return values in [0, 1)")
     return draw

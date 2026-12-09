@@ -40,7 +40,8 @@ def dynamics_owners(model):
 
 def adapter_and_backend(backend):
     if isinstance(backend, Backend):
-        if backend is BUILTINS.get(backend.name):
+        builtin = BUILTINS.get(backend.name)
+        if builtin is not None and backend.prepare is builtin.prepare:
             return None, backend.name
         return backend, None
     return None, backend
@@ -91,7 +92,11 @@ def silent_channels(model, no_jump):
                 pass
             else:
                 matches = [i for i, term in enumerate(model._collapse_terms) if term.operand == operand]
-        if len(matches) != 1 or matches[0] in selected:
-            raise ValueError("each no-jump selector must identify one distinct collapse term in the model")
+        if not matches:
+            raise ValueError("select a distinct collapse channel with a declared amplitude or its zero-based index")
+        if len(matches) > 1:
+            raise ValueError(f"amplitude occurs in channels {matches}; select a distinct collapse channel by index")
+        if matches[0] in selected:
+            raise ValueError(f"channel {matches[0]} was selected twice; no_jump requires distinct collapse channels")
         selected.append(matches[0])
     return tuple(sorted(selected))
