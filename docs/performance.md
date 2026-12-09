@@ -6,6 +6,60 @@ The [third-stage execution study](execution-study.cn.md) reports local-operator 
 
 The [fourth-stage CPU study](cpu-parallel-study.cn.md) measures the real sparse propagation and spectral preparation on one to eight pinned CPUs, along with latency, memory and reproducible throughput for independent two-node trajectories.
 
+## Public API
+
+The public API review compares `5a40bc0` with `refactor/public-api` on Linux,
+CPython 3.12.16 and an Intel Xeon Platinum 8573C. Both versions load the same
+Release `_core.abi3.so`. The tests select native CPU, FP64, one pinned CPU
+and one Hilbera BLAS thread. oneMKL is selected automatically. Matrix export
+and model construction are outside the timed calls.
+
+The two-level Hamiltonian is $H/\hbar=0.4|1\rangle\langle1|$ in rad/µs.
+The decay amplitude is $L=\sqrt{0.7}|0\rangle\langle1|$ in µs$^{-1/2}$,
+and the duration is 0.45 µs. Direct coherent and damped calls use
+`evolve` with initial state $(|0\rangle+|1\rangle)/\sqrt2$.
+The map case contracts the field outcome $\langle1_f|$ from
+$|0,0_f\rangle+2i|1,1_f\rangle+0.5|0,1_f\rangle$ and applies the decay
+through `evolution_map(...) @ instrument_map(...)`. Its output trace is
+4.25. Each endpoint is checked against its analytic phase or amplitude-decay
+solution.
+
+Warm comparisons alternate the two Python packages in one process, with
+separate module namespaces and the identical native extension. Each of four
+runs uses 41 randomly ordered pairs of batches, with 250 applications per
+batch. The first two columns report medians of the four run medians. The
+ratio column uses the median of paired ratios within each run, then across
+the four runs.
+
+| Operation | Main warm (µs) | Public API warm (µs) | Paired new / main | Maximum coordinate error |
+| --- | ---: | ---: | ---: | ---: |
+| Destructive outcome followed by weighted decay | 25.031 | 25.808 | 1.031 | $2.22\times10^{-16}$ |
+| Direct coherent endpoint | 19.260 | 19.246 | 0.986 | $1.14\times10^{-16}$ |
+| Direct Hamiltonian and decay endpoint | 30.141 | 29.666 | 1.010 | $5.72\times10^{-17}$ |
+
+The paired ratios varied across runs from 0.964 to 1.054 for the composed
+map, 0.927 to 1.036 for coherent evolution, and 0.956 to 1.028 for damped
+evolution. This shared host shows variation on the scale of these API
+changes.
+
+First-use timings use five separate processes per version and case,
+alternating their order. Runtime selection precedes the timed call. The
+first endpoint includes model, map and propagation preparation.
+
+| Operation | Main first median (ms) | Public API first median (ms) | Main range (ms) | Public API range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Destructive outcome followed by weighted decay | 8.461 | 9.212 | 6.618–12.808 | 4.262–11.490 |
+| Direct coherent endpoint | 3.721 | 7.345 | 2.776–5.112 | 2.678–63.020 |
+| Direct Hamiltonian and decay endpoint | 29.514 | 10.448 | 22.438–36.756 | 5.388–11.848 |
+
+The first-use ranges include scheduler and module-initialization effects.
+All three analytic comparisons give the same errors in both versions.
+Focused tests additionally verify FP32/FP64 map arithmetic, layout
+restrictions, immutable coordinates, and preservation of spectator
+coherences. They prohibit superoperator materialization during structured
+map application. CUDA execution requires a compatible device and was
+reviewed at the shared Python dispatch and Runtime-operation boundary.
+
 ## Operator algebra on the native CPU
 
 The comparison starts at `3b164998` and uses the same Linux Release CPU

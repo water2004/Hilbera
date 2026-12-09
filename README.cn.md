@@ -2,7 +2,9 @@
 
 [English](README.md)
 
-Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下例子逐一对照物理公式和代码。
+Hilbera 用态矢、算符、演化生成元和测量仪器描述有限维量子系统。下面从两个自旋的哈密顿量出发，计算演化、测量概率和带权条件态。
+
+[公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py)
 
 ## 安装与配置
 
@@ -30,9 +32,9 @@ hb.configure(backend="native", precision="fp64", seed=7)
 # hb.configure(backend="qutip", precision="fp64", seed=7)
 ```
 
-初始缺省值是原生 CPU、FP64。每次计算先采用显式的 `backend=`、`device=` 和 `precision=`，其余设置先从输入数值对象继承，再使用全局缺省值。多个输入有冲突时，须显式指定冲突的设置。单独指定设备编号即选择 CUDA；例如 `hb.configure(device=0)` 会切换缺省后端，同时保留原有精度。QuTiP 只支持 FP64。
+初始缺省值是原生 CPU、FP64。每次计算先采用显式的 `backend=`、`device=` 和 `precision=`，其余设置先从输入数值对象继承，再使用全局缺省值。多个输入有冲突时，须显式指定冲突的设置。单独指定设备编号即选择 CUDA；例如 `hb.configure(device=0)` 会切换缺省后端，同时保留原有精度。QuTiP 使用 FP64。自定义求解器适配器的扩展接口为 `hilbera.backends.Backend`。
 
-显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 可以单独迁移数值对象；不指定目标的 `hb.transfer(value)` 迁移到全局缺省环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
+显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 显式迁移已驻留的数值数据。省略目标时迁往全局缺省环境。基矢和导入后冻结的坐标在参与数值计算时使用该次计算的执行环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
 
 `hb.configure(cpu_threads=2)` 设置 Hilbera 在当前进程中的 BLAS 线程上限，`hb.cpu_threads()` 返回上限。默认沿用所用数值库的启动设置，再按可用逻辑核数限幅。oneMKL 的线程限制只在 Hilbera 调用时生效；Windows wheel 的 OpenBLAS 到第一次并行调用才建线程池。多进程跑独立轨迹时，在各 worker 的初始化函数中调用 `hb.configure(cpu_threads=1)` 即可。源码构建若与其它库共用同一个系统 OpenBLAS 实例，也会共用它的线程设置。
 
@@ -74,7 +76,9 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 `Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到因子顺序后，`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
-没有态作为上下文时，可以用 `matrix(H_mhz, space=electron & nucleus)` 检查矩阵，或用 `on(H_mhz, electron & nucleus)` 得到作用空间已确定的算符。两个独立电子分别声明自己的基矢和空间。如果模型有意在张量积中重复使用同一空间，可以用 `on(Sz, pair, axes=(0,))` 选中第一次出现的位置。对于矩形映射，可用 `on(K, source, target=output)` 同时指定输入与输出。将绑定结果用于更大的系统时，原先选中的作用范围会保留。
+演化从输入态取得联合空间，单独检查矩阵时用 `space=electron & nucleus` 指定相同的因子顺序。每个独立自旋都有自己的空间身份。如果模型有意重复使用同一空间，`on(Sz, electron & electron, axes=(0,))` 取得作用在第一个因子上的联合算符。
+
+已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。若要在同一空间的另一组正交归一基下检查坐标，用 `hb.Basis(*vectors)` 指定基底。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -88,7 +92,7 @@ $$
 
 ```python
 from math import sqrt
-from hilbera import dissipator, evolve_once, expectation
+from hilbera import dissipator, sample_evolution, expectation
 
 L_e = sqrt(0.10) * (e0 @ dag(e1))  # 跃迁率单位为 1/µs
 L_n = sqrt(0.01) * (n0 @ dag(n1))
@@ -96,21 +100,20 @@ dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
 
 rho = evolve(psi0, dynamics, ns(100))
 Iz_mean = expectation(rho, Iz)
-psi_shot = evolve_once(psi0, dynamics, ns(100))
+psi_shot = sample_evolution(psi0, dynamics, ns(100))
 ```
 
-两项 `dissipator` 保留两个独立跳跃通道。`evolve` 解主方程，返回平均密度算符；`evolve_once` 抽取一次随机演化，只返回末态。传入混合态时，单次演化保持密度算符表示。`expectation(rho, Iz)` 计算 $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$，只需给出核算符 `Iz`。
+两项 `dissipator` 保留两个独立跳跃通道。`evolve` 解主方程，返回平均密度算符；`sample_evolution` 抽取一次随机演化，只返回末态。传入混合态时，单次演化保持密度算符表示。`expectation(rho, Iz)` 计算 $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$，只需给出核算符 `Iz`。
 
-安装 CUDA 后，同一模型可以分段选择不同的执行环境：
+下一次数值计算会继承输入态的后端和精度。
 
 ```python
-psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.CUDA, precision="fp32")
-psi_shot = evolve_once(psi_shot, dynamics, ns(20))  # 继续使用同一块 GPU 和 FP32
-Iz_mean = expectation(psi_shot, Iz)               # 在 GPU 上计算期望值
-psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.NATIVE, precision="fp64")
+psi32 = sample_evolution(psi_shot, dynamics, ns(20), backend="native", precision="fp32")
+psi32 = sample_evolution(psi32, dynamics, ns(20))
+Iz_mean32 = expectation(psi32, Iz)
 ```
 
-此处的模型不含时。若模型含时，各段仍须用 `start=` 指定绝对起始时刻。
+安装 CUDA 伴随包后，将第一行改为 `backend="cuda"`，这三次计算都在同一块 GPU 上完成。后续调用可以传 `backend="native", precision="fp64"` 切回 CPU。此处模型不含时。对于含时驱动，各段需要用 `start=` 给出绝对起始时刻。
 
 高斯包络与载波可直接用符号时间 `t` 表达。这里时间用 µs，$\omega$ 用 rad/µs，$\Omega$ 用 MHz：
 
@@ -121,14 +124,14 @@ Sx = (Sp + Sm) / 2
 Omega, omega, phi = 1.4, 8.0, 0.2
 t0, sigma = 0.30, 0.08
 H_drive_mhz = Omega * exp(-((t - t0) / sigma)**2 / 2) * cos(omega * t + phi) * Sx
-psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
+psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
 ```
 
 原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
 
 模型首次计算时自动准备，后续同一空间与执行环境上的调用复用准备结果。需要指定不变分块时，直接向 `evolve` 或 `evolution_map` 传入 `layout=`。
 
-在 `evolution_map` 中，`no_jump=(L_e,)` 选择该振幅唯一对应的衰减通道。同一振幅若被声明为两个独立通道，可用从零开始的序号分别选择。例如，`no_jump=(1,)` 仅去掉第二个通道的跃迁回收项，两个通道的损失项均保留。
+在 `evolution_map` 中，`no_jump=L_e` 选择该振幅唯一对应的衰减通道。同一振幅若被声明为两个独立通道，可用从零开始的序号分别选择。例如，`no_jump=1` 仅去掉第二个通道的跃迁回收项，两个通道的损失项均保留。
 
 ## 光场测量：读出光子，留下物质态
 
@@ -140,7 +143,7 @@ $$
 $$
 
 ```python
-from hilbera import Instrument, density, instrument_map, measure, trace
+from hilbera import Instrument, density, instrument_map, measure, measurement_outcomes, trace
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
@@ -148,27 +151,29 @@ joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
+branches = measurement_outcomes(joint, read_light)
 
 click = instrument_map(read_light, 1)
 rho_click = click @ density(joint)
 p_click = trace(rho_click).real
 ```
 
-`measure` 按概率抽样，返回结果和归一化的条件态。最后三行从输入密度算符取得联合空间，测掉光场后返回电子空间中的 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。单个 Kraus 算符可以直接写；同一测量结果有多个 Kraus 算符时，用元组列出，各项的贡献相加。
+`measure` 抽取一个测量结果，并返回该结果所对应的归一化电子态。用 `measurement_outcomes` 可以取得所有测量分支，本例中两者的概率均为 $1/2$。点击映射从输入密度算符取得联合空间。测掉光场后，电子空间上的带权算符为 $\rho_{\rm click}=\mathcal I_1(\rho)$，其迹就是点击概率 $p_1=1/2$。单个 Kraus 算符可直接传入，同一结果包含多个 Kraus 算符时，用元组列出，各项贡献相加。
 
 点击后只剩电子空间。可以接上一段电子自发衰减，演化过程中仍保留点击的概率权重：
 
 ```python
-from hilbera import evolution_map
+from hilbera import evolution_map, solve
 
 wait = evolution_map(dissipator(L_e), ns(20))
 read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
+recovered = solve(wait, rho_after_wait)
 ```
 
-映射保留 Kraus 算符、演化时间和组合关系。`read_then_wait.on(joint.space)` 只绑定输入空间，不运行求解器。`OperatorSpace` 可指定直和空间中的不变分块；组合时允许无损扩展布局，不会丢弃相干项。演化和 Kraus 映射可以各自指定后端、设备和精度，复合按顺序传递带权中间态。如果相加或相减的输出环境不同，用 `E.apply(rho, backend=..., precision=...)` 指定共同环境；各阶段显式设定的执行环境仍然有效。
+复合映射按顺序作用，`trace(rho_after_wait)` 仍为 $1/2$。解方程 $\mathrm{wait}(X)=\rho_{\rm after}$ 可以恢复衰减前的带权算符。`solve(E, rhs)` 要求映射在所选坐标下为非奇异方阵。若需显式选择结果的执行环境，可用 `apply(E, rho, precision="fp64")`。各阶段显式指定的设置仍然有效。
 
-需要超算符坐标时使用 `E.matrix()`，解线性方程时使用 `E.solve(rhs)`，结果保留迹权重。两者都接受最终数值环境的设置。若无法唯一推断输入空间，传入 `space=` 或 `layout=`。
+`matrix(read_then_wait, space=joint.space)` 导出一个 $4 \times 16$ 的 NumPy 数组。四维输入空间上的算符按列堆叠后有 16 个坐标，二维电子输出空间上的算符有 4 个坐标。直接用 `@` 作用不需要构造这个矩阵。反过来，`hb.operator_map(entries, source=joint.space, target=electron)` 可以导入超算符坐标。需要只保留不变分块时，可用带 `blocks=` 的 `OperatorSpace` 指定坐标，映射复合允许无损扩展这些坐标。
 
 ## 基态与激发态：直和中的光学跃迁
 
@@ -188,11 +193,11 @@ optical = G | E
 D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-initial_optical = optical.left @ g
+initial_optical = optical.inclusion(0) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。如果旋转变换需要在激发态上保留单位作用，写作 `on(U_ground + identity(E), optical)`。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。对完整光学态应用 `U_ground + identity(E)` 时，基态部分旋转，激发态部分保留单位作用。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
 
 ### 局域跃迁与光子记录
 

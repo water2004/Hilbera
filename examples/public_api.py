@@ -1,0 +1,76 @@
+"""Two spins, a driven two-level field record, and a destructive field measurement."""
+
+from math import exp, sqrt
+
+import numpy as np
+
+import hilbera as hb
+
+
+def main():
+    hb.configure(backend="native", precision="fp64", seed=17)
+
+    a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
+    spin_a, spin_b = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
+    spins = spin_a & spin_b
+    raise_a, raise_b = a1 @ hb.dag(a0), b1 @ hb.dag(b0)
+    excited_a, excited_b = a1 @ hb.dag(a1), b1 @ hb.dag(b1)
+
+    # Equal local energies shift both one-excitation states by the same amount.
+    # An exchange of 1 MHz creates equal populations in 125 ns.
+    exchange = raise_a @ hb.dag(raise_b)
+    H = hb.MHz(.3 * excited_a + .3 * excited_b + exchange + hb.dag(exchange))
+    pulse = hb.coherent(H)
+    pair = hb.evolve(a1 & b0, pulse, hb.ns(125))
+    np.testing.assert_allclose(hb.expectation(pair, excited_b), .5, atol=1e-10)
+    H_matrix = hb.matrix(H, space=spins)
+    np.testing.assert_allclose(H_matrix, H_matrix.conj().T)
+
+    # The vacuum and one-quantum sectors form a direct sum. Drive their
+    # transition only when spin B is excited. Over one modulation period
+    # the cosine integrates to zero and the pulse area is pi/2.
+    vacuum, one = hb.Ket(), hb.Ket()
+    vacuum_sector, one_sector = hb.HilbertSpace(vacuum), hb.HilbertSpace(one)
+    field = vacuum_sector | one_sector
+    create = one @ hb.dag(vacuum)
+    envelope = hb.MHz(1.0) * (1 + .2 * hb.cos(hb.MHz(4.0) * hb.t))
+    drive = hb.coherent(envelope * (excited_b @ (create + hb.dag(create))))
+    recorded = hb.evolve(pair & (field.inclusion(0) @ vacuum), drive, hb.ns(250), start=hb.ns(125))
+
+    rate, wait = .7, hb.ns(200)
+    decay = hb.dissipator(sqrt(rate) * hb.dag(create))
+    ensemble = hb.evolve(recorded, decay, wait)
+    realization = hb.sample_evolution(recorded, decay, wait)
+
+    readout = hb.Instrument({"vacuum": hb.dag(field.inclusion(0) @ vacuum), "one": hb.dag(field.inclusion(1) @ one)})
+    outcomes = hb.measurement_outcomes(ensemble, readout)
+    label, conditional = hb.measure(realization, readout)
+    one_result = next(result for result in outcomes if result.outcome == "one")
+    probability = .5 * exp(-rate * wait)
+    np.testing.assert_allclose(one_result.probability, probability, atol=2e-8)
+    assert one_result.state.space == conditional.space == spins
+
+    # The joint input supplies the space to both maps. The destructive
+    # readout leaves a spin operator whose trace is the branch probability.
+    branch = hb.instrument_map(readout, "one") @ hb.evolution_map(decay, wait)
+    weighted = branch @ hb.density(recorded)
+    np.testing.assert_allclose(hb.trace(weighted), probability, atol=2e-8)
+    np.testing.assert_allclose(hb.matrix(weighted), probability * hb.matrix(one_result.state), atol=2e-8)
+
+    # Solve (I - F/4) X = B on spin operators. F is unitary conjugation,
+    # so this linear system is invertible for every right-hand side.
+    F = hb.evolution_map(pulse, hb.ns(80))
+    equation = hb.identity_map(spins) - .25 * F
+    rhs = equation @ weighted
+    solution = hb.solve(equation, rhs)
+    np.testing.assert_allclose(hb.matrix(solution), hb.matrix(weighted), atol=2e-9)
+
+    # A separate call can choose a different backend or precision. Later
+    # calls inherit the returned state's storage. CUDA uses backend="cuda".
+    single = hb.evolve(pair, pulse, hb.ns(10), backend="native", precision="fp32")
+    assert hb.matrix(single).dtype == np.complex64
+    print(f"One-quantum probability {one_result.probability:.6f}. Sampled outcome {label}.")
+
+
+if __name__ == "__main__":
+    main()

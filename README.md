@@ -2,7 +2,9 @@
 
 [中文](README.cn.md)
 
-Hilbera is a finite-dimensional quantum mechanics library. The examples below put the physical equation next to the corresponding code.
+Hilbera describes finite-dimensional quantum systems with states, operators, generators and measurement instruments. The examples below build a two-spin model and follow a measurement branch through its subsequent evolution.
+
+[Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py)
 
 ## Install and configure
 
@@ -53,12 +55,14 @@ arguments supplied. Each numerical call first uses any explicit
 from its resident numerical inputs, then uses the defaults. Conflicting
 inputs require the conflicting setting to be specified. A device ordinal
 selects CUDA if no backend is named, including in `hb.configure(device=0)`.
-QuTiP is FP64 only.
+QuTiP uses FP64. Custom solver adapters implement the extension contract in `hilbera.backends.Backend`.
 
 An explicit change moves the data needed for that call. The original value
 keeps its storage; switching FP32/FP64 on the same GPU stays on the device.
-`hb.transfer(value, backend=..., device=..., precision=...)` moves numerical
-leaves explicitly, and `hb.transfer(value)` targets the configured defaults.
+`hb.transfer(value, backend=..., device=..., precision=...)` moves resident
+numerical data explicitly. With no options it targets the configured defaults.
+Basis vectors and frozen input coordinates first take on a numerical environment
+when a calculation evaluates them.
 `matrix` exports coordinates to the host. Each runtime has a continuing
 random stream shared by evolution and measurement. `configure(seed=...)`
 restarts only the selected stream; simply switching environments does not.
@@ -112,7 +116,9 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 The input state $|e_1\rangle\otimes|n_0\rangle$ establishes the factor order. In that space, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
-Use `on(H_mhz, electron & nucleus)` to bind the joint space before a calculation. Each independently declared electron has its own basis and operators. If a model deliberately repeats a space in a tensor product, `on(Sz, pair, axes=(0,))` selects its first occurrence. For a rectangular map, `on(K, source, target=output)` fixes both endpoints. A bound map keeps that scope when used inside a larger system.
+Each independent spin has its own space identity. The state supplies the joint space for evolution. For matrix inspection alone, `space=electron & nucleus` supplies the same factor order. If a model deliberately repeats a factor, `on(Sz, electron & electron, axes=(0,))` selects its first occurrence. The result describes an operator on the specified system.
+
+To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Use `hb.Basis(*vectors)` to inspect coordinates in a different orthonormal basis of the same space.
 
 ## Independent decay channels
 
@@ -126,7 +132,7 @@ $$
 
 ~~~python
 from math import sqrt
-from hilbera import dissipator, evolve_once, expectation
+from hilbera import dissipator, sample_evolution, expectation
 
 L_e = sqrt(0.10) * (e0 @ dag(e1))  # Rate in inverse microseconds
 L_n = sqrt(0.01) * (n0 @ dag(n1))
@@ -134,22 +140,20 @@ dynamics = coherent(MHz(H_mhz)) + dissipator(L_e) + dissipator(L_n)
 
 rho = evolve(psi0, dynamics, ns(100))
 Iz_mean = expectation(rho, Iz)
-psi_shot = evolve_once(psi0, dynamics, ns(100))
+psi_shot = sample_evolution(psi0, dynamics, ns(100))
 ~~~
 
-Each `dissipator(...)` adds its own channel. In a conditional `evolution_map`, `no_jump=(L_e,)` selects the electronic decay if the amplitude names a unique channel. If an amplitude occurs twice, `no_jump=(1,)` selects declaration index 1 (the second channel). `evolve` returns the deterministic ensemble state; `evolve_once` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
+Each `dissipator(...)` adds its own channel. In a conditional `evolution_map`, `no_jump=L_e` selects the electronic decay if the amplitude names a unique channel. If an amplitude occurs twice, `no_jump=1` selects declaration index 1 (the second channel). `evolve` returns the deterministic ensemble state; `sample_evolution` returns the endpoint of one realization. A mixed input stays in the density-operator representation. `expectation(rho, Iz)` computes $\operatorname{Tr}[\rho(\mathbb I_e\otimes I_z)]$ from the local nuclear observable.
 
-With CUDA installed, the same model can run successive intervals in different environments:
+A numerical result carries its backend and precision into the next call.
 
 ~~~python
-psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.CUDA, precision="fp32")
-psi_shot = evolve_once(psi_shot, dynamics, ns(20))  # Same GPU and precision
-Iz_mean = expectation(psi_shot, Iz)               # Reduction on the GPU
-psi_shot = evolve_once(psi_shot, dynamics, ns(20), backend=hb.NATIVE, precision="fp64")
+psi32 = sample_evolution(psi_shot, dynamics, ns(20), backend="native", precision="fp32")
+psi32 = sample_evolution(psi32, dynamics, ns(20))
+Iz_mean32 = expectation(psi32, Iz)
 ~~~
 
-The model in this example is time independent. For a time-dependent model,
-pass the absolute `start=` of each interval as usual.
+With the CUDA companion installed, use `backend="cuda"` on the first line to run all three operations on that GPU. Use `backend="native", precision="fp64"` on a subsequent call to move back to CPU. The Hamiltonian here is static. For a driven system, supply the absolute `start=` of each interval.
 
 For an envelope and a carrier, use the symbolic time `t` in microseconds.
 Here $\omega$ is in rad/µs and $\Omega$ is in MHz:
@@ -161,7 +165,7 @@ Sx = (Sp + Sm) / 2
 Omega, omega, phi = 1.4, 8.0, 0.2
 t0, sigma = 0.30, 0.08
 H_drive_mhz = Omega * exp(-((t - t0) / sigma)**2 / 2) * cos(omega * t + phi) * Sx
-psi_shot = evolve_once(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
+psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
 ~~~
 
 Native CPU and CUDA evaluate these coefficients without Python calls during
@@ -186,7 +190,7 @@ $$
 $$
 
 ~~~python
-from hilbera import Instrument, density, instrument_map, measure, trace
+from hilbera import Instrument, density, instrument_map, measure, measurement_outcomes, trace
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
@@ -194,38 +198,29 @@ joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
+branches = measurement_outcomes(joint, read_light)
 
 click = instrument_map(read_light, 1)
 rho_click = click @ density(joint)
 p_click = trace(rho_click).real
 ~~~
 
-`measure` samples an outcome and normalizes the remaining electron state. In the last three lines, the input density supplies the joint space. The click map removes the field and returns $\rho_{\rm click}=\mathcal I_1(\rho)$ on the electron space, with trace $p_1=1/2$. Pass a single Kraus operator directly, or give a tuple for an outcome with several Kraus terms. The latter sums their contributions without sampling a Kraus index.
+`measure` samples one label and returns the normalized electron state. `measurement_outcomes` evaluates every branch. Here both probabilities are $1/2$. The click map takes its input space from the density operator, removes the field and returns the weighted electron operator $\rho_{\rm click}=\mathcal I_1(\rho)$. Its trace is $p_1=1/2$. Give a single Kraus operator for a resolved outcome, or a tuple for a coarse outcome that sums several Kraus contributions.
 
 A follow-up decay acts on the electron space returned by `click`, with the click probability still in the trace:
 
 ~~~python
-from hilbera import evolution_map
+from hilbera import evolution_map, solve
 
 wait = evolution_map(dissipator(L_e), ns(20))
 read_then_wait = wait @ click
 rho_after_wait = read_then_wait @ density(joint)
+recovered = solve(wait, rho_after_wait)
 ~~~
 
-The map retains its Kraus operators, evolution intervals, and composition. Use
-`read_then_wait.on(joint.space)` to bind the source without running a solver.
-`OperatorSpace` selects coordinates, such as invariant direct-sum blocks.
-Composition permits lossless layout expansion, but does not discard coherences.
-An evolution or Kraus stage can specify its own backend, device and precision;
-a composition passes its weighted intermediate operators from stage to stage.
-For a sum or difference with conflicting outputs, use
-`E.apply(rho, backend=..., precision=...)` to choose the common environment.
-These arguments do not override settings explicitly fixed on individual stages.
+The product applies the click and decay stages in order, leaving `trace(rho_after_wait)` at $1/2$. Solving $\mathrm{wait}(X)=\rho_{\rm after}$ recovers the weighted input to the decay. For a general map, `solve(E, rhs)` requires a square, nonsingular matrix in the selected coordinates. Use `apply(E, rho, precision="fp64")` to choose the result environment. Explicit settings on individual stages continue to apply.
 
-Use `E.matrix()` only when you need the superoperator coordinates.
-`E.solve(rhs)` uses a factorization and returns an unnormalized operator.
-Both accept execution settings for the final matrix or solve; use `space=`
-or `layout=` if the source cannot be inferred.
+`matrix(read_then_wait, space=joint.space)` exports a $4 \times 16$ NumPy array. Its columns act on column-stacked operators on the four-dimensional input, and its rows describe operators on the two-dimensional electron. Applying the two stages directly avoids allocating this array. To import superoperator coordinates, use `hb.operator_map(entries, source=joint.space, target=electron)`. An `OperatorSpace` with `blocks=` selects a restricted set of density coordinates. Composition supports lossless expansion of these coordinates.
 
 ## Optical driving across a direct sum
 
@@ -245,11 +240,11 @@ optical = G | E
 D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-initial_optical = optical.left @ g
+initial_optical = optical.inclusion(0) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ~~~
 
-The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. To keep the identity on E in a rotation, use `on(U_ground + identity(E), optical)`. If a space can be reached in more than one way, select the sector or factor explicitly.
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. A rotation `U_ground + identity(E)` acts as the identity on the excited sector when applied to an optical state. If a space can be reached in more than one way, select the sector or factor explicitly.
 
 ### Local maps and measurement records
 

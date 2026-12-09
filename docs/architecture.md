@@ -5,6 +5,61 @@ the spaces, Hamiltonian terms, collapse decomposition, and instruments. The
 caller supplies time intervals and decides what to do with a measurement
 result. A new experiment should compose these parts using ordinary Python.
 
+## Public mathematical boundary
+
+The public mathematical interface is collected in `hilbera.__all__`. Spaces
+carry physical identity. Dirac expressions carry their local domains and
+codomains. A state or explicit calculation space supplies the complete
+system for local actions. Primitive spaces are declared with
+`HilbertSpace(*kets)`, ordered composites with `&` and `|`, and
+alternative coordinates with `Basis(*vectors)`. Both composite types
+expose `left` and `right` child spaces. A direct sum supplies its canonical
+injections through `inclusion(0)` and `inclusion(1)`.
+
+Numerical imports use `ket(entries, space=H)`,
+`operator(entries, source=H, target=K)`, and
+`operator_map(entries, source=H, target=K)`. Omitting the target uses the
+source. An explicit `OperatorSpace` can select a full or block-restricted
+domain and codomain for the last operation. The resulting mathematical
+objects expose their endpoints. Expression nodes, positivity proofs and
+ordered generator node lists are private.
+
+`matrix(value)` exports a two-dimensional host NumPy array.
+Hilbert-space values accept basis and instantaneous time options. Finite
+operator maps accept operator-coordinate layouts and carry their own
+evolution intervals. Inapplicable options raise an error. Scalar
+inspection uses `scalar_value`, and operator-coordinate vectors use
+`OperatorSpace.encode/decode`.
+
+`coherent(H) + dissipator(L)` constructs a `Dynamics` generator.
+Its `hamiltonian` and ordered `channels` expose mathematical operators.
+`evolve` computes an ensemble endpoint. `sample_evolution` computes
+one sampled endpoint, retaining the input's ket or density representation.
+`evolution_map` produces a linear action that retains branch weights.
+All three accept absolute start times, breakpoints and solver tolerances.
+
+`on(value, space, target=..., axes=...)` fixes a mathematical scope and
+occurrence. Its public dispatch covers ordinary operators, bras and
+operator maps, while Hilbert placement remains in the algebra layer.
+`E @ X` and `apply(E, X, **settings)` share one numerical implementation.
+`solve(E, B)` solves the linear equation in operator coordinates.
+Map execution prepares automatically.
+
+General map results are ordinary operators. A full identity map can return its
+input unchanged when no environment override is requested, preserving a density
+input's designation. `density(X)` designates a
+density candidate and retains its trace. State computations validate
+normalization and positivity at use. `partial_trace` contracts arbitrary
+square operators linearly and retains their weights. The returned
+representation is a density for ket or density inputs, and an ordinary
+operator for an ordinary operator input.
+
+Built-in numerical environments are selected by `"native"`, `"cuda"`
+and `"qutip"`. An advanced custom solver extension uses
+`Backend` from `hilbera.backends`. The user reference and complete
+review decisions are documented in [public API](public-api.cn.md) and
+[API review](public-api-audit.cn.md).
+
 ## Modules and Dependencies
 
 | Module | Owns | Depends on inside Hilbera |
@@ -77,7 +132,7 @@ number of ordered factors. A destructive bra removes its selected factors.
 The adjoint of that bound map reinserts them in the same positions. For a
 repeated tensor factor, `on(op, pair, axes=(0,))` specifies the input
 occurrence. For repeated sectors use their inclusions, e.g.
-`joint.left @ op @ dag(joint.left)`.
+`joint.inclusion(0) @ op @ dag(joint.inclusion(0))`.
 
 Addition on matching endpoints and composition on a shared endpoint produce
 concrete maps. A combination of different local actions can instead carry
@@ -104,9 +159,9 @@ the [space binding study](operator-binding.cn.md).
 
 ## Linear Density Maps
 
-An `OperatorMap` is an expression: a Kraus group or instrument outcome,
+An `OperatorMap` retains the mathematics of a Kraus group or instrument outcome,
 an evolution interval with its model and selected collapse channels,
-identity, a composition, a sum or difference, or explicit coordinates.
+identity, a composition, a sum or difference, a scalar multiple, or explicit coordinates.
 Binding checks the source and target spaces and chooses layouts. It passes
 the resulting target of one map to the next, so a destructive measurement
 can remove a tensor factor without normalizing the surviving operator.
@@ -127,8 +182,9 @@ The Hilbert endpoints, numerical layouts, and executable preparations are
 separate. `source`, `target`, `source_layout`, and `target_layout` do not
 lower operators or construct solvers. An `OperatorSpace` may specify an
 ordered direct-sum partition; its numeric indices are generated only when
-needed. `map.on(space=..., layout=...)` binds the source without preparing
-numerics. For a map with known local endpoints, `map.on(joint, axes=(0, 2))`
+needed. `on(mapping, space)` fixes its mathematical domain. An
+`OperatorSpace` can be passed as that context. For a map with known local
+endpoints, `on(mapping, joint, axes=(0, 2))`
 fixes its input occurrence. For equal input and output tensor ranks, selected
 nonadjacent axes receive the ordered output factors. For an arity change,
 group the local input into a subtree or qualify the original Kraus maps with
@@ -140,8 +196,8 @@ space, including cancellations between Kraus terms. Local Kraus actions
 group spectator indices without expanding identity factors, even when a
 measurement removes a factor.
 
-`map.matrix()` explicitly constructs the coordinate matrix.
-`map.solve(rhs)` uses the right-hand side to infer the source when the
+`matrix(mapping)` explicitly constructs the coordinate matrix.
+`solve(mapping, rhs)` uses the right-hand side to infer the source when the
 endpoint relation permits it. For ambiguous relations, such as an
 unbound destructive operation, the caller supplies the source. Explicit
 materialization and solves can reuse combined endpoint matrices and LU
@@ -226,7 +282,8 @@ preparation. Switching defaults does not clear these caches. Lowered
 coordinates, native endpoints and explicit matrix or LU caches have their
 own size limits. A prepared generator supplies `coherent` for ket endpoints,
 `once` for sampled endpoints, and `operator_flow(layout, silent)` for linear
-density propagation. A custom `Backend` factory takes the bound dynamics
+density propagation. A custom `Backend` factory from `hilbera.backends`
+takes the resolved dynamics
 and the selected `execution=`. The density action is shared by evolution and maps.
 `silent` contains indices in the original collapse list: it removes
 recycling only. Endpoint caches are separate from preparation; they include
@@ -391,8 +448,10 @@ its DLL loader; `_core` owns the shared solver. Both extensions use
 nanobind split mode and separately identify the private C++ Runtime ABI.
 See [binary distribution](distribution.md#cuda-wheel) for distribution details.
 
-The evolution layer splits at caller-supplied absolute breakpoints and checks
-the returned state on every segment. Its trace/norm and Hermiticity correction
+Direct evolution and evolution maps split at caller-supplied absolute
+breakpoints. Direct state evolution checks its endpoint on every segment.
+A finite map composes the same ordered continuous segments while retaining
+the trace of conditional operators. Its trace/norm and Hermiticity correction
 is limited to numerical drift. It does not hide arbitrary invalid states or
 project an evolved density onto the positive cone. The state layer validates
 an external density's positivity on first use and caches that check for the
