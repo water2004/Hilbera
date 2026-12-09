@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import count
 from math import prod
@@ -24,6 +24,7 @@ _SCHEMA_VERSION = 1
 class HilbertSpace(Space):
     basis: tuple[Ket, ...]
     _identity: tuple[str, int]
+    _hash: int = field(compare=False, repr=False)
 
     def __init__(self, *vectors: Ket):
         if not vectors or any(not isinstance(v, Ket) for v in vectors):
@@ -34,6 +35,7 @@ class HilbertSpace(Space):
             raise SpaceError("ket already belongs to a space; use Basis(*vectors) to choose coordinates")
         object.__setattr__(self, "basis", vectors)
         object.__setattr__(self, "_identity", (_namespace, next(_declarations)))
+        object.__setattr__(self, "_hash", hash((HilbertSpace, self._identity)))
         for i, v in enumerate(vectors):
             bind_basis_vector(v, self, i)
 
@@ -45,16 +47,17 @@ class HilbertSpace(Space):
         _, _, identity, basis = state
         object.__setattr__(self, "_identity", identity)
         object.__setattr__(self, "basis", basis)
+        object.__setattr__(self, "_hash", hash((HilbertSpace, identity)))
 
     @property
     def dim(self):
         return len(self.basis)
 
     def __eq__(self, other):
-        return isinstance(other, HilbertSpace) and self._identity == other._identity
+        return self is other or (isinstance(other, HilbertSpace) and self._identity == other._identity)
 
     def __hash__(self):
-        return hash((HilbertSpace, self._identity))
+        return self._hash
 
     def __repr__(self):
         namespace, declaration = self._identity
@@ -66,6 +69,7 @@ class TensorSpace(Space):
     """Independent simultaneous factors, independent of order and parentheses."""
 
     parts: tuple[Space, ...]
+    _hash: int = field(compare=False, repr=False)
 
     def __init__(self, *spaces):
         parts = tuple(part for space in spaces for part in factors(space))
@@ -78,6 +82,10 @@ class TensorSpace(Space):
                 raise SpaceError("a tensor product cannot repeat a physical degree of freedom; declare an independent space")
             seen.update(current)
         object.__setattr__(self, "parts", tuple(sorted(parts, key=space_order)))
+        object.__setattr__(self, "_hash", hash((type(self), self.parts)))
+
+    def __hash__(self):
+        return self._hash
 
     def __getstate__(self):
         return (_SCHEMA, _SCHEMA_VERSION, self.parts)
@@ -104,6 +112,7 @@ class SumSpace(Space):
     """Mutually exclusive sectors, without applying tensor distributivity."""
 
     parts: tuple[Space, ...]
+    _hash: int = field(compare=False, repr=False)
 
     def __init__(self, *spaces):
         parts = tuple(part for space in spaces for part in sectors(space))
@@ -112,6 +121,10 @@ class SumSpace(Space):
         if len(set(parts)) != len(parts):
             raise SpaceError("a direct sum cannot repeat an identical sector; declare distinct sector identities")
         object.__setattr__(self, "parts", tuple(sorted(parts, key=space_order)))
+        object.__setattr__(self, "_hash", hash((type(self), self.parts)))
+
+    def __hash__(self):
+        return self._hash
 
     def __getstate__(self):
         return (_SCHEMA, _SCHEMA_VERSION, self.parts)

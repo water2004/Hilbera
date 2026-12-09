@@ -375,10 +375,11 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
     """Apply the map, optionally choosing settings for unpinned stages and the result."""
     if not isinstance(mapping, OperatorMap):
         raise TypeError("apply requires an OperatorMap")
-    if isinstance(other, Number):
-        other = _scalar(other)
     if not isinstance(other, (Operator, Scalar)):
-        raise SpaceError("operator map requires an endomorphism, including a scalar on the tensor unit")
+        if isinstance(other, Number):
+            other = _scalar(other)
+        else:
+            raise SpaceError("operator map requires an endomorphism, including a scalar on the tensor unit")
     if other._expression.source is OPEN:
         try:
             expr = resolve_ambient(other._expression)
@@ -412,10 +413,11 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
     """Solve mapping @ x = rhs without normalizing, materializing only for the solve."""
     if not isinstance(mapping, OperatorMap):
         raise TypeError("solve requires an OperatorMap")
-    if isinstance(rhs, Number):
-        rhs = _scalar(rhs)
     if not isinstance(rhs, (Operator, Scalar)):
-        raise SpaceError("rhs must be an endomorphism on the map's target space")
+        if isinstance(rhs, Number):
+            rhs = _scalar(rhs)
+        else:
+            raise SpaceError("rhs must be an endomorphism on the map's target space")
     if space is None and layout is None:
         try:
             expr = resolve_ambient(rhs._expression)

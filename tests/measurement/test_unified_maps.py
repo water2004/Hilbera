@@ -184,3 +184,74 @@ def test_sector_specific_destruction_preserves_shared_nucleus_without_copying_ac
     # does not authorize copying this action into both optical sectors.
     with pytest.raises(hb.SpaceError, match="ambiguous"):
         hb.kraus_map(hb.dag(n0)) @ hb.density(joint)
+
+
+def test_overlapping_rectangular_composition_is_associative_and_adjoint_consistent():
+    rng = np.random.default_rng(534)
+    a, b, c, d, e, f = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (2, 2, 3, 2, 2, 3))
+    arrays = [rng.normal(size=shape) + 1j * rng.normal(size=shape) for shape in ((4, 4), (4, 6), (6, 4))]
+    first, second, third = arrays
+    G = hb.operator(first, source=a & b, target=b & d)
+    F = hb.operator(second, source=b & c, target=b & e)
+    J = hb.operator(third, source=d & e, target=e & f)
+    # The shared B index is contracted between the first two maps. The last
+    # map replaces D while retaining E, with B as a coherent spectator.
+    middle = np.einsum("pemc,mdab->pdeabc", second.reshape(2, 2, 2, 3),
+                        first.reshape(2, 2, 2, 2)).reshape(8, 12)
+    reference = np.kron(np.eye(2), third) @ middle
+    x = rng.normal(size=(12, 1)) + 1j * rng.normal(size=(12, 1))
+    state = hb.ket(x, space=c & a & b)
+    for result in (((J @ F) @ G) @ state, (J @ (F @ G)) @ state, J @ (F @ (G @ state))):
+        assert result.space == b & e & f
+        assert_allclose(hb.matrix(result), reference @ x, atol=5e-13)
+    concrete = hb.identity(b & e & f) @ J @ F @ G @ hb.identity(a & b & c)
+    assert_allclose(hb.matrix(concrete), reference, atol=5e-13)
+    assert_allclose(hb.matrix(hb.dag(concrete)), reference.conj().T, atol=5e-13)
+
+
+def test_partial_input_and_output_contractions_are_adjoint_operations():
+    a, r, b = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (2, 2, 3))
+    vector = np.array([[1], [2j]])
+    ket = hb.ket(vector, space=r)
+    rng = np.random.default_rng(903)
+    h = rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4))
+    q = rng.normal(size=(6, 2)) + 1j * rng.normal(size=(6, 2))
+    H = hb.operator(h, source=a & r, target=b)
+    Q = hb.operator(q, source=a, target=b & r)
+    input_contraction = h @ np.kron(np.eye(2), vector)
+    output_contraction = np.kron(vector.conj().T, np.eye(3)) @ q
+    assert_allclose(hb.matrix(H @ ket), input_contraction)
+    assert_allclose(hb.matrix(hb.dag(ket) @ hb.dag(H)), input_contraction.conj().T)
+    assert_allclose(hb.matrix(hb.dag(ket) @ Q), output_contraction)
+    assert_allclose(hb.matrix(hb.dag(Q) @ ket), output_contraction.conj().T)
+    # H consumes R; inserting R afterward is valid even though it occurred
+    # in H's input. Contracting that inserted vector recovers its norm weight.
+    assert_allclose(hb.matrix(ket @ H), np.kron(vector, np.eye(3)) @ h)
+    assert_allclose(hb.matrix(hb.dag(ket) @ (ket @ H)), 5 * h)
+    assert_allclose(hb.matrix((hb.dag(ket) @ ket) @ H), 5 * h)
+
+
+def test_coordinate_map_layout_order_is_separate_from_equal_physical_space():
+    a, b, c = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (1, 2, 1))
+    source = hb.OperatorSpace(a | b | c, blocks=(a | c, b))
+    target = hb.OperatorSpace(c | b | a, blocks=(b, c | a))
+    # Both layouts contain the same operator coordinates in different orders.
+    # Their shared physical space must not make their resident vectors equal.
+    source_positions = np.array([0, 3, 12, 15, 5, 6, 9, 10])
+    target_positions = np.array([5, 6, 9, 10, 0, 3, 12, 15])
+    permutation = np.eye(8)[[4, 5, 6, 7, 0, 1, 2, 3]]
+    rng = np.random.default_rng(934)
+    m, n = (rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8)) for _ in range(2))
+    v = rng.normal(size=8) + 1j * rng.normal(size=8)
+    E = hb.operator_map(m, source=source, target=target)
+    F = hb.operator_map(n, source=source, target=target)
+    flat = np.zeros(16, dtype=complex)
+    flat[source_positions] = v
+    X = hb.operator(flat.reshape(4, 4, order="F"), source=source.space)
+    expected = np.zeros(16, dtype=complex)
+    expected[target_positions] = m @ v
+    assert_allclose(hb.matrix(E @ X), expected.reshape(4, 4, order="F"), atol=5e-13)
+    assert_allclose(hb.matrix(E), m)
+    assert_allclose(hb.matrix(E, layout=target), m @ permutation)
+    assert_allclose(hb.matrix(E), m)
+    assert_allclose(hb.matrix(F @ E), n @ permutation @ m, atol=5e-13)

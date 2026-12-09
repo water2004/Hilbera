@@ -55,17 +55,18 @@ class Instrument:
 
 
 def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_Linear, ...]:
-    if isinstance(value, Number):
-        value = _scalar(value)
     if isinstance(value, _Linear):
         return (value,)
+    if isinstance(value, Number):
+        return (_scalar(value),)
     try:
         operators = tuple(value)
     except TypeError as error:
         raise TypeError("expected one Kraus operator or an iterable of Kraus operators") from error
     if not operators:
         raise ValueError("a Kraus group needs at least one operator")
-    operators = tuple(_scalar(k) if isinstance(k, Number) else k for k in operators)
+    operators = tuple(k if isinstance(k, _Linear) else _scalar(k) if isinstance(k, Number) else k
+                      for k in operators)
     if any(not isinstance(k, _Linear) for k in operators):
         raise TypeError("Kraus terms must be linear maps: kets, bras, operators or scalars")
     return operators
@@ -74,7 +75,8 @@ def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_
 def kraus_endpoints(operators):
     expressions = tuple(k._expression for k in operators)
     endpoints = expressions[0].source, expressions[0].target
-    if OPEN not in endpoints and all((k.source, k.target) == endpoints for k in expressions):
+    if endpoints[0] is not OPEN and endpoints[1] is not OPEN and all(
+            (k.source, k.target) == endpoints for k in expressions):
         return endpoints
     return None
 
