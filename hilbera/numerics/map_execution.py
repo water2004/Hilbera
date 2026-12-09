@@ -128,6 +128,8 @@ class _MapExecution:
 
             @cache
             def grouped(lane):
+                # One column for each spectator bra/ket pair, including
+                # different configurations of a common spectator space.
                 return grouped_density(lane, read(lane), part.source.space, axes)
 
             acted = inner.apply(grouped)

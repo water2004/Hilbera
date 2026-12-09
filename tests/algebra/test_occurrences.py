@@ -25,7 +25,11 @@ def test_destructive_sector_contraction_keeps_the_surviving_spectator():
     a, b, f0, f1, n0, n1 = (Ket() for _ in range(6))
     A, B, F, N = HilbertSpace(a), HilbertSpace(b), HilbertSpace(f0, f1), HilbertSpace(n0, n1)
     space = (A | (B & F)) & N
-    erase = dag(b & (f0 + 1j*f1)) @ identity(space)
+    # A partial contraction has an explicit surviving endpoint; no automatic
+    # disappearance of the A sector is inferred from a bare Bra.
+    with pytest.raises(SpaceError):
+        matrix(dag(b & (f0 + 1j*f1)) @ identity(space))
+    erase = identity(N) @ dag(b & (f0 + 1j*f1)) @ identity(space)
     expected = np.kron([[0, 1, -1j]], np.eye(2))
     assert erase.target == N
     assert_allclose(matrix(erase), expected)
@@ -45,12 +49,11 @@ def test_rectangular_replacement_preserves_labeled_spectators():
     assert_allclose(matrix(identity(target) @ pair @ identity(source)), matrix(result))
 
 
-def test_shared_factor_in_exclusive_sectors_requires_sector_information():
+def test_shared_factor_in_exclusive_configurations_has_one_complete_action():
     a, b, r = Ket(), Ket(), Ket()
     A, B, R = HilbertSpace(a), HilbertSpace(b), HilbertSpace(r)
     repeated = A | (B & A)
-    with pytest.raises(SpaceError):
-        matrix(identity(A), space=repeated & R)
+    assert_allclose(matrix(identity(A), space=repeated & R), np.eye(2))
     selected = repeated.inclusion(B & A)
     projected = selected @ dag(selected)
     assert_allclose(matrix(projected, space=repeated & R), np.diag([0, 1]))
@@ -104,8 +107,9 @@ def test_kraus_arms_use_common_output_to_resolve_exclusive_sector():
     F, A, B = HilbertSpace(f), HilbertSpace(Ket(), Ket()), HilbertSpace(Ket(), Ket())
     source = (F & A) | (F & B)
     read = dag(f)
-    with pytest.raises(SpaceError):
-        matrix(read @ identity(source))
+    contracted = read @ identity(source)
+    assert contracted.target == A | B
+    assert_allclose(matrix(contracted), np.eye(4))
     second = np.array([[0, 0, 1j, 0], [0, 0, 0, 1]])
     k = operator(second, source=source, target=A)
     channel = kraus_map((read, k), source=source, target=A)

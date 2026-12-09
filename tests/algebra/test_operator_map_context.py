@@ -242,6 +242,14 @@ def test_coordinate_map_between_sectors_preserves_all_spectator_blocks():
             block = x[np.ix_(p, q)].ravel(order="F")
             expected[np.ix_(4+p, 4+q)] = (coeff @ block).reshape((2, 2), order="F")
     assert_allclose(matrix(channel @ rho), expected, atol=2e-14)
-    ambiguous = joint | (a & t) | (b & t)
-    with pytest.raises(SpaceError):
-        matrix(channel, space=ambiguous)
+    expanded = joint | (a & t) | (b & t)
+    y = rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16))
+    expected = np.zeros_like(y)
+    for i in range(4):
+        for j in range(4):
+            p, q = np.arange(i, 8, 4), np.arange(j, 8, 4)
+            block = y[np.ix_(p, q)].ravel(order="F")
+            expected[np.ix_(8+p, 8+q)] = (coeff @ block).reshape((2, 2), order="F")
+    # s and t are exclusive spectator configurations, but their coherences
+    # belong to the same linear map. All sixteen spectator pairs participate.
+    assert_allclose(matrix(channel @ operator(y, source=expanded)), expected, atol=2e-14)

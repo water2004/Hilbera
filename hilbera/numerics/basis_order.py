@@ -3,7 +3,7 @@
 from functools import lru_cache
 from math import prod
 
-from ..algebra.spaces import UNIT, factors, sectors
+from ..algebra.spaces import UNIT, coordinate_at, coordinate_index, factors, sectors
 
 
 def shape(expr):
@@ -62,14 +62,16 @@ def combination_indices(left, right, direct_sum=False):
         return None
     if direct_sum:
         raw = sectors(left) + sectors(right)
-        canonical = sectors(left | right)
+        space = left | right
+        canonical = sectors(space)
         if raw == canonical:
             return None
-        offsets, offset = {}, 0
-        for part in raw:
-            offsets[part] = offset
-            offset += part.dim
-        return tuple(offsets[part] + i for part in canonical for i in range(part.dim))
+        # Distribution can recover common factors or change the canonical
+        # disjoint decomposition. Relate coordinates by physical basis labels,
+        # not by matching the old construction's direct-sum children.
+        positions = [coordinate_index(space, coordinate_at(part, i))
+                     for part in (left, right) for i in range(part.dim)]
+        return None if positions == list(range(space.dim)) else tuple(invert_indices(positions))
     raw = factors(left) + factors(right)
     canonical = factors(left & right)
     if raw == canonical:

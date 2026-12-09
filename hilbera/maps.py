@@ -12,7 +12,7 @@ from weakref import proxy, ref
 from .algebra.expression import OPEN, number
 from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, dag, from_node
 from .algebra.occurrences import section_layout
-from .algebra.placement import ContextRequired, _sector_include, map_occurrence, place_square, resolve_ambient
+from .algebra.placement import ContextRequired, map_occurrence, place_square, resolve_ambient
 from .algebra.spaces import Space
 from .dynamics.backend import Backend
 from .dynamics.model import Dynamics
@@ -149,6 +149,25 @@ class OperatorMap:
         if self._kind in ("compose", "add", "subtract"):
             return all(child._preserves_layout() for child in self._terms)
         return self._kind in ("identity", "evolution")
+
+    def _declared_layouts(self):
+        """Actual finite-map endpoints, excluding contextual generator hints."""
+        if self._source is not None:
+            bound = self._bind(self._source)
+            return bound.source, bound.target
+        if self._target is not None:
+            return None
+        if self._kind == "scale":
+            return self._terms[0]._declared_layouts()
+        if self._kind == "kraus":
+            endpoints = kraus_endpoints(self._terms)
+        elif self._kind == "instrument":
+            instrument, _ = self._terms
+            endpoints = ((instrument.source, instrument.target)
+                         if instrument.source is not None else None)
+        else:
+            return None
+        return None if endpoints is None else tuple(OperatorSpace(space) for space in endpoints)
 
     def _input_layout(self, space=None, layout=None):
         space = target_space(space, layout)
@@ -290,7 +309,16 @@ class OperatorMap:
         if not isinstance(other, OperatorMap):
             return NotImplemented
         left, right = self._source_hint(), other._source_hint()
-        result = self._from_terms(kind, (self, other))
+        a, b = self._declared_layouts(), other._declared_layouts()
+        source = None
+        if a is not None and b is not None:
+            if kind == "compose" and a[0].space == b[1].space:
+                source = b[0]
+            elif kind != "compose" and a[0] == b[0] and a[1].space == b[1].space:
+                source = a[0]
+        # Complete local maps compose before extension. An intermediate
+        # sector need not be present in the eventual ambient space.
+        result = self._from_terms(kind, (self, other), source=source)
         # Full local maps can still find an enclosing tensor space at use.
         # A block restriction, in contrast, cannot be extended to spectators.
         if isinstance(left, OperatorSpace) and isinstance(right, OperatorSpace) and (left.blocks or right.blocks):
@@ -469,19 +497,20 @@ def _bind_local_map(inner, source, target=None):
     a, b = inner.source.space, inner.target.space
     options = {} if target is None else {"target": target}
     output, src, dst = map_occurrence(a, b, source.space, **options)
-    sector_in, inputs, _ = section_layout(source.space, src)
-    sector_out, outputs, _ = section_layout(output, dst)
+    support_in, inputs, _ = section_layout(source.space, src)
+    support_out, outputs, _ = section_layout(output, dst)
     # Apply the same operator-space map to every pair of spectator indices.
-    # Keep both coherences and weights when an inclusion selects a sum sector.
+    # The spectator can contain many configurations. They form one coherent
+    # space, so off-diagonal configuration pairs belong to the same batch.
     part = inner
-    if (sector_in, sector_out) != (a, b):
-        part = _BoundMap("local", (inner, inputs, outputs), OperatorSpace(sector_in), OperatorSpace(sector_out))
-    include = _sector_include(source.space, src)
-    if include is not None:
+    if (support_in, support_out) != (a, b):
+        part = _BoundMap("local", (inner, inputs, outputs), OperatorSpace(support_in), OperatorSpace(support_out))
+    if support_in != source.space:
+        include = source.space.inclusion(support_in)
         restrict = _BoundMap("kraus", ((dag(include),), None), source, part.source)
         part = _BoundMap("compose", (part, restrict), source, part.target)
-    include = _sector_include(output, dst)
-    if include is not None:
+    if support_out != output:
+        include = output.inclusion(support_out)
         target = OperatorSpace(output)
         inject = _BoundMap("kraus", ((include,), None), part.target, target)
         part = _BoundMap("compose", (inject, part), source, target)

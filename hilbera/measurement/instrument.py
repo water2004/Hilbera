@@ -99,16 +99,20 @@ def place_kraus(operators, space, target=None):
 
 @lru_cache(maxsize=128)
 def kraus_tensor_factors(source, target, joint, output):
-    """Use a tensor-local kernel only when the proved placement needs no sector restriction."""
+    """Use one batched local action when its support exhausts both endpoints.
+
+    The common spectator may itself be a family of exclusive configurations;
+    the batch includes every pair of its coordinates, preserving coherences.
+    """
     if source is None or source == joint:
         return None
     try:
         _, src, dst = map_occurrence(source, target, joint, output)
     except SpaceError:
         return None
-    natural_in, inputs, _ = section_layout(joint, src)
-    natural_out, outputs, _ = section_layout(output, dst)
-    return (inputs, outputs) if natural_in == joint and natural_out == output else None
+    support_in, inputs, _ = section_layout(joint, src)
+    support_out, outputs, _ = section_layout(output, dst)
+    return (inputs, outputs) if support_in == joint and support_out == output else None
 
 
 @lru_cache(maxsize=128)

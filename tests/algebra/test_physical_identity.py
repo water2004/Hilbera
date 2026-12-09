@@ -120,18 +120,18 @@ def test_tensor_identity_associates_commutes_and_rejects_concurrent_repetition()
             repeated()
 
 
-def test_sum_sectors_associate_without_distributing_or_duplicating_identity():
+def test_sum_sectors_associate_distribute_and_keep_shared_physical_identity():
     G, E, N, S = space(1), space(2), space(3), space(1)
     assert (G | E) | S == S | (E | G)
     assert len({(G | E) | S, S | (E | G)}) == 1
     separate_sectors = (G & N) | (E & N)
     factored_nucleus = (G | E) & N
     assert separate_sectors.dim == factored_nucleus.dim == 9
-    assert separate_sectors != factored_nucleus
+    assert separate_sectors == factored_nucleus
+    assert hash(separate_sectors) == hash(factored_nucleus)
     with pytest.raises(hb.SpaceError):
         G | G
-    with pytest.raises(hb.SpaceError):
-        hb.matrix(hb.identity(N), space=separate_sectors)
+    assert_allclose(hb.matrix(hb.identity(N), space=separate_sectors), np.eye(9))
     ground = separate_sectors.inclusion(G & N)
     assert_allclose(hb.matrix(hb.dag(ground) @ ground), np.eye(3))
     with pytest.raises((TypeError, ValueError, hb.SpaceError)):

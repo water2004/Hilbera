@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from ..algebra.expression import OPEN
 from ..algebra.linear import Operator, Scalar, SpaceError
-from ..algebra.spaces import UNIT, Space, SumSpace, require_space, sectors
+from ..algebra.spaces import UNIT, Space, difference_space, inclusion_indices, is_subspace, require_space
 from .basis_order import column_permutation, invert_indices, tensor_geometry
 from .coordinates import _hilbert_matrix, matrix, operator
 
@@ -17,11 +17,14 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
 
 
-def _covers_sum(space, blocks):
-    if not isinstance(space, SumSpace):
-        return False
-    parts = tuple(part for block in blocks for part in sectors(block))
-    return len(parts) == len(set(parts)) and set(parts) == set(sectors(space))
+def _covers_space(space, blocks):
+    """Prove a complete, orthogonal configuration partition symbolically."""
+    remaining = space
+    for block in blocks:
+        if remaining is None or not is_subspace(block, remaining):
+            return False
+        remaining = difference_space(remaining, block)
+    return remaining is None
 
 
 @dataclass(frozen=True, init=False)
@@ -36,8 +39,8 @@ class OperatorSpace:
         blocks = tuple(blocks)
         for block in blocks:
             require_space(block)
-        if blocks and not _covers_sum(space, blocks):
-            raise SpaceError("blocks must partition the declared direct-sum sectors exactly once")
+        if blocks and not _covers_space(space, blocks):
+            raise SpaceError("blocks must partition the physical configurations exactly once")
         object.__setattr__(self, "space", space)
         object.__setattr__(self, "blocks", blocks)
 
@@ -58,12 +61,7 @@ class OperatorSpace:
         """Each block's canonical coordinates in the ambient Hilbert basis."""
         if not self.blocks:
             return (tuple(range(self.space.dim)),)
-        offsets, offset = {}, 0
-        for part in sectors(self.space):
-            offsets[part] = offset
-            offset += part.dim
-        return tuple(tuple(offsets[part] + i for part in sectors(block) for i in range(part.dim))
-                     for block in self.blocks)
+        return tuple(inclusion_indices(block, self.space) for block in self.blocks)
 
     @cached_property
     def _positions(self):
@@ -148,8 +146,7 @@ def includes_layout(target, source):
     if not source.blocks:
         return len(target.blocks) == 1 and target.blocks[0] == target.space
 
-    groups = tuple(frozenset(sectors(block)) for block in target.blocks)
-    return all(any(set(sectors(block)).issubset(group) for group in groups) for block in source.blocks)
+    return all(any(is_subspace(block, group) for group in target.blocks) for block in source.blocks)
 
 
 def expand_layout(source, target, columns, exe):

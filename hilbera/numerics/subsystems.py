@@ -2,29 +2,28 @@
 
 from __future__ import annotations
 
-from functools import lru_cache, reduce
-from operator import and_
+from functools import lru_cache
 from typing import TYPE_CHECKING, overload
 
 from ..algebra.linear import Ket, Operator, Scalar, SpaceError
 from ..algebra.placement import resolve_ambient
 from ..algebra.space_base import UNIT
-from ..algebra.spaces import Space, factors
+from ..algebra.spaces import Space, tensor_quotient
 from ..algebra.states import DensityOperator, density
-from .basis_order import permuted_indices
+from .basis_order import combination_indices, invert_indices
 from .lowering import changed_precision, execution_for, lowerer, numeric_value, single_history
 from .states import validated_state_buffer
 
 
 @lru_cache(maxsize=16)
-def _trace_indices(exe, dims, discard, pure):
-    keep = tuple(i for i in range(len(dims)) if i not in discard)
-    basis = permuted_indices(dims, keep + discard)
-    n = len(basis)
-    discarded = 1
-    for i in discard:
-        discarded *= dims[i]
-    k = n // discarded
+def _trace_indices(exe, kept, discarded, pure):
+    # The requested factorization need not be the canonical execution layout.
+    # Convert its kept-major product coordinates once, on the host, without
+    # inspecting any operator entries or losing cross-configuration coherences.
+    canonical = combination_indices(kept, discarded)
+    n = kept.dim * discarded.dim
+    basis = range(n) if canonical is None else invert_indices(canonical)
+    k, discarded = kept.dim, discarded.dim
     if pure:
         entries = (basis[row * discarded + s] for s in range(discarded) for row in range(k))
     else:
@@ -60,16 +59,13 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
         raise SpaceError("partial_trace requires a square operator on the joint space")
     if not isinstance(over, Space):
         raise SpaceError("select discarded tensor factors by their physical space identity")
-    all_factors, discarded_factors = factors(space), factors(over)
-    if any(factor not in all_factors for factor in discarded_factors):
-        raise SpaceError("discarded space must consist of complete tensor factors of the input")
-    dims = tuple(factor.dim for factor in all_factors)
-    discard = tuple(i for i, factor in enumerate(all_factors) if factor in discarded_factors)
-    kept = reduce(and_, (factor for i, factor in enumerate(all_factors) if i not in discard), UNIT)
+    kept = tensor_quotient(space, over)
+    if kept is None:
+        raise SpaceError("discarded space must be a complete common tensor factor of the input")
     discarded = over
     exe = execution_for(expr, backend=backend, device=device, precision=precision)
     coords = lowerer(exe)(expr)
-    ix = _trace_indices(exe, dims, discard, pure)
+    ix = _trace_indices(exe, kept, discarded, pure)
     r = exe.runtime
     if pure:
         amplitudes = r.gather(coords, ix, kept.dim, discarded.dim)

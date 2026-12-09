@@ -173,17 +173,21 @@ def test_sector_specific_destruction_preserves_shared_nucleus_without_copying_ac
     nuclear = (n0 + 1j * n1) / sqrt(2)
     joint = ((g & nuclear) | (2 * (e0 & n1))) / sqrt(5)
     assert joint.space == (nucleus & excited) | (nucleus & ground)
-    instrument = hb.Instrument({"g": hb.dag(g), "e0": hb.dag(e0), "e1": hb.dag(e1)})
+    electronic = ground | excited
+    instrument = hb.Instrument({"g": hb.dag(electronic.inclusion(ground) @ g),
+                                "e0": hb.dag(electronic.inclusion(excited) @ e0),
+                                "e1": hb.dag(electronic.inclusion(excited) @ e1)})
     outcomes = hb.measurement_outcomes(joint, instrument)
     assert [outcome.probability for outcome in outcomes] == pytest.approx([.2, .8, 0])
     assert outcomes[0].state.space == outcomes[1].state.space == nucleus
     assert_allclose(hb.matrix(outcomes[0].state), hb.matrix(nuclear), atol=2e-14)
     branch = hb.instrument_map(instrument, "g") @ hb.density(joint)
     assert_allclose(hb.matrix(branch), .2 * np.array([[.5, -.5j], [.5j, .5]]), atol=2e-14)
-    # A bare nuclear bra has two exclusive occurrences. Physical identity
-    # does not authorize copying this action into both optical sectors.
-    with pytest.raises(hb.SpaceError, match="ambiguous"):
-        hb.kraus_map(hb.dag(n0)) @ hb.density(joint)
+    # The nucleus is one common factor. Its contraction preserves the
+    # electronic output space instead of selecting an optical sector.
+    reduced = hb.kraus_map(hb.dag(n0)) @ hb.density(joint)
+    assert reduced.source == reduced.target == ground | excited
+    assert_allclose(hb.matrix(reduced), np.diag([.1, 0, 0]), atol=2e-14)
 
 
 def test_overlapping_rectangular_composition_is_associative_and_adjoint_consistent():

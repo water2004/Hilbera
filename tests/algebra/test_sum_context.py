@@ -48,15 +48,17 @@ def test_transition_with_joint_support_selects_sum_sectors_and_tensor_spectators
     assert_allclose(matrix(D @ ((orbital & g) & nuclear)), matrix(g & nuclear))
 
     local_interaction = identity(G) @ (n1 @ dag(n1))
-    with pytest.raises(SpaceError, match="ambiguous"):
-        local_interaction @ ((nv.inclusion(G) @ g) & n1)
+    # G is physically shared by both configurations here: E is O&G.
+    for sector, vector in ((G, g), (E, orbital & g)):
+        state = (nv.inclusion(sector) @ vector) & n1
+        assert_allclose(matrix(local_interaction @ state), matrix(state))
     local_interaction = (nv.inclusion(G) @ dag(nv.inclusion(G))) @ (n1 @ dag(n1))
     expected = (nv.inclusion(G) @ g) & n1
     assert_allclose(matrix(local_interaction @ expected), matrix(expected))
     assert not np.any(matrix(local_interaction @ ((nv.inclusion(E) @ (orbital & g)) & n1)))
 
-    # Here the spectator is declared inside both sectors rather than outside
-    # the sum. The transition preserves that same ordered nuclear space.
+    # Distributing the same spectator leaves the physical space and its
+    # canonical coordinates unchanged.
     resolved_sectors = (G & N) | (E & N)
     initial = resolved_sectors.inclusion(E & N) @ ((orbital & g) & nuclear)
     assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(G & N) @ (g & nuclear)))
@@ -68,8 +70,7 @@ def test_resolution_never_guesses_sector_identity_or_ket_embedding():
     D = a @ dag(b)
     with pytest.raises(SpaceError):
         (A | B) | A
-    with pytest.raises(SpaceError):
-        matrix(identity(A), space=A | (C & A))
+    assert_allclose(matrix(identity(A), space=A | (C & A)), np.eye(2))
     with pytest.raises(SpaceError):
         (A | B) & (A | B)
     with pytest.raises(SpaceError):
@@ -80,15 +81,14 @@ def test_resolution_never_guesses_sector_identity_or_ket_embedding():
         a + b
 
 
-def test_nested_ground_occurrence_requires_a_sector_and_preserves_bound_scope():
+def test_shared_ground_factor_and_explicit_sector_preserve_distinct_scopes():
     g, o, f = Ket(), Ket(), Ket()
     G, O, F = HilbertSpace(g), HilbertSpace(o), HilbertSpace(f)
     E = O & G
     nv = G | E
     Hg, He = 2 * identity(G), 3 * identity(E)
     assert_allclose(matrix(Hg + He), [[5]])
-    with pytest.raises(SpaceError, match="ambiguous"):
-        matrix(Hg + He, space=nv)
+    assert_allclose(matrix(Hg + He, space=nv), np.diag([2, 5]))
     grounded = nv.inclusion(G) @ Hg @ dag(nv.inclusion(G))
     energy = (grounded + He) @ identity(nv)
     assert_allclose(matrix(energy, space=F & nv), np.diag([2, 3]))

@@ -134,10 +134,9 @@ def test_completed_joint_states_and_resident_results_keep_their_endpoint_context
     C = hb.HilbertSpace(hb.Ket(), hb.Ket(), hb.Ket())
     assert_allclose(hb.matrix(product + local, space=(A & B) & C),
                     np.kron(hb.matrix(product) + np.kron(local_matrix, np.eye(2)), np.eye(3)))
-    with pytest.raises(hb.SpaceError, match="ambiguous"):
-        hb.matrix(hb.identity(A) @ hb.identity(A | B))
+    assert_allclose(hb.matrix(hb.identity(A) @ hb.identity(A | B)), np.diag([1, 1, 0, 0]))
     sectors = (A & C) | (B & C)
     psi = sectors.inclusion(A & C) @ (a0 & C.basis[0])
     spectator = C.basis[0] @ hb.dag(C.basis[1])
-    with pytest.raises(hb.SpaceError, match="ambiguous"):
-        hb.matrix(psi @ hb.dag(psi) + spectator)
+    expected = hb.matrix(psi @ hb.dag(psi)) + np.kron(np.eye(4), hb.matrix(spectator))
+    assert_allclose(hb.matrix(psi @ hb.dag(psi) + spectator), expected)

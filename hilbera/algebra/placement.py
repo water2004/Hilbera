@@ -1,18 +1,16 @@
 """Resolve local linear maps from physical endpoints and spectator identities."""
 
-from functools import lru_cache, reduce
+from functools import lru_cache
 from itertools import chain
-from operator import and_, attrgetter, itemgetter
+from operator import attrgetter, itemgetter
 
 from .expression import OPEN, Expression, is_endomorphism
 from .linear import SpaceError, _tensor, dag, from_node
 from .space_base import UNIT
-from .occurrences import (
-    _child_paths, _product, _selected_axes, _tensor_leaf_paths, occurrence_pairs, section_layout,
-    selected_occurrences,
-)
+from .occurrences import Section, map_sections, section_layout, selected_section
 from .spaces import (
     Space, SumSpace, TensorSpace, factors, identities, identity, require_space, tensor_product,
+    tensor_quotient,
 )
 
 
@@ -127,15 +125,15 @@ def resolve_ambient(expr):
 
 
 def _replacement_space(source, target, joint):
-    """Replace exact physical factors; no ordered subsequence or arity restriction."""
-    leaves, local = factors(joint), factors(source)
-    if not set(local).issubset(leaves):
+    """Replace a genuine common tensor factor, independent of its spelling."""
+    spectator = tensor_quotient(joint, source)
+    if spectator is None:
         return None
-    spectators = tuple(leaf for leaf in leaves if leaf not in local)
     try:
-        return tensor_product(target, *spectators)
+        return tensor_product(target, spectator)
     except SpaceError:
         return None
+
 
 def tensor_lift(expr, space, axes):
     """Extend a concrete endomorphism on ordered, already resolved tensor axes."""
@@ -149,52 +147,37 @@ def tensor_lift(expr, space, axes):
     return Expression("lift", (expr, axes), space, space)
 
 
-def _sector_include(space, paths):
-    """Canonical inclusion of the selected physical sector; None is identity."""
-    if not paths or paths == ((),):
-        return None
-    if isinstance(space, SumSpace):
-        side = paths[0][0]
-        if isinstance(side, Space):
-            return space.inclusion(side)
-        child = space._right if side else space._left
-        branch = space.inclusion(child)
-        inside = _sector_include(child, _child_paths(paths, side))
-        return branch if inside is None else branch @ inside
-    left = _sector_include(space._left, _child_paths(paths, 0))
-    right = _sector_include(space._right, _child_paths(paths, 1))
-    if left is None and right is None:
-        return None
-    return from_node(_tensor((left or identity(space._left))._expression,
-                             (right or identity(space._right))._expression))
+def _sector_include(space, section):
+    """Inclusion of a complete coherent support; None is the identity."""
+    support = section.space
+    return None if support == space else space.inclusion(support)
 
 
 def _extend(expr, source, target, src, dst):
-    """Jt (A tensor I_spectator) Js† for every endpoint kind, including UNIT."""
+    """Jt (A tensor I_R) Js†, with the whole spectator family R at once."""
     if expr.source == source and expr.target == target:
         return expr
-    if source == target:
-        if (isinstance(source, SumSpace) and src and dst and src[0] and dst[0]
-                and src[0][0] == dst[0][0] and isinstance(src[0][0], int)):
-            side = src[0][0]
-            branch = source._right if side else source._left
-            inner = _extend(expr, branch, branch, _child_paths(src, side), _child_paths(dst, side))
-            blocks = (_zero(source._left), inner) if side else (inner, _zero(source._right))
-            return Expression("sum", blocks, source, source)
-        if isinstance(source, TensorSpace):
-            leaves, paths = factors(source), _tensor_leaf_paths(source)
-            axes = _selected_axes(source, src)
-            roots = tuple(paths[i] for i in axes)
-            if set(roots) == set(src) == set(dst) and is_endomorphism(expr) and axes:
-                return tensor_lift(expr, source, axes)
-            if axes and len(axes) < len(paths) and _selected_axes(source, dst) == axes:
-                active = tensor_product(*(leaves[i] for i in axes))
-                def restrict(selected):
-                    return tuple(new + path[len(old):] for old, new in zip(roots, _tensor_leaf_paths(active), strict=True)
-                                 for path in selected if path[:len(old)] == old)
-                inner = _extend(expr, active, active, restrict(src), restrict(dst))
-                return tensor_lift(inner, source, axes)
-    spectator = section_layout(source, src)[2]
+    support_in, axes, spectator = section_layout(source, src)
+    support_out, _, _ = section_layout(target, dst)
+    if (source == target == support_in == support_out
+            and is_endomorphism(expr) and axes):
+        return tensor_lift(expr, source, axes)
+    if source == target and isinstance(source, TensorSpace):
+        # Keep every independent ambient spectator outside the active action.
+        # A sector projector on G inside (G|E)&N is a small operator on G|E
+        # tensored with I_N, even though its support itself is only G&N.
+        active_ids = identities(expr.source) | identities(expr.target)
+        leaves = factors(source)
+        active_axes = tuple(i for i, part in enumerate(leaves)
+                            if identities(part) & active_ids)
+        if active_axes and len(active_axes) < len(leaves):
+            active = tensor_product(*(leaves[i] for i in active_axes))
+            rest = tensor_product(*(part for i, part in enumerate(leaves) if i not in active_axes))
+            remaining = tensor_quotient(spectator, rest)
+            if remaining is not None:
+                inner = _extend(expr, active, active,
+                                Section(expr.source, remaining), Section(expr.target, remaining))
+                return tensor_lift(inner, source, active_axes)
     local = expr if spectator is UNIT else _tensor(expr, identity(spectator)._expression)
     Js, Jt = _sector_include(source, src), _sector_include(target, dst)
     result = from_node(local)
@@ -203,6 +186,7 @@ def _extend(expr, source, target, src, dst):
     if Js is not None:
         result = result @ dag(Js)
     return result._expression
+
 
 def _output_layouts(domains, ranges, space):
     """Only the given system, an exact endpoint, or physical factor replacement."""
@@ -219,19 +203,26 @@ def _output_layouts(domains, ranges, space):
 
 
 def map_occurrences(local_source, local_target, space, target=_INFER):
-    """Local endpoints plus a common physical spectator specify the action."""
+    """Yield possible output systems, each with one complete coherent action."""
     if local_source == space and (target is _INFER or local_target == target):
-        yield local_target, _tensor_leaf_paths(space), _tensor_leaf_paths(local_target)
+        yield local_target, Section(local_source, UNIT), Section(local_target, UNIT)
         return
-    if target is _INFER and local_target is UNIT:
-        for src in selected_occurrences(local_source, space):
-            surviving = section_layout(space, src)[2]
-            yield surviving, src, ()
-        return
-    outputs = _output_layouts((local_source,), (local_target,), space) if target is _INFER else (target,)
+    if target is _INFER and (local_source is UNIT or local_target is UNIT):
+        # Automatic insertion/contraction must cover the entire input. Partial
+        # occupancy needs explicit endpoints defining the intended linear map.
+        output = _replacement_space(local_source, local_target, space)
+        outputs = () if output is None else (output,)
+    else:
+        outputs = _output_layouts((local_source,), (local_target,), space) if target is _INFER else (target,)
     for output in outputs:
-        for src, dst in occurrence_pairs(local_source, local_target, space, output):
-            yield output, src, dst
+        try:
+            sections = map_sections(local_source, local_target, space, output)
+        except SpaceError:
+            # An endpoint proposal can fail while another complete proposal
+            # succeeds. Absence must not terminate the enclosing DAG search.
+            continue
+        if sections is not None:
+            yield output, *sections
 
 
 def _atomic_bindings(expr, space, target):
@@ -391,14 +382,14 @@ def _local_endpoints(expr):
 
 
 def _contracted_middles(domains, local_middle, source):
-    """A declared contracted edge carries exactly the selected spectators."""
+    """A declared contracted edge carries the complete spectator family."""
     for domain in domains:
-        for paths in selected_occurrences(domain, source):
-            spectator = section_layout(source, paths)[2]
-            try:
-                yield tensor_product(local_middle, spectator)
-            except SpaceError:
-                continue
+        try:
+            section = selected_section(domain, source)
+            if section is not None:
+                yield tensor_product(local_middle, section.spectator)
+        except SpaceError:
+            continue
 
 
 def _outputs(expr, source, memo, hint=_INFER):
@@ -415,6 +406,15 @@ def _outputs(expr, source, memo, hint=_INFER):
 
 def _composition_bindings(left, right, source, target, memo, hint):
     """A shared edge must be reached by one of its two incident maps."""
+    # Endpoint identities constrain a whole map. They must not first be
+    # compressed to a smaller tentative intermediate, which would contradict
+    # the complete-endpoint contract for general concrete maps.
+    if left.operation == "identity" and left.source == target:
+        yield from _bindings(right, source, target, memo, hint)
+        return
+    if right.operation == "identity" and right.source == source:
+        yield from _bindings(left, source, target, memo, hint)
+        return
     left_sources, ranges = _local_endpoints(left)
     domains, right_targets = _local_endpoints(right)
     if left_sources == right_targets and len(left_sources) == 1:
@@ -543,18 +543,18 @@ def place_group(expressions, source, *, target=_INFER):
 def _unique_binding(choices, output=attrgetter("target")):
     first = next(choices, None)
     if first is None:
-        raise _Absent("operator has no placement in the declared Hilbert space")
+        raise _Absent("operator has no placement with complete local endpoints in the declared Hilbert space")
     second = next(choices, None)
     if second is not None:
         if output(first) != output(second):
             raise SpaceError("ambiguous space placement; operator can also replace a tensor factor; specify target=")
-        raise SpaceError("ambiguous space placement; select the intended direct-sum sector with its inclusion")
+        raise SpaceError("ambiguous linear-map endpoints; specify the complete source and target")
     return first
 
 
 @lru_cache(maxsize=512)
 def map_occurrence(local_source, local_target, space, target=_INFER):
-    """Resolve one geometric site before constructing numerical or symbolic actions."""
+    """Resolve a complete physical action before constructing numerical arrays."""
     sites = map_occurrences(local_source, local_target, space, target)
     return _unique_binding(sites, output=itemgetter(0))
 
@@ -651,6 +651,11 @@ def contextual_binary(operation, left, right):
                               scoped=True)
     # A state fixes its entire domain. Missing factors cannot be invented.
     if right.source is UNIT:
+        if left.operation == "identity":
+            # An explicit output endpoint may be the unfinished left half of
+            # I_T @ ket @ I_S. Keep it unresolved until the input is supplied;
+            # it does not authorize inserting missing state amplitudes.
+            return Expression(operation, (left, right), OPEN, OPEN)
         raise SpaceError("composition requires matching physical endpoints; different-space bra and ket are not an inner product")
     return Expression(operation, (left, right), OPEN, OPEN)
 

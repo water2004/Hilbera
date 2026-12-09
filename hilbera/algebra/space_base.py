@@ -16,6 +16,12 @@ class Space(ABC):
     def dim(self):
         raise NotImplementedError
 
+    def inclusion(self, subspace):
+        """Canonical inclusion of an explicitly identified configuration subspace."""
+        from .spaces import inclusion
+
+        return inclusion(self, subspace)
+
     def __and__(self, other):
         if not isinstance(other, Space):
             return NotImplemented
@@ -37,6 +43,9 @@ class _UnitSpace(Space):
     @property
     def dim(self):
         return 1
+
+    def __hash__(self):
+        return hash(1)
 
     def __repr__(self):
         return "UNIT"
