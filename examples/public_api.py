@@ -13,6 +13,8 @@ def main():
     a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
     spin_a, spin_b = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
     spins = spin_a & spin_b
+    assert spins == spin_b & spin_a
+    np.testing.assert_allclose(hb.matrix(a1 & b0), hb.matrix(b0 & a1))
     raise_a, raise_b = a1 @ hb.dag(a0), b1 @ hb.dag(b0)
     excited_a, excited_b = a1 @ hb.dag(a1), b1 @ hb.dag(b1)
 
@@ -35,14 +37,22 @@ def main():
     create = one @ hb.dag(vacuum)
     envelope = hb.MHz(1.0) * (1 + .2 * hb.cos(hb.MHz(4.0) * hb.t))
     drive = hb.coherent(envelope * (excited_b @ (create + hb.dag(create))))
-    recorded = hb.evolve(pair & (field.inclusion(0) @ vacuum), drive, hb.ns(250), start=hb.ns(125))
+    field_vacuum = field.inclusion(vacuum_sector) @ vacuum
+    field_one = field.inclusion(one_sector) @ one
+    insert_field = field_vacuum @ hb.identity(spins)
+    remove_field = hb.dag(insert_field)
+    with_field = field_vacuum @ pair
+    np.testing.assert_allclose(hb.matrix(remove_field @ with_field), hb.matrix(pair))
+    prepared_density = hb.kraus_map(field_vacuum) @ hb.density(pair)
+    np.testing.assert_allclose(hb.matrix(prepared_density), hb.matrix(hb.density(with_field)))
+    recorded = hb.evolve(with_field, drive, hb.ns(250), start=hb.ns(125))
 
     rate, wait = .7, hb.ns(200)
     decay = hb.dissipator(sqrt(rate) * hb.dag(create))
     ensemble = hb.evolve(recorded, decay, wait)
     realization = hb.sample_evolution(recorded, decay, wait)
 
-    readout = hb.Instrument({"vacuum": hb.dag(field.inclusion(0) @ vacuum), "one": hb.dag(field.inclusion(1) @ one)})
+    readout = hb.Instrument({"vacuum": hb.dag(field_vacuum), "one": hb.dag(field_one)})
     outcomes = hb.measurement_outcomes(ensemble, readout)
     label, conditional = hb.measure(realization, readout)
     one_result = next(result for result in outcomes if result.outcome == "one")

@@ -6,12 +6,13 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     Instrument, HilbertSpace, Ket, SpaceError, dag, density, expectation, harmonic, identity,
-    instrument_map, kraus_map, matrix, measurement_outcomes, on, reorder,
+    instrument_map, kraus_map, matrix, measurement_outcomes, scalar_value,
 )
 from hilbera.maps import OperatorSpace
+from hilbera.algebra.placement import place
 
 
-def test_deferred_sum_and_product_preserve_the_order_supplied_by_the_state():
+def test_deferred_sum_and_product_use_the_same_physical_space_for_all_orders():
     a0, a1, b0, b1 = (Ket() for _ in range(4))
     A, B = HilbertSpace(a0, a1), HilbertSpace(b0, b1)
     X = a0 @ dag(a1) + a1 @ dag(a0)
@@ -23,7 +24,7 @@ def test_deferred_sum_and_product_preserve_the_order_supplied_by_the_state():
     Pab = np.kron(np.eye(2), matrix(P))
     explicit = np.exp(0.6j) * (Xab + Pab) + Pab
     assert_allclose(matrix(H, space=A & B, time=0.3), explicit)
-    assert_allclose(matrix(X @ P, space=B & A), np.kron(matrix(P), matrix(X)))
+    assert_allclose(matrix(X @ P, space=B & A), np.kron(matrix(X), matrix(P)))
 
     psi = ((a0 & b0) + (a1 & b1)) / sqrt(2)
     assert expectation(psi, P) == pytest.approx(0.5)
@@ -31,22 +32,20 @@ def test_deferred_sum_and_product_preserve_the_order_supplied_by_the_state():
     assert_allclose(matrix(P @ density(psi) @ P), matrix(0.5 * density(a1 & b1)))
 
 
-def test_noncontiguous_placement_and_ambiguous_or_absent_factors():
+def test_local_composite_support_is_resolved_by_identity():
     a0, a1, b0, c0, c1 = (Ket() for _ in range(5))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0), HilbertSpace(c0, c1)
-    op = on((a1 @ dag(a0)) @ (c0 @ dag(c1)), A & C)
+    op = ((a1 @ dag(a0)) @ (c0 @ dag(c1))) @ identity(A & C)
     psi = (a0 & b0) & c1
     assert_allclose(matrix(op @ psi), matrix((a1 & b0) & c0))
-    assert on(op, psi.space).source == psi.space
-    with pytest.raises(SpaceError, match="ambiguous"):
+    assert (op @ identity(psi.space)).source == psi.space
+    with pytest.raises(SpaceError):
         (a1 @ dag(a0)) @ (a0 & a1)
-    with pytest.raises(SpaceError, match="intermediate"):
-        op @ (c1 & a0)
+    assert_allclose(matrix(op @ (c1 & a0)), matrix(a1 & c0))
     O = A | C
-    assert_allclose(matrix(identity(A) @ (O.inclusion(0) @ a0)), matrix(O.inclusion(0) @ a0))
-    with pytest.raises(TypeError, match="not a state"):
-        on(a0, A & B)
-    assert_allclose(matrix(reorder(A & C, C & A, order=(1, 0)) @ (a0 & c1)), matrix(c1 & a0))
+    assert_allclose(matrix(identity(A) @ (O.inclusion(A) @ a0)), matrix(O.inclusion(A) @ a0))
+    assert_allclose(matrix(a0 @ b0), matrix(a0 & b0))
+    assert_allclose(matrix(a0 & c1), matrix(c1 & a0))
 
 
 def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
@@ -60,7 +59,7 @@ def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
         assert out[1].state.space == A & C
         expected = a1 & c0 if state is psi else density(a1 & c0)
         assert_allclose(matrix(out[1].state), matrix(expected))
-    assert measurement_outcomes(f0, read)[0].state is None  # no surviving degrees of freedom
+    assert scalar_value(measurement_outcomes(f0, read)[0].state) == 1
     weighted = instrument_map(read, 1, source=OperatorSpace(psi.space)) @ density(psi)
     assert_allclose(matrix(weighted), matrix(0.5 * density(a1 & c0)))
 
@@ -68,10 +67,10 @@ def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
 def test_linear_superoperator_lift_preserves_joint_coherences_without_completing_blocks():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
-    L = on(a0 @ dag(a0) + (a1 @ dag(a1)) @ (c0 @ dag(c1)), A & C)
+    L = (a0 @ dag(a0) + (a1 @ dag(a1)) @ (c0 @ dag(c1))) @ identity(A & C)
     psi = (((a0 & b0) & c0) + ((a1 & b1) & c1)) / sqrt(2)
     local = kraus_map((L,)) @ density(psi)
-    known = on(L, psi.space)
+    known = L @ identity(psi.space)
     assert_allclose(matrix(local), matrix(known @ density(psi) @ dag(known)))
 
     d0 = Ket()
@@ -84,7 +83,7 @@ def test_linear_superoperator_lift_preserves_joint_coherences_without_completing
     excited = A | C
     restricted = kraus_map((identity(excited),), source=OperatorSpace(excited, blocks=(A, C)))
     with pytest.raises(SpaceError, match="block-restricted"):
-        restricted @ density((excited.inclusion(0) @ a0) & b0)
+        restricted @ density((excited.inclusion(A) @ a0) & b0)
 
 
 def test_operator_algebra_uses_the_declared_sum_or_product():
@@ -100,7 +99,7 @@ def test_operator_algebra_uses_the_declared_sum_or_product():
     assert_allclose(matrix(interaction, space=A | B), np.zeros((4, 4)))
     assert_allclose(matrix(x @ dag(x) - dag(x) @ x), np.diag([1, -1]))
     assert_allclose(matrix(x**0, space=A | B), np.diag([1, 1, 0, 0]))
-    assert_allclose(matrix(on(x, A | B)**0), np.eye(4))
+    assert_allclose(matrix((x @ identity(A | B))**0), np.eye(4))
     with pytest.raises(TypeError):
         x & y
     with pytest.raises(TypeError):
@@ -117,12 +116,11 @@ def test_density_supplies_both_intermediate_endpoints_of_rectangular_sandwich():
     rho = density(psi)
     joint_k = np.kron([[1, -1j, 0]], np.eye(2))
     reference = joint_k @ matrix(rho)
-    assert on(rho, rho.space) is rho
-    k = on(k, source)
+    k = k @ identity(source)
     left, right = k @ rho, rho @ dag(k)
     assert (left.source, left.target) == (source & record, target & record)
     assert_allclose(matrix(left), reference)
-    assert_allclose(matrix(on(k, source) @ rho @ dag(k)), reference @ joint_k.conj().T)
+    assert_allclose(matrix(k @ rho @ dag(k)), reference @ joint_k.conj().T)
     assert_allclose(matrix(dag(left)), reference.conj().T)
     assert_allclose(matrix(right), reference.conj().T)
     assert_allclose(matrix(left @ dag(k)), reference @ joint_k.conj().T)
@@ -134,7 +132,7 @@ def test_shared_rectangular_subexpression_binds_once():
     expression = (b @ dag(a)) @ (d @ dag(c))
     for _ in range(25):
         expression = expression + expression
-    node = on(expression, A & C, target=B & D)._expression
+    node = place(expression._expression, A & C, target=B & D)
     for _ in range(25):
         assert node.args[0] is node.args[1]
         node = node.args[0]
@@ -145,9 +143,9 @@ def test_joint_scope_is_checked_against_every_operand_independent_of_grouping():
 
     a, b, c = (HilbertSpace(Ket(), Ket()) for _ in range(3))
     joint = (a & b) & c
-    x = on(a.basis[0] @ dag(a.basis[1]), a)
+    x = a.basis[0] @ dag(a.basis[1])
     y = b.basis[1] @ dag(b.basis[0])
-    z = on(c.basis[1] @ dag(c.basis[1]), joint)
+    z = (c.basis[1] @ dag(c.basis[1])) @ identity(joint)
     small = x + y
     with pytest.raises(SpaceError, match="supply"):
         matrix(small)
@@ -175,5 +173,5 @@ def test_adjacent_local_maps_compose_even_across_open_product_parentheses():
     for product in ((b_to_c @ a_to_b) @ p_to_q, b_to_c @ (a_to_b @ p_to_q),
                     b_to_c @ dag(dag(p_to_q) @ dag(a_to_b)),
                     b_to_c @ (1j * (a_to_b @ p_to_q)) / 1j):
-        assert_allclose(matrix(on(product, source, target=target)), reference)
-        assert_allclose(matrix(on(dag(product), target, target=source)), reference.conj().T)
+        assert_allclose(matrix(identity(target) @ product @ identity(source)), reference)
+        assert_allclose(matrix(identity(source) @ dag(product) @ identity(target)), reference.conj().T)

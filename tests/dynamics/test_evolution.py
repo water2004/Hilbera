@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     DensityOperator, HilbertSpace, Ket, SpaceError, coherent, dag, density,
-    dissipator, evolution_map, evolve, sample_evolution, expectation, matrix, on, partial_trace,
+    dissipator, evolution_map, evolve, sample_evolution, expectation, matrix, identity, partial_trace,
     time_coefficient, trace,
 )
 
@@ -21,10 +21,10 @@ def test_rectangular_transition_drives_in_the_declared_sum():
     dynamics = coherent(pi / 2 * transition) + coherent(pi / 2 * dag(transition))
     with pytest.raises(SpaceError, match="source layout"):
         _ = evolution_map(dynamics, 1.0).source_layout
-    result = evolve(O.inclusion(0) @ g, dynamics, 1.0)
+    result = evolve(O.inclusion(G) @ g, dynamics, 1.0)
     assert isinstance(result, Ket)
     assert result.space == O
-    assert_allclose(matrix(result), -1j * matrix(O.inclusion(1) @ ey), atol=1e-12)
+    assert_allclose(matrix(result), -1j * matrix(O.inclusion(E) @ ey), atol=1e-12)
 
 
 def test_local_dynamics_lift_only_into_a_compatible_state():
@@ -35,7 +35,7 @@ def test_local_dynamics_lift_only_into_a_compatible_state():
     psi = e & n
     model = coherent(H) + dissipator(L)
     result = evolve(psi, model, 0.5)
-    expected = evolve(psi, coherent(on(H, O & N)) + dissipator(on(L, O & N)), 0.5)
+    expected = evolve(psi, coherent(H @ identity(O & N)) + dissipator(L @ identity(O & N)), 0.5)
     assert_allclose(matrix(result), matrix(expected))
     with pytest.raises(SpaceError):
         evolve(n, dissipator(L), 0.5)

@@ -149,15 +149,16 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     assert branch.probability == pytest.approx(np.vdot(column, column).real)
     assert_allclose(hb.matrix(branch.state).ravel(), column / np.linalg.norm(column))
 
-    repeated = (a & k) & k
-    with pytest.raises(hb.SpaceError, match="ambiguous"):
-        hb.on(bra, repeated)
+    other = hb.HilbertSpace(hb.Ket(), hb.Ket())
+    distinct = (a & k) & other
     x = amplitude.reshape(8, 4)[:, 0]
-    for axes, expected in (((0, 1), x.reshape(2, 2, 2)[0, 1, :]),
-                           ((0, 2), x.reshape(2, 2, 2)[0, :, 1])):
-        actual = hb.on(bra, repeated, axes=axes) @ hb.ket(x, space=repeated)
-        assert actual.space is k
+    state = hb.ket(x, space=distinct)
+    for record, expected in ((a.basis[0] & k.basis[1], x.reshape(2, 2, 2)[0, 1, :]),
+                             (a.basis[0] & other.basis[1], x.reshape(2, 2, 2)[0, :, 1])):
+        actual = hb.dag(record) @ state
         assert_allclose(hb.matrix(actual).ravel(), expected)
+    with pytest.raises(hb.SpaceError):
+        (a & k) & k
 
 
 def test_destructive_sandwich_accepts_the_local_bra_on_either_side():

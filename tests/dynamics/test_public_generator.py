@@ -46,9 +46,9 @@ def test_symbolic_instrument_and_ordered_selectors_survive_pickling():
     branch = hb.evolution_map(model, .3, no_jump=1) @ hb.density(state)
     assert_allclose(hb.matrix(branch), np.diag([(1 - exp(-.6)) / 2, exp(-.6)]))
     possibilities = hb.measurement_outcomes(state, instrument)
-    assert [(r.outcome, r.probability, r.state) for r in possibilities] == [
-        ("ground", 0, None), ("excited", 1, None),
-    ]
+    assert [(r.outcome, r.probability) for r in possibilities] == [("ground", 0), ("excited", 1)]
+    assert possibilities[0].state is None
+    assert hb.scalar_value(possibilities[1].state) == 1
     with pytest.raises(ValueError, match="distinct collapse"):
         hb.evolution_map(model, .3, no_jump=model.channels[0]) @ hb.density(state)
 

@@ -5,35 +5,23 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from itertools import accumulate
 from typing import TYPE_CHECKING
 
 from ..algebra.expression import OPEN
-from ..algebra.linear import Operator, SpaceError
-from ..algebra.spaces import Space, SumSpace, require_space
+from ..algebra.linear import Operator, Scalar, SpaceError
+from ..algebra.spaces import UNIT, Space, SumSpace, require_space, sectors
 from .basis_order import column_permutation, invert_indices, tensor_geometry
-from .coordinates import matrix, operator
+from .coordinates import _hilbert_matrix, matrix, operator
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
 
 
-def _covers_sum(space: Space, blocks: tuple[Space, ...]) -> bool:
+def _covers_sum(space, blocks):
     if not isinstance(space, SumSpace):
         return False
-    # A nested direct sum may be retained whole, or split into its children.
-    pending = [space.right, space.left]
-    for block in blocks:
-        while pending:
-            part = pending.pop()
-            if part == block:
-                break
-            if not isinstance(part, SumSpace):
-                return False
-            pending.extend((part.right, part.left))
-        else:
-            return False
-    return not pending
+    parts = tuple(part for block in blocks for part in sectors(block))
+    return len(parts) == len(set(parts)) and set(parts) == set(sectors(space))
 
 
 @dataclass(frozen=True, init=False)
@@ -49,7 +37,7 @@ class OperatorSpace:
         for block in blocks:
             require_space(block)
         if blocks and not _covers_sum(space, blocks):
-            raise SpaceError("blocks must cover the declared direct sum in order")
+            raise SpaceError("blocks must partition the declared direct-sum sectors exactly once")
         object.__setattr__(self, "space", space)
         object.__setattr__(self, "blocks", blocks)
 
@@ -66,15 +54,22 @@ class OperatorSpace:
         return sum(block.dim**2 for block in self.blocks) if self.blocks else self.space.dim**2
 
     @cached_property
+    def _block_rows(self):
+        """Each block's canonical coordinates in the ambient Hilbert basis."""
+        if not self.blocks:
+            return (tuple(range(self.space.dim)),)
+        offsets, offset = {}, 0
+        for part in sectors(self.space):
+            offsets[part] = offset
+            offset += part.dim
+        return tuple(tuple(offsets[part] + i for part in sectors(block) for i in range(part.dim))
+                     for block in self.blocks)
+
+    @cached_property
     def _positions(self):
         if self.blocks:
-            offset = 0
-            parts = []
-            for block in self.blocks:
-                positions = range(offset, offset + block.dim)
-                parts.extend(r + c * self.space.dim for c in positions for r in positions)
-                offset += block.dim
-            return tuple(parts)
+            return tuple(row + col * self.space.dim for positions in self._block_rows
+                         for col in positions for row in positions)
         return range(self.dim)
 
     @cached_property
@@ -108,12 +103,14 @@ class OperatorSpace:
             flat = coords
         return flat.reshape((self.space.dim, self.space.dim), order="F")
 
-    def encode(self, op: Operator, *, check: bool = True, backend=None, device=None, precision=None) -> NDArray:
+    def encode(self, op: Operator | Scalar, *, check: bool = True, backend=None, device=None, precision=None) -> NDArray:
         """Extract coordinates; allow off-block projection only with check=False."""
         if not isinstance(check, bool):
             raise TypeError("check must be True or False")
+        if isinstance(op, Scalar) and self.space is UNIT:
+            return self._pack(_hilbert_matrix(op, None, backend, device, precision), check=check)
         if not isinstance(op, Operator):
-            raise TypeError("encode requires an Operator")
+            raise TypeError("encode requires an Operator, or a Scalar on the tensor unit")
         space = self.space if op._expression.source is OPEN else None
         if space is None and (op.source != self.space or op.target != self.space):
             raise SpaceError("operator must act on the layout's declared space")
@@ -149,10 +146,10 @@ def includes_layout(target, source):
     if not target.blocks or target == source:
         return True
     if not source.blocks:
-        return False
+        return len(target.blocks) == 1 and target.blocks[0] == target.space
 
-    boundaries = set(accumulate(block.dim for block in source.blocks))
-    return all(end in boundaries for end in accumulate(block.dim for block in target.blocks))
+    groups = tuple(frozenset(sectors(block)) for block in target.blocks)
+    return all(any(set(sectors(block)).issubset(group) for group in groups) for block in source.blocks)
 
 
 def expand_layout(source, target, columns, exe):

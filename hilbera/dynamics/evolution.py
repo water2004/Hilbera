@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from math import isfinite, sqrt
 from numbers import Integral
 
+from ..algebra.space_base import UNIT
 from ..algebra.linear import Ket, Operator, real
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator
@@ -132,7 +133,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     else:
         for left, interval in segments:
             coords = normalize(prepared.generator.coherent(coords, left, interval, **options))
-    return numeric_value(coords, exe, None if pure else space, space, positive=not pure, normalized=True,
+    return numeric_value(coords, exe, UNIT if pure else space, space, positive=not pure, normalized=True,
                          single_history=single)
 
 

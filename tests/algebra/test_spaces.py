@@ -7,7 +7,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     Basis, Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
-    expectation, identity, ket, matrix, on, operator, partial_trace, reorder, scalar_value, swap, trace,
+    expectation, identity, ket, matrix, operator, partial_trace, scalar_value, trace,
 )
 
 
@@ -45,39 +45,42 @@ def test_dirac_operator_stays_rectangular_until_given_an_enclosing_space():
         matrix(H)
     assert_allclose(matrix(d @ d, space=G | E), np.zeros((3, 3)))
     O = G | E
-    T = O.inclusion(1) @ d @ dag(O.inclusion(0))
+    T = O.inclusion(E) @ d @ dag(O.inclusion(G))
     assert T.source == T.target == O
     assert_allclose(matrix(H, space=O), matrix(T + dag(T)))
-    assert_allclose(matrix(T @ (O.inclusion(0) @ g)), matrix(O.inclusion(1) @ ey))
-    assert_allclose(matrix(dag(T) @ (O.inclusion(1) @ ey)), matrix(O.inclusion(0) @ g))
+    assert_allclose(matrix(T @ (O.inclusion(G) @ g)), matrix(O.inclusion(E) @ ey))
+    assert_allclose(matrix(dag(T) @ (O.inclusion(E) @ ey)), matrix(O.inclusion(G) @ g))
 
 
-def test_direct_sum_vectors_operators_and_duplicate_summands():
-    s, t = Ket(), Ket()
-    S = HilbertSpace(s, t)
-    O = S | S
-    assert_allclose(matrix(O.inclusion(0) @ s), [[1], [0], [0], [0]])
-    assert_allclose(matrix(O.inclusion(1) @ s), [[0], [0], [1], [0]])
-    v = s | t
-    assert v.space == O
-    assert_allclose(matrix(v), [[1], [0], [0], [1]])
-    assert_allclose(matrix(dag(s) | dag(t)), matrix(dag(v)))
-    assert scalar_value(dag(v) @ v) == 2
+def test_direct_sum_vectors_operators_and_distinct_summands():
+    s, t, u, v = Ket(), Ket(), Ket(), Ket()
+    S, T = HilbertSpace(s, t), HilbertSpace(u, v)
+    O = S | T
+    assert_allclose(matrix(O.inclusion(S) @ s), [[1], [0], [0], [0]])
+    assert_allclose(matrix(O.inclusion(T) @ u), [[0], [0], [1], [0]])
+    state = s | v
+    assert state.space == O
+    assert_allclose(matrix(state), [[1], [0], [0], [1]])
+    assert_allclose(matrix(dag(s) | dag(v)), matrix(dag(state)))
+    assert scalar_value(dag(state) @ state) == 2
     z = s @ dag(s) - t @ dag(t)
-    assert_allclose(matrix(O.inclusion(0) @ z @ dag(O.inclusion(0)) + O.inclusion(1) @ dag(O.inclusion(1))), np.diag([1, -1, 1, 1]))
+    assert_allclose(matrix(O.inclusion(S) @ z @ dag(O.inclusion(S)) + O.inclusion(T) @ dag(O.inclusion(T))), np.diag([1, -1, 1, 1]))
+    with pytest.raises(SpaceError):
+        S | S
 
 
-def test_composite_children_and_sector_inclusion_have_distinct_types():
+def test_composite_parts_and_sector_inclusion_have_distinct_types():
     A, B = HilbertSpace(Ket()), HilbertSpace(Ket(), Ket())
     sectors = A | B
     for composite in (A & B, sectors):
-        assert composite.left is A and composite.right is B
-    for index, child in enumerate((A, B)):
-        include = sectors.inclusion(index)
-        assert include.source is child and include.target is sectors
+        assert set(composite.parts) == {A, B}
+        assert not hasattr(composite, "left") and not hasattr(composite, "right")
+    for child in (A, B):
+        include = sectors.inclusion(child)
+        assert include.source == child and include.target == sectors
         assert_allclose(matrix(dag(include) @ include), np.eye(child.dim))
     for invalid in (True, -1, 2):
-        with pytest.raises(ValueError, match="sector index"):
+        with pytest.raises((TypeError, ValueError, SpaceError)):
             sectors.inclusion(invalid)
 
 
@@ -87,61 +90,49 @@ def test_tensor_order_grouping_and_explicit_identities():
     x = a1 @ dag(a0) + a0 @ dag(a1)
     psi = a0 & b1
     assert_allclose(matrix(x @ psi), matrix(a1 & b1))
-    with pytest.raises(SpaceError, match="intermediate"):
-        on(x, B & A) @ psi
+    assert_allclose(matrix((x @ identity(B & A)) @ psi), matrix(a1 & b1))
     same = identity(A & (B & C)) @ ((a0 & b1) & c0)
     assert same.space == (A & B) & C
     assert_allclose(matrix(same), matrix((a0 & b1) & c0))
-    associate = reorder((A & B) & C, A & (B & C))
-    grouped = associate @ (((a0 & b1) & c0) + 1j * ((a1 & b0) & c1))
+    grouped = ((a0 & b1) & c0) + 1j * ((a1 & b0) & c1)
     assert grouped.space == A & (B & C)
     assert_allclose(matrix(grouped), matrix((a0 & (b1 & c0)) + 1j * (a1 & (b0 & c1))))
-    assert_allclose(matrix(on(x, A & B) @ psi), matrix(a1 & b1))
-    exchange = swap(A, B)
-    assert_allclose(matrix(exchange @ psi), matrix(b1 & a0))
-    assert_allclose(matrix(dag(exchange) @ exchange), np.eye(4))
+    assert_allclose(matrix(b1 & a0), matrix(psi))
 
 
-def test_tensor_reorder_moves_heterogeneous_factors_and_keeps_sums_whole():
-    a0, a1, b0, b1, b2 = (Ket() for _ in range(5))
-    A, B = HilbertSpace(a0, a1), HilbertSpace(b0, b1, b2)
-    C = A | A
-    c = C.inclusion(1) @ a1
-    source, target = (A & B) & C, C & (A & B)
-    psi = (a1 & b0) & c
-    permute = reorder(source, target, order=(2, 0, 1))
-    expected = c & (a1 & b0)
-    assert permute.source is source and permute.target is target
-    assert_allclose(matrix(permute @ psi), matrix(expected))
-    assert_allclose(matrix(swap(A & B, C) @ psi), matrix(expected))
-    with pytest.raises(SpaceError, match="factors"):
-        reorder(source, target)
-    other = HilbertSpace(Ket(), Ket())
-    with pytest.raises(SpaceError, match="factors"):
-        reorder(source, C & (other & B), order=(2, 0, 1))
+def test_tensor_permutations_keep_independent_sum_factors_whole():
+    A, B, C, D = (HilbertSpace(*(Ket() for _ in range(n))) for n in (2, 3, 2, 1))
+    sectors = C | D
+    c = sectors.inclusion(C) @ C.basis[1]
+    source, target = (A & B) & sectors, sectors & (B & A)
+    assert source == target
+    psi = (A.basis[1] & B.basis[0]) & c
+    assert_allclose(matrix(psi), matrix(c & (B.basis[0] & A.basis[1])))
+    with pytest.raises(SpaceError):
+        (A & B) & (A | D)
 
 
-def test_tensor_reorder_uses_explicit_positions_for_repeated_factors():
+def test_repeated_physical_factor_requires_a_distinct_declaration():
     a, b = Ket(), Ket()
     S = HilbertSpace(a, b)
-    pair = S & S
-    assert_allclose(matrix(reorder(pair, pair) @ (a & b)), matrix(a & b))
-    assert_allclose(matrix(reorder(pair, pair, order=(1, 0)) @ (a & b)), matrix(b & a))
-    with pytest.raises(ValueError, match="permutation"):
-        reorder(pair, pair, order=(0, 0))
+    with pytest.raises(SpaceError):
+        S & S
+    with pytest.raises(SpaceError):
+        a & b
+    T = HilbertSpace(Ket(), Ket())
+    assert (a & T.basis[1]).space == S & T
 
 
 def test_remove_and_insert_a_fixed_ket_without_reordering():
     a0, a1, c0, c1 = (Ket() for _ in range(4))
     A, C = HilbertSpace(a0, a1), HilbertSpace(c0, c1)
-    remove = on(dag(c1), A & C)
+    remove = dag(c1 @ identity(A))
     assert isinstance(remove, Operator)
     assert remove.source == A & C and remove.target is A
     assert_allclose(matrix(remove), [[0, 1, 0, 0], [0, 0, 0, 1]])
     assert_allclose(matrix(remove @ (a1 & c1)), matrix(a1))
     assert_allclose(matrix(dag(remove) @ a0), matrix(a0 & c1))
-    with pytest.raises(SpaceError):
-        remove @ (c1 & a1)
+    assert_allclose(matrix(remove @ (c1 & a1)), matrix(a1))
 
     outer = a0 @ dag(c1)
     assert outer.source is C and outer.target is A
@@ -154,14 +145,14 @@ def test_equal_dimensions_and_scalar_objects_do_not_imply_compatibility():
     A, B = HilbertSpace(a), HilbertSpace(b)
     with pytest.raises(SpaceError, match="addition"):
         a + b
-    with pytest.raises(SpaceError, match="intermediate"):
+    with pytest.raises(SpaceError):
         dag(a) @ b
     with pytest.raises(TypeError):
         identity(A) + 1
     overlap = dag(a) @ a
     assert isinstance(overlap, Scalar)
     assert scalar_value((1 + overlap) * dag(overlap)) == 2
-    with pytest.raises(SpaceError, match="intermediate"):
+    with pytest.raises(SpaceError):
         identity(A) @ (overlap * b)
     with pytest.raises(SpaceError, match="addition"):
         overlap + identity(A)
@@ -228,7 +219,7 @@ def test_density_construction_defers_trace_and_positivity_checks():
         expectation(psi, identity(HilbertSpace(Ket(), Ket())))
 
 
-def test_partial_trace_discards_group_or_nested_factor_without_flattening_space():
+def test_partial_trace_discards_group_or_factor_by_physical_identity():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     psi = ((a0 & (b0 & c1)) + 1j * (a1 & (b1 & c1))) / sqrt(2)
@@ -240,16 +231,17 @@ def test_partial_trace_discards_group_or_nested_factor_without_flattening_space(
         assert marginal.space is A
         assert_allclose(matrix(marginal), np.eye(2) / 2, atol=1e-12)
 
-        pair = partial_trace(state, over=(1, 1))
+        pair = partial_trace(state, over=C)
         assert pair.space == A & B
         assert_allclose(matrix(pair), matrix(density(bell)), atol=1e-12)
 
 
-def test_partial_trace_requires_a_path_for_repeated_factors():
-    a, b = Ket(), Ket()
-    S = HilbertSpace(a, b)
-    psi = a & b
-    with pytest.raises(SpaceError):
-        partial_trace(psi, over=S)
-    assert_allclose(matrix(partial_trace(psi, over=(0,))), matrix(density(b)))
-    assert_allclose(matrix(partial_trace(psi, over=(1,))), matrix(density(a)))
+def test_partial_trace_uses_physical_identity_and_rejects_integer_paths():
+    a, b, c, d = Ket(), Ket(), Ket(), Ket()
+    S, T = HilbertSpace(a, b), HilbertSpace(c, d)
+    psi = a & d
+    assert_allclose(matrix(partial_trace(psi, over=S)), matrix(density(d)))
+    assert_allclose(matrix(partial_trace(psi, over=T)), matrix(density(a)))
+    for invalid in ((0,), (1,)):
+        with pytest.raises((TypeError, ValueError, SpaceError)):
+            partial_trace(psi, over=invalid)

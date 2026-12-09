@@ -6,7 +6,8 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from ..algebra.linear import Ket
+from ..algebra.linear import Ket, Scalar, _scalar
+from ..algebra.space_base import UNIT
 from ..algebra.spaces import factors
 from ..algebra.states import DensityOperator
 from ..numerics.basis_order import ket_permutation
@@ -23,11 +24,11 @@ from .instrument import Instrument, kraus_tensor_factors, place_instrument
 class MeasurementOutcome:
     """An instrument label, Born probability, and normalized surviving state.
 
-    Zero probability or destruction of the entire input leaves no state.
+    Zero probability leaves no state. A complete contraction returns the unit scalar.
     """
     outcome: Hashable
     probability: float
-    state: State | None
+    state: State | Scalar | None
 
 
 @lru_cache(maxsize=32)
@@ -60,26 +61,31 @@ def _instrument_storage(instrument):
 def _prepared(state, instrument, backend, device, precision):
     if not isinstance(instrument, Instrument):
         raise TypeError("expected an Instrument")
-    if not isinstance(state, (Ket, DensityOperator)):
-        raise TypeError("expected a Ket or DensityOperator")
+    if not isinstance(state, (Ket, DensityOperator, Scalar)):
+        raise TypeError("expected a Ket, DensityOperator or unit scalar state")
     owners, single = _instrument_storage(instrument)
     exe = execution(backend, device=device, precision=precision, owners=owners | storage_owners(state._expression))
-    coords = state_data(state, exe)
+    if isinstance(state, Scalar):
+        coords = lowerer(exe)(state._expression)
+        exe.runtime.validate(coords, False, True, exe.state_tolerance(1))
+    else:
+        coords = state_data(state, exe)
     single = single or single_history(state._expression)
-    placed = place_instrument(instrument, state.space)
-    geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space, placed.target)
-    spectators = state.space.dim // instrument.source.dim if geometry is not None else 1
+    space = UNIT if isinstance(state, Scalar) else state.space
+    placed = place_instrument(instrument, space)
+    geometry = kraus_tensor_factors(instrument.source, instrument.target, space, placed.target)
+    spectators = space.dim // instrument.source.dim if geometry is not None else 1
     if spectators == 1:
         return coords, placed, exe, _compile(placed, exe), None, single
     axes, output_axes = geometry
     if isinstance(state, Ket):
-        if _trailing_axes(state.space, axes):
+        if _trailing_axes(space, axes):
             coords = coords.view(instrument.source.dim, spectators)
         else:
-            gather, _, active, rest = ket_permutation(exe, state.space, axes)
+            gather, _, active, rest = ket_permutation(exe, space, axes)
             coords = exe.runtime.gather(coords, gather, active, rest)
     else:
-        coords = grouped_density(exe, coords.view(state.space.dim**2, 1), state.space, axes)
+        coords = grouped_density(exe, coords.view(space.dim**2, 1), space, axes)
     return coords, placed, exe, _compile(instrument, exe, spectators), output_axes, single
 
 
@@ -89,8 +95,8 @@ def _trailing_axes(space, axes):
 
 
 def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
-    if target is None:
-        return None
+    if target is UNIT:
+        return _scalar(1)
     if axes is not None:
         r, d = exe.runtime, target.dim
         if not axes:
@@ -108,16 +114,16 @@ def _conditional(values, pure, target, exe, axes, input_pure, prepared, single):
     # numerically positive, and conditioning can amplify its small defects.
     if not input_pure:
         prepared.validate_mixed(values, exe.state_tolerance(target.dim, single_history=single))
-    return numeric_value(values, exe, None if pure else target, target, normalized=True, positive=not pure,
+    return numeric_value(values, exe, UNIT if pure else target, target, normalized=True, positive=not pure,
                          single_history=single)
 
 
-def measurement_outcomes(state: State, instrument: Instrument, *, backend=None, device=None,
+def measurement_outcomes(state: State | Scalar, instrument: Instrument, *, backend=None, device=None,
                          precision=None) -> tuple[MeasurementOutcome, ...]:
     """Return probabilities and conditioned states; impossible outcomes have no state."""
     coords, instrument, exe, prepared, axes, single = _prepared(state, instrument, backend, device, precision)
     input_pure = isinstance(state, Ket)
-    numerical = prepared.outcomes(coords, input_pure, exe.state_tolerance(state.space.dim, single_history=single))
+    numerical = prepared.outcomes(coords, input_pure, exe.state_tolerance(1 if isinstance(state, Scalar) else state.space.dim, single_history=single))
     return tuple(
         MeasurementOutcome(key, p, _conditional(a, pure, instrument.target, exe, axes, input_pure, prepared,
                                                 single) if p else None)
@@ -125,8 +131,8 @@ def measurement_outcomes(state: State, instrument: Instrument, *, backend=None, 
     )
 
 
-def measure(state: State, instrument: Instrument, *, rng=None, backend=None, device=None,
-            precision=None) -> tuple[Hashable, State | None]:
+def measure(state: State | Scalar, instrument: Instrument, *, rng=None, backend=None, device=None,
+            precision=None) -> tuple[Hashable, State | Scalar | None]:
     """Sample an outcome from the continuing stream; do not refine it implicitly."""
     if rng is not None and not callable(getattr(rng, "random", None)):
         raise TypeError("rng must provide random()")
@@ -134,6 +140,6 @@ def measure(state: State, instrument: Instrument, *, rng=None, backend=None, dev
     draw = -1 if rng is None else uniform(rng)
     input_pure = isinstance(state, Ket)
     index, value, pure = prepared.sample(coords, input_pure, draw,
-                                         exe.state_tolerance(state.space.dim, single_history=single))
+                                         exe.state_tolerance(1 if isinstance(state, Scalar) else state.space.dim, single_history=single))
     return tuple(instrument.outcomes)[index], _conditional(value, pure, instrument.target, exe, axes, input_pure,
                                                           prepared, single)

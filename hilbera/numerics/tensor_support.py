@@ -5,9 +5,9 @@ from functools import lru_cache, reduce
 from operator import and_
 
 from ..algebra.expression import Expression, is_endomorphism
-from ..algebra.linear import _tensor, dag, from_node
+from ..algebra.linear import _tensor
 from ..algebra.placement import tensor_lift
-from ..algebra.spaces import Space, TensorSpace, factors, identity, reorder
+from ..algebra.spaces import UNIT, Space, TensorSpace, factors, identity
 from .fourier import linear_summands
 
 
@@ -22,38 +22,11 @@ def _on_axes(action, space, axes):
     return tensor_lift(expr, space, tuple(axes.index(axis) for axis in support))
 
 
-def _permuted_action(left, right, space):
-    if left.operation == "compose":
-        inverse, middle = left.args
-        permutation = right
-    elif right.operation == "compose":
-        middle, permutation = right.args
-        inverse = left
-    else:
-        return None
-    if (permutation.operation != "reorder" or inverse.operation != "dag"
-            or inverse.args[0] is not permutation or not is_endomorphism(middle)):
-        return None
-    support, local = _tensor_action(middle)
-    axes = tuple(permutation.args[1][i] for i in support)
-    ordered = tuple(sorted(axes))
-    if axes != ordered:
-        leaves = factors(space)
-        active = reduce(and_, (leaves[i] for i in ordered))
-        change = reorder(local.source, active, order=tuple(axes.index(i) for i in ordered))
-        local = (change @ from_node(local) @ dag(change))._expression
-    return ordered, local
-
-
 @lru_cache(maxsize=512)
 def _tensor_action(expr):
     """Factor out proven identity spectators from a bound endomorphism."""
     space = expr.source
     leaves = factors(space)
-    if expr.operation == "compose":
-        permuted = _permuted_action(*expr.args, space)
-        if permuted is not None:
-            return permuted
     match expr.operation, expr.args:
         case "identity", _:
             return (), expr
@@ -63,18 +36,18 @@ def _tensor_action(expr):
         case "tensor", (left, right) if is_endomorphism(left) and is_endomorphism(right):
             a, local_left = _tensor_action(left)
             b, local_right = _tensor_action(right)
-            offset = len(factors(left.source))
-            b = tuple(offset + i for i in b)
+            a = tuple(leaves.index(factors(left.source)[i]) for i in a)
+            b = tuple(leaves.index(factors(right.source)[i]) for i in b)
             if not a:
                 return b, local_right
             if not b:
                 return a, local_left
             if local_left is left and local_right is right:
-                return a + b, expr
-            return a + b, _tensor(local_left, local_right)
+                return tuple(sorted(a + b)), expr
+            return tuple(sorted(a + b)), _tensor(local_left, local_right)
         case operation, args if operation in ("add", "compose", "scale", "dag", "power"):
             operands = tuple((i, arg) for i, arg in enumerate(args)
-                             if isinstance(arg, Expression) and arg.source is not None)
+                             if isinstance(arg, Expression) and arg.source is not UNIT)
             if all(arg.source == arg.target == space for _, arg in operands):
                 actions = tuple(_tensor_action(arg) for _, arg in operands)
                 # Nontrivial combinations of identities may still carry scalar values.
@@ -93,8 +66,8 @@ def local_terms(
 ) -> tuple[tuple[int, ...], Space, tuple[Expression, ...], tuple[Expression, ...]] | None:
     """Find the common support of terms already bound to the input space.
 
-    Each collapse expression remains one channel. Explicit conjugation by
-    a known permutation reindexes support; opaque joint operations are not factored.
+    Each collapse expression remains one channel. Physical identities locate
+    canonical numerical axes; opaque joint operations are not factored.
     """
     if not isinstance(space, TensorSpace):
         return None

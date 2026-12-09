@@ -38,7 +38,7 @@ def test_conditioning_rejects_amplified_negative_population(precision, trusted_i
     if trusted_input:
         spectator = hb.Ket()
         space = hb.HilbertSpace(spectator)
-        joint = hb.density(hb.on(rho @ hb.density(spectator), rho.space & space))
+        joint = hb.density((rho @ hb.density(spectator)) @ hb.identity(rho.space & space))
         stored = hb.evolve(joint, hb.coherent(hb.zero(joint.space)), 0)
         rho = hb.partial_trace(stored, over=space)
         assert rho._positive_by_construction
@@ -57,7 +57,7 @@ def test_very_rare_mixed_outcome_preserves_spectator_coherences(precision):
     spectator = hb.HilbertSpace(a, b)
     hb.HilbertSpace(g, e)
     rho = hb.density(0.9 * hb.density((2 * a + b) / sqrt(5)) + 0.1 * hb.density(a))
-    state = hb.density(hb.on(rho @ hb.density(g), spectator & g.space))
+    state = hb.density((rho @ hb.density(g)) @ hb.identity(spectator & g.space))
     amplitude = 1e-17 if precision == "fp32" else 1e-140
     instrument = hb.Instrument({
         "rare": amplitude * hb.dag(g),

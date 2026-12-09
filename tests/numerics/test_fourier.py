@@ -2,9 +2,10 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, on, operator, time_coefficient
+from hilbera import HilbertSpace, Ket, at_time, dag, harmonic, matrix, identity, operator, time_coefficient
 from hilbera.algebra.expression import Expression, evaluate_scalar
 from hilbera.algebra.linear import from_node
+from hilbera.algebra.placement import place
 from hilbera.numerics.coordinates import export_array, upload_array
 from hilbera.numerics.execution import _core_module, execution
 from hilbera.numerics.fourier import operator_modes, operator_terms, period
@@ -59,7 +60,7 @@ def test_direct_sum_keeps_rectangular_blocks_and_separate_frequencies():
     a, b, c, d = (space_of(dim) for dim in (2, 1, 1, 3))
     x = operator([[2, 3j]], source=a, target=b)
     y = operator([[4], [5], [6]], source=c, target=d)
-    coefficients = modes(on(harmonic(2) * x + harmonic(-3) * y, a | c, target=b | d))
+    coefficients = modes(identity(b | d) @ (harmonic(2) * x + harmonic(-3) * y) @ identity(a | c))
     assert coefficients.keys() == {2, -3}
     expected = np.zeros((4, 3), dtype=complex)
     expected[:1, :2] = [[2, 3j]]
@@ -107,7 +108,7 @@ def test_sum_sector_inclusion_is_zero_extension():
     a, b = space_of(2), space_of(1)
     space = a | b
     transfer = harmonic(3) * (b.basis[0] @ dag(a.basis[1]))
-    embedded = space.inclusion(1) @ transfer @ dag(space.inclusion(0))
+    embedded = space.inclusion(b) @ transfer @ dag(space.inclusion(a))
     coefficients = modes(embedded)
     assert coefficients.keys() == {3}
     assert_array_equal(coefficients[3], [[0, 0, 0], [0, 0, 0], [0, 1, 0]])
@@ -115,8 +116,11 @@ def test_sum_sector_inclusion_is_zero_extension():
 
 @pytest.mark.parametrize("axes", [(0, 2), (0, 1)])
 def test_lift_extends_each_coefficient_in_declared_order(axes):
-    a, b, c = space_of(2), space_of(3), space_of(2)
-    local, ambient = a & c, a & (b & c) if axes == (0, 2) else (a & c) & b
+    if axes == (0, 2):
+        a, b, c = space_of(2), space_of(3), space_of(2)
+    else:
+        a, c, b = space_of(2), space_of(2), space_of(3)
+    local, ambient = a & c, a & (b & c)
     x = np.arange(16).reshape(4, 4) + 2j
     diagonal = (a.basis[0] & c.basis[1]) @ dag(a.basis[0] & c.basis[1])
     value = harmonic(-3) * operator(x, source=local, target=local) + diagonal
@@ -137,7 +141,7 @@ def test_unsupported_callback_is_never_sampled():
 
     a, b = space_of(2), space_of(1)
     opaque = time_coefficient(callback) * (a.basis[0] @ dag(a.basis[1]))
-    value = on(opaque + harmonic(4) * (b.basis[0] @ dag(b.basis[0])), a | b)**2
+    value = ((opaque + harmonic(4) * (b.basis[0] @ dag(b.basis[0]))) @ identity(a | b))**2
     assert modes(value) is None
     assert_array_equal(modes(value**0)[0], np.eye(3))
     assert_array_equal(matrix(value**0), np.eye(3))
@@ -181,14 +185,14 @@ def test_shared_additive_dag_preserves_local_actions_and_channel_amplitudes():
     for _ in range(28):
         h = (h + x) + (h + y)
     weight = 2**29 - 1
-    expr = on(h, a & b)._expression
-    groups = independent_terms(a & b, (expr,), (on(identity(a), a & b)._expression,))
+    expr = place(h._expression, a & b)
+    groups = independent_terms(a & b, (expr,), (place(identity(a)._expression, a & b),))
     assert tuple(len(terms) for _, _, terms, _, _ in groups) == (1, 1)
     assert tuple(ids for _, _, _, _, ids in groups) == ((0,), ())
     for (_, _, (part,), _, _), reference in zip(groups, (x, y), strict=True):
         assert_allclose(matrix(from_node(part)), weight * matrix(reference))
 
-    channel = dag(harmonic(1.5) * on(h, a & b))._expression
+    channel = dag(harmonic(1.5) * from_node(place(h._expression, a & b)))._expression
     terms = operator_terms(channel, separate_summands=True)
     assert len(terms) == 2
     assert not independent_terms(a & b, (), (expr,))

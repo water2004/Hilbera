@@ -4,12 +4,13 @@ from fractions import Fraction
 from functools import cache
 from math import gcd, inf, lcm, tau
 
+from ..algebra.space_base import UNIT
 from ..algebra.expression import Expression, expression_timed, scalar_modes
 from ..algebra.linear import dag, from_node
 from ..algebra.placement import resolve_ambient
 
 
-_ONE = Expression("scalar", (1 + 0j,), None, None)
+_ONE = Expression("scalar", (1 + 0j,), UNIT, UNIT)
 
 
 def _zero(term):
@@ -80,7 +81,7 @@ def operator_terms(expression, *, separate_summands=False, separate_time=True):
         weights = {}
         for coefficient, op in terms:
             if op in weights:
-                coefficient = Expression("add", (weights[op], coefficient), None, None)
+                coefficient = Expression("add", (weights[op], coefficient), UNIT, UNIT)
             weights[op] = coefficient
         return tuple((c, op) for op, c in weights.items())
 
@@ -100,7 +101,7 @@ def operator_terms(expression, *, separate_summands=False, separate_time=True):
         if len(operands) == 1:
             return operands[0]
         i = len(operands) // 2
-        return Expression("mul", (multiplication(operands[:i]), multiplication(operands[i:])), None, None)
+        return Expression("mul", (multiplication(operands[:i]), multiplication(operands[i:])), UNIT, UNIT)
 
     def product(a, b):
         # Scalars commute. Combine identical coefficient products, keeping

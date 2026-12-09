@@ -4,8 +4,8 @@ from array import array
 from collections import defaultdict
 from struct import iter_unpack
 
-from ..algebra.spaces import factors
-from .basis_order import permuted_indices, shape
+from ..algebra.spaces import UNIT, factors
+from .basis_order import combination_permutations, invert_indices, permuted_indices, shape
 
 
 # Host-only estimates for symbolic coordinate recovery. Forward tuples,
@@ -108,6 +108,15 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
             remaining -= cost
         return value
 
+    def canonical_combination(expr, raw):
+        rows, columns = combination_permutations(expr)
+        if rows is None and columns is None:
+            return raw
+        rows = None if rows is None else invert_indices(rows)
+        columns = None if columns is None else invert_indices(columns)
+        return {(i if rows is None else rows[i], j if columns is None else columns[j]): z
+                for (i, j), z in raw.items()}
+
     def visit(expr):
         op, args = expr.operation, expr.args
         rows, cols = shape(expr)
@@ -122,9 +131,9 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
             case "include", (_, _, first):
                 _fits(cols, limit)
                 return {(first + i, i): 1 for i in range(cols)}
-            case "reorder", (dims, order):
-                _fits(rows, limit)
-                return {(i, j): 1 for i, j in enumerate(permuted_indices(dims, order))}
+            case "indices", (_, _, positions):
+                _fits(cols, limit)
+                return {(i, j): 1 for j, i in enumerate(positions)}
             case "csr", (values, indices, offsets, _):
                 _fits(len(values), limit)
                 return {(i, indices[k]): values[k] for i in range(rows)
@@ -163,12 +172,12 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
                 q = 0 if op == "stack_kets" else q
                 left, right = entries(a), entries(b)
                 _fits(len(left) + len(right), limit)
-                return left | {(p + i, q + j): z for (i, j), z in right.items()}
+                return canonical_combination(expr, left | {(p + i, q + j): z for (i, j), z in right.items()})
             case "tensor", (a, b):
                 left, right = entries(a), entries(b)
                 _fits(len(left) * len(right), limit)
                 p, q = shape(b)
-                return {(i*p + k, j*q + l): a*b for (i, j), a in left.items() for (k, l), b in right.items()}
+                return canonical_combination(expr, {(i*p + k, j*q + l): a*b for (i, j), a in left.items() for (k, l), b in right.items()})
             case "lift", (local, axes):
                 local_entries = entries(local)
                 rest = rows // local.source.dim
@@ -190,7 +199,7 @@ def sparse_reader(scalar, limit=HOST_COORDINATE_CAPACITY):
                     if power:
                         base = multiply(base, base, limit)
                 return result
-            case _, _ if expr.source is None and expr.target is None:
+            case _, _ if expr.source is UNIT and expr.target is UNIT:
                 value = scalar(expr)
                 return {(0, 0): value} if value else {}
         raise _TooManyEntries

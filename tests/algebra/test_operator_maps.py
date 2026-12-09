@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from hilbera import on, operator_map, solve
+from hilbera import operator_map, solve
 from hilbera.algebra.linear import Ket, Operator, SpaceError, dag
 from hilbera.algebra.spaces import HilbertSpace, identity
 from hilbera.algebra.states import density
@@ -58,18 +58,21 @@ def test_block_layout_preserves_declared_sum_and_tensor_blocks():
     assert_array_equal(matrix(split.decode(split.encode(op, check=False))), np.diag([2, 3, 4]))
 
 
-def test_layout_requires_ordered_coverage_of_exact_declared_summands():
+def test_layout_requires_exact_partition_but_has_its_own_coordinate_order():
     a, b, c, other = (HilbertSpace(Ket()) for _ in range(4))
     space = (a | b) | c
-    for blocks in ((b, a, c), (a, b), (a, other, c), (a, b | c), (space,)):
-        with pytest.raises(SpaceError, match="cover"):
+    for blocks in ((a, b), (a, other, c), (a, a, b, c)):
+        with pytest.raises(SpaceError):
             OperatorSpace(space, blocks=blocks)
-    with pytest.raises(SpaceError, match="direct sum"):
+    for blocks in ((b, a, c), (a, b | c), (space,), (a | c, b)):
+        layout = OperatorSpace(space, blocks=blocks)
+        assert_allclose(matrix(layout.decode(layout.encode(identity(space)))), np.eye(3))
+    reverse = OperatorSpace(space, blocks=(c, b, a))
+    assert_array_equal(reverse.indices, [8, 4, 0])
+    with pytest.raises(SpaceError):
         OperatorSpace(a & b, blocks=(a, b))
     with pytest.raises(TypeError):
         OperatorSpace(space, blocks=(1, 1, 1))
-    repeated = OperatorSpace(a | (a | b), blocks=(a, a, b))
-    assert_array_equal(repeated.indices, [0, 4, 8])
 
 
 def test_encode_and_decode_validate_input_even_when_projection_is_explicit():
@@ -78,10 +81,9 @@ def test_encode_and_decode_validate_input_even_when_projection_is_explicit():
     layout = OperatorSpace(space, blocks=(a, b))
     with pytest.raises(TypeError, match="Operator"):
         layout.encode(a.basis[0])
+    assert_array_equal(layout.encode(identity(b | a), check=False), [1, 1])
     with pytest.raises(SpaceError, match="space"):
-        layout.encode(identity(b | a), check=False)
-    with pytest.raises(SpaceError, match="space"):
-        layout.encode(space.inclusion(0), check=False)
+        layout.encode(space.inclusion(a), check=False)
     with pytest.raises(ValueError, match="shape"):
         layout.decode([[1], [2]])
     with pytest.raises(ValueError, match="finite"):
@@ -242,13 +244,14 @@ def test_kraus_invariance_is_checked_on_the_sum_and_all_source_coordinates(monke
         invalid @ layout.decode([2, 3])
     with pytest.raises(ValueError, match="off-block"):
         kraus_map([identity(space)], target=layout) @ layout.decode([2, 3])
-    with pytest.raises(SpaceError, match="source layout"):
-        _ = kraus_map([k], source=OperatorSpace(b | a)).source_layout
-    with pytest.raises(SpaceError, match="target layout"):
-        _ = kraus_map([k], target=OperatorSpace(b | a)).source_layout
-    unbound = kraus_map([k, identity(b | a)])
-    with pytest.raises(SpaceError, match="joint source layout"):
-        _ = unbound.source_layout
+    assert kraus_map([k], source=OperatorSpace(b | a)).source_layout.space == space
+    assert kraus_map([k], target=OperatorSpace(b | a)).target_layout.space == space
+    assert kraus_map([k, identity(b | a)]).source_layout.space == space
+    foreign = HilbertSpace(Ket(), Ket())
+    with pytest.raises(SpaceError):
+        _ = kraus_map([k], source=foreign).source_layout
+    with pytest.raises(SpaceError):
+        _ = kraus_map([k], target=foreign).target_layout
     with pytest.raises(ValueError, match="at least one"):
         kraus_map([])
 
@@ -262,7 +265,7 @@ def test_kraus_moves_entire_blocks_and_keeps_coherences_within_them():
     a, b = HilbertSpace(Ket(), Ket()), HilbertSpace(Ket())
     source = OperatorSpace(a | b, blocks=(a, b))
     target = OperatorSpace(b | a, blocks=(b, a))
-    k = operator([[0, 0, 2], [1, 0, 0], [0, 1j, 0]], source=source.space, target=target.space)
+    k = operator(np.diag([1, 1j, 2]), source=source.space, target=target.space)
     x = source.decode([2, 1 + 2j, 1 - 2j, 3, 5])
     result = kraus_map([k], source=source, target=target) @ x
     assert result.source is result.target is target.space
@@ -359,14 +362,14 @@ def test_discarded_map_releases_bindings_matrices_and_lu(monkeypatch):
     monkeypatch.setattr(map_execution, "_factor_cache", lambda exe: factors)
 
     def evaluate():
-        expression = on(operator_map(np.eye(4) * 3, source=layout), layout)
+        expression = operator_map(np.eye(4) * 3, source=layout)
         assert_allclose(matrix(expression), np.eye(4) * 3)
         solve(expression, layout.decode([1, 0, 0, 1]))
         assert matrices.bytes == 256 and factors.bytes > 256
         # An already bound and evaluated map serializes its mathematics.
         restored = pickle.loads(pickle.dumps(expression))
         assert_allclose(matrix(restored), np.eye(4) * 3)
-        return ref(expression._bound)
+        return ref(expression._bind(layout))
 
     enabled = gc.isenabled()
     gc.disable()

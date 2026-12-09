@@ -6,7 +6,7 @@ from numpy.testing import assert_allclose
 
 from hilbera import (
     HilbertSpace, Ket, OperatorSpace, SpaceError, apply, dag, identity, identity_map,
-    kraus_map, matrix, on, operator, operator_map, solve,
+    kraus_map, matrix, operator, operator_map, solve,
 )
 
 
@@ -64,25 +64,20 @@ def test_full_and_block_endpoints_of_coordinate_import_are_distinct():
         matrix(change, time=None)
 
 
-def test_target_selects_destructive_occurrence_and_preserves_weight():
-    first, second = Ket(), Ket()
-    a = HilbertSpace(first, second)
-    b = HilbertSpace(Ket())
-    joint = (a & b) & a
-    read = kraus_map(dag(first))
+def test_physical_identity_selects_destructive_factor_and_preserves_weight():
+    a, b, c = (HilbertSpace(*(Ket() for _ in range(n))) for n in (2, 1, 2))
+    joint = (a & b) & c
+    left_read = kraus_map(dag(a.basis[0]))
+    right_read = kraus_map(dag(c.basis[0]))
     x = np.arange(16).reshape(4, 4) + 1j * np.eye(4)
     value = operator(x, source=joint)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        read @ value
-    assert_allclose(matrix(on(read, joint, target=b & a) @ value), x[:2, :2])
-    assert_allclose(matrix(on(read, joint, target=a & b) @ value), x[::2, ::2])
-
-    # Scaling, addition and composition with an identity preserve both endpoint choices.
-    expression = (2 * identity_map()) @ (3 * read - read)
-    assert_allclose(matrix(on(expression, joint, target=b & a) @ value), 4 * x[:2, :2])
-    assert_allclose(matrix(on(expression, joint, target=a & b) @ value), 4 * x[::2, ::2])
-    assert_allclose(matrix(read @ (2 * identity_map()), space=b & a),
-                    2 * matrix(read, space=b & a))
+    assert_allclose(matrix(left_read @ value), x[:2, :2])
+    assert_allclose(matrix(right_read @ value), x[::2, ::2])
+    for read, expected in ((left_read, x[:2, :2]), (right_read, x[::2, ::2])):
+        expression = (2 * identity_map()) @ (3 * read - read)
+        assert_allclose(matrix(expression @ value), 4 * expected)
+    assert_allclose(matrix(left_read @ (2 * identity_map()), space=a & b),
+                    2 * matrix(left_read, space=a & b))
 
 
 def test_fixed_map_acts_on_both_sides_of_each_spectator_coherence():
@@ -92,7 +87,7 @@ def test_fixed_map_acts_on_both_sides_of_each_spectator_coherence():
     joint = a & b
     x = np.arange(16).reshape(4, 4) + 2j * np.eye(4)
     expected = x.reshape(2, 2, 2, 2).transpose(2, 1, 0, 3).reshape(4, 4)
-    assert_allclose(matrix(on(transpose, joint, target=joint) @ operator(x, source=joint)), expected)
+    assert_allclose(matrix(transpose @ operator(x, source=joint)), expected)
     assert_allclose(matrix(transpose @ (2 * identity_map() - identity_map())), matrix(transpose))
     assert_allclose(matrix(identity_map(a)), np.eye(4))
     assert_allclose(matrix(kraus_map(identity(a))), np.eye(4))
@@ -118,8 +113,6 @@ def test_map_export_rejects_overflow_and_unused_coordinate_parameters():
     for invalid in ("time", "source_basis", "target_basis"):
         with pytest.raises(TypeError):
             matrix(mapping, **{invalid: None})
-    with pytest.raises(TypeError):
-        on(mapping, space, target=None)
-    for invalid in (None, 1, "native"):
+    for invalid in (1, "native"):
         with pytest.raises(TypeError):
-            on(mapping, invalid)
+            identity_map(invalid)

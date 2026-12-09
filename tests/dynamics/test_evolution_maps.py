@@ -6,10 +6,11 @@ import pytest
 from hilbera import (
     HilbertSpace, Instrument, Ket, OperatorSpace, at_time, coherent, dag, density,
     dissipator, evolution_map, evolve, sample_evolution, harmonic, identity, identity_map, instrument_map, matrix,
-    on, solve, time_coefficient, trace,
+    solve, time_coefficient, trace,
 )
 
 from hilbera.backends import BUILTINS, Backend
+from hilbera.algebra.space_base import UNIT
 
 
 @pytest.mark.parametrize("backend", ("native", "qutip"))
@@ -38,7 +39,7 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     G, E = HilbertSpace(g), HilbertSpace(e)
     HilbertSpace(vacuum, photon)
     optical = G | E
-    gg, ee = optical.inclusion(0) @ g, optical.inclusion(1) @ e
+    gg, ee = optical.inclusion(G) @ g, optical.inclusion(E) @ e
     joint = ((gg & vacuum) + (ee & photon)) / np.sqrt(2)
     click = instrument_map(Instrument({0: (dag(vacuum),), 1: (dag(photon),)}), 1)
     decay = evolution_map(dissipator(g @ dag(e)), 0.7, backend=backend)
@@ -46,7 +47,7 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     expected = (exp(-0.7) * density(ee) + (1 - exp(-0.7)) * density(gg)) / 2
     assert chain.source == chain.target == optical
     np.testing.assert_allclose(matrix(chain), matrix(expected), atol=2e-9)
-    bound = on(decay @ click, joint.space)
+    bound = decay @ click
     np.testing.assert_allclose(matrix(bound @ density(joint)), matrix(expected), atol=2e-9)
 
     # The same evolution map is linear even on an unnormalized coherence.
@@ -84,7 +85,8 @@ def test_map_binding_does_not_prepare_or_materialize_a_solver(monkeypatch):
         pytest.fail("binding or application materialized the endpoint matrix")
 
     monkeypatch.setattr(map_execution, "coordinates", no_matrix)
-    bound = on(composed, space)
+    bound = composed
+    bound._bind(OperatorSpace(space))
     assert not prepared_spaces and not evaluated_times
     remaining = exp(-(0.6**3 - 0.4**3 + 1.1**3 - 0.8**3) / 3)
     np.testing.assert_allclose(matrix(bound @ density(e)), matrix(remaining * density(e)), atol=2e-9)
@@ -117,7 +119,7 @@ def test_at_time_resolves_scalar_values_without_lowering_a_contextual_operator(m
     evaluate = DeviceLowerer._evaluate
 
     def scalar_only(lower, expr):
-        assert expr.source is expr.target is None
+        assert expr.source == expr.target == UNIT
         return evaluate(lower, expr)
 
     with monkeypatch.context() as scoped:
@@ -160,7 +162,7 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
 
     channel = time_coefficient(amplitude) * (g @ dag(e))
     quiet = evolution_map(dissipator(channel), 0.3, no_jump=(channel,))
-    fixed = on(quiet, space)
+    fixed = quiet
     before = matrix(fixed)
     assert trace(fixed @ density(e)).real == pytest.approx(exp(-.3))
     rhs = operator([[.1, 0], [0, .4]], source=space, target=space)

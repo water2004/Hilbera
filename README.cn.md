@@ -74,11 +74,11 @@ psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
 H_matrix = matrix(H_mhz, space=electron & nucleus)
 ```
 
-`Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到因子顺序后，`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
+`Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到联合物理系统；`electron & nucleus` 与 `nucleus & electron` 是同一空间，`e1 & n0` 与 `n0 & e1` 是同一物理态。`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
-演化从输入态取得联合空间，单独检查矩阵时用 `space=electron & nucleus` 指定相同的因子顺序。每个独立自旋都有自己的空间身份。如果模型有意重复使用同一空间，`on(Sz, electron & electron, axes=(0,))` 取得作用在第一个因子上的联合算符。
+每个独立自旋都有持久的空间身份。张量积的顺序和括号不改变物理空间；`electron & electron` 会报错，第二个独立自旋需要另行声明空间。演化从输入态取得联合空间；单独检查矩阵时用 `space=electron & nucleus` 提供完整系统。只有两个局域算符时，框架仍不会猜测它们应当属于张量积还是直和。
 
-已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。若要在同一空间的另一组正交归一基下检查坐标，用 `hb.Basis(*vectors)` 指定基底。
+已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由持久的物理身份规范排序，原始空间内部按基矢声明顺序排列；交换组合空间的写法不会交换数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化使用带版本的物理身份格式，并保存身份与坐标关系；旧版有序空间的 pickle 需要重新声明物理空间，再按原来的显式基底导入坐标。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -193,17 +193,29 @@ optical = G | E
 D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-initial_optical = optical.inclusion(0) @ g
+initial_optical = optical.inclusion(G) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和的局域项在其余扇区为零，所以 `on(identity(G), optical)` 是基态投影。对完整光学态应用 `U_ground + identity(E)` 时，基态部分旋转，激发态部分保留单位作用。同一空间有多个可作用的位置时，需要明确指定扇区或因子。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和局域项在其余扇区为零，`identity(optical) @ identity(G)` 是基态投影，`identity(optical)` 则是整体恒等算符。因此，先取局域零次幂再扩展，与先扩展再取整体零次幂，仍是不同的数学操作。`U_ground + identity(E)` 在激发态扇区保持单位作用。直和也不依赖扇区顺序和括号，包含映射按空间身份选择扇区。`(G & nucleus) | (E & nucleus)` 允许同一核自由度出现在两个互斥扇区中；如果仅给出核算符而存在多个作用位置，仍须明确它的扇区范围。
 
 ### 局域跃迁与光子记录
 
 设 `D` 是物质跃迁，`write = photon @ dag(vacuum)` 将光场从真空变为有光子。`dissipator(D @ write)` 作用于声明的物质与光场联合空间。两条不可区分路径的振幅可以写入同一个 `dissipator(D_A @ write_A + D_B @ write_B)`。分别调用两次 `dissipator` 则保留两个独立通道及其顺序。
 
-破坏性读出可以直接对联合态使用光场的 bra。若要复用该映射，`read = on(dag(photon), matter & field)` 的输出空间是 `matter`，其伴随 `dag(read)` 在保留全部物质态振幅的同时插入指定光场态。一个跃迁若既能解释为扇区之间的跃迁，又能替换输入中的一个张量因子，可用 `on(D, source, target=output)` 声明所需输出。
+Ket 插入独立自由度，Bra 收缩对应自由度，两者服从同一个局域映射规则：
+
+```python
+matter = electron & nucleus
+psi_joint = vacuum @ psi0
+psi_matter = dag(vacuum) @ psi_joint
+J = vacuum @ hb.identity(matter)
+K = hb.dag(J)
+rho_joint = hb.kraus_map(vacuum) @ hb.density(psi0)
+rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
+```
+
+`J` 从物质空间映到物质与光场的联合空间，`K` 是它的伴随。旁观自由度的振幅与相干均保留。密度分支的迹保留概率权重；上例从真空测得光子的分支为零。这些写法使用普通线性代数，不需要张量轴或空间绑定命令。矩形映射需要指定端点时，可以写 `identity(output) @ D @ identity(source)`。复数域这一张量单位与任何另行声明的一维物理空间都不同；收缩全部自由度后得到 Scalar，可用 `scalar_value` 检查。
 
 ## 开发
 

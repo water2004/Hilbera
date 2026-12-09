@@ -240,20 +240,18 @@ def closed_unitary_blocks(kernel, layout, groups):
     H = h.get(0, {})
     if not H:
         return None
-    owners = [block for block, sector in enumerate(layout.blocks) for _ in range(sector.dim)]
+    owners = {row: block for block, rows in enumerate(layout._block_rows) for row in rows}
     damped = {owners[j] for channel in channels for terms in channel.values() for _, j in terms}
     coupled = {owners[j] for i, j in H if owners[i] != owners[j]}
-    start = first = 0
+    first = 0
     other, blocks = [], []
-    for k, sector in enumerate(layout.blocks):
-        n = sector.dim
-        inside = range(start, start + n)
+    for k, inside in enumerate(layout._block_rows):
+        n = len(inside)
         if k not in damped and k not in coupled:
             G = _upload(kernel.exe, n**2, (-1j * H.get((i, j), 0j) for j in inside for i in inside)).view(n, n)
             blocks.append((first, G))
         else:
             other.extend(range(first, first + n**2))
-        start += n
         first += n**2
     if not blocks:
         return None

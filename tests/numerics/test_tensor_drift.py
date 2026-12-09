@@ -1,8 +1,10 @@
 import numpy as np
 import pytest
 
-from hilbera import HilbertSpace, Ket, dag, harmonic, identity, on, operator, zero
+from hilbera import HilbertSpace, Ket, dag, harmonic, identity, operator, zero
 from hilbera.algebra.expression import evaluate_scalar
+from hilbera.algebra.linear import from_node
+from hilbera.algebra.placement import place
 from hilbera.numerics.fourier import operator_terms
 from hilbera.numerics.tensor_drift import factorized_drift
 
@@ -12,7 +14,7 @@ def _space(dim):
 
 
 def _drift(space, h, *channels):
-    groups = tuple(operator_terms(on(op, space)._expression, separate_summands=True) for op in (h, *channels))
+    groups = tuple(operator_terms(place(op._expression, space), separate_summands=True) for op in (h, *channels))
     return factorized_drift(space, groups, evaluate_scalar)
 
 
@@ -46,7 +48,7 @@ def test_path_records_prove_factorization_with_complementary_selectors():
     hb = np.diag([1, 2, 3])
     h = operator(ha, source=a, target=a) + operator(hb, source=b, target=b)
     # Same-support summands of one channel must interfere before forming its loss.
-    combined = la + 1j * on(identity(a), space)
+    combined = la + 1j * from_node(place(identity(a)._expression, space))
     loss_a = emit_a + 1j * np.eye(a.dim)
     result = _drift(space, h, *channels, combined)
     assert result == (
@@ -91,5 +93,5 @@ def test_path_factorization_declines_unproven_cross_terms_or_selectors(defect):
 def test_timed_coefficients_are_never_evaluated():
     a, b = _space(2), _space(2)
     space = a & b
-    terms = operator_terms((harmonic(1) * on(identity(a), space))._expression, separate_summands=True)
+    terms = operator_terms((harmonic(1) * from_node(place(identity(a)._expression, space)))._expression, separate_summands=True)
     assert factorized_drift(space, (terms,), lambda _: pytest.fail("timed coefficient evaluated")) is None

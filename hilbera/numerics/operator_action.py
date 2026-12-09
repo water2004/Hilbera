@@ -6,7 +6,7 @@ from math import inf, sqrt
 from ..algebra.expression import is_endomorphism
 from .tensor_support import local_terms
 from ..algebra.spaces import factors
-from .basis_order import ket_permutation, permuted_indices, shape
+from .basis_order import combination_permutations, ket_permutation, shape
 from .sparse_coordinates import adjoint, csr_entries, number_bytes, sparse_reader
 
 
@@ -85,6 +85,18 @@ def native_actions(lower, *, columns=1):
             return OperatorAction(exe.runtime.place([values], [positions], rows, cols))
         return sparse_action(exe, rows, cols, coordinates)
 
+    def canonical_combination(expr, raw):
+        rows, columns = combination_permutations(expr)
+        if columns is not None:
+            n = len(columns)
+            inverse = sparse_action(exe, n, n, {(j, i): 1 for i, j in enumerate(columns)})
+            raw = OperatorAction.compose(raw, inverse)
+        if rows is not None:
+            n = len(rows)
+            forward = sparse_action(exe, n, n, {(i, j): 1 for i, j in enumerate(rows)})
+            raw = OperatorAction.compose(forward, raw)
+        return raw
+
     @cache
     def prepare(expr, batch=columns):
         rows, cols = shape(expr)
@@ -136,10 +148,12 @@ def native_actions(lower, *, columns=1):
 
         match expr.operation, expr.args:
             case "tensor", (a, b):
-                return OperatorAction(prepare(a, batch * shape(b)[0]), prepare(b, batch * shape(a)[1]))
+                raw = OperatorAction(prepare(a, batch * shape(b)[0]), prepare(b, batch * shape(a)[1]))
+                return canonical_combination(expr, raw)
             case "sum" | "stack_kets" | "stack_bras", (a, b):
-                return OperatorAction.blocks(prepare(a, batch), prepare(b, batch), expr.operation != "stack_bras",
-                                             expr.operation != "stack_kets")
+                raw = OperatorAction.blocks(prepare(a, batch), prepare(b, batch),
+                                            expr.operation != "stack_bras", expr.operation != "stack_kets")
+                return canonical_combination(expr, raw)
             case "dag", (operand,):
                 return prepare(operand, batch).dual()
             case "scale", (coefficient, operand):
@@ -165,8 +179,8 @@ def native_actions(lower, *, columns=1):
                 return result
             case "include", (_, _, start):
                 return sparse_action(exe, rows, cols, {(start + i, i): 1 for i in range(cols)})
-            case "reorder", (dims, order):
-                return sparse_action(exe, rows, cols, {(i, j): 1 for i, j in enumerate(permuted_indices(dims, order))})
+            case "indices", (_, _, positions):
+                return sparse_action(exe, rows, cols, {(i, j): 1 for j, i in enumerate(positions)})
         # A scalar or an explicitly exported coordinate rectangle has no
         # larger implicit Hilbert matrix to recover.
         if min(rows, cols) == 1:

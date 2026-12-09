@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from hilbera import HilbertSpace, Ket, SpaceError, dag, identity, matrix, on
+from hilbera import HilbertSpace, Ket, SpaceError, dag, identity, matrix
 
 
 def test_local_identity_in_a_sum_is_the_sector_projector():
@@ -12,9 +12,9 @@ def test_local_identity_in_a_sum_is_the_sector_projector():
     G, E, S = HilbertSpace(g), HilbertSpace(ex, ey), HilbertSpace(s)
     optical = G | E
     nv = optical | S
-    Jg = nv.inclusion(0) @ optical.inclusion(0)
-    Je = nv.inclusion(0) @ optical.inclusion(1)
-    Pg = on(identity(G), nv)
+    Jg = nv.inclusion(G)
+    Je = nv.inclusion(E)
+    Pg = Jg @ dag(Jg)
     assert_allclose(matrix(Pg), np.diag([1, 0, 0, 0]))
     assert_allclose(matrix(identity(G) + identity(E), space=optical), np.eye(3))
 
@@ -36,48 +36,46 @@ def test_transition_with_joint_support_selects_sum_sectors_and_tensor_spectators
     nuclear = (n0 + 1j * n1) / sqrt(2)
     D = g @ dag(orbital & g)
     joint = (nv & N) & F
-    initial = ((nv.inclusion(1) @ (orbital & g)) & nuclear) & v
-    ground = ((nv.inclusion(0) @ g) & nuclear) & v
+    initial = ((nv.inclusion(E) @ (orbital & g)) & nuclear) & v
+    ground = ((nv.inclusion(G) @ g) & nuclear) & v
     assert_allclose(matrix(D @ initial), matrix(ground))
 
     # The optical operator has unequal source/target tensor ranks before
     # placement. The joint term still acts on the optical and photon axes only.
     emitted = (D @ (photon @ dag(v))) @ initial
     assert emitted.space == joint
-    assert_allclose(matrix(emitted), matrix(((nv.inclusion(0) @ g) & nuclear) & photon))
+    assert_allclose(matrix(emitted), matrix(((nv.inclusion(G) @ g) & nuclear) & photon))
     assert_allclose(matrix(D @ ((orbital & g) & nuclear)), matrix(g & nuclear))
 
     local_interaction = identity(G) @ (n1 @ dag(n1))
     with pytest.raises(SpaceError, match="ambiguous"):
-        local_interaction @ ((nv.inclusion(0) @ g) & n1)
-    local_interaction = (nv.inclusion(0) @ dag(nv.inclusion(0))) @ (n1 @ dag(n1))
-    expected = (nv.inclusion(0) @ g) & n1
+        local_interaction @ ((nv.inclusion(G) @ g) & n1)
+    local_interaction = (nv.inclusion(G) @ dag(nv.inclusion(G))) @ (n1 @ dag(n1))
+    expected = (nv.inclusion(G) @ g) & n1
     assert_allclose(matrix(local_interaction @ expected), matrix(expected))
-    assert not np.any(matrix(local_interaction @ ((nv.inclusion(1) @ (orbital & g)) & n1)))
+    assert not np.any(matrix(local_interaction @ ((nv.inclusion(E) @ (orbital & g)) & n1)))
 
     # Here the spectator is declared inside both sectors rather than outside
     # the sum. The transition preserves that same ordered nuclear space.
     resolved_sectors = (G & N) | (E & N)
-    initial = resolved_sectors.inclusion(1) @ ((orbital & g) & nuclear)
-    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(0) @ (g & nuclear)))
+    initial = resolved_sectors.inclusion(E & N) @ ((orbital & g) & nuclear)
+    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(G & N) @ (g & nuclear)))
 
 
-def test_resolution_never_guesses_sector_identity_order_or_ket_embedding():
+def test_resolution_never_guesses_sector_identity_or_ket_embedding():
     a, b, c = Ket(), Ket(), Ket()
     A, B, C = HilbertSpace(a), HilbertSpace(b), HilbertSpace(c)
     D = a @ dag(b)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(D, (A | B) | A)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(identity(A), A | (C & A))
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(D, (A | B) & (A | B))
     with pytest.raises(SpaceError):
-        on(D, A | C)  # Equal dimension does not make C the input sector.
+        (A | B) | A
     with pytest.raises(SpaceError):
-        on(on(D, B & C), C & (A | B))
+        matrix(identity(A), space=A | (C & A))
     with pytest.raises(SpaceError):
-        matrix(D + dag(D), space=A & B)  # Sibling tensor factors are not sectors.
+        (A | B) & (A | B)
+    with pytest.raises(SpaceError):
+        matrix(D, space=A | C)
+    with pytest.raises(SpaceError):
+        matrix(D + dag(D), space=A & B)
     with pytest.raises(SpaceError):
         a + b
 
@@ -88,17 +86,14 @@ def test_nested_ground_occurrence_requires_a_sector_and_preserves_bound_scope():
     E = O & G
     nv = G | E
     Hg, He = 2 * identity(G), 3 * identity(E)
-    with pytest.raises(SpaceError, match="supply"):
-        matrix(Hg + He)
+    assert_allclose(matrix(Hg + He), [[5]])
     with pytest.raises(SpaceError, match="ambiguous"):
         matrix(Hg + He, space=nv)
-    grounded = nv.inclusion(0) @ Hg @ dag(nv.inclusion(0))
-    energy = on(grounded + He, nv)
+    grounded = nv.inclusion(G) @ Hg @ dag(nv.inclusion(G))
+    energy = (grounded + He) @ identity(nv)
     assert_allclose(matrix(energy, space=F & nv), np.diag([2, 3]))
-    repeated = G & G
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(Hg, repeated)
-    assert_allclose(matrix(on(Hg, repeated, axes=(1,))), [[2]])
+    with pytest.raises(SpaceError):
+        G & G
 
 
 def test_transition_across_alternating_sum_and_tensor_sectors_keeps_nuclear_coherences():
@@ -111,25 +106,20 @@ def test_transition_across_alternating_sum_and_tensor_sectors_keeps_nuclear_cohe
     expected[4:, :2] = np.eye(2)
     assert_allclose(matrix(decay, space=system), expected)
     nuclear = (n0 + 1j * n1) / sqrt(2)
-    initial = system.inclusion(0) @ ((optical.inclusion(0) @ a) & nuclear)
-    assert_allclose(matrix(decay @ initial), matrix(system.inclusion(1) @ (c & nuclear)))
+    initial = system.inclusion(optical & N) @ ((optical.inclusion(A) @ a) & nuclear)
+    assert_allclose(matrix(decay @ initial), matrix(system.inclusion(C & N) @ (c & nuclear)))
 
 
-def test_rectangular_subtree_and_noncontiguous_occurrence_can_have_the_same_output():
-    a, b, k0, k1 = (Ket() for _ in range(4))
-    A, B, K = HilbertSpace(a), HilbertSpace(b), HilbertSpace(k0, k1)
+def test_rectangular_local_factors_keep_distinct_spectator_identity():
+    a, b, k0, k1, r0, r1 = (Ket() for _ in range(6))
+    A, B, K, R = HilbertSpace(a), HilbertSpace(b), HilbertSpace(k0, k1), HilbertSpace(r0, r1)
     transition = (b & k1) @ dag(a & k0)
-    source, target = (A & K) & K, (B & K) & K
-
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(transition, source)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(transition, source, target=target)
+    source, target = (A & R) & K, (B & R) & K
+    selected = identity(target) @ transition @ identity(source)
+    assert selected.source == source and selected.target == target
     flip = np.array([[0, 0], [1, 0]])
-    for axes, reference in (((0, 1), np.kron(flip, np.eye(2))), ((0, 2), np.kron(np.eye(2), flip))):
-        selected = on(transition, source, target=target, axes=axes)
-        assert selected.source == source and selected.target == target
-        assert_allclose(matrix(selected), reference)
+    assert_allclose(matrix(selected), np.kron(flip, np.eye(2)))
+    assert_allclose(matrix(selected @ ((k0 & r1) & a)), matrix((r1 & b) & k1))
 
 
 @pytest.mark.parametrize("second_has_sectors", [False, True])
@@ -146,7 +136,7 @@ def test_explicit_rectangular_product_endpoints_fix_the_same_action_in_either_or
         second_block = np.pad(second_block, ((0, 1), (0, 1)))
     expected = np.kron(np.diag([2j, 0]), second_block)
     for product in (first @ second, second @ first):
-        result = on(product, source, target=target)
+        result = identity(target) @ product @ identity(source)
         assert result.source == source and result.target == target
         assert_allclose(matrix(result), expected)
 
@@ -157,8 +147,8 @@ def test_common_output_can_include_a_concrete_arms_direct_output_as_a_sector():
     sector, other = HilbertSpace(Ket()), HilbertSpace(Ket())
     total = sector | other
     row = operator([[2, 1j]], source=total, target=sector)
-    assert on(row, total).target == sector
-    hermitian = on(row + dag(row), total)
+    assert (row @ identity(total)).target == sector
+    hermitian = identity(total) @ (row + dag(row)) @ identity(total)
     assert hermitian.target == total
     assert_allclose(matrix(hermitian), [[4, 1j], [-1j, 0]])
 
@@ -173,11 +163,12 @@ def test_product_contracts_a_shared_local_range_and_domain_before_extending():
     product = column @ row
     sectors = (a | d) | (c | e)
     # b is the declared internal edge, even when absent or repeated in the ambient sum.
-    for ambient in (sectors, (sectors | b) | b):
+    for ambient in (sectors, sectors | b):
         reference = np.zeros((ambient.dim, ambient.dim), complex)
-        reference[2:4, :2] = np.array([[1j], [4]]) @ np.array([[2, 3j]])
-        expected = np.kron(np.eye(nuclear.dim), reference)
+        offset = 2 if ambient == sectors else 3
+        reference[offset:offset+2, :2] = np.array([[1j], [4]]) @ np.array([[2, 3j]])
+        expected = np.kron(reference, np.eye(nuclear.dim))
         assert_allclose(matrix(product, space=nuclear & ambient), expected)
         assert_allclose(matrix(dag(product), space=nuclear & ambient), expected.conj().T)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        matrix(product, space=sectors | a)
+    with pytest.raises(SpaceError):
+        sectors | a

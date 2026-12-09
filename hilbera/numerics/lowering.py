@@ -9,10 +9,11 @@ from threading import RLock
 from weakref import WeakKeyDictionary
 
 from ..algebra.expression import Expression, evaluate_scalar
+from ..algebra.space_base import UNIT
 from ..algebra.linear import Operator, _Linear, from_expression, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
-from .basis_order import permuted_indices, shape
+from .basis_order import combination_permutations, permuted_indices, shape
 from .execution import execution
 from .operator_action import native_actions
 from .sparse_coordinates import number_bytes
@@ -173,7 +174,7 @@ class DeviceLowerer:
         r = self.runtime
         op = expr.operation
         a = expr.args
-        if expr.source is None and expr.target is None and op not in ("array", "csr", "compose"):
+        if expr.source is UNIT and expr.target is UNIT and op not in ("array", "csr", "compose"):
             return r.full(1, 1, self.scalar(expr))
         match op, a:
             case "array", (values,):
@@ -193,10 +194,8 @@ class DeviceLowerer:
                 return self.zeros(*shape(expr))
             case "include", (rows, cols, offset):
                 return self._unit(rows, cols, (offset + (rows + 1) * j for j in range(cols)))
-            case "reorder", (dims, order):
-                ix = permuted_indices(dims, order)
-                n = len(ix)
-                return self._unit(n, n, (i + n * j for i, j in enumerate(ix)))
+            case "indices", (rows, cols, positions):
+                return self._unit(rows, cols, (i + rows * j for j, i in enumerate(positions)))
             case "dag", (operand,):
                 return r.transform(self(operand), True, True)
             case "add", (first, second):
@@ -220,13 +219,22 @@ class DeviceLowerer:
                         base = r.matmul(base, base)
                 return result
             case "tensor", (first, second):
-                return r.kron(self(first), self(second))
+                return self._canonical_combination(expr, r.kron(self(first), self(second)))
             case "lift", _:
                 action = native_actions(self)(expr)
                 return action.apply(r, self.identity(expr.source.dim))
             case "sum" | "stack_kets" | "stack_bras", (first, second):
-                return self.direct_sum(self(first), self(second), op)
+                return self._canonical_combination(expr, self.direct_sum(self(first), self(second), op))
         raise AssertionError(f"unknown operator expression: {op}")
+
+    def _canonical_combination(self, expr, raw):
+        rows, columns = combination_permutations(expr)
+        if rows is None and columns is None:
+            return raw
+        rows = range(raw.rows) if rows is None else rows
+        columns = range(raw.cols) if columns is None else columns
+        indices = self.runtime.indices([i + raw.rows * j for j in columns for i in rows])
+        return self.runtime.gather(raw, indices, raw.rows, raw.cols)
 
     def action(self, expr):
         expr = resolve_ambient(expr)

@@ -114,11 +114,11 @@ psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
 H_matrix = matrix(H_mhz, space=electron & nucleus)
 ~~~
 
-The input state $|e_1\rangle\otimes|n_0\rangle$ establishes the factor order. In that space, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
+The input state identifies the joint physical system. `electron & nucleus` and `nucleus & electron` are the same space, and `e1 & n0` and `n0 & e1` are the same physical state. In that system, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
-Each independent spin has its own space identity. The state supplies the joint space for evolution. For matrix inspection alone, `space=electron & nucleus` supplies the same factor order. If a model deliberately repeats a factor, `on(Sz, electron & electron, axes=(0,))` selects its first occurrence. The result describes an operator on the specified system.
+Each independent spin has its own persistent space identity. Tensor products are independent of factor order and parentheses. `electron & electron` is rejected: a second physical spin requires a second space declaration. The input supplies the complete system for evolution; `space=electron & nucleus` supplies it for matrix inspection. Independent local operators alone do not choose between a tensor product and a direct sum.
 
-To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Use `hb.Basis(*vectors)` to inspect coordinates in a different orthonormal basis of the same space.
+To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates use canonical physical identities, with primitive basis vectors in declaration order; changing the spelling of a composite does not change those coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization preserves these identities and uses a versioned schema. Older ordered-space pickles must be recreated from physical declarations and coordinates in their original explicit basis.
 
 ## Independent decay channels
 
@@ -240,11 +240,11 @@ optical = G | E
 D = ey @ dag(g)
 Omega = 10.0  # MHz
 H_opt_mhz = Omega / 2 * (D + dag(D))
-initial_optical = optical.inclusion(0) @ g
+initial_optical = optical.inclusion(G) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ~~~
 
-The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors, so `on(identity(G), optical)` is the ground-state projector. A rotation `U_ground + identity(E)` acts as the identity on the excited sector when applied to an optical state. If a space can be reached in more than one way, select the sector or factor explicitly.
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors: `identity(optical) @ identity(G)` is the ground-state projector. `identity(optical)` is the full identity. Thus extending a local zeroth power and taking the zeroth power after extension remain different operations. A rotation `U_ground + identity(E)` preserves the excited sector. Direct sums also ignore sector order and parentheses; inclusion selects the identified sector. Shared degrees of freedom may occur in distinct exclusive sectors, as in `(G & nucleus) | (E & nucleus)`. An action on the nucleus alone must specify its sector when that structure offers several placements.
 
 ### Local maps and measurement records
 
@@ -254,11 +254,26 @@ indistinguishable emission paths enter the same amplitude before squaring,
 as in `dissipator(D_A @ write_A + D_B @ write_B)`. Two separate calls to
 `dissipator` define two ordered channels.
 
-A destructive record bra can act directly on the joint state. To keep the
-map for later use, `read = on(dag(photon), matter & field)` has output
-`matter`, and `dag(read)` inserts that record while preserving all matter
-amplitudes. If a transition admits both a square sector placement and a
-factor replacement, `on(D, source, target=output)` specifies its output.
+Kets and bras are opposite directions of the same local mapping rule. A ket
+inserts an independent degree of freedom, while its bra contracts it:
+
+~~~python
+matter = electron & nucleus
+psi_joint = vacuum @ psi0
+psi_matter = dag(vacuum) @ psi_joint
+J = vacuum @ hb.identity(matter)
+K = hb.dag(J)
+rho_joint = hb.kraus_map(vacuum) @ hb.density(psi0)
+rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
+~~~
+
+`J` maps matter to matter plus field, and `K` is its adjoint. Every spectator
+amplitude and coherence survives. The branch trace is its probability; here
+the photon branch of vacuum is zero. These are ordinary linear expressions,
+with no tensor-axis or placement command. Explicit endpoint identities also
+express a rectangular action as `identity(output) @ D @ identity(source)`.
+The scalar tensor unit is distinct from every declared one-dimensional space.
+A complete contraction returns a scalar, inspected with `scalar_value`.
 
 ## Development
 

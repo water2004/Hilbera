@@ -3,11 +3,11 @@
 from functools import lru_cache
 from math import prod
 
-from ..algebra.spaces import factors
+from ..algebra.spaces import UNIT, factors, sectors
 
 
 def shape(expr):
-    return (1 if expr.target is None else expr.target.dim, 1 if expr.source is None else expr.source.dim)
+    return expr.target.dim, expr.source.dim
 
 
 def permuted_indices(dims, order):
@@ -49,3 +49,39 @@ def ket_permutation(exe, space, axes):
     basis, active, rest = tensor_geometry(space, axes)
     indices = tuple(basis[i * rest + j] for j in range(rest) for i in range(active))
     return (*column_permutation(exe, indices, 1), active, rest)
+
+
+@lru_cache(maxsize=512)
+def combination_indices(left, right, direct_sum=False):
+    """Canonical coordinate -> operand-order coordinate for one product endpoint.
+
+    This is representation metadata, never a physical map. None denotes an
+    already canonical representation and avoids any coordinate traffic.
+    """
+    if left is UNIT and right is UNIT:
+        return None
+    if direct_sum:
+        raw = sectors(left) + sectors(right)
+        canonical = sectors(left | right)
+        if raw == canonical:
+            return None
+        offsets, offset = {}, 0
+        for part in raw:
+            offsets[part] = offset
+            offset += part.dim
+        return tuple(offsets[part] + i for part in canonical for i in range(part.dim))
+    raw = factors(left) + factors(right)
+    canonical = factors(left & right)
+    if raw == canonical:
+        return None
+    order = tuple(raw.index(part) for part in canonical)
+    return tuple(permuted_indices(tuple(part.dim for part in raw), order))
+
+
+def combination_permutations(expr):
+    """Independent canonical row and column order for a binary combination."""
+    left, right = expr.args
+    direct_sum = expr.operation != "tensor"
+    rows = None if expr.target is UNIT else combination_indices(left.target, right.target, direct_sum)
+    columns = None if expr.source is UNIT else combination_indices(left.source, right.source, direct_sum)
+    return rows, columns

@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, overload
 
 from ..algebra.expression import Expression, evaluate_scalar, expression_timed, number
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
-from ..algebra.placement import on, place, resolve_ambient
-from ..algebra.spaces import Basis, Space, require_space
+from ..algebra.placement import place, resolve_ambient
+from ..algebra.spaces import UNIT, Basis, Space, require_space
 from .lowering import execution_for, lowerer, move_value, single_history
 
 
@@ -104,8 +104,13 @@ def _sparse_entries(entries, expected_shape):
     return values, tuple(map(int, csr.indices)), tuple(map(int, csr.indptr)), expected_shape
 
 
-def ket(coordinates, *, space: Space) -> Ket:
-    """Import amplitudes of shape (n,) or (n, 1) in the declared basis, preserving norm."""
+def ket(coordinates, *, space: Space | None = None, basis: Basis | None = None) -> Ket:
+    """Import amplitudes, converting an explicit basis once to canonical coordinates."""
+    if basis is not None:
+        if not isinstance(basis, Basis):
+            raise TypeError("basis must be an ordered Basis of the input space")
+        space = basis.space if space is None else space
+        _basis_expressions(basis, space)
     require_space(space)
     column_shape = (space.dim, 1)
     if hasattr(coordinates, "__array__"):
@@ -120,15 +125,34 @@ def ket(coordinates, *, space: Space) -> Ket:
             raise ValueError(f"expected ket coordinates of shape {(space.dim,)} or {column_shape}") from None
         columns = [(v,) for v in values] if all(isinstance(v, Number) for v in values) else values
     data = _dense_entries(columns, column_shape, what="ket")[1]
-    return from_expression(None, space, "array", (data,))
+    if basis is not None:
+        np = _numpy()
+        raw = np.frombuffer(data, dtype=np.complex128).reshape(column_shape, order="F")
+        data = _dense_entries(_import_basis(basis, space) @ raw, column_shape, what="ket")[1]
+    return from_expression(UNIT, space, "array", (data,))
 
 
-def operator(entries, *, source: Space, target: Space | None = None) -> Operator:
+def operator(entries, *, source: Space, target: Space | None = None,
+             source_basis: Basis | None = None, target_basis: Basis | None = None) -> Operator:
     """Import a matrix in the declared endpoint bases; the default target is the source."""
     require_space(source)
     target = source if target is None else target
     require_space(target)
     expected = (target.dim, source.dim)
+    if source_basis is not None:
+        _basis_expressions(source_basis, source)
+    if target_basis is not None:
+        _basis_expressions(target_basis, target)
+    if source_basis is not None or target_basis is not None:
+        np = _numpy()
+        if callable(getattr(entries, "tocsr", None)):
+            entries = entries.toarray()
+        data = _dense_entries(entries, expected, what="operator")[1]
+        entries = np.frombuffer(data, dtype=np.complex128).reshape(expected, order="F")
+        if target_basis is not None:
+            entries = _import_basis(target_basis, target) @ entries
+        if source_basis is not None:
+            entries = entries @ _import_basis(source_basis, source).conj().T
     if callable(getattr(entries, "tocsr", None)):
         return from_expression(source, target, "csr", _sparse_entries(entries, expected))
     data = _dense_entries(entries, expected, what="operator")[1]
@@ -146,9 +170,9 @@ def _freeze_at_time(time, resolve):
             raise ValueError("supply time to evaluate a time-dependent expression")
         args = tuple(freeze(arg) if isinstance(arg, Expression) else arg for arg in expr.args)
         fixed = Expression(expr.operation, args, expr.source, expr.target, expr.scoped)
-        if expr.source is None and expr.target is None:
+        if expr.source is UNIT and expr.target is UNIT:
             value = evaluate_scalar(fixed, time, resolve=resolve)
-            return Expression("scalar", (value,), None, None)
+            return Expression("scalar", (value,), UNIT, UNIT)
         return fixed
 
     return freeze
@@ -172,6 +196,15 @@ def _basis_matrix(expressions, lower, freeze, exe):
     if not error <= tolerance:
         raise ValueError("coordinate basis kets must be orthonormal")
     return change
+
+
+def _import_basis(basis, space):
+    """Freeze explicit import coordinates before returning a canonical object."""
+    expressions = _basis_expressions(basis, space)
+    exe = execution_for(*expressions, backend="native", precision="fp64")
+    lower = lowerer(exe)
+    change = _basis_matrix(expressions, lower, _freeze_at_time(None, lower.scalar), exe)
+    return export_array(exe, change)
 
 
 # A runtime overload registry would retain these module globals and their device caches.
@@ -215,6 +248,8 @@ def _hilbert_matrix(value, space, backend, device, precision, *, source_basis=No
     if any(basis is not None and not isinstance(basis, Basis) for basis in (source_basis, target_basis)):
         raise SpaceError("coordinate basis does not belong to this space")
     if source_basis is not None:
+        if isinstance(value, Ket) and source_basis.space == value.space:
+            raise SpaceError("a ket has output coordinates on its own space; use target_basis")
         if space is not None and space != source_basis.space:
             raise SpaceError("source basis does not belong to the declared input space")
         space = source_basis.space
@@ -223,8 +258,6 @@ def _hilbert_matrix(value, space, backend, device, precision, *, source_basis=No
     if space is None:
         expr = resolve_ambient(value._expression)
     else:
-        if isinstance(value, Ket):
-            raise SpaceError("a ket has no Hilbert input; use target_basis to specify its coordinates")
         options = {} if target_basis is None else {"target": target_basis.space}
         expr = place(value._expression, space, **options)
     if time is not None:
@@ -281,7 +314,7 @@ def at_time(value: Operator, time: float, *, space: Space | None = None, backend
         raise TypeError("at_time requires an Operator; inspect scalar coefficients with scalar_value(value, time=...)")
     time = real(time, "time")
     if space is not None:
-        value = on(value, space)
+        value = from_node(place(value._expression, space))
     expr = value._expression
 
     @cache

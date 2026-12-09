@@ -9,6 +9,7 @@ from numbers import Integral, Number, Real
 from typing import TYPE_CHECKING
 
 from .expression import OPEN, Expression, is_endomorphism, number
+from .space_base import UNIT
 
 if TYPE_CHECKING:
     from .spaces import Space
@@ -70,23 +71,25 @@ class _Linear:
         scalar = _scalar(divisor)
         if scalar is NotImplemented:
             return NotImplemented
-        return self * from_expression(None, None, "reciprocal", (scalar._expression,))
+        return self * from_expression(UNIT, UNIT, "reciprocal", (scalar._expression,))
 
     def __matmul__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
-        if isinstance(self, Scalar) or isinstance(other, Scalar):
-            raise SpaceError("use * for scalar multiplication")
         return _binary("compose", self._expression, other._expression)
 
 
 def _tensor(left: Expression, right: Expression) -> Expression:
     """Tensor two concrete maps, omitting scalar endpoints in the product."""
-    def endpoint(a, b):
-        return b if a is None else a if b is None else a & b
+    from .spaces import factors
 
-    return Expression("tensor", (left, right), endpoint(left.source, right.source),
-                      endpoint(left.target, right.target))
+    source, target = left.source & right.source, left.target & right.target
+    # Whole independent operands have no preferred written order. Choose the
+    # order already used by both canonical endpoints before numerical lowering.
+    if (factors(right.source) + factors(left.source) == factors(source)
+            and factors(right.target) + factors(left.target) == factors(target)):
+        left, right = right, left
+    return Expression("tensor", (left, right), source, target)
 
 
 class _Vector(_Linear):
@@ -102,8 +105,8 @@ class _Vector(_Linear):
             return NotImplemented
         left, right = self._expression, other._expression
         if isinstance(self, Ket):
-            return from_expression(None, left.target | right.target, "stack_kets", (left, right))
-        return from_expression(left.source | right.source, None, "stack_bras", (left, right))
+            return from_expression(UNIT, left.target | right.target, "stack_kets", (left, right))
+        return from_expression(left.source | right.source, UNIT, "stack_bras", (left, right))
 
 
 class Ket(_Vector):
@@ -135,16 +138,8 @@ class Operator(_Linear):
         return object.__getstate__(self)[1]
 
     def __setstate__(self, state):
-        # Older symbolic operators kept the placement on their Python wrapper.
         slots = state if isinstance(state, dict) else {"_node": state[0]}
-        node = slots["_node"]
-        if "_placed_from" in slots:
-            from .placement import _named_binding
-
-            parent, axes = slots["_placed_from"]
-            if isinstance(parent, Operator):
-                node = _named_binding(parent._expression, node, axes)
-        object.__setattr__(self, "_node", node)
+        object.__setattr__(self, "_node", slots["_node"])
 
     def __init__(self):
         raise TypeError("construct an Operator with Dirac algebra or operator(entries, source=...)")
@@ -153,7 +148,15 @@ class Operator(_Linear):
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
             raise ValueError("operator powers require a nonnegative integer")
         expr = self._expression
-        if not is_endomorphism(expr):
+        if expr.source is OPEN:
+            from .placement import ContextRequired, _square_only, resolve_ambient
+
+            try:
+                expr = resolve_ambient(expr)
+            except ContextRequired:
+                if not _square_only(expr):
+                    raise SpaceError("operator powers require a declared common source and target") from None
+        elif not is_endomorphism(expr):
             raise SpaceError("operator powers require the same source and target space")
         return from_expression(expr.source, expr.target, "power", (expr, int(exponent)), scoped=expr.scoped)
 
@@ -219,10 +222,10 @@ def from_expression(source, target, operation: str, args: tuple, *, scoped=False
 
 
 def from_node(expr: Expression):
-    if expr.source is None:
-        cls = Scalar if expr.target is None else Ket
+    if expr.source is UNIT:
+        cls = Scalar if expr.target is UNIT else Ket
     else:
-        cls = Bra if expr.target is None else Operator
+        cls = Bra if expr.target is UNIT else Operator
     value = object.__new__(cls)
     object.__setattr__(value, "_node", expr)
     return value
@@ -239,6 +242,12 @@ def _resolve(expr):
 def _binary(operation, left, right):
     from .placement import _bound_binary, contextual_binary
 
+    if operation == "compose":
+        if left.source is UNIT and left.target is UNIT:
+            op = "mul" if right.source is UNIT and right.target is UNIT else "scale"
+            return from_expression(right.source, right.target, op, (left, right), scoped=right.scoped)
+        if right.source is UNIT and right.target is UNIT:
+            return from_expression(left.source, left.target, "scale", (right, left), scoped=left.scoped)
     if operation == "add":
         same = (left.source, left.target) == (right.source, right.target)
         source, target = left.source, left.target
@@ -264,7 +273,7 @@ def is_unbound(vector: Ket) -> bool:
 def bind_basis_vector(vector: Ket, space: Space, index: int) -> None:
     if not is_unbound(vector):
         raise SpaceError("ket already belongs to a space; choose an explicit coordinate basis")
-    object.__setattr__(vector, "_node", Expression("basis", (space.dim, index), None, space))
+    object.__setattr__(vector, "_node", Expression("basis", (space.dim, index), UNIT, space))
 
 
 def real(value, what: str) -> float:
@@ -281,25 +290,25 @@ def _scalar(x):
         return x
     if not isinstance(x, Number) or isinstance(x, bool):
         return NotImplemented
-    return from_expression(None, None, "scalar", (number(x),))
+    return from_expression(UNIT, UNIT, "scalar", (number(x),))
 
 
 def _scalar_binary(operation, left, right):
     left, right = _scalar(left), _scalar(right)
     if left is NotImplemented or right is NotImplemented:
         return NotImplemented
-    return from_expression(None, None, operation, (left._expression, right._expression))
+    return from_expression(UNIT, UNIT, operation, (left._expression, right._expression))
 
 
 def _scalar_unary(operation, value):
     scalar = _scalar(value)
     if scalar is NotImplemented:
         raise TypeError(f"{operation} requires a number or a scalar expression")
-    return from_expression(None, None, operation, (scalar._expression,))
+    return from_expression(UNIT, UNIT, operation, (scalar._expression,))
 
 
 # Absolute solver time in microseconds.
-t: Scalar = from_expression(None, None, "time", ())
+t: Scalar = from_expression(UNIT, UNIT, "time", ())
 
 
 def exp(value: Number | Scalar) -> Scalar:
@@ -331,13 +340,13 @@ def time_coefficient(function: Callable[[float], Number]) -> Scalar:
     """A scalar function of the solver time in microseconds."""
     if not callable(function):
         raise TypeError("time_coefficient requires a callable")
-    return from_expression(None, None, "time", (function,))
+    return from_expression(UNIT, UNIT, "time", (function,))
 
 
 def harmonic(omega: Real) -> Scalar:
     """The coefficient exp(i omega t), with omega in radians per microsecond."""
     omega = real(omega, "angular frequency")
-    return _scalar(1) if omega == 0 else from_expression(None, None, "harmonic", (omega,))
+    return _scalar(1) if omega == 0 else from_expression(UNIT, UNIT, "harmonic", (omega,))
 
 
 def dag(value: _Linear) -> _Linear:

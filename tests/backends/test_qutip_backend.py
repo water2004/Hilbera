@@ -4,7 +4,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 pytest.importorskip("qutip")
 
-from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, identity, on, time_coefficient
+from hilbera import HilbertSpace, Ket, OperatorSpace, coherent, dag, dissipator, identity, time_coefficient
 from hilbera.backends.qutip import prepare
 from hilbera.numerics.coordinates import export_array, upload_array
 
@@ -40,7 +40,7 @@ def test_static_hamiltonian_is_checked_as_a_sum_in_flat_coordinate_order():
     g, e, n0, n1 = (Ket() for _ in range(4))
     optical = HilbertSpace(g) | HilbertSpace(e)
     spin = HilbertSpace(n0, n1)
-    transfer = on(g @ dag(e), optical & spin)
+    transfer = (g @ dag(e)) @ identity(optical & spin)
 
     with pytest.raises(ValueError, match="total Hamiltonian must be Hermitian"):
         prepare(coherent(transfer))

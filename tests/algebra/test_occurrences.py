@@ -1,8 +1,12 @@
+"""Local endpoints in exclusive sectors and labeled tensor factors."""
+
+from functools import reduce
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from hilbera import HilbertSpace, Ket, SpaceError, dag, identity, matrix, on, operator
+from hilbera import HilbertSpace, Ket, SpaceError, dag, identity, matrix, operator
 
 
 def test_map_from_a_sector_to_the_whole_sum_and_its_adjoint():
@@ -13,48 +17,47 @@ def test_map_from_a_sector_to_the_whole_sum_and_its_adjoint():
     promote = operator(column, source=A, target=joint)
     expected = np.column_stack((column, np.zeros((3, 2))))
     assert_allclose(matrix(promote, space=joint), expected)
-    assert_allclose(matrix(on(dag(promote), joint, target=joint)), expected.conj().T)
-    assert on(promote, A).target == joint
+    assert_allclose(matrix(identity(joint) @ dag(promote) @ identity(joint)), expected.conj().T)
+    assert (promote @ identity(A)).target == joint
 
 
 def test_destructive_sector_contraction_keeps_the_surviving_spectator():
     a, b, f0, f1, n0, n1 = (Ket() for _ in range(6))
     A, B, F, N = HilbertSpace(a), HilbertSpace(b), HilbertSpace(f0, f1), HilbertSpace(n0, n1)
     space = (A | (B & F)) & N
-    erase = on(dag(b & (f0 + 1j*f1)), space)
+    erase = dag(b & (f0 + 1j*f1)) @ identity(space)
     expected = np.kron([[0, 1, -1j]], np.eye(2))
     assert erase.target == N
     assert_allclose(matrix(erase), expected)
     assert_allclose(matrix(dag(erase)), expected.conj().T)
 
 
-def test_noncontiguous_replacement_preserves_input_grouping_and_order():
+def test_rectangular_replacement_preserves_labeled_spectators():
     a, u, f, v, n0, n1 = (Ket() for _ in range(6))
     A, U, F, V = (HilbertSpace(x) for x in (a, u, f, v))
     N = HilbertSpace(n0, n1)
     source = A & (N & F)
     target = U & (N & V)
     pair = (2j * (u & v)) @ dag(a & f)
-    result = on(pair, source)
+    result = pair @ identity(source)
     assert result.target == target
     assert_allclose(matrix(result), 2j * np.eye(2))
-    for restricted in (on(pair, source, target=target), on(pair, source, axes=(0, 2))):
-        assert_allclose(matrix(restricted), matrix(result))
+    assert_allclose(matrix(identity(target) @ pair @ identity(source)), matrix(result))
 
 
-def test_distinct_sector_paths_remain_ambiguous_even_with_an_axis_restriction():
-    a, r = Ket(), Ket()
-    A, R = HilbertSpace(a), HilbertSpace(r)
-    repeated = (A | A) & R
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(identity(A), repeated, axes=(0,))
-    projected = (A | A).inclusion(1) @ dag((A | A).inclusion(1))
-    assert_allclose(matrix(projected, space=repeated), np.diag([0, 1]))
+def test_shared_factor_in_exclusive_sectors_requires_sector_information():
+    a, b, r = Ket(), Ket(), Ket()
+    A, B, R = HilbertSpace(a), HilbertSpace(b), HilbertSpace(r)
+    repeated = A | (B & A)
+    with pytest.raises(SpaceError):
+        matrix(identity(A), space=repeated & R)
+    selected = repeated.inclusion(B & A)
+    projected = selected @ dag(selected)
+    assert_allclose(matrix(projected, space=repeated & R), np.diag([0, 1]))
 
 
 def test_public_operations_use_the_same_nested_sector_on_an_entangled_input():
     from scipy.linalg import block_diag, expm
-
     from hilbera import coherent, density, evolve, expectation, ket, kraus_map
 
     unused, spin, nucleus, field = (HilbertSpace(*(Ket() for _ in range(n))) for n in (1, 2, 3, 2))
@@ -68,7 +71,7 @@ def test_public_operations_use_the_same_nested_sector_on_an_entangled_input():
     state = ket(amplitudes, space=joint)
     acted = reference @ amplitudes
     assert_allclose(matrix(local, space=joint), reference)
-    assert_allclose(matrix(on(local, joint)), reference)
+    assert_allclose(matrix(local @ identity(joint)), reference)
     assert_allclose(matrix(local @ state).ravel(), acted)
     assert_allclose(expectation(state, local), np.vdot(amplitudes, acted))
     assert_allclose(matrix(evolve(state, coherent(local), .17)).ravel(),
@@ -78,37 +81,34 @@ def test_public_operations_use_the_same_nested_sector_on_an_entangled_input():
     assert_allclose(matrix(local @ density(state) @ dag(local)), expected, atol=2e-14)
 
 
-def test_repeated_rectangular_factors_match_the_declared_spectators():
-    from functools import reduce
-    from operator import and_
-
-    A, B = HilbertSpace(Ket()), HilbertSpace(Ket())
-    joint = reduce(and_, [A] * 18)
-    output = reduce(and_, [B] + [A] * 17)
-    source = reduce(and_, [A] * 9)
-    change = operator([[2j]], source=source, target=reduce(and_, [B] + [A] * 8))
-    with pytest.raises(SpaceError, match="no placement"):
-        on(change, joint, target=output, axes=tuple(range(9, 18)))
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(change, joint, target=output)
-    selected = on(change, joint, target=output, axes=tuple(range(0, 18, 2)))
+def test_many_independent_factors_determine_replacement_without_axis_search():
+    spaces = [HilbertSpace(Ket()) for _ in range(18)]
+    output = HilbertSpace(Ket())
+    joint = reduce(lambda a, b: a & b, spaces)
+    source = reduce(lambda a, b: a & b, spaces[::2])
+    local_target = reduce(lambda a, b: a & b, [output, *spaces[2::2]])
+    change = operator([[2j]], source=source, target=local_target)
+    selected = change @ identity(joint)
+    expected_space = reduce(lambda a, b: a & b, [output, *spaces[1:]])
+    assert selected.target == expected_space
     assert_allclose(matrix(selected), [[2j]])
-    with pytest.raises(SpaceError, match="no placement"):
-        on(change, joint, target=reduce(and_, [B] * 18))
+    alien = HilbertSpace(Ket())
+    with pytest.raises(SpaceError):
+        matrix(change @ identity(alien))
 
 
-def test_kraus_arms_share_the_output_before_resolving_a_selected_axis():
+def test_kraus_arms_use_common_output_to_resolve_exclusive_sector():
     from hilbera import kraus_map
 
     f = Ket()
     F, A, B = HilbertSpace(f), HilbertSpace(Ket(), Ket()), HilbertSpace(Ket(), Ket())
     source = (F & A) | (F & B)
     read = dag(f)
-    with pytest.raises(SpaceError, match="ambiguous"):
-        on(read, source, axes=(0,))
+    with pytest.raises(SpaceError):
+        matrix(read @ identity(source))
     second = np.array([[0, 0, 1j, 0], [0, 0, 0, 1]])
     k = operator(second, source=source, target=A)
-    channel = on(kraus_map((read, k)), source, axes=(0,))
+    channel = kraus_map((read, k), source=source, target=A)
     coordinates = np.arange(16).reshape(4, 4) + 1j * np.eye(4)
     output = channel @ operator(coordinates, source=source, target=source)
     assert output.source == output.target == A

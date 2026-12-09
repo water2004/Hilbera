@@ -20,11 +20,8 @@ def trace_preserving(operators, lower, dim, tolerance):
 
 
 def _block_ranges(layout):
-    start = 0
-    for space in layout.blocks or (layout.space,):
-        stop = start + space.dim
-        yield range(start, stop)
-        start = stop
+    # Mathematical sectors need not be adjacent in canonical Hilbert coordinates.
+    return layout._block_rows if layout.blocks else (range(layout.space.dim),)
 
 
 def _cross_leaks(runtime, pairs):

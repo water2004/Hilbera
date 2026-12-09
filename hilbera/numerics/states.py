@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from weakref import WeakKeyDictionary
 
-from ..algebra.linear import Ket, Operator, SpaceError
+from ..algebra.linear import Ket, Operator, Scalar, SpaceError
 from ..algebra.placement import place_square, resolve_ambient
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator
@@ -52,7 +52,7 @@ def density_diagnostics(state: DensityOperator, *, backend=None, device=None,
 
 
 def trace(op: Operator, *, space: Space | None = None, backend=None, device=None, precision=None) -> complex:
-    if not isinstance(op, Operator):
+    if not isinstance(op, (Operator, Scalar)):
         raise SpaceError("trace requires an endomorphism")
     expr = resolve_ambient(op._expression) if space is None else place_square(op._expression, space)
     if expr.source != expr.target:
@@ -62,7 +62,7 @@ def trace(op: Operator, *, space: Space | None = None, backend=None, device=None
 
 
 def expectation(state: State, op: Operator, *, backend=None, device=None, precision=None) -> complex:
-    if not isinstance(op, Operator):
+    if not isinstance(op, (Operator, Scalar)):
         raise SpaceError("observable must be an endomorphism")
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator")

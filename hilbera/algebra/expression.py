@@ -15,6 +15,8 @@ from struct import pack
 from threading import Lock
 from typing import TYPE_CHECKING
 
+from .space_base import UNIT
+
 if TYPE_CHECKING:
     from .spaces import Space
 
@@ -36,12 +38,12 @@ class _Operand:
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Expression:
-    """None is a scalar endpoint; OPEN endpoints await a common input or square context."""
+    """UNIT is the scalar tensor unit; OPEN means that a mathematical context is missing."""
 
     operation: str
     args: tuple
-    source: Space | None | _Ambient
-    target: Space | None | _Ambient
+    source: Space | _Ambient
+    target: Space | _Ambient
     # A concrete map can supply its own endpoints for context-free inspection.
     # Open expressions never acquire an endpoint from an unfinished subtree.
     scoped: bool = False
@@ -76,7 +78,7 @@ class Expression:
 
 
 def is_endomorphism(expr: Expression) -> bool:
-    return expr.source is not None and expr.source == expr.target
+    return expr.source is not OPEN and expr.source == expr.target
 
 
 ScalarCallback = Callable[[float], Number]
@@ -163,7 +165,7 @@ def scalar_programs(
         return emit("const", payload=value, key=pack("dd", value.real, value.imag))
 
     def visit(expr):
-        if expr.source is not None or expr.target is not None:
+        if expr.source is not UNIT or expr.target is not UNIT:
             raise TypeError("scalar_program requires scalar expressions")
         if expr in seen:
             return seen[expr]
@@ -315,7 +317,7 @@ def scalar_modes(
     Frequencies are exact fractions and coefficients use complex arithmetic.
     An optional resolver supplies already-analysed modes for bra-ket products.
     """
-    if expr.source is not None or expr.target is not None:
+    if expr.source is not UNIT or expr.target is not UNIT:
         raise TypeError("scalar_modes requires a scalar expression")
     timed = {}
 

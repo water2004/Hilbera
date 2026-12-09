@@ -6,10 +6,11 @@ from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import islice
+from numbers import Number
 from types import MappingProxyType
 
 from ..algebra.expression import OPEN
-from ..algebra.linear import Bra, Operator, SpaceError, from_node
+from ..algebra.linear import SpaceError, _Linear, _scalar, from_node
 from ..algebra.occurrences import section_layout
 from ..algebra.placement import common_space, map_occurrence, place_group
 from ..algebra.spaces import Space
@@ -24,9 +25,9 @@ class Instrument:
 
     source: Space | None
     target: Space | None
-    outcomes: Mapping[Hashable, tuple[Operator | Bra, ...]]
+    outcomes: Mapping[Hashable, tuple[_Linear, ...]]
 
-    def __init__(self, outcomes: Mapping[Hashable, Operator | Bra | Iterable[Operator | Bra]]):
+    def __init__(self, outcomes: Mapping[Hashable, _Linear | Number | Iterable[_Linear | Number]]):
         if not isinstance(outcomes, Mapping):
             raise TypeError("Instrument requires a mapping from outcome labels to Kraus operators")
         if not outcomes:
@@ -53,8 +54,10 @@ class Instrument:
         })
 
 
-def kraus_group(value: Operator | Bra | Iterable[Operator | Bra]) -> tuple[Operator | Bra, ...]:
-    if isinstance(value, (Operator, Bra)):
+def kraus_group(value: _Linear | Number | Iterable[_Linear | Number]) -> tuple[_Linear, ...]:
+    if isinstance(value, Number):
+        value = _scalar(value)
+    if isinstance(value, _Linear):
         return (value,)
     try:
         operators = tuple(value)
@@ -62,15 +65,16 @@ def kraus_group(value: Operator | Bra | Iterable[Operator | Bra]) -> tuple[Opera
         raise TypeError("expected one Kraus operator or an iterable of Kraus operators") from error
     if not operators:
         raise ValueError("a Kraus group needs at least one operator")
-    if any(not isinstance(k, (Operator, Bra)) for k in operators):
-        raise TypeError("Kraus operators must be operators or destructive bras")
+    operators = tuple(_scalar(k) if isinstance(k, Number) else k for k in operators)
+    if any(not isinstance(k, _Linear) for k in operators):
+        raise TypeError("Kraus terms must be linear maps: kets, bras, operators or scalars")
     return operators
 
 
 def kraus_endpoints(operators):
     expressions = tuple(k._expression for k in operators)
     endpoints = expressions[0].source, expressions[0].target
-    if endpoints[0] is not OPEN and all((k.source, k.target) == endpoints for k in expressions):
+    if OPEN not in endpoints and all((k.source, k.target) == endpoints for k in expressions):
         return endpoints
     return None
 
@@ -79,24 +83,22 @@ def kraus_source(operators):
     endpoints = kraus_endpoints(operators)
     if endpoints is not None:
         return endpoints[0]
-    if not any(isinstance(k, Bra) for k in operators):
-        return common_space(tuple(k._expression for k in operators))
-    return None
+    return common_space(tuple(k._expression for k in operators))
 
 
-def place_kraus(operators, space, target=None, axes=None):
+def place_kraus(operators, space, target=None):
     options = {} if target is None else {"target": target}
-    expressions = place_group(tuple(k._expression for k in operators), space, axes=axes, **options)
+    expressions = place_group(tuple(k._expression for k in operators), space, **options)
     return tuple(from_node(expr) for expr in expressions), expressions[0].target
 
 
 @lru_cache(maxsize=128)
-def kraus_tensor_factors(source, target, joint, output, axes=None):
+def kraus_tensor_factors(source, target, joint, output):
     """Use a tensor-local kernel only when the proved placement needs no sector restriction."""
     if source is None or source == joint:
         return None
     try:
-        _, src, dst = map_occurrence(source, target, joint, output, axes)
+        _, src, dst = map_occurrence(source, target, joint, output)
     except SpaceError:
         return None
     natural_in, inputs, _ = section_layout(joint, src)
@@ -105,10 +107,10 @@ def kraus_tensor_factors(source, target, joint, output, axes=None):
 
 
 @lru_cache(maxsize=128)
-def place_instrument(instrument: Instrument, space: Space, target: Space | None = None, axes=None) -> Instrument:
-    if axes is None and instrument.source == space and (target is None or target == instrument.target):
+def place_instrument(instrument: Instrument, space: Space, target: Space | None = None) -> Instrument:
+    if instrument.source == space and (target is None or target == instrument.target):
         return instrument
     operators = tuple(k for group in instrument.outcomes.values() for k in group)
-    bound, _ = place_kraus(operators, space, target, axes)
+    bound, _ = place_kraus(operators, space, target)
     ordered = iter(bound)
     return Instrument({outcome: tuple(islice(ordered, len(group))) for outcome, group in instrument.outcomes.items()})

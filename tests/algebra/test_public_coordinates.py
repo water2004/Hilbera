@@ -60,10 +60,10 @@ def test_bases_follow_the_actual_endpoints_of_vectors_and_local_contractions():
     a, b, f, g = (hb.Ket() for _ in range(4))
     matter, field = hb.HilbertSpace(a, b), hb.HilbertSpace(f, g)
     basis = hb.Basis(a, b)
-    with pytest.raises(hb.SpaceError, match="target_basis"):
+    with pytest.raises(hb.SpaceError):
         hb.matrix(a, source_basis=basis)
     for options in ({}, {"space": matter}, {"source_basis": basis}):
-        with pytest.raises(hb.SpaceError, match="use source_basis"):
+        with pytest.raises(hb.SpaceError):
             hb.matrix(hb.dag(a), target_basis=basis, **options)
     # A bra can acquire a Hilbert output by contracting a factor of a larger system.
     expected = np.array([[0, 1, 0, 0], [0, 0, 0, 1]])
@@ -76,13 +76,13 @@ def test_bases_follow_the_actual_endpoints_of_vectors_and_local_contractions():
 
 def test_public_entry_point_and_map_operations_have_one_spelling():
     removed = {
-        "Backend", "NATIVE", "CUDA", "QUTIP", "TensorSpace", "SumSpace", "abs", "conjugate", "evolve_once",
+        "Backend", "NATIVE", "CUDA", "QUTIP", "TensorSpace", "SumSpace", "abs", "conjugate", "evolve_once", "on", "reorder", "swap",
     }
     assert len(hb.__all__) == len(set(hb.__all__))
     assert removed.isdisjoint(hb.__all__)
     for name in removed:
         assert not hasattr(hb, name)
-    for name in ("on", "apply", "matrix", "solve"):
+    for name in ("apply", "matrix", "solve"):
         assert callable(getattr(hb, name))
         assert not hasattr(hb.OperatorMap, name)
     space = hb.HilbertSpace(hb.Ket())
