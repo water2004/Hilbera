@@ -5,10 +5,11 @@
 - Define new physics with spaces, operators, generators, and instruments
   first. Add a core operation only when a general mathematical operation is
   missing. No detector, counting, feedback, or protocol execution APIs.
-- Preserve space identity and map direction. A declared context may determine
-  an identity extension in a tensor product or a zero extension in a direct
-  sum. Require explicit maps for ambiguity, changes in factor order, and
-  state embeddings. Keep deterministic and sampled evolution separate;
+- Preserve physical space identity and map direction. Product and sum order
+  are numerical coordinates, not physical identities. A declared context may
+  determine an identity extension in a tensor product or a zero extension in
+  a direct sum. Require explicit mathematical endpoints or sector inclusions
+  for genuine ambiguity. Keep deterministic and sampled evolution separate;
   never replace a mixed state with a sampled ket.
 - Keep algebra independent of numerical libraries and solvers. Backend
   adapters consume the model; model code must not consume backend objects.
