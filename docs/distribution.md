@@ -31,7 +31,7 @@ PyPy builds.
 - Both OpenBLAS builds use the SHA-256-checked
   [upstream source release](https://github.com/OpenMathLib/OpenBLAS/releases/tag/v0.3.34).
   Wheel notices under `.dist-info/licenses/` include Hilbera, Eigen,
-  nanobind, OpenBLAS and Reference LAPACK. The
+  nanobind, Boost, OpenBLAS and Reference LAPACK. The
   [license texts](../packaging/licenses/) also carry the Windows
   compiler-runtime notices. Eigen is used as headers; the wheel does not
   install Eigen or a separate LAPACK library.
@@ -62,6 +62,37 @@ check of an artifact can use:
 ```sh
 python -m pip install --only-binary=:all: ./hilbera-0.1.0-cp311-abi3-PLATFORM.whl
 ```
+
+## Native mathematical-core dependency
+
+The source build additionally requires Boost.Multiprecision headers >=1.87,<2.
+On Linux/macOS, `cmeel-boost` supplies them as a build dependency (the
+reproducible build constraint pins 1.90.0). Its [published files](https://pypi.org/project/cmeel-boost/1.90.0/#files)
+do not include Windows wheels, so Windows does not request that Python
+package. Source builders set `BOOST_ROOT` or `HILBERA_BOOST_ROOT` to the
+directory containing `boost/`. The existing Windows wheel workflow instead
+extracts only the headers from the official [Boost 1.90.0 archive without documentation](https://archives.boost.io/release/1.90.0/source-nodocs/),
+with SHA-256 `e3140d87a2907fafa5599fd9d4fe9edee88ee1fbddbc7cd0efde9953e95ce30b`
+checked against the [upstream manifest](https://archives.boost.io/release/1.90.0/source-nodocs/boost_1_90_0.tar.bz2.json).
+It does not build Boost binary libraries.
+`cpp_int` and rational arithmetic preserve arbitrary symbolic dimensions and
+exact binary-constant proofs; Runtime arrays still check addressability and
+LP64 BLAS limits at numerical boundaries. There is no GMP dependency, new
+Boost shared-library link, Python Fraction execution path, or extra numerical
+runtime. Only the main `_core` target includes these headers. Boost Software
+License 1.0 is included in the existing license bundle.
+
+The required Multiprecision subset supports the existing C++17 MSVC and
+GCC/Clang toolchains. The Native-core study built and tested Linux Release;
+it did not build wheels, Windows or CUDA. Wheel sizes and hardware checks
+below describe earlier distribution artifacts, not newly validated binaries.
+The current Runtime transaction header changes the private C++ ABI, so an old
+CUDA companion must be rejected and rebuilt from the same source/toolchain.
+CMake fingerprints both `runtime.hpp` and `transaction.hpp`; the Runtime
+capsule additionally includes the compiler/CRT or standard-library ABI identity.
+Split nanobind and the cp311-abi3 target remain
+unchanged. Header-only Boost remains a build dependency, not an installed
+Hilbera runtime requirement.
 
 ## CUDA wheel
 
@@ -144,7 +175,7 @@ python -m build --wheel --outdir wheelhouse packaging/cuda
 
 The companion is a binary-only distribution, built from the base repository.
 It depends on the exact base version. The two extensions must also agree on
-the private Runtime C++ ABI: the binding checks the Runtime header fingerprint
+the private Runtime C++ ABI: the binding checks both shared Runtime headers' fingerprint
 and compiler/CRT ABI identifier before accepting a CUDA runtime capsule.
 Python Stable ABI alone does not make independently built binaries compatible.
 

@@ -2,9 +2,9 @@
 
 [中文](README.cn.md)
 
-Hilbera describes finite-dimensional quantum systems with states, operators, generators and measurement instruments. The examples below build a two-spin model and follow a measurement branch through its subsequent evolution.
+Hilbera describes finite-dimensional quantum systems with states, operators, generators and measurement instruments. Its C++17 core owns the mathematical objects, structure analysis and numerical execution; Python provides the public modeling interface. The examples below build a two-spin model and follow a measurement branch through its subsequent evolution.
 
-[Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py)
+[Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py) · [Native core study (中文)](docs/native-core-study.cn.md)
 
 ## Install and configure
 
@@ -24,6 +24,11 @@ unpublished wheels, see the [artifact installation instructions](docs/distributi
 
 Build from source with `python -m pip install ".[arrays]"` (CPython 3.11+, a
 C++17 compiler, CMake 3.26+, and LP64 OpenBLAS with LAPACK enabled).
+On Linux and macOS, the isolated build installs the Boost headers used for
+exact integer and rational arithmetic. On Windows, install Boost headers (`>=1.87,<2`)
+and set `BOOST_ROOT` to the directory containing `boost/` (or supply CMake
+`HILBERA_BOOST_ROOT`). No Boost libraries need to be compiled or installed
+as runtime dependencies.
 Set CMake's `CMAKE_PREFIX_PATH` if OpenBLAS is outside its default search
 path. For a source build on Windows, `HILBERA_BLAS_DLL_DIR` can point to the
 OpenBLAS runtime DLL directory. The `arrays` extra enables NumPy array
@@ -78,6 +83,32 @@ trajectories in several processes, call `hb.configure(cpu_threads=1)` in each
 worker's initializer. A source build sharing a system OpenBLAS shares its
 thread setting with other users of that same library.
 
+## One shared native core
+
+Spaces and expressions acquire their native representation when they are
+created. The core keeps persistent physical identities, an exact configuration
+Decision/Product DAG, real map endpoints and shared immutable expression nodes.
+Adding local operators builds this same graph; evolution consumes its existing
+handles directly. There is no public compilation step or second Python
+mathematical execution engine.
+
+The core also owns exact support and coefficient proofs, reachable coordinates,
+compact resident arrays, finite sums of products, execution preparation and
+bounded caches. Symbolic dimensions and configuration counts use arbitrary-size
+integers: a legal symbolic space can exceed any array's addressable dimension.
+Capacity checks occur when numerical coordinates or storage are requested.
+CPU and CUDA use the same mathematics and execution decisions, with the
+device-specific work confined to the numerical Runtime.
+
+Python supplies operator syntax, public types, NumPy import/export, user
+callbacks, arbitrary measurement labels and the QuTiP/custom-backend boundary.
+Pure native work releases the GIL. Known resident owners are locked in a common
+order for transfers and calls spanning runtimes; reentry into the same Runtime
+is supported. An unforeseen cross-runtime callback that conflicts with an
+opposite ongoing acquisition raises a recoverable exception. It does not retry
+the callback or replay random draws. See the [execution contract](docs/public-api.cn.md#执行环境保存和错误)
+and [architecture](docs/architecture.md) for ownership and lifecycle details.
+
 ## Electron–nuclear hyperfine Hamiltonian
 
 For two spin-$1/2$ degrees of freedom, define the electronic and nuclear spin operators in their own spaces. Use dimensionless spin operators and frequencies in MHz:
@@ -118,7 +149,7 @@ The input state identifies the joint physical system. `electron & nucleus` and `
 
 Each independent spin has its own persistent space identity. A Hilbert space is determined by its allowed configurations of these identities. Tensor products describe simultaneous independent degrees of freedom; direct sums describe orthogonal alternatives that can remain in quantum superposition. Order, parentheses and distributing a product over a sum do not change the space. `electron & electron` is rejected: a second physical spin requires a second space declaration. Repeating the same configuration in a direct sum also raises an error. The input supplies the complete system for evolution; `space=electron & nucleus` supplies it for matrix inspection. Independent local operators alone do not choose between a tensor product and a direct sum.
 
-To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates follow a canonical factorization of the physical configuration family, with primitive basis vectors in declaration order; distributively equivalent constructions use the same coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization preserves identities and coordinate associations in a versioned schema. Incompatible earlier schemas are rejected; export their coordinates with the previous code and import using their original explicit basis.
+To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates follow a canonical factorization of the physical configuration family, with primitive basis vectors in declaration order; distributively equivalent constructions use the same coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization uses schema 3 to preserve identities, the Native configuration DAG and original basis associations. Schemas 1 and 2 are explicitly rejected; export their coordinates with the previous code and import using their original explicit basis.
 
 ## Independent decay channels
 
@@ -198,8 +229,10 @@ product sum when its management and contraction costs exceed the ordinary
 representation. No small nonzero term or Schmidt coefficient is truncated.
 `matrix` explicitly exports the full mathematical object; `matrix(E)` and
 `solve(E, rhs)` keep the complete map domain. There is no public layout or
-storage switch. See [structured execution](docs/structured-execution-study.cn.md)
-for measured benefits and regressions, and run the generic
+storage switch. See the [Native core study](docs/native-core-study.cn.md)
+for ownership, preparation and end-to-end results. The earlier
+[structured execution study](docs/structured-execution-study.cn.md) retains its
+historical measurements. Run the generic
 [structured execution example](examples/structured_execution.py).
 
 ## Photon measurement and conditional state
@@ -345,6 +378,9 @@ and [physical configurations](docs/physical-configurations.cn.md).
 Run `python -m pip install -e ".[tests]"` and `python -m pytest` (CUDA checks
 run when the CUDA extension and device are available).
 See [the architecture](docs/architecture.md) for the placement rules and backend contract.
+The `_core` extension owns the shared mathematics, proofs, numerical states and
+execution plans. The optional `_cuda` companion supplies CUDA Runtime operations
+and must match the private C++ Runtime ABI as well as the build toolchain.
 Native evolution and measurement preserve sparse entries and local tensor
 actions where the model supplies that structure. See [native performance and
 accuracy](docs/performance.md) for measured CPU and CUDA timings, including

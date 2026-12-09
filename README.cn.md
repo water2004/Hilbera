@@ -2,9 +2,9 @@
 
 [English](README.md)
 
-Hilbera 用态矢、算符、演化生成元和测量仪器描述有限维量子系统。下面从两个自旋的哈密顿量出发，计算演化、测量概率和带权条件态。
+Hilbera 用态矢、算符、演化生成元和测量仪器描述有限维量子系统。C++17 核心持有数学对象、结构分析和数值执行，Python 提供公共建模接口。下面从两个自旋的哈密顿量出发，计算演化、测量概率和带权条件态。
 
-[公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py)
+[公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py) · [完整 Native 核心研究](docs/native-core-study.cn.md)
 
 ## 安装与配置
 
@@ -13,6 +13,8 @@ Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK。Int
 **CUDA wheel 暂只支持 Windows x86-64。** 用 `pip install "hilbera[cuda]"` 安装匹配的 CUDA 伴随包及 NVIDIA 运行库，再用 `hb.configure(backend="cuda", precision="fp64")` 选择后端。需要 Turing 或更新架构的 NVIDIA 显卡，以及支持 CUDA 13.2 或更新版本的驱动；无需 CUDA Toolkit、编译器或手动配置 DLL 路径。PyPI 发布前可[安装本地构建产物](docs/distribution.md#cuda-wheel)。
 
 用 `python -m pip install ".[arrays]"` 从源码构建。需要 CPython 3.11 或更新版本、C++17 编译器、CMake 3.26 或更新版本，以及启用 LAPACK 的 LP64 OpenBLAS。若 OpenBLAS 不在默认搜索路径，可用 CMake 的 `CMAKE_PREFIX_PATH` 指定安装位置。Windows 源码构建可通过 `HILBERA_BLAS_DLL_DIR` 指定运行时 DLL 目录。
+
+Linux/macOS 隔离构建会安装精确整数和有理数所需的 Boost 头文件。Windows 源码构建需安装 `>=1.87,<2` 的 Boost 头文件，并将 `BOOST_ROOT` 指向包含 `boost/` 的目录，或设置 CMake `HILBERA_BOOST_ROOT`。不需要编译 Boost 库，也不增加 Boost 共享运行库依赖。
 
 `arrays` 提供 `matrix` 所用的 NumPy 导入导出接口，演化和测量不依赖它。安装 `.[qutip]` 可使用 FP64 的 QuTiP 参考后端。
 
@@ -37,6 +39,25 @@ hb.configure(backend="native", precision="fp64", seed=7)
 显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 显式迁移已驻留的数值数据。省略目标时迁往全局缺省环境。基矢和导入后冻结的坐标在参与数值计算时使用该次计算的执行环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
 
 `hb.configure(cpu_threads=2)` 设置 Hilbera 在当前进程中的 BLAS 线程上限，`hb.cpu_threads()` 返回上限。默认沿用所用数值库的启动设置，再按可用逻辑核数限幅。oneMKL 的线程限制只在 Hilbera 调用时生效；Windows wheel 的 OpenBLAS 到第一次并行调用才建线程池。多进程跑独立轨迹时，在各 worker 的初始化函数中调用 `hb.configure(cpu_threads=1)` 即可。源码构建若与其它库共用同一个系统 OpenBLAS 实例，也会共用它的线程设置。
+
+## 统一 Native 核心
+
+空间和表达式在创建时就取得 Native 表示。核心持有持久物理身份、精确配置
+Decision/Product DAG、真实映射端点和共享的不可变表达式节点。组合局域算符
+直接构造这一份数学图，演化继续使用已有句柄；用户不需要预先编译模型，Python
+也不维护另一套数学执行体系。
+
+精确系数与支撑证明、可达坐标、压缩驻留数组、有限乘积和、数值准备及有界缓存
+均由核心管理。数学维数和配置数使用任意精度整数，合法符号空间可以大于任何
+可分配数组；真正请求数值坐标或存储时才检查容量。CPU 与 CUDA 共享数学对象、
+结构证明和执行选择，设备相关工作集中在数值 Runtime。
+
+Python 负责运算符语法、公共类型、NumPy 导入导出、用户回调、任意测量标签，
+以及 QuTiP 和自定义 Backend 的边界。纯 Native 工作释放 GIL。涉及已知驻留
+输入的跨 Runtime 调用按统一顺序取得锁，同 Runtime 回调可以重入。回调临时访问
+另一个 Runtime、且与正在执行的反向锁请求冲突时，会抛出可恢复异常，不重试回调
+或重放随机数。所有权和并发边界见[公共执行契约](docs/public-api.cn.md#执行环境保存和错误)
+及[架构文档](docs/architecture.md)。
 
 ## 电子与核：从超精细哈密顿量到演化
 
@@ -78,7 +99,7 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 每个独立自旋都有持久的空间身份。整个 Hilbert 空间由这些身份所组成的合法配置决定：张量积描述独立自由度共同存在，直和描述可以量子叠加的正交配置。交换顺序、改变括号以及按分配律展开都不改变空间。`electron & electron` 会报错，第二个独立自旋需要另行声明空间；直和中重复同一物理配置也会报错。演化从输入态取得联合空间；单独检查矩阵时用 `space=electron & nucleus` 提供完整系统。只有两个局域算符时，框架仍不会猜测它们应当属于张量积还是直和。
 
-已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由物理配置族的规范因子化表示确定，原始空间内部按基矢声明顺序排列；按分配律等价的空间采用同一默认数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化使用带版本的物理身份格式，并保存身份与坐标关系；不兼容的旧格式明确拒绝，应先用旧版本导出坐标，再按原来的显式基底导入。
+已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由物理配置族的规范因子化表示确定，原始空间内部按基矢声明顺序排列；按分配律等价的空间采用同一默认数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化现为 schema 3，保存持久身份、Native 配置 DAG 和原始基顺序。schema 1、2 明确拒绝，应先用旧版本导出坐标，再按原来的显式基底导入。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -274,6 +295,10 @@ rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
 
 运行 `python -m pip install -e ".[tests]"` 和 `python -m pytest`；CUDA 检查需要对应扩展和可用设备。
 空间推断、数值执行和缓存的职责见 [架构文档](docs/architecture.md)。
+`_core` 主扩展持有共有数学、结构证明、数值状态和执行计划。可选 `_cuda` 伴随
+扩展只提供 CUDA Runtime，必须同时匹配私有 C++ Runtime ABI 和构建工具链。
 原生演化和测量会利用模型已有的稀疏性及局域张量结构。
+当前所有权、准备成本及端到端结果见[完整 Native 核心研究](docs/native-core-study.cn.md)；
+此前的[结构化执行研究](docs/structured-execution-study.cn.md)保留对应阶段的历史数据。
 大型量子轨迹的内存占用、刚性密度传播的首次准备与重复耗时，以及 CPU 和 CUDA 的误差对比见 [性能报告](docs/performance.md)。
 许可证：[MIT](LICENSE)。

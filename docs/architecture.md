@@ -51,33 +51,37 @@ measurement returns the normalized unit scalar for a possible outcome, and
 None for a zero-probability outcome. OperatorMap remains a linear map on
 operator spaces, not an ordinary Hilbert-space operator.
 
-## Modules and dependencies
+## Native ownership and module boundaries
 
-| Module | Responsibility | Internal dependencies |
+The production mathematical representation is owned by `_core`. Python objects
+hold shared Native handles; an expression is not rebuilt from a Python DAG at
+evolution time. Native mathematics does not depend on Runtime, NumPy, Python
+objects, a device, or a solver. Foreign callback owners are binding adapters.
+
+| Native owner | Responsibility | Python boundary |
 | --- | --- | --- |
-| `algebra/space_base.py` | Physical space protocol and the scalar tensor unit | No numerical code |
-| `algebra/configurations.py` | Exact compressed configuration families and their set/product operations | No numerical code |
-| `algebra/spaces.py` | Persistent primitive identities, canonical factored views, inclusions and Basis | Configuration families and linear expressions |
-| `algebra/expression.py` | Immutable endpoint nodes and scalar programs | Space protocol |
-| `algebra/linear.py` | Typed views of Hilbert linear maps and ordinary algebra | Expressions and endpoint resolution |
-| `algebra/occurrences.py`, `placement.py` | Complete local endpoint contexts, common spectators and expression endpoints | Configuration spaces and expressions |
-| `algebra/states.py` | Density designation and construction-time positivity | Linear maps |
-| `numerics/basis_order.py`, `coordinates.py`, `lowering.py` | Canonical coordinates, explicit basis conversion, storage ownership and numerical evaluation | Algebra and execution |
-| `numerics/operator_action.py`, `sparse_coordinates.py`, `tensor_support.py` | Shared structured actions, sparse coordinates and physical support lowering | Concrete expressions and numerical basis order |
-| `numerics/density_coordinates.py` | Private full or arbitrary effective density coordinates, packing and tensor batches | Physical spaces and execution |
-| `numerics/support.py`, `effective_space.py` | Boolean expression support, input reachability and bounded proof reuse | Concrete expressions and existing coordinate budgets |
-| `numerics/resident.py` | Exact coordinate payloads and shared Runtime operations at representation boundaries | Existing support, coordinate maps, lowering and Runtime |
-| `numerics/factor_states.py` | Finite product views of existing tensor/add expressions, Gram contractions and local dispatch | Existing linear expressions, support and numerical leaves |
-| `numerics/fourier.py`, `lindblad_structure.py`, `tensor_drift.py`, `exact_coefficients.py` | Scalar modes, bounded exact coefficient proofs and factored waiting drift | Concrete maps and bounded coordinates |
-| `maps.py`, `numerics/map_execution.py` | Operator-map algebra, endpoints, staged application, matrix/LU caches and solves | Algebra, instruments and numerical flows |
-| `measurement/` | Kraus grouping, completeness, branch probabilities and conditioning | Shared Hilbert actions and state validation |
-| `dynamics/` | Generators, preparation, ordered collapse selectors and public evolution | Algebra, effective coordinates and backend contracts |
-| `backends/` | Native CPU/CUDA and optional QuTiP adapters | Shared numerical structures and native runtime |
-| `cpp/` | Existing structured actions, propagation, storage, BLAS and sampling | Eigen, nanobind, LP64 BLAS/LAPACK and optional CUDA |
+| `cpp/algebra/configurations.*`, `spaces.*` | Persistent identities, exact Decision/Product DAGs, set/product operations, arbitrary integer dimensions, canonical coordinates | Space declarations, Basis labels, versioned serialization |
+| `cpp/algebra/expression.*`, `placement.*` | Shared immutable linear/scalar expressions, real endpoints, local extension, Fourier symbols | Typed Ket/Bra/Operator/Scalar views and operator overloads |
+| `cpp/algebra/models.*` | Dynamics, ordered channels, finite intervals, OperatorMap algebra, Instrument amplitude groups | Parameter conversion, arbitrary hashable outcome labels, external Backend selection |
+| `cpp/structure/` | Conservative relations, exact coefficient proofs, local drift cancellation, reachable coordinates and tensor factorization | Read-only internal diagnostics and explicit coordinate export |
+| `cpp/execution/coordinates.*`, `products.*` | Full/compact arrays, exact finite product sums, Gram contractions, representation fallback | Import/export and thin internal protocol views |
+| `cpp/execution/context.*`, `model_plan.*`, `density_plan.*` | Native preparation, shared actions, automatic execution choice, bounded Runtime-dependent caches | Backend/device/precision selection |
+| `cpp/execution/maps.*`, `operations.*`, `evolution.cpp` | Ordinary map application/solve, state validation, measurement, partial trace, deterministic and sampled entry points | Python callbacks, RNG adapters, labels, external solver adapters |
+| `cpp/operators/`, `dynamics/`, `propagation/` | Shared Hilbert actions, joint trajectory loop, integration, exponentials and spectral propagation | Nanobind argument/result adaptation only |
+| `cpp/runtime/` | CPU/CUDA storage and numerical primitives; ordered resource transactions | Runtime construction and explicit array interchange |
 
-Algebra does not import NumPy, Runtime, CUDA or solver implementations. Internal
-imports target owning modules, not the public entry point. Backend selection,
-precision, device and random streams are numerical concerns.
+Python `numerics/` and Native backend modules are compatibility views for the
+existing Backend protocol, explicit coordinate access and diagnostics. They do
+not own another space DAG, expression evaluator, support graph, closure engine,
+product-state executor, map executor or numerical planning cache. The separate
+QuTiP/custom Backend preparation cache holds language-defined adapter objects
+only. Runtime selection and Python callback dispatch remain language concerns.
+
+Native nodes use shared ownership; exposed roots use `enable_shared_from_this`
+to preserve the Native control block across nanobind conversions. Weak Python
+view dictionaries preserve public aliases without owning their mathematical
+children. Weak/bounded internal caches do not constitute a permanent identity
+registry. Hashes select candidates; exact structural equality decides identity.
 
 ## Physical spaces and local maps
 
@@ -215,9 +219,9 @@ path includes off-diagonal configuration blocks. Tracing N from
 A factor present in only some configurations fails this proof; no sector
 projection, weighted contraction or new trace convention is inferred.
 
-Space serialization schema 2 retains persistent identities and canonical
+Space serialization schema 3 retains persistent identities and canonical
 coordinate associations. Related serialized expressions and amplitude selectors
-preserve their object graph. Earlier space schema 1 is rejected because this
+preserve their object graph. Earlier space schemas 1 and 2 are rejected because this
 refactor can change composite default coordinates; it is never silently
 reinterpreted. Export its coordinates with the original code and import them
 through an explicit Basis.
@@ -320,12 +324,15 @@ streams four RHS columns per coefficient load, with a single-column tail and
 a separate contiguous-row dot kernel. Each output is accumulated in row
 order on the caller. These operations add no worker pool or thread setting.
 
-Ordinary calls bind and prepare automatically. Each runtime has a bounded
-model cache keyed by symbolic generator, space and adapter; density flows
-are cached separately by effective coordinates and selected collapse indices within that
-preparation. Switching defaults does not clear these caches. Lowered
-coordinates, native endpoints and explicit matrix or LU caches have their
-own size limits. A prepared generator supplies `coherent` for ket endpoints,
+Ordinary calls bind and prepare automatically. A Native Context retains up to
+32 prepared symbolic models and a byte-limited pool of density plans keyed by
+exact input coordinates, ordered silent channels and model expressions.
+Callback-bearing or resident-model graphs are excluded from Context-owned
+model/flow caches to avoid reference cycles. Kernel actions and optional drift
+are lazy: an already proved product waiting flow does not first construct a
+joint drift or full joint generator. Switching defaults does not alter the
+mathematical objects or clear other Runtime contexts. Matrix/LU retention is
+Native and bounded separately from the model plans. A prepared generator supplies `coherent` for ket endpoints,
 `once` for sampled endpoints, and `operator_flow(layout, silent)` for linear
 density propagation. A custom `Backend` factory from `hilbera.backends`
 takes the resolved dynamics
@@ -333,8 +340,8 @@ and the selected `execution=`. The density action is shared by evolution and map
 `silent` contains indices in the original collapse list: it removes
 recycling only. Endpoint caches are separate from preparation; they include
 absolute phase and solver options where necessary. Opaque callbacks can
-change their result at the same time, so cache only their preparation,
-never the endpoint or a factorization derived from it. A constant generator
+change their result at the same time; a live plan can reuse its machinery,
+but callback-dependent endpoints and derived factorizations are never cached. A constant generator
 and an exactly separated feed-forward block can cache by duration alone.
 An explicit coordinate evaluation reuses shared submaps for the lifetime of
 that calculation, including matrices too large for the persistent cache.
@@ -350,7 +357,7 @@ L_a[k,i] conj(L_a[l,j]). All loss terms remain when `no_jump` removes selected
 recycling terms. Shared output rows of a single L connect its input columns in
 L†L; summands or Fourier modes within that L are never separate channels.
 
-`support.py` follows the already resolved mathematical expression: basis
+`cpp/structure/relations.cpp` follows the already resolved mathematical expression: basis
 vectors, inclusions, direct sums, tensor identities, local lifts, compositions,
 and coherent sums. Matrix products use boolean relational composition. No
 floating point product or cancellation is used to delete an edge. Immutable
@@ -359,7 +366,7 @@ Resident arrays are never inspected or downloaded to discover zeros. Unknown
 support and full support share one compact sentinel, so a fully occupied
 product state does not generate a redundant d²-element support table.
 
-`effective_space.py` caches the generator relations and separately closes each
+The Native relation engine caches the generator relations and separately closes each
 input support. It first groups the undirected support components of G; a
 Cartesian pair of such components is closed under the two drift actions.
 Recycling closes the reachable pairs in its original direction, independently
@@ -393,7 +400,7 @@ every numerical call and are excluded from endpoint and LU caches.
 Optional proof work uses the existing host-coordinate and product-work budgets.
 Expression-support retention is bounded by 16 MiB of estimated coordinate
 payload and 512 weakly referenced nodes. Generator relations and per-input
-closures each use a separate 16 MiB estimated budget, with 32 and 128 entry
+closures each use a separate 16 MiB estimated budget, with 64 and 128 entry
 limits respectively. Expired generator expressions release their associated
 entries; pure-coordinate normalization proofs expire by their byte and entry
 budgets. Numerical
@@ -405,7 +412,7 @@ QuTiP and custom adapters retain their full-coordinate execution contract.
 ### Exact resident state and execution representations
 
 Three layers remain distinct. The Expression carries the complete mathematical
-endpoints. `support.py` and the shared closures carry conservative mathematical
+endpoints. Native relations and the shared closures carry conservative mathematical
 proofs. Numerical leaves carry Runtime arrays, either complete or selected by
 `CoordinateData`. Its ordered canonical indices map a k-by-1 Runtime array to
 the complete rows-by-columns shape; omitted entries mean exact zero. The
@@ -426,8 +433,9 @@ generator acting on separate A/B/C input factors, also merges the necessary
 groups. Coarsening is only attempted after ordinary alignment fails and is
 shared by deterministic state evolution and linear evolution maps.
 
-`DeviceLowerer.resident` uses the existing bounded lowerer cache. Its ordinary
-call is an explicit full-array boundary for consumers which need an array.
+`ExecutionContext::resident` owns the bounded numerical preparation cache.
+`DeviceLowerer` is only a language view. Its ordinary call explicitly requests
+a full array for consumers which require one.
 State reading, staged maps, trace, inner products, local actions, Kraus maps,
 normalization and partial trace first use resident storage. Compact actions
 reuse Runtime gather/place/linear/SpMM and existing Hilbert operators. General
@@ -452,8 +460,8 @@ support of one rhs never licenses a restricted general linear solve.
 
 ### Local effective density coordinates
 
-An effective selection no longer disables `LocalDensityFlow` or
-`ProductDensityFlow`. `RestrictedDensityBatch` resolves each joint coordinate
+An effective selection does not disable Native `LocalDensityPlan` or
+`ProductDensityPlan`. `RestrictedDensityBatch` resolves each joint coordinate
 into an active bra/ket pair and a spectator bra/ket pair. All actual slices
 participate, including different spectator indices and non-Hermitian inputs.
 The shared closure proves that every distinct slice is invariant under each
@@ -465,7 +473,7 @@ permutation. Failure to prove each slice closed returns to the global restricted
 flow. Optional geometry analysis is bounded and visits only coordinates touched
 by the selection, not the whole joint Hilbert basis.
 
-`_TensorDensityChoice` compares the global restricted flow, local restricted
+Native `ChoiceDensityPlan` compares the global restricted flow, local restricted
 flows on this cover, and the existing full local tensor flows. Costs include
 local nonzeros, norm/frequency bounds, duration/tolerance, batch width,
 preparation reuse and gather/zero-fill traffic. A page-sized dense problem
@@ -671,30 +679,31 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 
 | Owner | Retention and workspace |
 | --- | --- |
-| Model and coordinate preparation | Each execution retains up to 32 prepared generators. Each prepared model retains eight effective-coordinate/channel flows. Symbolic coefficients and native operators are reusable across intervals. Host coordinate and mode-pair budgets limit optional proof construction. |
-| Exact coordinate state | Numerical leaves own only their stored Runtime values. Canonical indices and support can be shared with a layout. Geometry plans share a 16 MiB estimated budget and 256-entry limit; they do not retain whole numerical states. The lowerer's existing 16 MiB/512-entry cache accounts for compact indices as well as value payload. |
-| Product expression views | Existing expressions own local numerical leaves. Weak bounded analysis caches retain structural successes and failures without owning expired input states. Operation-local dictionaries reuse identical factor propagation and Gram overlaps. Full expansion releases the need for future product dispatch. |
-| Native propagation | Integration stages, Arnoldi bases, polynomial terms and matrix batches are operation workspace. Speculative square exponentials have an 8 MiB working estimate that counts simultaneous matrices and element width. Explicit full requests separately own the output. Both sparse and factored recycling flows budget 256 MiB for dense exponential scratch on an explicit request. |
-| Waiting and harmonic flows | Fixed endpoints are kept within their flow's entry and byte limits. A contracting amplitude basis is prepared on demand when another uncached duration can use it. Root-search probes and random event delays have temporary endpoints. Coarse/fine period matrices are keyed by phase, cycle budget and solver options. Every new input still gets the endpoint check. |
-| Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, exact retained coordinate order and silent channels across flow recreation without owning expired model operands. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |
-| Operator maps | Per execution, matrix payloads share up to 192 MiB and LU payload estimates up to 256 MiB. Bindings and plans follow the lifetime of the expression. A solve-only request retains its LU. A byte admission failure still returns the computed result. A materialization retains repeated subexpressions through their last use in that evaluation even when they exceed a persistent budget. Heterogeneous applications retain stage ordering and rounding. |
-| Opaque Python coefficients | Cache mathematical binding and compiled evaluation machinery. Evaluate mutable coefficients on each new operation. Exclude callback-dependent endpoints and derived LU factors from persistent and single-evaluation result reuse. |
+| Mathematical objects | Shared Native nodes own children, identities and declared host arrays. Python wrappers are weakly canonicalized views. Arbitrary integer symbolic counts are independent of allocatable numeric dimensions. |
+| Model preparation | A Context retains at most 32 prepared models. Resident or Python-callback-bearing models are not strongly retained by this pool. Cached Kernel/flow backreferences to Context are weak. |
+| Relations and exact proofs | Weak expression keys and explicit byte/work limits. Exact coefficient arithmetic limits integer bit width, aggregate intermediate memory and work; an exhausted proof safely returns unknown. |
+| Compact state | Native Resident owns values and immutable exact coordinates, with unchanged full mathematical shape. No state values are retained by support or product-selection caches. Explicit export pays full materialization. |
+| Product states | The original expression DAG owns local values. Temporary ProductView objects and bounded support/selection metadata reuse local analysis. Exact expansion is used when structure grows beyond its execution budget. |
+| Numerical lowering | Context arrays/actions share a 16 MiB/512-entry estimated pool. Only small, callback-free host mathematical expressions are admitted; resident input state graphs are not cached. |
+| Density plans | A Context retains at most 32 plans under a 256 MiB estimated pool. Coordinate/permutation index caches are independently bounded. Native propagation endpoint and spectral workspace limits still apply. |
+| Operator maps | One Context pool jointly budgets explicit matrices and LU estimates at 256 MiB/64 entries. Keys weakly track maps and execution contexts. A solve-only request retains LU without materializing a persistent matrix. Evaluation-local shared operands are released after their last use. |
+| Propagation | Integration stages, Krylov/Arnoldi work, polynomial terms and matrix batches remain temporary. Existing sparse, harmonic, spectral and contracting-amplitude checks are retained on CPU/CUDA. |
+| Python callbacks | A Native foreign holder owns one Python reference. GC-visible Native roots anchor the unique holder view, so self-capturing callbacks and adapter metadata can be collected even with shared DAGs. |
 
-Byte figures describe individual pools or workspace estimates. They exclude
-Python object headers, model data held by live expressions, allocator reserves,
-external references and the Runtime's linear-algebra workspace.
-A Runtime may also impose method-specific capability limits. The FP64 general eigensolver currently accepts up to
-2,048 coordinates on the CPU and on supported CUDA builds. Other precisions
-and larger orders can use the constant-action kernels.
+Metadata byte counts are estimates of retained payloads, not allocator totals.
+RSS also includes the interpreter, loaded libraries, declared model arrays,
+allocator reserves and Runtime workspace. The FP64 general eigensolver's
+existing 2,048-coordinate capability bound and all FP32 accuracy guards remain.
 
 ### Runtime and ABI
 
 CPU uses LP64 BLAS/LAPACK and Eigen; CUDA supplies cuBLAS,
 cuSPARSE, cuSOLVER and native kernels through `cpp/runtime/`.
 CMake watches and hashes the normalized contents of
-`cpp/runtime/runtime.hpp`. Relocating that header does not change the hash.
+`cpp/runtime/runtime.hpp` and `cpp/runtime/transaction.hpp`. Both normalized
+headers participate in the fingerprint; Python ABI3 does not validate this ABI.
 The Windows optional `hilbera-cuda` wheel still supplies only `_cuda` and
-its DLL loader; `_core` owns the shared solver. Both extensions use
+its DLL loader; `_core` owns all mathematics, proofs, plans and shared solvers. Both extensions use
 nanobind split mode and separately identify the private C++ Runtime ABI.
 See [binary distribution](distribution.md#cuda-wheel) for distribution details.
 
@@ -721,10 +730,18 @@ retains its own prepared model, numerical scratch and BLAS limit. When the
 number of workers uses the CPU budget, configure one BLAS thread per process.
 Assign the random stream by repetition ID and pass the same `rng=` through
 all stochastic operations in that repetition. A worker can then take another
-ID without changing the draws assigned to either history. The per-preparation
-density-flow cache synchronizes its LRU bookkeeping and evaluates a miss
-outside the cache lock, so callbacks can reenter. Concurrent misses may each
-prepare an equivalent flow.
+ID without changing the draws assigned to either history.
+
+Pure Native analysis and execution release the GIL at coarse binding boundaries.
+Python coefficient, RNG and external Backend calls reacquire it; exceptions
+propagate without consuming replacement draws. Native roots and Runtime owners
+stay alive for the complete call. Known source and target Runtime locks are
+acquired in one total order, including two-way precision/device transfer.
+Same-Runtime callbacks can inspect other expressions recursively. Restarting
+an already executing prepared propagator retains its existing rejection rule.
+An arbitrary callback can discover another Runtime not known at entry; if an
+inverse-order acquisition is contended, it raises a recoverable cross-Runtime
+conflict instead of deadlocking. No new worker pool or scheduling API is added.
 
 When a trajectory is split at a breakpoint, the next numerical segment starts
 from the sampled conditional state. Reinitializing the survival threshold at
@@ -735,8 +752,8 @@ different partition or backend.
 ## Adding Features
 
 Add a symbolic operation where its spaces and meaning can be checked. Add a
-numerical implementation in lowering, native runtime operations or an adapter
-as appropriate. Test common solver semantics against the native CPU and
+numerical implementation in Native structure/execution or existing propagation
+modules. Keep Runtime numerical and bindings language-specific. Test common solver semantics against the native CPU and
 optional CUDA/QuTiP backends; keep tests of adapter behavior separate. Counters, optical routing, detector
 gates, data acquisition and repeated attempts remain in the caller's model
 and experiment code, even when those models motivate a new general operation.

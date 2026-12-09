@@ -1,6 +1,65 @@
 # Native performance
 
-## Exact resident and tensor execution
+## Complete Native core: 16372ac to dd7053a
+
+The [complete Native-core study](native-core-study.cn.md) documents the current
+production ownership, exact proof budgets, state/plan caches, GIL and lifetime
+contracts, paired public lifecycle measurements, and platform limits. Python
+owns language adaptation; C++ owns the mathematical DAG and execution.
+
+Both revisions use Linux AMD EPYC 9V74, GCC 14.2 Release, LP64 OpenBLAS 0.3.31,
+FP64, the same tolerances and one pinned logical CPU/BLAS thread. Each row is
+the median of three fresh processes with alternating version order. No public
+compile/prepare call precedes first use. The study reports model construction,
+import/Runtime startup, explicit export, retained elements and metadata as well.
+
+| Ordinary task | First call, baseline/native ms | Warm call, baseline/native ms | Call-phase peak RSS, baseline/native MiB |
+| --- | ---: | ---: | ---: |
+| 4096-dimensional collective jump, local support 16×16 | 1467.6719 / 4.9344 | 0.25255 / 0.20802 | 102.55 / 76.18 |
+| 144-dimensional Fourier collective trajectory | 26.5990 / 1.4262 | 0.38398 / 0.42644 | 71.00 / 72.14 |
+| Independent 64×64 product ket | 6.3177 / 0.8866 | 0.09100 / 0.07867 | 52.86 / 54.82 |
+| Two coherent products, 64×64 | 6.1974 / 0.9626 | 0.15292 / 0.12807 | 53.12 / 54.27 |
+| Independent mixed factors, 16×17 | 7.9735 / 1.2142 | 0.16929 / 0.18734 | 53.45 / 55.06 |
+| Complex operator evolution/Kraus chain, 12×13 | 7.3242 / 1.1158 | 0.26008 / 0.26166 | 53.63 / 55.05 |
+| 72-dimensional model, 1800 density coordinates | 42.7341 / 10.6757 | 1.04628 / 1.13552 | 59.39 / 57.73 |
+| 72-dimensional model, 324 density coordinates | 13.8146 / 2.5307 | 0.06979 / 0.05205 | 56.19 / 56.99 |
+| 72-dimensional coherent drive, 3096 coordinates | 56.8446 / 17.7850 | 1.56293 / 1.92531 | 61.67 / 59.31 |
+| Two-level short evolution | 2.9961 / 0.2382 | 0.01799 / 0.01404 | 52.25 / 54.74 |
+| Three two-level Kraus applications | 0.3939 / 0.1440 | 0.04758 / 0.03044 | 52.58 / 53.86 |
+| Two-level measurement | 0.6782 / 0.1600 | 0.01833 / 0.01380 | 51.66 / 53.61 |
+| Partial trace of a 4×5 pure ket | 0.1898 / 0.0830 | 0.01227 / 0.01055 | 52.37 / 53.44 |
+| Unstructured dense 48-dimensional Hamiltonian | 6.1833 / 2.0444 | 0.01952 / 0.01566 | 53.41 / 55.00 |
+
+The collective first-call regression is removed by proving loss cancellation
+locally before preparing a joint generator. Its build/call/export lifecycle
+falls from 1469.427 to 6.995 ms; construction itself rises from 1.138 to 1.342 ms.
+Both versions retain 64 complex state entries. Complete ordered amplitudes,
+one joint survival threshold and the same three explicit random draws remain.
+
+This is not a uniform speedup. The Fourier warm call, mixed-factor warm call
+and several 72-dimensional sparse paths regress. Constructing 128 local Dirac
+operators and their Hamiltonian takes 4.113 ms versus 1.158 ms; 100 primitive
+spaces take 1.092 ms versus 0.634 ms. These costs are included in the report,
+along with continuous-chain losing cases and the noisy first-use range.
+
+RSS is sampled after construction/numerical calls and before explicit export
+or endpoint-reference work. The collective fixed-threshold reference is already
+computed before the first call and is included in that RSS history.
+Native retained metadata is estimated; it is
+not interchangeable with the baseline Python shallow-size observations.
+Independent complex-amplitude errors are below 2.8e-16 for the 4096 case and
+2.4e-12 for the Fourier case. All nine chain pairs also match independent
+references, with maximum element error below 3.4e-16.
+
+Final complete local validation: **566 passed, 117 skipped**. Both generic
+examples run. Windows/CUDA have source and private-ABI review only; no wheel,
+CUDA build or CI run was performed.
+
+## Historical exact resident and tensor execution: ab9e51c to 16372ac
+
+The following section records the preceding implementation and measurements.
+Its preparation tradeoffs and test count are historical, not current Native
+core results. Absolute times from different studies must not be combined.
 
 The [structured execution study](structured-execution-study.cn.md) compares
 this work with its actual starting revision `ab9e51c`. It includes the final

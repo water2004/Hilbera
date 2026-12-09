@@ -1,7 +1,8 @@
 """Independent factors, coherent collective jumps and weighted local readout.
 
-All calls use ordinary mathematical objects. Numerical representation remains
-an internal choice; the example never selects coordinates or a solver layout.
+Public objects own native mathematical handles from construction. Consecutive
+calls reuse that graph and its numerical preparation automatically; no compile
+or prepare call is needed. Numerical representation remains an internal choice.
 """
 
 from math import sqrt
@@ -60,6 +61,20 @@ def main():
     probability = hb.trace(selected).real
     assert selected.source == selected.target == A
     assert 0 <= probability <= 1
+    # An evolution map keeps its complete mathematical domain even after an
+    # application to a small supported input. Export and solve are full linear
+    # problems; here a two-level system keeps the explicit example inexpensive.
+    C = hb.HilbertSpace(hb.Ket(), hb.Ket())
+    c0, c1 = C.basis
+    H_C = .2 * (c0 @ hb.dag(c1) + c1 @ hb.dag(c0))
+    E = hb.evolution_map(hb.coherent(H_C), .3, space=C)
+    first = E @ hb.density(c0)
+    different = .7 * (c0 @ hb.dag(c1)) + .2j * (c1 @ hb.dag(c0))
+    restored = hb.solve(E, E @ different)
+    np.testing.assert_allclose(hb.matrix(restored), hb.matrix(different), atol=2e-10)
+    assert hb.matrix(E).shape == (4, 4)
+    np.testing.assert_allclose(hb.trace(first), 1, atol=2e-10)
+
     print(f"Collective branch norm squared: {weight:.8f}")
     print(f"Local readout probability: {probability:.8f}")
     print(f"Reduced output matrix: {hb.matrix(selected).shape}")
