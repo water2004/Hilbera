@@ -7,7 +7,7 @@ from ..dynamics.model import Dynamics
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution as select, uniform
 from .native_generator import NativeGenerator, solver_options
-from .structured_density import DensityFlow, LocalDensityFlow, ProductDensityFlow
+from .structured_density import DensityFlow, tensor_density_flow
 
 
 class _Prepared:
@@ -74,12 +74,11 @@ class _Prepared:
         return exe.runtime.gather(result, last, state.rows, 1)
 
     def operator_flow(self, layout, silent):
-        if self.components and not layout.restricted:
-            return ProductDensityFlow(LocalDensityFlow(layout, kernel, axes,
-                tuple(i for i, channel in enumerate(ids) if channel in silent))
-                for axes, kernel, ids in self.components)
-        if self.axes and not layout.restricted:
-            return LocalDensityFlow(layout, self._kernel, self.axes, silent)
+        if self.components:
+            return tensor_density_flow(layout, self.components, lambda: self.full, silent)
+        if self.axes:
+            parts = ((self.axes, self._kernel, tuple(range(len(self.model._collapse_terms)))),)
+            return tensor_density_flow(layout, parts, lambda: self.full, silent)
         return DensityFlow(self.full, layout, silent)
 
 

@@ -182,3 +182,89 @@ def density_permutation(exe, space, axes, columns):
                       for y in range(rest) for x in range(rest)
                       for col in range(active) for row in range(active))
     return (*column_permutation(exe, positions, columns), active, rest)
+
+
+class RestrictedDensityBatch:
+    """Local operator rows and *all* occupied spectator-coordinate pairs.
+
+    This is only a change of storage coordinates. The caller proves that
+    each spectator slice is invariant before applying a local propagator.
+    Holes in the rectangular cover are explicit zeros; no partial trace or
+    positivity argument is used to infer which local coherences are needed.
+    """
+
+    @classmethod
+    def analyze(cls, layout, axes, active):
+        from math import prod
+
+        from ..algebra.spaces import factors
+        from .sparse_coordinates import HOST_COORDINATE_CAPACITY
+
+        if not layout.restricted or not layout.dim or 4 * layout.dim > HOST_COORDINATE_CAPACITY:
+            return None
+        dims = tuple(part.dim for part in factors(layout.space))
+        strides = tuple(prod(dims[i + 1:]) for i in range(len(dims)))
+        spectators = tuple(i for i in range(len(dims)) if i not in axes)
+        rest = prod(dims[i] for i in spectators)
+        decoded = {}
+
+        def split(index):
+            if index not in decoded:
+                digits = tuple(index // stride % dim for stride, dim in zip(strides, dims, strict=True))
+                left = right = 0
+                for axis in axes:
+                    left = left * dims[axis] + digits[axis]
+                for axis in spectators:
+                    right = right * dims[axis] + digits[axis]
+                decoded[index] = left, right
+            return decoded[index]
+
+        pairs, slices = [], {}
+        for position in layout.positions:
+            row, col = position % layout.space.dim, position // layout.space.dim
+            i, x = split(row)
+            j, y = split(col)
+            local, spectator = i + active.dim * j, x + rest * y
+            pairs.append((local, spectator))
+            slices.setdefault(spectator, set()).add(local)
+        local_positions = sorted({position for positions in slices.values() for position in positions})
+        local = DensityCoordinates(active, None if len(local_positions) == active.dim**2 else tuple(local_positions))
+        index = {position: i for i, position in enumerate(local_positions)}
+        columns = {position: i for i, position in enumerate(sorted(slices))}
+        slots = tuple(index[i] + local.dim * columns[j] for i, j in pairs)
+        patterns = tuple(frozenset(positions) for positions in {frozenset(p) for p in slices.values()})
+        return cls(layout, local, slots, len(columns)), patterns
+
+    def __init__(self, layout, local, slots, columns):
+        self.layout, self.local = layout, local
+        self.slots, self.columns = slots, columns
+        self.size = local.dim * columns
+        # A complete cover is a permutation, so neither zero filling nor
+        # a duplicate rectangular working array is necessary.
+        self.complete = self.size == layout.dim
+        self.identity = self.complete and all(i == j for i, j in enumerate(slots))
+        self._indices = lru_cache(maxsize=4)(self._make_indices)
+
+    def _make_indices(self, exe, columns):
+        r = exe.runtime
+        output = r.indices([c * self.size + i for c in range(columns) for i in self.slots])
+        if self.identity or not self.complete:
+            return output, None
+        inverse = invert_indices(self.slots)
+        input = r.indices([c * self.size + i for c in range(columns) for i in inverse])
+        return output, input
+
+    def group(self, exe, values):
+        columns = self.columns * values.cols
+        if self.identity:
+            return values.view(self.local.dim, columns)
+        out, inside = self._indices(exe, values.cols)
+        if self.complete:
+            return exe.runtime.gather(values, inside, self.local.dim, columns)
+        return exe.runtime.place([values], [out], self.local.dim, columns)
+
+    def restore(self, exe, values, columns):
+        if self.identity:
+            return values.view(self.layout.dim, columns)
+        out, _ = self._indices(exe, columns)
+        return exe.runtime.gather(values, out, self.layout.dim, columns)

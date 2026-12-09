@@ -3,7 +3,7 @@
 from array import array
 from cmath import exp
 from functools import cache
-from math import inf, isfinite, sin, tau
+from math import ceil, inf, isfinite, log10, sin, tau
 from sys import float_info
 from threading import Lock
 from weakref import ref
@@ -11,13 +11,19 @@ from weakref import ref
 from ..algebra.expression import Expression
 from ..dynamics.model import Dynamics
 from ..numerics.execution import cpu_threads
-from ..numerics.effective_space import invariant_coordinates
+from ..numerics.effective_space import effective_coordinates, invariant_coordinates
 from ..numerics.fourier import period
 from ..numerics.lindblad_structure import density_generator_modes, feed_forward_support, triangular_jordan_edge
-from ..numerics.density_coordinates import DensityCoordinates, basis_batches, grouped_density, ungrouped_density
+from ..numerics.density_coordinates import (
+    DensityCoordinates, RestrictedDensityBatch, basis_batches, grouped_density, pack_columns,
+    ungrouped_density, unpack,
+)
 from ..numerics.retention import ByteLRU
 from ..numerics.sparse_coordinates import csr_entries, number_bytes
 from .native_generator import NativeGenerator, solver_options
+
+
+_UNPREPARED = object()
 
 
 @cache
@@ -356,7 +362,7 @@ class _SparseDensityFlow:
         return None if result is None else _retain_constant(self.exe, self.key, options, result)
 
 
-def prepare_structured(kernel, layout, silent, groups):
+def prepare_structured(kernel, layout, silent, groups, *, modes=_UNPREPARED):
     """Pick a bounded dense, diagonal, or CSR representation of known modes."""
     from .._core import LinearFlow, SparseFlow
 
@@ -369,7 +375,8 @@ def prepare_structured(kernel, layout, silent, groups):
         # Otherwise its constant action can work on Hilbert matrices directly.
         if all(i == j for entries in drift.values() for i, j in entries):
             return _DiagonalDensityFlow.from_drift(exe, layout.space.dim, drift)
-    modes = density_generator_modes(groups, layout, silent)
+    if modes is _UNPREPARED:
+        modes = density_generator_modes(groups, layout, silent)
     if modes is None:
         return None
     if all(row == col for entries in modes.values() for row, col in entries):
@@ -422,11 +429,12 @@ def prepare_structured(kernel, layout, silent, groups):
 
 
 class DensityFlow:
-    def __init__(self, kernel, layout, silent):
+    def __init__(self, kernel, layout, silent, *, groups=_UNPREPARED, modes=_UNPREPARED):
         self.kernel, self.layout, self.silent = kernel, layout, silent
         self.endpoint_key = _constant_key(kernel.model, layout, silent)
         structure = kernel.structure
-        groups = structure.sparse_modes() if structure.verified_hamiltonian else None
+        if groups is _UNPREPARED:
+            groups = structure.sparse_modes() if structure.verified_hamiltonian else None
         self.unrecycled = len(silent) == len(kernel.model._collapse_terms)
         self.static_endpoint = not structure.timed or (
             self.unrecycled and groups is not None and not any(groups[0]))
@@ -437,7 +445,7 @@ class DensityFlow:
             self.kernel = hilbert
             self.linear = None
         else:
-            self.linear = prepare_structured(kernel, layout, silent, groups) if groups is not None else None
+            self.linear = prepare_structured(kernel, layout, silent, groups, modes=modes) if groups is not None else None
             # If multiple energy bands collide under FP32 conversion, prefer
             # the host-computed density differences while they fit. Otherwise
             # preserve the matrix-free Hilbert fallback at the chosen precision.
@@ -491,15 +499,19 @@ class DensityFlow:
 
 
 class LocalDensityFlow:
-    def __init__(self, layout, kernel, axes, silent):
+    def __init__(self, layout, kernel, axes, silent, *, batch=None, groups=_UNPREPARED, modes=_UNPREPARED):
         self.layout, self.axes, self.exe = layout, axes, kernel.exe
-        self.local = DensityFlow(kernel, DensityCoordinates(kernel.model.space), silent)
+        self.batch = batch
+        coordinates = DensityCoordinates(kernel.model.space) if batch is None else batch.local
+        self.local = DensityFlow(kernel, coordinates, silent, groups=groups, modes=modes)
 
     def apply(self, coords, start, duration, **options):
         exe, space, axes = self.exe, self.layout.space, self.axes
-        grouped = grouped_density(exe, coords, space, axes)
+        grouped = (grouped_density(exe, coords, space, axes) if self.batch is None
+                   else self.batch.group(exe, coords))
         result = self.local.apply(grouped, start, duration, **options)
-        return ungrouped_density(exe, result, space, axes, coords.cols)
+        return (ungrouped_density(exe, result, space, axes, coords.cols) if self.batch is None
+                else self.batch.restore(exe, result, coords.cols))
 
     def matrix(self, start, duration, **options):
         return _materialize(self, self.exe, self.layout, start, duration, options)
@@ -517,6 +529,214 @@ class ProductDensityFlow:
     def matrix(self, start, duration, **options):
         first = self.flows[0]
         return _materialize(self, first.exe, first.layout, start, duration, options)
+
+
+def _density_work(groups, coordinates, silent, modes):
+    """Count coordinate actions without preparing a second propagator.
+
+    Counts are deliberately conservative: they select an exact executor,
+    never certify a zero or an error tolerance. Unknown scalar callbacks
+    retain the ordinary local action, with no sampled-time structure proof.
+    """
+    n = coordinates.dim
+    if modes is not None:
+        counts, magnitudes = [0] * n, [0.] * n
+        diagonal = True
+        for entries in modes.values():
+            for (row, col), value in entries.items():
+                counts[col] += 1
+                magnitudes[col] += abs(value)
+                diagonal &= row == col
+        return dict(size=n, entries=sum(counts), columns=counts, norm=max(magnitudes, default=0.),
+                    frequency=max(map(abs, modes), default=0), diagonal=diagonal, timed=any(modes))
+    if groups is None:
+        return dict(size=n, entries=n * max(1, coordinates.space.dim), columns=None,
+                    norm=1., frequency=0., diagonal=False, timed=True)
+    drift, _, *channels = groups
+    d = coordinates.space.dim
+    nnz = 2 * d * sum(map(len, drift.values()))
+    norm = 0.
+    diagonal = True
+    for mode in drift.values():
+        sums = {}
+        for (row, col), value in mode.items():
+            sums[col] = sums.get(col, 0.) + abs(value)
+            diagonal &= row == col
+        norm += 2 * max(sums.values(), default=0.)
+    for index, group in enumerate(channels):
+        if index in silent:
+            continue
+        nnz += sum(map(len, group.values()))**2
+        rows, columns = {}, {}
+        for entries in group.values():
+            for (row, col), value in entries.items():
+                rows[row] = rows.get(row, 0.) + abs(value)
+                columns[col] = columns.get(col, 0.) + abs(value)
+                diagonal &= row == col
+        norm += max(rows.values(), default=0.) * max(columns.values(), default=0.)
+    return dict(size=n, entries=nnz, columns=None, norm=norm,
+                frequency=max((abs(w) for group in groups for w in group), default=0.),
+                diagonal=diagonal, timed=any(w for group in groups for w in group))
+
+
+def _action_cost(work, columns, duration, rtol, *, prepared, repeated, fp32):
+    """Price setup, streamed actions, and reusable bounded dense endpoints.
+
+    The existing native solvers still choose and check their actual Taylor,
+    Krylov, Fourier or spectral algorithms. This inexpensive upper-level
+    comparison asks which *problem* to pass to those same solvers.
+    """
+    n, nnz = work["size"], work["entries"]
+    setup = 0 if prepared else 16 * (nnz + n)
+    if work["diagonal"]:
+        return setup + 3 * n * columns
+    # A Taylor/RK stage streams the action and a small number of state
+    # arrays. Coefficient norms and phase-limited steps matter independently
+    # of the count of retained coordinates.
+    degree = max(2., -log10(max(rtol, 1e-16)))
+    stages = degree * max(1., duration * work["norm"], duration * work["frequency"] * 8 / tau)
+    direct = stages * (nnz + 3 * n) * columns
+    item_bytes = 8 if fp32 else 16
+    dense_bytes = n * n * item_bytes
+    # Use the same tiny/dense and exponential-workspace budgets as the
+    # existing preparation. Do not promise a dense endpoint for a sparse
+    # problem that the solver would keep matrix free.
+    if (not work["timed"] and 8 * dense_bytes <= 8 * 2**20 and
+            dense_bytes <= max(4096, (item_bytes + 8) * nnz + 8 * (n + 1))):
+        products = 0 if repeated else 3 + ceil(log10(1 + duration * work["norm"]))
+        direct = min(direct, products * n**3 / 8 + n * n * columns)
+    return setup + direct
+
+
+class _TensorDensityChoice:
+    """One coordinate contract, three exact uses of the existing flows."""
+
+    def __init__(self, layout, specifications, full):
+        self.layout, self.specifications, self.full = layout, specifications, full
+        self.exe = specifications[0][1].exe
+        self._flows, self._last = {}, {}
+        self.selected = None
+        self.costs = {}
+        # If every local cover is the original full tensor batch, a second
+        # implementation of that same problem cannot save arithmetic/storage.
+        self.compact = any(spec[4].size < layout.space.dim**2 for spec in specifications)
+        local_work = [spec[7] for spec in specifications]
+        nnz = sum(sum(work["columns"][slot % batch.local.dim] for slot in batch.slots)
+                  if work["columns"] is not None else work["entries"] * layout.dim / max(1, work["size"])
+                  for (*_, batch, groups, modes, work, full_work) in specifications)
+        self.global_work = dict(size=layout.dim, entries=nnz, columns=None,
+                                norm=sum(work["norm"] for work in local_work),
+                                frequency=max(work["frequency"] for work in local_work),
+                                timed=any(work["timed"] for work in local_work),
+                                diagonal=all(work["diagonal"] for work in local_work))
+
+    def _cost(self, name, columns, duration, rtol, endpoint):
+        prepared = name in self._flows
+        repeated = prepared and self._last.get(name) == endpoint
+        kwargs = dict(prepared=prepared, repeated=repeated, fp32=self.exe.fp32)
+        if name == "restricted":
+            return _action_cost(self.global_work, columns, duration, rtol, **kwargs)
+        cost = 0.
+        full_size = self.layout.space.dim**2
+        for _, _, _, _, batch, _, _, work, full_work in self.specifications:
+            if name == "tensor-restricted":
+                count, selected = batch.columns * columns, work
+                # Complete covers only reorder; incomplete covers also zero
+                # fill their rectangular workspace before scattering input.
+                traffic = 0 if batch.identity else 2 * batch.size if batch.complete else batch.size + 2 * self.layout.dim
+            else:
+                count, selected = full_size // full_work["size"] * columns, full_work
+                traffic = 2 * full_size
+            cost += _action_cost(selected, count, duration, rtol, **kwargs) + traffic * columns
+        if name == "tensor-full":
+            cost += (full_size + 2 * self.layout.dim) * columns
+        return cost
+
+    def _prepare(self, name):
+        if name in self._flows:
+            return self._flows[name]
+        if name == "restricted":
+            result = DensityFlow(self.full(), self.layout, self.silent)
+        else:
+            layout = self.layout if name == "tensor-restricted" else DensityCoordinates(self.layout.space)
+            flows = []
+            for axes, kernel, silent, _, batch, groups, modes, _, _ in self.specifications:
+                compact = name == "tensor-restricted"
+                flows.append(LocalDensityFlow(layout, kernel, axes, silent,
+                    batch=batch if compact else None, groups=groups, modes=modes if compact else _UNPREPARED))
+            result = flows[0] if len(flows) == 1 else ProductDensityFlow(flows)
+        self._flows[name] = result
+        return result
+
+    @property
+    def propagation_dimensions(self):
+        if self.selected in (None, "restricted"):
+            return (self.layout.dim,)
+        return tuple(spec[4].local.dim if self.selected == "tensor-restricted" else spec[1].model.space.dim**2
+                     for spec in self.specifications)
+
+    def apply(self, coords, start, duration, **options):
+        rtol = self.exe.tolerances[0] if options.get("rtol") is None else options["rtol"]
+        endpoint = (start, duration, rtol, options.get("atol"), options.get("max_step"))
+        candidates = ("restricted", "tensor-restricted", "tensor-full") if self.compact else ("restricted", "tensor-full")
+        self.costs = {name: self._cost(name, coords.cols, duration, rtol, endpoint) for name in candidates}
+        self.selected = min(self.costs, key=self.costs.get)
+        flow = self._prepare(self.selected)
+        if self.selected == "tensor-full":
+            full = unpack(self.layout, coords, self.exe).view(self.layout.space.dim**2, coords.cols)
+            result = pack_columns(self.layout, flow.apply(full, start, duration, **options), self.exe)
+        else:
+            result = flow.apply(coords, start, duration, **options)
+        self._last[self.selected] = endpoint
+        return result
+
+    def matrix(self, start, duration, **options):
+        return _materialize(self, self.exe, self.layout, start, duration, options)
+
+
+def tensor_density_flow(layout, components, full, silent):
+    """Combine tensor locality with invariant coordinates when it pays.
+
+    Each component is (axes, kernel, original channel indices). Local slice
+    proofs use the same bounded closure cache as the joint input analysis.
+    The full mathematical map and its original channel indexing are unchanged.
+    """
+    if not layout.restricted:
+        flows = [LocalDensityFlow(layout, kernel, axes,
+                 tuple(i for i, channel in enumerate(ids) if channel in silent))
+                 for axes, kernel, ids in components]
+        return flows[0] if len(flows) == 1 else ProductDensityFlow(flows)
+    item_bytes = 8 if components[0][1].exe.fp32 else 16
+    # A page-sized joint dense problem is already inexpensive. Building
+    # per-spectator Python sets cannot reduce its preparation footprint.
+    if not layout.dim or layout.dim**2 * item_bytes <= 4096:
+        return DensityFlow(full(), layout, silent)
+    specifications = []
+    for axes, kernel, ids in components:
+        selected = tuple(i for i, channel in enumerate(ids) if channel in silent)
+        analyzed = RestrictedDensityBatch.analyze(layout, axes, kernel.model.space)
+        if analyzed is None:
+            return DensityFlow(full(), layout, silent)
+        batch, patterns = analyzed
+        d = kernel.model.space.dim
+        for positions in patterns:
+            if len(positions) == d*d:
+                continue
+            support = frozenset((i % d, i // d) for i in positions)
+            closed = effective_coordinates(kernel.model, silent=selected, support=support)
+            if not closed.restricted or closed.support != support:
+                # A joint cancellation does not prove that its individual
+                # local factors preserve this selection. Use the general flow.
+                return DensityFlow(full(), layout, silent)
+        groups = kernel.structure.sparse_modes() if kernel.structure.verified_hamiltonian else None
+        modes = None if groups is None else density_generator_modes(groups, batch.local, selected)
+        work = _density_work(groups, batch.local, selected, modes)
+        full_work = _density_work(groups, DensityCoordinates(kernel.model.space), selected,
+                                  modes if not batch.local.restricted else None)
+        specifications.append((axes, kernel, selected, ids, batch, groups, modes, work, full_work))
+    result = _TensorDensityChoice(layout, specifications, full)
+    result.silent = silent
+    return result
 
 
 def _materialize(flow, exe, layout, start, duration, options):
