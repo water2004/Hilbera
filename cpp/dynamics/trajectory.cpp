@@ -1,21 +1,20 @@
 #include "generator.hpp"
 #include "evolution.hpp"
 #include "no_jump.hpp"
+#include "trajectory_loop.hpp"
 #include "propagation/periodic.hpp"
 #include "propagation/exponential.hpp"
 #include "operators/density_ops.hpp"
+
+#include <map>
 
 namespace hb {
 
 using runtime_ops::check_finite;
 using runtime_ops::storage_epsilon;
 
-namespace {
-constexpr std::size_t max_trajectory_jumps = 1000000;
-} // namespace
-
 Array Generator::once(const Array& state, const Options& options, bool mixed, UniformCallback uniform,
-                      const NoJumpFlow* waiting_flow) const {
+                      const NoJumpFlow* waiting_flow, JumpObserver observe) const {
     auto& evolution = *evolution_;
     auto& kernel = evolution.kernel;
     auto& rt = kernel.rt();
@@ -91,18 +90,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     if (!constant && !structured)
         integrator = std::make_unique<Integrator>(rt, flat);
     Array candidate, diagonal_scratch;
-    const auto channels = kernel.channel_count();
-    std::vector<double> probabilities(channels);
-    Array initial = flat;
-    double elapsed = 0;
-    for (std::size_t jump = 0; jump < max_trajectory_jumps; ++jump) {
-        const double initial_weight = weight(initial);
-        if (!(initial_weight > 0))
-            throw std::runtime_error("nonpositive initial trajectory weight");
-        const double threshold = channels
-            ? std::min(std::max(draw(), std::numeric_limits<double>::min()) * initial_weight,
-                       std::nextafter(initial_weight, 0.0))
-            : -1;
+    const auto wait = [&](const Array& initial, double elapsed, double initial_weight, double threshold) {
         Integrator::Result end;
         if (sparse_drift) {
             end = propagate_sparse_drift(rt, *sparse_drift, initial, elapsed, clock, initial_weight, threshold, weight);
@@ -133,47 +121,312 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
         } else {
             end = integrator->run(initial, elapsed, clock, std::ref(action), weight, threshold);
         }
-        if (!end.event) {
-            normalize(coords, end.state, weight(end.state));
-            return shaped(coords);
-        }
-        if (!(end.time > elapsed))
-            throw std::runtime_error("jump time could not be resolved at this precision");
-
-        const double jump_time = clock.at(end.time);
+        return end;
+    };
+    const auto apply_jump = [&](const Array& initial, std::size_t channel, double time) {
         if (!candidate.storage)
             candidate = rt.empty(flat.rows, flat.cols);
-        double total = 0;
-        std::size_t chosen = 0;
-        for (std::size_t i = 0; i < channels; ++i) {
-            action.jump(candidate, end.state, i, jump_time);
-            const double p = weight(candidate);
-            if (p < -std::max(1e-12, 16 * storage_epsilon(rt)))
-                throw std::runtime_error("negative collapse probability");
-            probabilities[i] = std::max(0.0, p);
-            if (p > 0)
-                chosen = i;
-            total += probabilities[i];
-        }
-        if (!(total > 0) || !std::isfinite(total))
-            throw std::runtime_error("jump located at zero or invalid total rate");
-        double target = draw() * total;
-        for (std::size_t i = 0; i < probabilities.size(); ++i) {
-            if (target < probabilities[i]) {
-                chosen = i;
-                break;
+        action.jump(candidate, initial, channel, time);
+        return candidate;
+    };
+    const auto normalized = [&](const Array& initial, double probability) {
+        normalize(coords, initial, probability);
+        return coords;
+    };
+    return shaped(sample_trajectory(flat, clock, kernel.channel_count(),
+        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalized, apply_jump, draw, observe));
+
+}
+
+namespace {
+
+struct ProductState {
+    std::vector<Complex> coefficients;
+    std::vector<std::vector<Array>> terms;
+    // A dense fallback is the exact same state. It is retained once created,
+    // including when destructive interference makes a Gram reduction ill-conditioned.
+    mutable Array dense;
+};
+
+using ArrayKey = std::tuple<const void*, std::size_t, std::size_t, std::size_t>;
+ArrayKey array_key(const Array& value) {
+    return {value.storage.get(), value.offset, value.rows, value.cols};
+}
+
+struct ProductExecution {
+    Runtime& rt;
+    const std::vector<std::shared_ptr<NoJumpFlow>>& flows;
+    const Indices& restore;
+    std::size_t dimension, factor_elements;
+
+    const Array& materialize(const ProductState& state) const {
+        if (state.dense.storage)
+            return state.dense;
+        auto out = rt.zeros(dimension, 1);
+        for (std::size_t k = 0; k < state.terms.size(); ++k) {
+            auto term = state.terms[k].front();
+            for (std::size_t i = 1; i < state.terms[k].size(); ++i) {
+                const auto& factor = state.terms[k][i];
+                auto next = rt.empty(term.rows * factor.rows, 1);
+                rt.kron(next, term, factor);
+                term = std::move(next);
             }
-            target -= probabilities[i];
+            if (restore.storage) {
+                auto canonical = rt.empty(dimension, 1);
+                rt.gather(canonical, term, restore, false);
+                term = std::move(canonical);
+            }
+            rt.linear(out, {out, term}, {1, state.coefficients[k]});
         }
-        if (chosen + 1 != channels)
-            action.jump(candidate, end.state, chosen, jump_time);
-        normalize(coords, candidate, probabilities[chosen]);
-        if (end.time >= clock.duration)
-            return shaped(coords);
-        initial = coords;
-        elapsed = end.time;
+        state.dense = std::move(out);
+        return state.dense;
     }
-    throw std::runtime_error("propagation exceeded the trajectory jump limit");
+
+    void coalesce(ProductState& state) const {
+        std::map<std::vector<ArrayKey>, std::size_t> positions;
+        std::vector<Complex> coefficients;
+        std::vector<std::vector<Array>> terms;
+        for (std::size_t i = 0; i < state.terms.size(); ++i) {
+            std::vector<ArrayKey> keys;
+            for (const auto& part : state.terms[i])
+                keys.push_back(array_key(part));
+            const auto [entry, inserted] = positions.emplace(std::move(keys), terms.size());
+            if (inserted) {
+                coefficients.push_back(state.coefficients[i]);
+                terms.push_back(state.terms[i]);
+            } else {
+                coefficients[entry->second] += state.coefficients[i];
+            }
+        }
+        state.coefficients.clear();
+        state.terms.clear();
+        for (std::size_t i = 0; i < terms.size(); ++i) {
+            if (coefficients[i] != Complex{}) {
+                state.coefficients.push_back(coefficients[i]);
+                state.terms.push_back(std::move(terms[i]));
+            }
+        }
+        const auto rank = state.terms.size();
+        // A Gram reduction visits every pair of terms. Compare that actual
+        // work with a full-state reduction, without a Hilbert-dimension cutoff.
+        if (rank && double(rank) * rank * factor_elements >= dimension) {
+            materialize(state);
+            state.coefficients.clear();
+            state.terms.clear();
+        }
+    }
+
+    double weight(const ProductState& state) const {
+        if (state.dense.storage)
+            return rt.dot(state.dense, state.dense).real();
+        using Wide = std::complex<long double>;
+        long double sum = 0, magnitude = 0;
+        std::map<std::pair<ArrayKey, ArrayKey>, Complex> overlaps;
+        for (std::size_t i = 0; i < state.terms.size(); ++i) {
+            for (std::size_t j = 0; j <= i; ++j) {
+                const auto a = state.coefficients[i], b = state.coefficients[j];
+                Wide entry = std::conj(Wide(a.real(), a.imag())) * Wide(b.real(), b.imag());
+                for (std::size_t k = 0; k < flows.size(); ++k) {
+                    const auto& left = state.terms[i][k];
+                    const auto& right = state.terms[j][k];
+                    const auto key = std::make_pair(array_key(left), array_key(right));
+                    auto found = overlaps.find(key);
+                    if (found == overlaps.end())
+                        found = overlaps.emplace(key, rt.dot(left, right)).first;
+                    const auto value = found->second;
+                    entry *= Wide(value.real(), value.imag());
+                }
+                const long double value = (i == j ? 1 : 2) * entry.real();
+                sum += value;
+                magnitude += std::abs(value);
+            }
+        }
+        if (!std::isfinite(sum) || !std::isfinite(magnitude))
+            throw std::runtime_error("nonfinite structured trajectory weight");
+        // Exact destructive interference is valid, but subtracting large
+        // Gram terms cannot certify its small norm accurately. Retain the
+        // ordinary coordinate sum, without dropping terms or singular values.
+        if (magnitude && sum <= 64 * storage_epsilon(rt) * magnitude)
+            return rt.dot(materialize(state), state.dense).real();
+        return static_cast<double>(sum);
+    }
+
+    ProductState normalize(ProductState state, double probability) const {
+        if (!(probability > 0))
+            throw std::runtime_error("nonpositive trajectory weight");
+        const double scale = 1 / std::sqrt(probability);
+        if (state.dense.storage) {
+            auto out = rt.empty(dimension, 1);
+            rt.linear(out, {state.dense}, {scale});
+            return {{}, {}, out};
+        }
+        for (auto& coefficient : state.coefficients)
+            coefficient *= scale;
+        return state;
+    }
+
+    ProductState propagate(const ProductState& state, double start, double duration, const Clock& clock) const {
+        ProductState out{state.coefficients, state.terms, {}};
+        std::vector<std::map<ArrayKey, Array>> prepared(flows.size());
+        for (auto& term : out.terms) {
+            for (std::size_t k = 0; k < flows.size(); ++k) {
+                if (!flows[k])
+                    continue;
+                const auto key = array_key(term[k]);
+                auto found = prepared[k].find(key);
+                if (found == prepared[k].end()) {
+                    auto value = flows[k]->propagate(term[k], {start, duration,
+                        clock.rtol / (16 * flows.size()), clock.atol / (16 * flows.size()), clock.max_step});
+                    found = prepared[k].emplace(key, std::move(value)).first;
+                }
+                term[k] = found->second;
+            }
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+Generator::ProductResult Generator::once_factored(
+    std::vector<Complex> coefficients, std::vector<std::vector<Array>> terms,
+    const Options& options, const std::vector<std::shared_ptr<NoJumpFlow>>& local_flows,
+    const Indices& restore, const std::vector<Instruction>& jump_code,
+    const std::vector<std::vector<ProductOperator>>& jump_channels,
+    std::vector<ScalarCallback> callbacks, UniformCallback uniform,
+    const NoJumpFlow* waiting_flow, JumpObserver observe) const {
+    auto& kernel = evolution_->kernel;
+    auto& rt = kernel.rt();
+    std::lock_guard lock(rt.mutex);
+    Clock clock(options, rt);
+    if (rt.fp32)
+        throw std::invalid_argument("factored trajectory survival currently requires fp64");
+    if (terms.empty() || coefficients.size() != terms.size() || local_flows.empty() ||
+        jump_channels.size() != kernel.channel_count())
+        throw std::invalid_argument("invalid factored trajectory state or channels");
+    std::size_t dimension = 1, factor_elements = 0;
+    for (const auto& term : terms) {
+        if (term.size() != local_flows.size())
+            throw std::invalid_argument("factored state and drift partition disagree");
+        for (std::size_t k = 0; k < term.size(); ++k) {
+            if (term[k].cols != 1 || (local_flows[k] && !local_flows[k]->matches(rt, term[k].rows)))
+                throw std::invalid_argument("local ket and drift dimensions disagree");
+            check_finite(rt, term[k]);
+        }
+    }
+    for (const auto& value : terms.front()) {
+        if (dimension > std::numeric_limits<std::size_t>::max() / value.rows)
+            throw std::invalid_argument("factored trajectory dimension overflow");
+        dimension *= value.rows;
+        factor_elements += value.rows;
+    }
+    if ((kernel.dimension() && kernel.dimension() != dimension) || !waiting_flow ||
+        !waiting_flow->matches(rt, dimension) || !waiting_flow->useful() ||
+        (restore.storage && restore.size != dimension))
+        throw std::invalid_argument("factored trajectory and complete generator disagree");
+    kernel.begin_operation();
+    kernel.check_waiting_hamiltonian(clock.left);
+    const auto timed = timed_registers(jump_code, callbacks);
+    std::vector<bool> live(jump_code.size(), false);
+    for (const auto& channel : jump_channels) {
+        for (const auto& [coefficient, root, actions] : channel) {
+            if (actions.size() != local_flows.size() || root >= static_cast<Index>(live.size()))
+                throw std::invalid_argument("invalid product jump term");
+            if (root >= 0)
+                live[root] = true;
+        }
+    }
+    ScalarProgram program(jump_code, std::move(live));
+    const std::vector<bool> no_recycle;
+    LindbladKernel::Action ordinary(kernel, GeneratorMode::no_jump, false, no_recycle);
+    ProductExecution execution{rt, local_flows, restore, dimension, factor_elements};
+    ProductState initial{std::move(coefficients), std::move(terms), {}};
+    if (clock.duration == 0)
+        return {std::move(initial.coefficients), std::move(initial.terms), std::nullopt};
+    execution.coalesce(initial);
+    const auto weight = [&](const ProductState& value) { return execution.weight(value); };
+    const auto normalize = [&](ProductState value, double probability) {
+        return execution.normalize(std::move(value), probability);
+    };
+    const auto draw = [&]() {
+        const double value = uniform ? uniform() : rt.uniform();
+        if (!std::isfinite(value) || !(value >= 0 && value < 1))
+            throw std::invalid_argument("trajectory random values must be in [0, 1)");
+        return value;
+    };
+    struct End { ProductState state; double time; bool event; };
+    const auto wait = [&](const ProductState& state, double elapsed, double initial_weight, double threshold) -> End {
+        if (state.dense.storage) {
+            const auto result = waiting_flow->wait(state.dense, false, elapsed, clock, initial_weight, threshold,
+                [&](const Array& value) { return rt.dot(value, value).real(); });
+            return {{{}, {}, result.state}, result.time, result.event};
+        }
+        const double remaining = clock.duration - elapsed;
+        auto out = execution.propagate(state, clock.start + elapsed, remaining, clock);
+        const double survival = weight(out);
+        if (!std::isfinite(survival) || survival > initial_weight * (1 + std::max(64 * storage_epsilon(rt), 16 * clock.rtol)))
+            throw std::runtime_error("non-physical no-jump survival probability");
+        if (threshold < 0 || survival > threshold)
+            return {std::move(out), clock.duration, false};
+        double last = remaining;
+        const auto evaluate = [&](double delay) {
+            out = execution.propagate(state, clock.start + elapsed, delay, clock);
+            last = delay;
+            return weight(out);
+        };
+        const double event = survival_crossing(0, remaining, initial_weight, survival, threshold, evaluate,
+            2 * storage_epsilon(rt) * threshold, 8 * std::numeric_limits<double>::epsilon());
+        if (last != event)
+            evaluate(event);
+        return {std::move(out), elapsed + event, true};
+    };
+    double evaluated = std::numeric_limits<double>::quiet_NaN();
+    const auto apply_jump = [&](const ProductState& state, std::size_t channel, double time) {
+        if (state.dense.storage) {
+            auto out = rt.empty(dimension, 1);
+            ordinary.jump(out, state.dense, channel, time);
+            return ProductState{{}, {}, out};
+        }
+        if (time != evaluated || program.uses_callbacks()) {
+            program.evaluate(rt, time, callbacks);
+            evaluated = time;
+        }
+        ProductState out;
+        OperatorAction::Scratch scratch;
+        const auto& operators = jump_channels[channel];
+        std::map<std::pair<const OperatorAction*, ArrayKey>, Array> memo;
+        for (std::size_t i = 0; i < state.terms.size(); ++i) {
+            for (const auto& [coefficient, root, actions] : operators) {
+                auto term = state.terms[i];
+                for (std::size_t k = 0; k < actions.size(); ++k) {
+                    if (!actions[k])
+                        continue;
+                    const auto& action = *actions[k];
+                    const auto key = std::make_pair(&action, array_key(term[k]));
+                    auto found = memo.find(key);
+                    if (found == memo.end()) {
+                        auto result = rt.empty(action.rows(), 1);
+                        action.apply(rt, result, term[k], false, scratch);
+                        found = memo.emplace(key, std::move(result)).first;
+                    }
+                    term[k] = found->second;
+                }
+                if (root >= 0) {
+                    auto scaled = rt.empty(term.front().rows, 1);
+                    rt.series(scaled, {{term.front(), root}}, program.registers());
+                    term.front() = std::move(scaled);
+                }
+                out.coefficients.push_back(coefficient * state.coefficients[i]);
+                out.terms.push_back(std::move(term));
+            }
+        }
+        execution.coalesce(out);
+        return out;
+    };
+    auto result = sample_trajectory(std::move(initial), clock, kernel.channel_count(),
+        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalize, apply_jump, draw, observe);
+    return {std::move(result.coefficients), std::move(result.terms),
+        result.dense.storage ? std::optional<Array>(result.dense) : std::nullopt};
 }
 
 } // namespace hb

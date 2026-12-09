@@ -64,16 +64,26 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
     if kept is None:
         raise SpaceError("discarded space must be a complete common tensor factor of the input")
     discarded = over
-    retained_support = traced_support(expr, kept, discarded, pure=pure)
     exe = execution_for(expr, backend=backend, device=device, precision=precision)
-    coords = lowerer(exe)(expr)
-    ix = _trace_indices(exe, kept, discarded, pure)
+    from .factor_states import factor_partial_trace
+
+    factored = factor_partial_trace(state, over, exe)
+    if factored is not None:
+        return factored
+    retained_support = traced_support(expr, kept, discarded, pure=pure)
+    from .resident import dense, resident_data, traced_data
+
+    coords = resident_data(expr, exe)
     r = exe.runtime
-    if pure:
-        amplitudes = r.gather(coords, ix, kept.dim, discarded.dim)
-        reduced = r.matmul(amplitudes, amplitudes, False, True)
-    else:
-        reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
+    reduced = traced_data(coords, space, kept, discarded, exe, pure=pure)
+    if reduced is None:
+        coords = dense(coords, exe)
+        ix = _trace_indices(exe, kept, discarded, pure)
+        if pure:
+            amplitudes = r.gather(coords, ix, kept.dim, discarded.dim)
+            reduced = r.matmul(amplitudes, amplitudes, False, True)
+        else:
+            reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
     # Physical state calls may reuse a previous validation only in its precision.
     trusted = validated_state_buffer(expr, exe)
     positive = pure or (isinstance(state, DensityOperator) and

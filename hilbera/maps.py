@@ -397,7 +397,10 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
     plan = select_plan(bound, owners, backend, device, precision)
     from .numerics.support import support
 
-    proved = support(other._expression)
+    from .numerics.factor_states import product_terms
+
+    view = product_terms(other._expression)
+    proved = None if view is not None and view.profitable(gram=False) else support(other._expression)
     if plan.homogeneous:
         values = _encode(bound.source, other, plan.output)
         values, proved = plan.apply(lambda _: values, proved)
@@ -445,6 +448,9 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
     plan = select_plan(bound, owners, backend, device, precision)
     exe = plan.output
     coords = _encode(bound.target, rhs, exe)
+    from .numerics.resident import dense
+
+    coords = dense(coords, exe).view(bound.target.dim, 1)
     return _decode(source, exe.runtime.solve(factor(plan), coords), exe,
                    single=plan.single or single)
 
@@ -513,15 +519,38 @@ class _BoundMap:
 
 
 def _encode(layout, op, exe):
+    from .numerics.factor_states import product_terms
+    from .numerics.resident import resident_data
+
     if op._expression.source is OPEN:
         op = from_node(place_square(op._expression, layout.space))
     if op.source != layout.space or op.target != layout.space:
         raise SpaceError("operator must act on the map's declared space")
-    return pack(layout, lowerer(exe)(op._expression), exe)
+    view = product_terms(op._expression)
+    if view is not None and view.profitable(gram=False):
+        from .numerics.factor_states import imported_products
+        from .numerics.lowering import storage_owners
+
+        owners = storage_owners(op._expression)
+        if all(exe.compatible(owner) for owner in owners):
+            return view
+        # Every factor keeps the ordinary migration contract, including idle
+        # spectators that this particular map does not touch.
+        from .numerics.lowering import move_value
+
+        return product_terms(move_value(op, exe)._expression)
+    values = resident_data(op._expression, exe)
+    return values.view(layout.dim, 1)
 
 
 def _decode(layout, coords, exe, *, single, support=None):
-    return numeric_value(unpack(layout, coords, exe), exe, layout.space, layout.space,
+    from .numerics.factor_states import ProductTerms
+
+    if isinstance(coords, ProductTerms):
+        if coords.source != layout.space or coords.target != layout.space:
+            raise RuntimeError("factor result does not match the map's full endpoint")
+        return from_node(coords.expression())
+    return numeric_value(coords.view(layout.space.dim, layout.space.dim), exe, layout.space, layout.space,
                          single_history=single, support=support)
 
 

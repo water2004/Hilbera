@@ -200,3 +200,108 @@ def factorized_drift(space, groups, scalar):
     if not all(_finite(value) for entries in drifts.values() for value in entries.values()):
         return None
     return tuple((components[i], entries) for i, entries in sorted(drifts.items()) if entries)
+
+
+def factorized_modes(space, modes, scalar, coherent=()):
+    """Prove a common tensor partition of every Fourier drift coefficient.
+
+    ``modes`` is the full -iH-sum(L†L)/2 expansion. In particular the caller
+    must retain *all* pairs of modes within one amplitude before combining
+    equal difference frequencies. This bounded fallback also detects exact
+    cancellation between collective channels without sampling time.
+
+    The proof compares actual declared sparse coefficients, including every
+    spectator slice. It never infers separability from reduced states or a
+    numerical tolerance. Failure simply retains the general joint flow.
+    """
+    leaves = factors(space)
+    if len(leaves) < 2 or modes is None:
+        return None
+    dims = tuple(leaf.dim for leaf in leaves)
+    dimension = space.dim
+    read = sparse_reader(scalar)
+    values, stored = {}, 0
+    supports = [(axis,) for axis in range(len(leaves))]
+    for expression in coherent:
+        local = local_terms(space, (expression,), ())
+        if local is not None:
+            supports.append(local[0])
+    coordinates = {}
+
+    def digits(index):
+        if index not in coordinates:
+            coordinates[index] = _coordinates(index, dims)
+        return coordinates[index]
+
+    for frequency, operator in modes.items():
+        entries = read(operator._expression)
+        if entries is None:
+            return None
+        stored += len(entries)
+        if stored + dimension * len(leaves) > HOST_COORDINATE_CAPACITY:
+            return None
+        if not entries:
+            continue
+        values[frequency] = entries
+        for row, col in entries:
+            if row != col:
+                supports.append(tuple(i for i, (a, b) in enumerate(zip(digits(row), digits(col))) if a != b))
+    components = tuple(sorted(support_components(supports)))
+    if len(components) < 2:
+        return None
+    owner = {axis: k for k, axes in enumerate(components) for axis in axes}
+    sizes = tuple(prod(dims[axis] for axis in axes) for axes in components)
+    strides = tuple(prod(dims[axis+1:]) for axis in range(len(dims)))
+
+    def local_index(row, axes):
+        value = 0
+        for axis in axes:
+            value = value * dims[axis] + row[axis]
+        return value
+
+    def ambient(index, axes):
+        row = _coordinates(index, tuple(dims[axis] for axis in axes))
+        return sum(value * strides[axis] for value, axis in zip(row, axes))
+
+    result = [dict() for _ in components]
+    for frequency, entries in values.items():
+        local = [dict() for _ in components]
+        counts = [defaultdict(int) for _ in components]
+        for (row, col), value in entries.items():
+            if row == col:
+                continue
+            a, b = digits(row), digits(col)
+            changed = [axis for axis in range(len(dims)) if a[axis] != b[axis]]
+            group = owner[changed[0]]
+            if any(owner[axis] != group for axis in changed):
+                return None
+            axes = components[group]
+            key = local_index(a, axes), local_index(b, axes)
+            if key in local[group] and local[group][key] != value:
+                return None
+            local[group][key] = value
+            counts[group][key] += 1
+        if any(count != dimension // sizes[k] for k, group in enumerate(counts) for count in group.values()):
+            return None
+        base = entries.get((0, 0), 0j)
+        diagonals = []
+        for k, (axes, size) in enumerate(zip(components, sizes)):
+            diagonal = []
+            for index in range(size):
+                position = ambient(index, axes)
+                value = entries.get((position, position), 0j) - base
+                if k == 0:
+                    value += base
+                diagonal.append(value)
+                if value:
+                    local[k][index, index] = value
+            diagonals.append(diagonal)
+        for row in range(dimension):
+            digit = digits(row)
+            total = sum(diagonals[k][local_index(digit, axes)] for k, axes in enumerate(components))
+            if total != entries.get((row, row), 0j):
+                return None
+        for group, entries_local in enumerate(local):
+            if entries_local:
+                result[group][frequency] = entries_local
+    return tuple((axes, group) for axes, group in zip(components, result) if group)

@@ -18,18 +18,20 @@ def validated_state_buffer(expr, exe):
     return expr.operation == "buffer" and expr.args[2] and expr.args[0].precision == exe.precision
 
 
-def state_data(state, exe):
+def state_data(state, exe, *, preserve=False):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
-    value = lowerer(exe)(state._expression)
+    from .resident import resident_data, validate
+
+    value = resident_data(state._expression, exe) if preserve else lowerer(exe)(state._expression)
     expr = state._expression
     if validated_state_buffer(expr, exe):
         return value
     pure = isinstance(state, Ket)
     if pure or exe not in _validated.get(state, ()):
         positivity = not pure and (not state._positive_by_construction or changed_precision(expr, exe))
-        exe.runtime.validate(value, pure, positivity,
-                             exe.state_tolerance(state.space.dim, single_history=single_history(expr)))
+        validate(value, pure, positivity,
+                 exe.state_tolerance(state.space.dim, single_history=single_history(expr)), exe)
         if not pure:
             _validated.setdefault(state, set()).add(exe)
     return value
@@ -58,7 +60,13 @@ def trace(op: Operator | Scalar, *, space: Space | None = None, backend=None, de
     if expr.source != expr.target:
         raise SpaceError("trace requires an endomorphism")
     exe = execution_for(expr, backend=backend, device=device, precision=precision)
-    return exe.runtime.trace(lowerer(exe)(expr))
+    from .factor_states import factor_trace
+    from .resident import resident_data, trace_data
+
+    factored = factor_trace(expr, exe)
+    if factored is not None:
+        return factored
+    return trace_data(resident_data(expr, exe), exe)
 
 
 def expectation(state: State, op: Operator | Scalar, *, backend=None, device=None, precision=None) -> complex:
@@ -68,8 +76,20 @@ def expectation(state: State, op: Operator | Scalar, *, backend=None, device=Non
         raise TypeError("expected a Ket or DensityOperator")
     expr = place_square(op._expression, state.space)
     exe = execution_for(state._expression, expr, backend=backend, device=device, precision=precision)
+    from .factor_states import factor_action, factor_inner, factor_trace, product_terms, validate_products
+
+    view = product_terms(state._expression)
+    if view is not None and view.profitable() and validate_products(view, state, exe):
+        acted = factor_action(expr, state._expression, exe)
+        if acted is not None:
+            value = (factor_inner(state._expression, acted._expression, exe) if isinstance(state, Ket) else
+                     factor_trace(acted._expression, exe))
+            if value is not None:
+                return value
     lower = lowerer(exe)
-    value = state_data(state, exe)
+    from .resident import apply_left, inner, trace_data
+
+    value = state_data(state, exe, preserve=True)
     if isinstance(state, Ket):
-        return exe.runtime.dot(value, lower.apply(expr, value))
-    return exe.runtime.dot(exe.runtime.transform(value, True, True), lower(expr))
+        return inner(value, apply_left(expr, value, exe), exe)
+    return trace_data(apply_left(expr, value, exe), exe)

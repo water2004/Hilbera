@@ -41,6 +41,31 @@ class _Prepared:
     def full(self):
         return NativeGenerator(self.model, self.exe)
 
+    def compact(self, positions, *, sampled=False):
+        """The same ket executor on a proved invariant coordinate selection."""
+        if sampled and self.exe.fp32:
+            # A different reduction width changes the FP32 survival error.
+            # High-frequency conditional phases currently exceed the original
+            # trajectory budget after aggressive compression; keep its tested
+            # full/local waiting execution until that root error is controlled.
+            return None
+        if not positions or len(positions) >= self.model.space.dim:
+            return None
+        saved = self.__dict__.setdefault("_compact", {})
+        if positions not in saved:
+            kernel = self.full.restricted(positions)
+            result = None
+            if kernel is not None:
+                result = object.__new__(_Prepared)
+                result.model, result.exe = self.model, self.exe
+                result.axes, result.components = (), ()
+                result._kernel = result.full = kernel
+                _ = kernel.core
+            if len(saved) == 8:
+                saved.pop(next(iter(saved)))
+            saved[positions] = result
+        return saved[positions]
+
     def coherent(self, state, start, duration, *, rtol, atol, max_step):
         exe, space = self.exe, self.model.space
         for axes, kernel, _ in self.components or ((self.axes, self._kernel, ()),):

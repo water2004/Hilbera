@@ -288,6 +288,7 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
 @pytest.mark.parametrize("prepared", [True, False], ids=["prepared-wait", "direct-wait"])
 def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch, prepared):
     from hilbera.backends import native
+    from hilbera.backends import structured_ket
 
     _, precision = environment
     g0, g1, e = hb.Ket(), hb.Ket(), hb.Ket()
@@ -306,8 +307,12 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
         return options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=timed)
 
     monkeypatch.setattr(native, "solver_options", record_bound)
+    monkeypatch.setattr(structured_ket, "solver_options", record_bound)
     if not prepared:
         monkeypatch.setattr(native.NativeGenerator, "waiting", lambda self, duration, *, mixed: None)
+        # This branch deliberately exercises the general joint integrator.
+        # Product-state preparation now occurs before that ordinary adapter.
+        monkeypatch.setattr(structured_ket, "try_factor_trajectory", lambda *args, **kwargs: None)
 
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)

@@ -1,0 +1,195 @@
+"""Independent references for exact products, coherent sums and map contracts."""
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+from scipy.linalg import expm
+
+import hilbera as hb
+from hilbera.numerics.execution import execution
+from hilbera.numerics.factor_states import (
+    factor_action, factor_normalized, inner_products, product_terms,
+)
+from hilbera.numerics.lowering import DeviceLowerer, storage_owners
+
+
+def space(n):
+    return hb.HilbertSpace(*(hb.Ket() for _ in range(n)))
+
+
+def coupling(system, strength):
+    a, b = system.basis[:2]
+    return strength * (a @ hb.dag(b) + b @ hb.dag(a))
+
+
+@pytest.mark.parametrize("precision,atol", [("fp64", 2e-11), ("fp32", 2e-5)])
+def test_public_product_evolution_never_builds_joint_ket(monkeypatch, precision, atol):
+    A, B = space(64), space(64)
+    rng = np.random.default_rng(673)
+    a, b = (rng.normal(size=64) + 1j * rng.normal(size=64) for _ in range(2))
+    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+    ha = np.diag(np.linspace(-.4, .7, 64)) + np.diag(np.full(63, .2), 1) + np.diag(np.full(63, .2), -1)
+    hb_ = np.diag(np.linspace(.6, -.2, 64)) + np.diag(np.full(63, .3), 1) + np.diag(np.full(63, .3), -1)
+    model = hb.coherent(hb.operator(ha, source=A) + hb.operator(hb_, source=B))
+    psi = hb.ket(b, space=B) & hb.ket(a, space=A)
+    evaluate = DeviceLowerer._evaluate
+
+    def observed(self, expr):
+        assert not (expr.operation == "tensor" and expr.target.dim == 4096), "joint ket materialized"
+        return evaluate(self, expr)
+
+    with monkeypatch.context() as context:
+        context.setattr(DeviceLowerer, "_evaluate", observed)
+        out = hb.evolve(psi, model, .3, precision=precision)
+        out = hb.evolve(out, model, .2)
+    view = product_terms(out._expression)
+    assert view is not None and len(view.terms) == 1 and view.elements == 128
+    reference = np.kron(expm(-.5j * ha) @ a, expm(-.5j * hb_) @ b)
+    assert_allclose(hb.matrix(out).ravel(), reference, atol=atol)
+
+
+def test_three_factors_survive_construction_order_and_joined_active_group():
+    A, B, C = space(4), space(5), space(8)
+    a, b, c = A.basis, B.basis, C.basis
+    paired = (a[0] & b[0]) @ hb.dag(a[1] & b[1])
+    H = paired + hb.dag(paired)
+    model = hb.coherent(H + coupling(C, .3))
+    psi = c[0] & (b[0] & a[0])
+    out = hb.evolve(psi, model, .4)
+    view = product_terms(out._expression)
+    assert view is not None and len(view.groups) == 2
+    assert view.elements == 4  # two reachable amplitudes in each active group
+    reference = np.kron(expm(-.4j * hb.matrix(H)) @ hb.matrix(a[0] & b[0]),
+                        expm(-.4j * hb.matrix(coupling(C, .3))) @ hb.matrix(c[0]))
+    assert_allclose(hb.matrix(out), reference, atol=2e-11)
+
+
+def test_nonorthogonal_finite_sum_uses_full_complex_gram_and_relative_phase():
+    A, B = space(16), space(17)
+    a, b = A.basis, B.basis
+    u, v = a[0] + .3j * a[1], b[0] + .7 * b[1]
+    raw = (u & b[0]) + (.2 + .5j) * (a[0] & v)
+    reference = hb.matrix(raw)
+    norm = np.linalg.norm(reference)
+    psi = raw / norm
+    view = product_terms(psi._expression)
+    assert len(view.terms) == 2
+    assert inner_products(view, view, execution()) == pytest.approx(1)
+    H = coupling(A, .4) + coupling(B, .6)
+    out = hb.evolve(psi, hb.coherent(H), .27)
+    U = np.kron(expm(-.27j * hb.matrix(coupling(A, .4))), expm(-.27j * hb.matrix(coupling(B, .6))))
+    assert_allclose(hb.matrix(out), U @ reference / norm, atol=2e-11)
+    assert len(product_terms(out._expression).terms) == 2
+    assert hb.scalar_value(hb.dag(out) @ out) == pytest.approx(1)
+    reduced = hb.partial_trace(out, over=B)
+    ket = (U @ reference / norm).reshape(16, 17)
+    assert_allclose(hb.matrix(reduced), ket @ ket.conj().T, atol=2e-11)
+
+
+def test_public_local_mixed_product_keeps_local_effective_coordinates():
+    A, B = space(8), space(9)
+    a, b = A.basis, B.basis
+    ra = .2 * hb.density(a[0]) + .8 * hb.density(a[1])
+    rb = .6 * hb.density(b[0]) + .4 * hb.density(b[1])
+    initial = hb.density(hb.identity(A & B) @ ra @ rb)
+    model = hb.coherent(coupling(A, .5) + coupling(B, .7)) + hb.dissipator(.8 * a[0] @ hb.dag(a[1]))
+    out = hb.evolve(initial, model, .2)
+    out = hb.evolve(out, model, .1)
+    view = product_terms(out._expression)
+    assert len(view.terms) == 1 and view.elements == 8
+    x = np.array([[0, .5], [.5, 0]], complex)
+    l = np.array([[0, .8], [0, 0]], complex)
+    loss = l.conj().T @ l
+    generator = -1j * (np.kron(np.eye(2), x) - np.kron(x.T, np.eye(2)))
+    generator += np.kron(l.conj(), l) - .5 * np.kron(np.eye(2), loss) - .5 * np.kron(loss.T, np.eye(2))
+    left = (expm(.3 * generator) @ np.diag([.2, .8]).ravel(order="F")).reshape(2, 2, order="F")
+    ub = expm(-.3j * np.array([[0, .7], [.7, 0]]))
+    right = ub @ np.diag([.6, .4]) @ ub.conj().T
+    padded_a, padded_b = np.zeros((8, 8), complex), np.zeros((9, 9), complex)
+    padded_a[:2, :2], padded_b[:2, :2] = left, right
+    assert_allclose(hb.matrix(out), np.kron(padded_a, padded_b), atol=2e-11)
+
+
+def test_complete_collective_amplitude_retains_interference_and_local_contraction():
+    A, B = space(16), space(17)
+    a, b = A.basis, B.basis
+    psi = ((a[0] + a[1]) & (b[0] + 1j * b[1])) / 2
+    L = (a[0] @ hb.dag(a[1]) + (0.4 + .2j) * b[0] @ hb.dag(b[1]))
+    acted = L @ psi
+    # Composition resolves the complete physical endpoints of the amplitude.
+    operator = acted._expression.args[0]
+    out = factor_action(operator, psi._expression, execution())
+    assert out is not None and len(product_terms(out._expression).terms) == 2
+    reference = hb.matrix(L, space=A & B) @ hb.matrix(psi)
+    view = product_terms(out._expression)
+    probability = inner_products(view, view, execution()).real
+    assert probability == pytest.approx(np.vdot(reference, reference).real)
+    conditioned = factor_normalized(out, probability, execution())
+    assert_allclose(hb.matrix(conditioned), reference / np.linalg.norm(reference), atol=2e-12)
+    reduced = hb.partial_trace(conditioned, over=B)
+    arr = (reference / np.linalg.norm(reference)).reshape(16, 17)
+    assert_allclose(hb.matrix(reduced), arr @ arr.conj().T, atol=2e-12)
+
+
+def test_general_complex_product_operator_maps_and_full_domain_solve():
+    A, B = space(3), space(4)
+    a, b = A.basis, B.basis
+    X = (1.3 - .7j) * ((a[0] & b[1]) @ hb.dag(a[1] & (b[0] + .2j * b[2])))
+    H = coupling(A, .4) + coupling(B, .7)
+    model = hb.coherent(H)
+    E = hb.evolution_map(model, .23, space=A & B)
+    K = hb.kraus_map(hb.identity(A) + .1j * a[0] @ hb.dag(a[1]), source=A, target=A)
+    out = E @ (K @ (E @ X))
+    U = expm(-.23j * hb.matrix(H, space=A & B))
+    km = np.kron(np.eye(3) + .1j * hb.matrix(a[0] @ hb.dag(a[1])), np.eye(4))
+    expected = U @ km @ U @ hb.matrix(X) @ U.conj().T @ km.conj().T @ U.conj().T
+    assert_allclose(hb.matrix(out), expected, atol=2e-11)
+    assert product_terms(out._expression) is not None
+    combined = (E + (.3 + .2j) * hb.identity_map(A & B)) @ X
+    assert_allclose(hb.matrix(combined), U @ hb.matrix(X) @ U.conj().T + (.3 + .2j) * hb.matrix(X), atol=2e-11)
+    matrix = hb.matrix(E)
+    assert matrix.shape == (144, 144)
+    assert_allclose(matrix, np.kron(U.conj(), U), atol=2e-11)
+    assert_allclose(hb.matrix(hb.solve(E, E @ X)), hb.matrix(X), atol=2e-11)
+
+
+def test_product_precision_transfer_and_tiny_branch_scale_preserve_weight():
+    A, B = space(16), space(17)
+    a, b = A.basis, B.basis
+    model = hb.coherent(coupling(A, .2) + coupling(B, .3))
+    out = hb.evolve(a[0] & b[1], model, .2)
+    moved = hb.transfer(out, precision="fp32")
+    assert all(owner.fp32 for owner in storage_owners(moved._expression))
+    assert product_terms(moved._expression).elements == 4
+    assert_allclose(hb.matrix(moved), hb.matrix(out), atol=8e-8)
+
+    exe = execution("native", precision="fp32")
+    small = hb.ket(np.eye(16, dtype=complex)[:, 0] * 1e-40, space=A) & b[0]
+    view = product_terms(small._expression)
+    probability = inner_products(view, view, exe).real
+    assert 0 < probability < 1e-79
+    normalized = factor_normalized(small, probability, exe)
+    assert_allclose(hb.matrix(normalized), hb.matrix(a[0] & b[0]), atol=2e-7)
+
+
+def test_high_product_sum_cost_returns_to_full_execution_without_truncation():
+    A, B = space(4), space(5)
+    a, b = A.basis, B.basis
+    psi = ((a[0] & b[0]) + 1j * (a[1] & b[1]) + (a[2] & b[2])) / np.sqrt(3)
+    assert not product_terms(psi._expression).profitable()
+    H = coupling(A, .3) + coupling(B, .4)
+    out = hb.evolve(psi, hb.coherent(H), .2)
+    assert out._expression.operation == "buffer"
+    U = np.kron(expm(-.2j * hb.matrix(coupling(A, .3))), expm(-.2j * hb.matrix(coupling(B, .4))))
+    assert_allclose(hb.matrix(out), U @ hb.matrix(psi), atol=2e-11)
+
+
+def test_heterogeneous_zero_map_materialization_keeps_full_columns():
+    system = space(3)
+    single = hb.kraus_map(hb.identity(system), precision="fp32")
+    double = hb.kraus_map(hb.identity(system), precision="fp64")
+    mapping = (0 * single) @ double
+    assert_allclose(hb.matrix(mapping), np.zeros((9, 9)), atol=0)
+    rhs = hb.density(system.basis[0])
+    with pytest.raises((ValueError, RuntimeError)):
+        hb.solve(mapping, rhs)

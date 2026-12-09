@@ -35,12 +35,17 @@ public:
     // and restores the joint Hilbert coordinates; neither survival nor jumps factorize.
     using LocalDrift = std::tuple<std::size_t, std::vector<Complex>, Indices, Indices>;
     NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension, std::vector<LocalDrift> factors);
+    // The same product proof can reuse full local harmonic propagators. Each
+    // local flow keeps its own time ordering, including noncommuting modes.
+    using LocalFlow = std::tuple<std::shared_ptr<NoJumpFlow>, Indices, Indices>;
+    NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension, std::vector<LocalFlow> factors);
     ~NoJumpFlow();
 
     static bool fits(std::size_t dimension, std::size_t modes) noexcept;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     bool useful() const noexcept;
     double fastest() const noexcept;
+    Array propagate(const Array& state, const Options& options) const;
 
     // The caller holds the runtime mutex and supplies one joint survival weight.
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
@@ -49,7 +54,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace hb

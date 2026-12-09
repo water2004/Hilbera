@@ -17,6 +17,7 @@ from ..numerics.density_coordinates import DensityCoordinates, pack, unpack
 from ..numerics.effective_space import amplitude_support, effective_coordinates, hermitian_support
 from ..numerics.support import projector_support, support
 from ..numerics.states import State, state_data
+from ..numerics.resident import CoordinateData, dense, normalized, projector, retained
 from .backend import Backend
 from .model import Dynamics
 from .preparation import (
@@ -100,6 +101,15 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     owners, single = storage_info(state._expression)
     exe = execution(backend, device=device, precision=precision, owners=owners | dynamics_owners(model))
     bound = model._on(space)
+    default_rtol, default_atol = exe.tolerances
+    options["rtol"] = rtol = default_rtol if options["rtol"] is None else options["rtol"]
+    options["atol"] = atol = default_atol if options["atol"] is None else options["atol"]
+    if adapter is None and exe.backend in ("native", "cuda"):
+        from ..numerics.factor_states import try_factor_evolution
+
+        factored = try_factor_evolution(state, bound, exe, segments, options, sample=sample, rng=rng)
+        if factored is not None:
+            return factored
     initial_support = support(state._expression)
     pure = isinstance(state, Ket)
     sampled = sample and bool(model._collapse_terms)
@@ -121,12 +131,9 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
         selected, proved = None, initial_support
     prepared = prepare_dynamics(model, space, exe, adapter)
     r = exe.runtime
-    default_rtol, default_atol = exe.tolerances
-    options["rtol"] = rtol = default_rtol if options["rtol"] is None else options["rtol"]
-    options["atol"] = atol = default_atol if options["atol"] is None else options["atol"]
-    coords = state_data(state, exe)
+    coords = state_data(state, exe, preserve=True)
     if density_evolution and pure:
-        coords = r.matmul(coords, coords, False, True)
+        coords = projector(coords, exe)
         pure = False
         if not segments:
             proved = projector_support(initial_support, space.dim)
@@ -136,22 +143,45 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
             raise RuntimeError("backend returned an invalid state shape")
         budget = min(0.05, max(exe.state_tolerance(space.dim, single_history=single),
                                32 * (rtol + sqrt(end.size) * atol)))
-        return r.normalized(end, pure, budget)
+        return normalized(end, pure, budget, exe)
 
-    if sampled:
+    native = exe.backend in ("native", "cuda") and adapter is None
+    compact = None
+    if pure and segments and native and proved:
+        positions = tuple(sorted(i for i, _ in proved))
+        compact = prepared.generator.compact(positions, sampled=sampled)
+    if compact is not None:
+        values = (coords.gather(exe, positions) if isinstance(coords, CoordinateData) else
+                  r.gather(coords, r.indices(positions), len(positions), 1))
         for left, interval in segments:
-            coords = normalize(prepared.generator.once(coords, left, interval, rng=rng, mixed=not pure, **options))
+            if sampled:
+                values = compact.once(values, left, interval, rng=rng, mixed=False, **options)
+            else:
+                values = compact.coherent(values, left, interval, **options)
+            end = normalize(retained(values, positions, space.dim, 1, exe))
+            values = (end.values if isinstance(end, CoordinateData) else
+                      r.gather(end, r.indices(positions), len(positions), 1))
+        coords = end
+
+    elif sampled:
+        for left, interval in segments:
+            coords = normalize(prepared.generator.once(dense(coords, exe), left, interval, rng=rng, mixed=not pure, **options))
+        proved = None
     elif density_evolution:
         if segments:
-            actual = selected if exe.backend in ("native", "cuda") and adapter is None else DensityCoordinates(space)
+            actual = selected if native else DensityCoordinates(space)
             flow = operator_flow(prepared, actual, ())
             for left, interval in segments:
                 packed = pack(actual, coords, exe, check=False)
-                end = unpack(actual, flow.apply(packed, left, interval, **options), exe)
+                values = flow.apply(packed, left, interval, **options)
+                end = retained(values, actual.positions, space.dim, space.dim, exe)
                 coords = normalize(end)
+            proved = actual.support
     else:
         for left, interval in segments:
-            coords = normalize(prepared.generator.coherent(coords, left, interval, **options))
+            coords = normalize(prepared.generator.coherent(dense(coords, exe), left, interval, **options))
+        if segments:
+            proved = None
     return numeric_value(coords, exe, UNIT if pure else space, space, positive=not pure, normalized=True,
                          single_history=single, support=proved)
 

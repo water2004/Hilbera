@@ -230,10 +230,18 @@ NB_MODULE(_core, module) {
         .def("outcomes", &Measurement::outcomes, nogil())
         .def("sample", &Measurement::sample, nogil())
         .def("validate_mixed", &Measurement::validate_mixed, nogil());
+    module.def("sample_outcome", [](Runtime& runtime, const std::vector<double>& weights,
+                                     double draw, double tolerance) {
+        std::lock_guard lock(runtime.mutex);
+        return sample_outcome(runtime, weights, draw, tolerance);
+    }, nogil());
     nb::class_<NoJumpFlow>(module, "NoJumpFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
         .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
                       std::vector<NoJumpFlow::LocalDrift>>(), nogil())
+        .def(nb::init<std::shared_ptr<Runtime>, std::size_t,
+                      std::vector<NoJumpFlow::LocalFlow>>(), nogil())
+        .def("propagate", &NoJumpFlow::propagate, nogil())
         .def_static("fits", &NoJumpFlow::fits);
     nb::class_<Generator>(module, "Generator")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<Instruction>,
@@ -246,7 +254,11 @@ NB_MODULE(_core, module) {
         .def("density_projected", &Generator::density_projected, "state"_a, "options"_a,
              "active"_a, "silent"_a, "invariant"_a = false, nogil())
         .def("once", &Generator::once, "state"_a, "options"_a, "mixed"_a, "uniform"_a.none() = nb::none(),
-             "waiting_flow"_a.none() = nb::none(), nogil());
+             "waiting_flow"_a.none() = nb::none(), "observe"_a.none() = nb::none(), nogil())
+        .def("once_factored", &Generator::once_factored, "coefficients"_a, "terms"_a, "options"_a,
+             "local_flows"_a, "restore"_a, "jump_code"_a, "jump_channels"_a, "callbacks"_a,
+             "uniform"_a.none() = nb::none(), "waiting_flow"_a.none() = nb::none(),
+             "observe"_a.none() = nb::none(), nogil());
     nb::class_<LinearFlow>(module, "LinearFlow")
         .def(nb::init<std::shared_ptr<Runtime>, std::vector<std::pair<double, Array>>, double>(), nogil())
         .def(nb::init<std::shared_ptr<Runtime>, Array, std::vector<std::tuple<double, double, Array>>,

@@ -5,6 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy import sparse
 from scipy.sparse.linalg import expm_multiply
+from scipy.integrate import solve_ivp
 
 import hilbera as hb
 from hilbera.backends.structured_density import DensityFlow, _TensorDensityChoice
@@ -156,3 +157,63 @@ def test_noninvariant_private_selection_cannot_drop_local_leakage():
     with pytest.raises(ValueError, match="not invariant|leakage"):
         flow = operator_flow(prepare_dynamics(model, space, exe), layout, ())
         flow.apply(upload_array(exe, np.ones((layout.dim, 1), complex)), 0., .2, **OPTIONS)
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_local_time_evolution_keeps_absolute_time_and_complex_slices(opaque):
+    a, b = _space(4), _space(5)
+    ha, la = _local(a.dim, ((0, 1, 2),))
+    hb_, lb = _local(b.dim, ((0, 1, 2),))
+    coefficient = hb.time_coefficient(lambda time: time) if opaque else hb.t
+    model = hb.coherent(coefficient * hb.operator(ha, source=a) + hb.operator(hb_, source=b))
+    model += hb.dissipator(hb.operator(la, source=a)) + hb.dissipator(hb.operator(lb, source=b))
+    space = a & b
+    value = np.zeros((space.dim, space.dim), complex)
+    value[0, b.dim + 1] = 1 + .3j
+    value[2, 2 * b.dim] = -.8j
+    flow, coordinates, (actual,) = _run(model, value, space)
+    assert coordinates.dim == 81
+    if opaque:
+        # An opaque H coefficient is not proved real. Preserve the original
+        # joint Hermiticity check instead of assigning unchecked local flows.
+        assert isinstance(flow, DensityFlow)
+    else:
+        assert isinstance(flow, _TensorDensityChoice)
+        assert flow.selected == "tensor-restricted"
+    left = np.kron(ha, np.eye(b.dim))
+    right = np.kron(np.eye(a.dim), hb_)
+    channels = (np.kron(la, np.eye(b.dim)), np.kron(np.eye(a.dim), lb))
+
+    def rhs(time, values):
+        x = values.reshape(value.shape, order="F")
+        h = time * left + right
+        result = -1j * (h @ x - x @ h)
+        for jump in channels:
+            loss = jump.conj().T @ jump
+            result += jump @ x @ jump.conj().T - .5 * (loss @ x + x @ loss)
+        return result.ravel(order="F")
+
+    reference = solve_ivp(rhs, (.13, .5), value.ravel(order="F"), method="DOP853", rtol=2e-12, atol=2e-14)
+    assert reference.success
+    assert_allclose(actual.ravel(order="F"), reference.y[:, -1], atol=2e-9)
+
+
+def test_restricted_grouped_nonadjacent_axes_preserve_complex_input():
+    a, b, c = _space(3), _space(4), _space(3)
+    active = a & c
+    hac, lac = _local(active.dim, ((0, 1, 3, 4),))
+    hb_, lb = _local(b.dim, ((0, 1, 2),))
+    model = _model(active, b, hac, hb_, lac, lb)
+    space = a & b & c
+    value = np.zeros((space.dim, space.dim), complex)
+    value[0, (1 * b.dim + 2) * c.dim + 1] = 2 - .7j
+    flow, coordinates, (actual,) = _run(model, value, space)
+    assert coordinates.dim == 144
+    assert isinstance(flow, _TensorDensityChoice)
+    assert flow.selected == "tensor-restricted"
+    assert any(spec[0] == (0, 2) for spec in flow.specifications)
+    h = np.einsum("acAC,bB->abcABC", hac.reshape(3, 3, 3, 3), np.eye(4)).reshape(36, 36)
+    h += np.kron(np.eye(3), np.kron(hb_, np.eye(3)))
+    channels = (np.einsum("acAC,bB->abcABC", lac.reshape(3, 3, 3, 3), np.eye(4)).reshape(36, 36),
+                np.kron(np.eye(3), np.kron(lb, np.eye(3))))
+    assert_allclose(actual, _reference(value, h, channels, .37), atol=2e-10)

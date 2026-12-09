@@ -548,7 +548,7 @@ def _density_work(groups, coordinates, silent, modes):
                 magnitudes[col] += abs(value)
                 diagonal &= row == col
         return dict(size=n, entries=sum(counts), columns=counts, norm=max(magnitudes, default=0.),
-                    frequency=max(map(abs, modes), default=0), diagonal=diagonal, timed=any(modes))
+                    frequency=float(max(map(abs, modes), default=0)), diagonal=diagonal, timed=any(modes))
     if groups is None:
         return dict(size=n, entries=n * max(1, coordinates.space.dim), columns=None,
                     norm=1., frequency=0., diagonal=False, timed=True)
@@ -575,7 +575,7 @@ def _density_work(groups, coordinates, silent, modes):
                 diagonal &= row == col
         norm += max(rows.values(), default=0.) * max(columns.values(), default=0.)
     return dict(size=n, entries=nnz, columns=None, norm=norm,
-                frequency=max((abs(w) for group in groups for w in group), default=0.),
+                frequency=float(max((abs(w) for group in groups for w in group), default=0.)),
                 diagonal=diagonal, timed=any(w for group in groups for w in group))
 
 
@@ -611,8 +611,9 @@ def _action_cost(work, columns, duration, rtol, *, prepared, repeated, fp32):
 class _TensorDensityChoice:
     """One coordinate contract, three exact uses of the existing flows."""
 
-    def __init__(self, layout, specifications, full):
+    def __init__(self, layout, specifications, full, silent):
         self.layout, self.specifications, self.full = layout, specifications, full
+        self.silent = silent
         self.exe = specifications[0][1].exe
         self._flows, self._last = {}, {}
         self.selected = None
@@ -663,7 +664,8 @@ class _TensorDensityChoice:
             for axes, kernel, silent, _, batch, groups, modes, _, _ in self.specifications:
                 compact = name == "tensor-restricted"
                 flows.append(LocalDensityFlow(layout, kernel, axes, silent,
-                    batch=batch if compact else None, groups=groups, modes=modes if compact else _UNPREPARED))
+                    batch=batch if compact else None, groups=groups,
+                    modes=modes if compact or not batch.local.restricted else _UNPREPARED))
             result = flows[0] if len(flows) == 1 else ProductDensityFlow(flows)
         self._flows[name] = result
         return result
@@ -734,9 +736,7 @@ def tensor_density_flow(layout, components, full, silent):
         full_work = _density_work(groups, DensityCoordinates(kernel.model.space), selected,
                                   modes if not batch.local.restricted else None)
         specifications.append((axes, kernel, selected, ids, batch, groups, modes, work, full_work))
-    result = _TensorDensityChoice(layout, specifications, full)
-    result.silent = silent
-    return result
+    return _TensorDensityChoice(layout, specifications, full, silent)
 
 
 def _materialize(flow, exe, layout, start, duration, options):

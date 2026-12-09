@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Hashable
 from dataclasses import dataclass
 from functools import lru_cache
+from math import fsum, isfinite, sqrt
 
 from ..algebra.linear import Ket, Scalar, _scalar
 from ..algebra.space_base import UNIT
 from ..algebra.spaces import factors
-from ..algebra.states import DensityOperator
+from ..algebra.states import DensityOperator, density, density_expression
 from ..numerics.basis_order import ket_permutation
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import lowerer, numeric_value, single_history, storage_owners
@@ -126,9 +127,143 @@ def _conditional(values, pure, target, exe, axes, input_pure, prepared, single, 
                          single_history=single, support=output_support)
 
 
+def _exact_branches(state, instrument, backend, device, precision):
+    """Use the same instrument on exact resident coordinates or product terms.
+
+    Only amplitude application and contraction differ from the array path.
+    Completeness and outcome sampling remain the existing native operations.
+    """
+    from ..numerics.factor_states import (factor_action, factor_inner, factor_kraus,
+                                         factor_trace, product_terms, validate_products)
+    from ..numerics.resident import (CoordinateData, apply_left, inner, kraus_data,
+                                    resident_data, trace_data)
+
+    if not isinstance(instrument, Instrument):
+        raise TypeError("expected an Instrument")
+    if not isinstance(state, (Ket, DensityOperator)):
+        return None
+    owners, single = _instrument_storage(instrument)
+    exe = execution(backend, device=device, precision=precision, owners=owners | storage_owners(state._expression))
+    expr, pure = state._expression, isinstance(state, Ket)
+    view = product_terms(expr)
+    factored = view is not None and view.profitable(gram=pure)
+    if factored:
+        if not validate_products(view, state, exe):
+            return None
+        values = None
+    else:
+        values = state_data(state, exe, preserve=True)
+        if not isinstance(values, CoordinateData):
+            return None
+    placed = place_instrument(instrument, state.space)
+    geometry = kraus_tensor_factors(instrument.source, instrument.target, state.space, placed.target)
+    prepared = _compile(instrument if geometry is not None else placed, exe)
+    single = single or single_history(expr)
+    tolerance = exe.state_tolerance(state.space.dim, single_history=single)
+    branches = []
+    for group in placed.outcomes.values():
+        expressions = tuple(operator._expression for operator in group)
+        outputs = []
+        if pure:
+            for amplitude in expressions:
+                if factored:
+                    output = factor_action(amplitude, expr, exe)
+                    if output is None:
+                        return None
+                    weight = factor_inner(output._expression, output._expression, exe)
+                    if weight is None:
+                        payload = resident_data(output._expression, exe)
+                        weight = inner(payload, payload, exe)
+                else:
+                    payload = apply_left(amplitude, values, exe)
+                    weight = inner(payload, payload, exe)
+                    output = numeric_value(payload, exe, UNIT, placed.target, single_history=single)
+                if not isfinite(abs(weight)) or weight.real < 0 or abs(weight.imag) > tolerance:
+                    raise ValueError("invalid measurement probability")
+                outputs.append((output, weight.real))
+            probability = fsum(weight for _, weight in outputs)
+        else:
+            if factored:
+                output = factor_kraus(expr, expressions, exe)
+                if output is None:
+                    return None
+                weight = factor_trace(output._expression, exe)
+                if weight is None:
+                    weight = trace_data(resident_data(output._expression, exe), exe)
+            else:
+                payload = kraus_data(expressions, values, exe)
+                if payload is None:
+                    return None
+                weight = trace_data(payload, exe)
+                output = numeric_value(payload, exe, placed.target, placed.target, single_history=single)
+            if not isfinite(abs(weight)) or abs(weight.imag) > tolerance or weight.real < -tolerance:
+                raise ValueError("invalid measurement probability")
+            probability = max(weight.real, 0.)
+            outputs.append((output, probability))
+        branches.append((probability, outputs))
+    if abs(fsum(p for p, _ in branches) - 1) > tolerance:
+        raise ValueError("measurement probabilities do not sum to one")
+    return branches, placed, exe, prepared, pure, factored, single, tolerance
+
+
+def _exact_condition(branch, target, exe, prepared, input_pure, factored, single):
+    from ..numerics.factor_states import factor_normalized, product_terms, validate_products
+    from ..numerics.resident import (CoordinateData, dense, linear, projector, resident_data,
+                                    scaled, validate_conditioned)
+
+    probability, outputs = branch
+    if not probability:
+        return None
+    if target is UNIT:
+        return _scalar(1)
+    scale = 1 / (sqrt(probability) if input_pure else probability)
+    normalized_outputs = []
+    for output, _ in outputs:
+        if factored:
+            result = factor_normalized(output, probability, exe, positive=not input_pure)
+        else:
+            values = resident_data(output._expression, exe)
+            # Match native rare-branch conditioning: amplitudes are scaled
+            # before a coarse density is formed, and no fp32 coefficient overflows.
+            if exe.fp32 and scale > 3.4028234663852886e38:
+                values = scaled(scaled(values, sqrt(scale), exe), sqrt(scale), exe)
+            else:
+                values = scaled(values, scale, exe)
+            result = numeric_value(values, exe, UNIT if input_pure else target, target,
+                                   normalized=not input_pure or len(outputs) == 1,
+                                   positive=not input_pure, single_history=single)
+        normalized_outputs.append(result)
+    if input_pure and len(outputs) == 1:
+        return normalized_outputs[0]
+    if input_pure:
+        if factored:
+            result = density(normalized_outputs[0])
+            for output in normalized_outputs[1:]:
+                result = result + density(output)
+            return density_expression(result._expression, positive_by_construction=True)
+        values = [projector(resident_data(output._expression, exe), exe) for output in normalized_outputs]
+        return numeric_value(linear(values, [1] * len(values), exe), exe, target, target,
+                             normalized=True, positive=True, single_history=single)
+    result = normalized_outputs[0]
+    tolerance = exe.state_tolerance(target.dim, single_history=single)
+    if factored:
+        untrusted = density_expression(result._expression)
+        view = product_terms(result._expression)
+        if view is not None and validate_products(view, untrusted, exe):
+            return result
+    validate_conditioned(resident_data(result._expression, exe), tolerance, exe, prepared)
+    return result
+
+
 def measurement_outcomes(state: State | Scalar, instrument: Instrument, *, backend=None, device=None,
                          precision=None) -> tuple[MeasurementOutcome, ...]:
     """Return probabilities and conditioned states; impossible outcomes have no state."""
+    exact = _exact_branches(state, instrument, backend, device, precision)
+    if exact is not None:
+        branches, placed, exe, prepared, pure, factored, single, _ = exact
+        return tuple(MeasurementOutcome(label, branch[0],
+            _exact_condition(branch, placed.target, exe, prepared, pure, factored, single))
+            for label, branch in zip(placed.outcomes, branches, strict=True))
     coords, instrument, exe, prepared, axes, single, input_support = _prepared(state, instrument, backend, device, precision)
     input_pure = isinstance(state, Ket)
     numerical = prepared.outcomes(coords, input_pure, exe.state_tolerance(1 if isinstance(state, Scalar) else state.space.dim, single_history=single))
@@ -144,6 +279,15 @@ def measure(state: State | Scalar, instrument: Instrument, *, rng=None, backend=
     """Sample an outcome from the continuing stream; do not refine it implicitly."""
     if rng is not None and not callable(getattr(rng, "random", None)):
         raise TypeError("rng must provide random()")
+    exact = _exact_branches(state, instrument, backend, device, precision)
+    if exact is not None:
+        from .._core import sample_outcome
+
+        branches, placed, exe, prepared, pure, factored, single, tolerance = exact
+        draw = -1 if rng is None else uniform(rng)
+        index = sample_outcome(exe.runtime, [p for p, _ in branches], draw, tolerance)
+        return tuple(placed.outcomes)[index], _exact_condition(branches[index], placed.target, exe,
+                                                              prepared, pure, factored, single)
     coords, instrument, exe, prepared, axes, single, input_support = _prepared(state, instrument, backend, device, precision)
     draw = -1 if rng is None else uniform(rng)
     input_pure = isinstance(state, Ket)

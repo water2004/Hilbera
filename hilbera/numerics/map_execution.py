@@ -15,6 +15,8 @@ from .execution import execution, execution_defaults, validate_selection
 from .lowering import lowerer, single_history, storage_owners
 from .density_coordinates import basis_batches, grouped_density, pack_columns, ungrouped_density, unpack
 from .retention import ByteLRU
+from .resident import CoordinateData, dense, imported, kraus_data, linear, retained, scaled
+from .factor_states import ProductTerms, factor_kraus, factor_linear_evolution, product_terms
 
 if TYPE_CHECKING:
     from ..maps import _BoundMap
@@ -36,9 +38,60 @@ def _factor_cache(exe):
 def _resident(values, owner):
     @cache
     def read(exe):
-        return exe.import_array(owner, values)
+        return imported(values, owner, exe)
 
     return read
+
+
+def _columns(values, exe):
+    array = dense(values, exe)
+    return array.view(values.full_elements, 1) if isinstance(values, ProductTerms) else array
+
+
+def _ordinary_products(values, exe):
+    from .resident import resident_data
+
+    array = resident_data(values.expression(), exe).view(values.full_elements, 1)
+    if isinstance(array, CoordinateData):
+        n = values.target.dim
+        return array, frozenset((i % n, i // n) for i in array.indices)
+    return array, None
+
+
+def _local_products(inner, values, exe):
+    """Use the same child map on each complete local operator factor."""
+    from ..algebra.linear import _tensor
+    from ..algebra.spaces import tensor_quotient
+    from .lowering import numeric_value
+    from .resident import resident_data
+    from .support import support
+
+    source, target = inner.bound.source.space, inner.bound.target.space
+    spectator = tensor_quotient(values.source, source)
+    if spectator is None:
+        return None
+    view = product_terms(values.expression(), (source, spectator))
+    if view is None:
+        return None
+    local_cache, terms = {}, []
+    for coefficient, (active, rest) in view.terms:
+        if active not in local_cache:
+            def read(lane):
+                return resident_data(active, lane).view(source.dim**2, 1)
+
+            result, proved = inner.apply(read, support(active))
+            if isinstance(result, ProductTerms):
+                local = result.expression()
+            else:
+                local = numeric_value(result.view(target.dim, target.dim), exe, target, target,
+                                      single_history=inner.single, support=proved)._expression
+            local_cache[active] = local
+        terms.append((coefficient, (local_cache[active], rest)))
+    result = ProductTerms(target & spectator, target & spectator,
+                          ((target, target), (spectator, spectator)), tuple(terms))
+    if result.profitable(gram=False):
+        return result, None
+    return _ordinary_products(result, exe)
 
 
 @dataclass(frozen=True)
@@ -112,11 +165,11 @@ class _MapExecution:
         # reuse of endpoints that are accurate over the whole operator space.
         if kind in ("add", "subtract", "compose") and self.homogeneous and not self.contains_evolution:
             if (matrix := _matrix_cache(exe).get(self)) is not None:
-                return r.matmul(matrix, read(exe)), None
+                return r.matmul(matrix, _columns(read(exe), exe)), None
         if self.export:
             (child,) = self.children
             values, proved = child.apply(read, support)
-            return exe.import_array(child.output, values), proved
+            return imported(values, child.output, exe), proved
         if kind == "compose":
             left, right = self.children
             middle, proved = right.apply(read, support)
@@ -126,29 +179,38 @@ class _MapExecution:
 
             left, right = self.children
             a, support_a = left.apply(read, support)
-            a = exe.import_array(left.output, a)
+            a = imported(a, left.output, exe)
             if right is left and not self.has_callback:
                 b, support_b = a, support_a
             else:
                 b, support_b = right.apply(read, support)
-                b = exe.import_array(right.output, b)
+                b = imported(b, right.output, exe)
             proved = union_support(support_a, support_b)
-            return r.linear([a, b], [1, 1 if kind == "add" else -1]), proved
+            return linear([a, b], [1, 1 if kind == "add" else -1], exe), proved
         if kind == "scale":
             (child,) = self.children
             values, proved = child.apply(read, support)
-            return r.linear([values], [terms[1]]), (frozenset() if terms[1] == 0 else proved)
+            if terms[1] == 0:
+                columns = 1 if isinstance(values, ProductTerms) else values.cols
+                return CoordinateData(r.full(0, 1, 0), (), part.target.dim, columns), frozenset()
+            return scaled(values, terms[1], exe), (frozenset() if terms[1] == 0 else proved)
         if kind == "local":
             (inner,) = self.children
             _, axes, output_axes = terms
+            values = read(inner.first)
+            if isinstance(values, ProductTerms):
+                result = _local_products(inner, values, exe)
+                if result is not None:
+                    return result
 
             @cache
             def grouped(lane):
                 # One column for each spectator bra/ket pair, including
                 # different configurations of a common spectator space.
-                return grouped_density(lane, read(lane), part.source.space, axes)
+                return grouped_density(lane, _columns(read(lane), lane), part.source.space, axes)
 
             acted, _ = inner.apply(grouped)
+            acted = dense(acted, exe)
             batches = acted.cols // (part.target.space.dim // inner.bound.target.space.dim)**2
             return ungrouped_density(exe, acted, part.target.space, output_axes, batches), None
 
@@ -156,11 +218,17 @@ class _MapExecution:
         if kind == "identity":
             return values, support
         if kind == "coordinates":
-            return r.matmul(coordinates(self), values), None
+            return r.matmul(coordinates(self), _columns(values, exe)), None
         if kind == "evolution":
             interval = terms[0]
             if not interval.segments or support == frozenset():
                 return values, support
+            if isinstance(values, ProductTerms):
+                result = (None if interval.adapter is not None else factor_linear_evolution(
+                    values, interval.model._on(part.source.space), exe, interval.segments, interval.options, terms[1]))
+                if result is not None:
+                    return result, None
+                values, support = _ordinary_products(values, exe)
             from .effective_space import effective_coordinates
 
             actual = (part.source if exe.backend == "qutip" or interval.adapter is not None else
@@ -171,10 +239,24 @@ class _MapExecution:
                 options = interval.options
                 for start, duration in interval.segments:
                     packed = flow.apply(packed, start, duration, **options)
-                values = unpack(actual, packed, exe).view(part.target.dim, values.cols)
+                dimension, columns = part.target.dim, values.cols
+                positions = (None if not actual.restricted else actual.positions if columns == 1 else
+                             tuple(i + dimension * c for c in range(columns) for i in actual.positions))
+                values = retained(packed.view(packed.size, 1), positions, part.target.dim, values.cols, exe)
             return values, actual.support
 
         assert kind == "kraus"
+        if isinstance(values, ProductTerms):
+            result = factor_kraus(values.expression(), part.support_terms, exe)
+            if result is not None:
+                return product_terms(result._expression), None
+            values, support = _ordinary_products(values, exe)
+        if isinstance(values, CoordinateData) and values.cols == 1:
+            compact = kraus_data(part.support_terms, values.view(part.source.space.dim, part.source.space.dim), exe)
+            if compact is not None:
+                proof = compact.support if isinstance(compact, CoordinateData) else None
+                return compact.view(part.target.dim, 1), proof
+        values = dense(values, exe)
         actions = _kraus_actions(exe)
         operators = actions.get(part)
         if operators is None:
@@ -327,7 +409,8 @@ class _Materialization:
             return exe.runtime.linear([left, right], [1, 1 if kind == "add" else -1])
         workspace = max(bound.source.space.dim**2, bound.target.space.dim**2)
         basis = basis_batches(part.first, bound.source.dim, workspace)
-        return exe.runtime.join_columns(bound.target.dim, [part.apply(_resident(batch, part.first))[0] for batch in basis])
+        return exe.runtime.join_columns(bound.target.dim,
+            [_columns(part.apply(_resident(batch, part.first))[0], exe) for batch in basis])
 
 
 def coordinates(plan):

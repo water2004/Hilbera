@@ -43,8 +43,9 @@ class DensityCoordinates:
 
     @cached_property
     def support(self):
-        n = self.space.dim
-        return frozenset((i % n, i // n) for i in self.positions) if self.restricted else None
+        from .resident import coordinate_support
+
+        return coordinate_support(self.positions, self.space.dim) if self.restricted else None
 
     @cached_property
     def _block_rows(self):
@@ -109,6 +110,14 @@ class DensityCoordinates:
         return flat.reshape((self.space.dim, self.space.dim), order="F")
 
 def pack(layout, data, exe, *, check=True):
+    from .resident import CoordinateData, dense
+
+    if isinstance(data, CoordinateData):
+        if not layout.restricted:
+            return dense(data, exe).view(layout.dim, 1)
+        if check and not set(data.indices).issubset(layout.positions):
+            raise ValueError("coordinate storage extends outside the proved support")
+        return data.gather(exe, layout.positions)
     n = layout.space.dim
     values = data.view(n * n, 1)
     if not layout.restricted:
@@ -125,6 +134,15 @@ def pack(layout, data, exe, *, check=True):
 
 def pack_columns(layout, columns, exe):
     """Compress a batch already proved to preserve the selection."""
+    from .resident import CoordinateData, dense
+
+    if isinstance(columns, CoordinateData):
+        if not layout.restricted:
+            return dense(columns, exe)
+        positions = (layout.positions if columns.cols == 1 else
+                     tuple(i + layout.space.dim**2 * c
+                           for c in range(columns.cols) for i in layout.positions))
+        return columns.gather(exe, positions, rows=layout.dim, cols=columns.cols)
     if not layout.restricted:
         return columns
     return exe.runtime.gather(columns, layout_index(layout, columns.cols, exe), layout.dim, columns.cols)

@@ -178,7 +178,7 @@ Integrator::Result propagate_sparse_drift(Runtime& rt, const OperatorAction& dri
 
 struct NoJumpFlow::Impl {
     struct Factor {
-        std::unique_ptr<Impl> flow;
+        std::shared_ptr<Impl> flow;
         Indices gather, restore;
     };
 
@@ -220,14 +220,36 @@ struct NoJumpFlow::Impl {
             if (!NoJumpFlow::fits(n, 1) || values.size() != n * n || dim % n ||
                 gather.size != dim || restore.size != dim)
                 throw std::invalid_argument("local no-jump generator and tensor axes disagree");
-            factors.push_back({std::make_unique<Impl>(runtime, n, std::move(values)), gather, restore});
+            factors.push_back({std::make_shared<Impl>(runtime, n, std::move(values)), gather, restore});
         }
+        finish_factors();
+    }
+
+    Impl(std::shared_ptr<Runtime> rt, std::size_t dimension,
+         std::vector<NoJumpFlow::LocalFlow> local)
+        : runtime(std::move(rt)), dim(dimension), period(std::numeric_limits<double>::infinity()) {
+        if (!runtime || !dim || local.empty())
+            throw std::invalid_argument("a product no-jump flow needs a runtime and local generators");
+        std::lock_guard lock(runtime->mutex);
+        for (auto& [flow, gather, restore] : local) {
+            if (!flow || flow->impl_->runtime != runtime || !flow->impl_->dim || dim % flow->impl_->dim ||
+                gather.size != dim || restore.size != dim)
+                throw std::invalid_argument("local no-jump generator and tensor axes disagree");
+            factors.push_back({flow->impl_, gather, restore});
+        }
+        finish_factors();
+    }
+
+    void finish_factors() {
         useful = std::all_of(factors.begin(), factors.end(), [](const Factor& f) { return f.flow->useful; });
         double loss = 0;
         for (const auto& factor : factors) {
+            fastest = std::max(fastest, factor.flow->fastest);
+            driven_fastest = std::max(driven_fastest, factor.flow->driven_fastest);
             if (factor.flow->scalar_loss < 0)
-                return;
-            loss += factor.flow->scalar_loss;
+                loss = -std::numeric_limits<double>::infinity();
+            else
+                loss += factor.flow->scalar_loss;
         }
         if (std::isfinite(loss))
             scalar_loss = loss;
@@ -615,7 +637,16 @@ struct NoJumpFlow::Impl {
                 auto input = mixed ? state.view(dim, dim) : state;
                 for (std::size_t i = 0; i < factors.size(); ++i) {
                     auto& factor = factors[i];
-                    const auto& exponential = local[i].propagator({}, 0, duration, retain && !known_jump);
+                    Array exponential;
+                    if (!factor.flow->fastest) {
+                        exponential = local[i].propagator({}, 0, duration, retain && !known_jump);
+                    } else {
+                        auto local_clock = Clock({clock.start + elapsed, duration,
+                            clock.rtol / factors.size(), clock.atol / factors.size(), clock.max_step}, rt);
+                        const auto id = runtime_ops::identity(rt, factor.flow->dim);
+                        exponential = factor.flow->wait(id, false, 0, local_clock, double(id.rows), -1,
+                            [&](const Array& x) { return rt.dot(x, x).real(); }).state;
+                    }
                     const OperatorAction lift(OperatorAction(exponential), dim / exponential.rows,
                                               factor.gather, factor.restore);
                     if (mixed) {
@@ -696,11 +727,15 @@ struct NoJumpFlow::Impl {
 };
 
 NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::vector<std::pair<double, Array>> modes, double period)
-    : impl_(std::make_unique<Impl>(std::move(runtime), modes, period)) {}
+    : impl_(std::make_shared<Impl>(std::move(runtime), modes, period)) {}
 
 NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
                       std::vector<LocalDrift> factors)
-    : impl_(std::make_unique<Impl>(std::move(runtime), dimension, std::move(factors))) {}
+    : impl_(std::make_shared<Impl>(std::move(runtime), dimension, std::move(factors))) {}
+
+NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
+                      std::vector<LocalFlow> factors)
+    : impl_(std::make_shared<Impl>(std::move(runtime), dimension, std::move(factors))) {}
 
 NoJumpFlow::~NoJumpFlow() = default;
 
@@ -719,6 +754,16 @@ bool NoJumpFlow::matches(const Runtime& runtime, std::size_t dimension) const no
 
 bool NoJumpFlow::useful() const noexcept { return impl_->useful; }
 double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
+
+Array NoJumpFlow::propagate(const Array& state, const Options& options) const {
+    auto& rt = *impl_->runtime;
+    std::lock_guard lock(rt.mutex);
+    if (!state.storage || state.rows != impl_->dim)
+        throw std::invalid_argument("no-jump state and flow dimensions disagree");
+    Clock clock(options, rt);
+    const auto weight = [&](const Array& x) { return rt.dot(x, x).real(); };
+    return impl_->wait(state, false, 0, clock, weight(state), -1, weight).state;
+}
 
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,
                                    double initial_weight, double threshold,

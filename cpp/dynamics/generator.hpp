@@ -2,9 +2,11 @@
 
 #include "scalar_program.hpp"
 #include "operators/operator_action.hpp"
+#include "trajectory_loop.hpp"
 
 #include <functional>
 #include <optional>
+#include <tuple>
 
 namespace hb {
 
@@ -47,7 +49,18 @@ public:
     // A ket batch (d-by-columns) represents one pure state with spectators.
     // A mixed trajectory takes and returns a square density matrix.
     Array once(const Array& state, const Options& options, bool mixed = false,
-               UniformCallback uniform = {}, const NoJumpFlow* waiting_flow = nullptr) const;
+               UniformCallback uniform = {}, const NoJumpFlow* waiting_flow = nullptr,
+               JumpObserver observe = {}) const;
+    using ProductOperator = std::tuple<Complex, Index, std::vector<std::optional<OperatorAction>>>;
+    using ProductResult = std::tuple<std::vector<Complex>, std::vector<std::vector<Array>>, std::optional<Array>>;
+    // An exact finite product sum uses the same joint trajectory loop. Only
+    // state actions and whole-state Gram reductions differ from dense arrays.
+    ProductResult once_factored(std::vector<Complex> coefficients, std::vector<std::vector<Array>> terms,
+                               const Options& options, const std::vector<std::shared_ptr<NoJumpFlow>>& local_flows,
+                               const Indices& restore, const std::vector<Instruction>& jump_code,
+                               const std::vector<std::vector<ProductOperator>>& jump_channels,
+                               std::vector<ScalarCallback> callbacks, UniformCallback uniform,
+                               const NoJumpFlow* waiting_flow, JumpObserver observe = {}) const;
 
 private:
     std::unique_ptr<LindbladEvolution> evolution_;

@@ -21,6 +21,12 @@ from .sparse_coordinates import number_bytes
 
 def numeric_value(values, exe, source, target, *, normalized=False, positive=False, single_history=False,
                   support=None):
+    from .resident import CoordinateData
+
+    if isinstance(values, CoordinateData):
+        if (values.rows, values.cols) != (target.dim, source.dim):
+            raise ValueError("numerical storage does not match the mathematical endpoints")
+        support = values.support
     # This is a proved upper bound from the operation that produced the value,
     # never a scan of its rounded coordinates or a new physical endpoint.
     args = (exe, values, normalized, single_history or exe.fp32, support)
@@ -94,7 +100,9 @@ def move_value(value, exe):
             owner, values, normalized, single, *metadata = expr.args
             if exe is owner:
                 return expr
-            out = lowerer(exe)(expr)
+            from .resident import imported
+
+            out = imported(values, owner, exe)
             return Expression("buffer", (exe, out, normalized and owner.fp32 == exe.fp32,
                                           single or exe.fp32, metadata[0] if metadata else None),
                               expr.source, expr.target, expr.scoped)
@@ -125,6 +133,13 @@ class DeviceLowerer:
         self._lock = RLock()
 
     def __call__(self, expr):
+        from .resident import dense
+
+        return dense(self.resident(expr), self.exe)
+
+    def resident(self, expr):
+        from .resident import _evaluate_resident, imported
+
         expr = resolve_ambient(expr)
         buffered = expr.operation == "buffer"
         if buffered:
@@ -135,8 +150,8 @@ class DeviceLowerer:
             if expr in self._cache:
                 self._cache.move_to_end(expr)
                 return self._cache[expr]
-        out = self.exe.import_array(owner, values) if buffered else self._evaluate(expr)
-        size = out.size * (8 if self.exe.fp32 else 16)
+        out = imported(values, owner, self.exe) if buffered else _evaluate_resident(expr, self.exe)
+        size = self._storage_bytes(out)
         if size <= 2**20 and (buffered or not storage_owners(expr)):
             with self._lock:
                 if expr not in self._cache:
@@ -144,8 +159,13 @@ class DeviceLowerer:
                     self._bytes += size
                     while self._bytes > 16 * 2**20 or len(self._cache) > 512:
                         _, dropped = self._cache.popitem(last=False)
-                        self._bytes -= dropped.size * (8 if self.exe.fp32 else 16)
+                        self._bytes -= self._storage_bytes(dropped)
         return out
+
+    def _storage_bytes(self, value):
+        from .resident import CoordinateData
+
+        return value.size * ((8 if self.exe.fp32 else 16) + (40 if isinstance(value, CoordinateData) else 0))
 
     def zeros(self, rows, cols):
         return self.runtime.full(rows, cols, 0)
@@ -172,6 +192,12 @@ class DeviceLowerer:
                                            self._region(b, rows, offset_row, offset_col)], rows, cols)
 
     def scalar(self, expr):
+        if expr.operation == "compose":
+            from .factor_states import factor_scalar
+
+            value = factor_scalar(expr, self.exe)
+            if value is not None:
+                return value
         return evaluate_scalar(expr, resolve=lambda node: self.runtime.trace(self(node)))
 
     def _evaluate(self, expr):

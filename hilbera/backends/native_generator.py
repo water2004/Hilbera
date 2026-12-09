@@ -13,8 +13,8 @@ from ..numerics.fourier import operator_terms, period
 from ..numerics.lindblad_structure import LindbladStructure
 from ..numerics.lowering import lowerer, storage_owners
 from ..numerics.operator_action import native_actions, sparse_action
-from ..numerics.sparse_coordinates import sparse_reader
-from ..numerics.tensor_drift import factorized_drift
+from ..numerics.sparse_coordinates import number_bytes, sparse_reader
+from ..numerics.tensor_drift import factorized_drift, factorized_modes
 
 
 def solver_options(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
@@ -31,10 +31,77 @@ def solver_options(exe, start, duration, rtol, atol, max_step, max_frequency=0, 
     return Options(start, duration, rtol, atol, step)
 
 
+def scalar_code(coefficients, exe, lower):
+    """Compile native scalar instructions once for ordinary and product actions."""
+    def get_scalar(expr):
+        if not expression_timed(expr):
+            return lower.scalar(expr)
+        return sum(lower.scalar(term) * from_node(coeff) for coeff, term in operator_terms(expr))._expression
+
+    code, roots = scalar_programs(coefficients, resolve=get_scalar)
+    instructions, callbacks = [], []
+    for name, operands, payload in code:
+        if name == "callback":
+            if exe.backend == "cuda":
+                raise ValueError("CUDA does not evaluate Python time callbacks; use symbolic t")
+            arguments = len(callbacks), 0
+            callbacks.append(payload)
+            payload = 0j
+        else:
+            arguments = (*operands, 0, 0)[:2]
+        instructions.append(Instruction(getattr(ScalarOp, name), *arguments, payload))
+    return instructions, roots, callbacks
+
+
 class NativeGenerator:
-    def __init__(self, model, exe):
+    def __init__(self, model, exe, *, positions=None, operators=None):
         self.model, self.exe = model, exe
         self.structure = LindbladStructure(model, lowerer(exe))
+        # These are numerical coordinates of the original physical model.
+        # They never become a smaller mathematical endpoint or channel list.
+        self.positions, self._operators = positions, operators
+
+    def restricted(self, positions):
+        """Prepare one invariant Hilbert selection without changing its model.
+
+        The caller supplies the whole-interval reachability closure. Check
+        each fixed amplitude as well: every original L must send this K into
+        K. Thus its restricted loss is exactly P L†L P, including channels
+        which leave the input's *initial* or no-jump-only support.
+        """
+        if not positions or len(positions) >= self.model.space.dim:
+            return None
+        verified = self.structure.verified_hamiltonian
+        index = {position: i for i, position in enumerate(positions)}
+        read = sparse_reader(self.structure.lower.scalar)
+        operators = {}
+        for group_index, group in enumerate(self.structure.groups):
+            for _, expression in group:
+                if expression in operators:
+                    continue
+                entries = read(expression)
+                if entries is None:
+                    return None
+                if not verified and group_index == 0 and any(
+                    value and (row not in index or col not in index) for (row, col), value in entries.items()
+                ):
+                    # Without an all-time Hermitian proof, the reduced check
+                    # is equivalent to the ambient check only if H is zero
+                    # outside K. Never conceal an unchecked spectator block.
+                    return None
+                selected = {}
+                for (row, col), value in entries.items():
+                    if col in index:
+                        if row not in index and value:
+                            return None
+                        if row in index:
+                            selected[index[row], index[col]] = value
+                operators[expression] = sparse_action(self.exe, len(positions), len(positions), selected)
+        result = NativeGenerator(self.model, self.exe, positions=positions, operators=operators)
+        # Reuse the mathematical proof and scalar decomposition, not a second
+        # support analysis over invented subspace identities.
+        result.structure = self.structure
+        return result
 
     @cached_property
     def core(self):
@@ -42,54 +109,54 @@ class NativeGenerator:
         structure = self.structure
         lower = structure.lower
 
-        def get_scalar(expr):
-            if not expression_timed(expr):
-                return lower.scalar(expr)
-            # Factor a contraction before it enters the scalar VM; each
-            # constant bra-ket coordinate is evaluated only at preparation.
-            return sum(lower.scalar(term) * from_node(coeff) for coeff, term in operator_terms(expr))._expression
-
         coefficients = [coeff for group in structure.groups for coeff, _ in group]
         conjugates = [dag(from_node(coeff))._expression for coeff in coefficients]
-        code, roots = scalar_programs(coefficients + conjugates, resolve=get_scalar)
-        instructions, callbacks = [], []
-        for name, operands, payload in code:
-            if name == "callback":
-                if exe.backend == "cuda":
-                    raise ValueError("CUDA does not evaluate Python time callbacks; use symbolic t")
-                arguments = len(callbacks), 0
-                callbacks.append(payload)
-                payload = 0j
-            else:
-                arguments = (*operands, 0, 0)[:2]
-            instructions.append(Instruction(getattr(ScalarOp, name), *arguments, payload))
+        instructions, roots, callbacks = scalar_code(coefficients + conjugates, exe, lower)
         forward = iter(roots[:len(coefficients)])
         conjugate = iter(roots[len(coefficients):])
-        prepare = native_actions(lower)
+        prepare = native_actions(lower) if self._operators is None else self._operators.__getitem__
         groups = [[OperatorTerm(prepare(expr), next(forward), next(conjugate)) for _, expr in group]
                   for group in structure.groups]
         return Generator(exe.runtime, instructions, groups, callbacks, structure.verified_hamiltonian, self.static_drift)
 
     @cached_property
-    def drift_factors(self):
-        if self.structure.timed or self.exe.fp32:
+    def factor_modes(self):
+        if self.positions is not None or self.exe.fp32:
             return ()
         axes = factors(self.model.space)
         if len(axes) < 2:
             return ()
-        local = factorized_drift(self.model.space, self.structure.groups, self.structure.lower.scalar)
-        if not local or not all(NoJumpFlow.fits(prod(axes[i].dim for i in group), 1) for group, _ in local):
+        local = None
+        if not self.structure.timed:
+            constant = factorized_drift(self.model.space, self.structure.groups, self.structure.lower.scalar)
+            if constant:
+                local = tuple((group, {0: entries}) for group, entries in constant)
+        if not local:
+            local = factorized_modes(self.model.space, self.structure.drift_operators,
+                                     self.structure.lower.scalar, self.model._coherent_terms)
+        if not local or not all(NoJumpFlow.fits(prod(axes[i].dim for i in group), len(modes))
+                                for group, modes in local):
             return ()
-        return tuple((entries, *ket_permutation(self.exe, self.model.space, group)) for group, entries in local)
+        return local
+
+    @cached_property
+    def drift_factors(self):
+        return tuple((modes, *ket_permutation(self.exe, self.model.space, group))
+                     for group, modes in self.factor_modes)
 
     @cached_property
     def static_drift(self):
-        if self.drift_factors:
-            actions = [OperatorAction(sparse_action(self.exe, n, n, entries, drift=True), rest, gather, restore)
-                       for entries, gather, restore, n, rest in self.drift_factors]
+        if self.drift_factors and all(not any(modes) for modes, *_ in self.drift_factors):
+            actions = [OperatorAction(sparse_action(self.exe, n, n, modes.get(0, {}), drift=True), rest, gather, restore)
+                       for modes, gather, restore, n, rest in self.drift_factors]
             return reduce(OperatorAction.add, actions)
         dim = self.model.space.dim
         constant = self.structure.constant_sparse_drift()
+        if constant is not None and self.positions is not None:
+            index = {position: i for i, position in enumerate(self.positions)}
+            constant = {(index[i], index[j]): value for (i, j), value in constant.items()
+                        if i in index and j in index}
+            dim = len(index)
         return None if constant is None else sparse_action(self.exe, dim, dim, constant, drift=True)
 
     @cached_property
@@ -103,10 +170,18 @@ class NativeGenerator:
         return NoJumpFlow(self.exe.runtime, [(float(w), a) for w, a in modes], period(w for w, _ in modes))
 
     @cached_property
+    def local_waiting(self):
+        runtime = self.exe.runtime
+        local = []
+        for modes, gather, restore, n, _ in self.drift_factors:
+            arrays = [(float(w), runtime.upload(n, n, number_bytes(entries.get((i, j), 0j)
+                       for j in range(n) for i in range(n)))) for w, entries in modes.items()]
+            local.append((NoJumpFlow(runtime, arrays, period(modes)), gather, restore))
+        return tuple(local)
+
+    @cached_property
     def product_waiting(self):
-        local = [(n, [entries.get((i, j), 0j) for j in range(n) for i in range(n)], gather, restore)
-                 for entries, gather, restore, n, _ in self.drift_factors]
-        return NoJumpFlow(self.exe.runtime, self.model.space.dim, local)
+        return NoJumpFlow(self.exe.runtime, self.model.space.dim, self.local_waiting)
 
     @cached_property
     def waiting_frequency(self):
@@ -132,6 +207,10 @@ class NativeGenerator:
         # The core already applies these rates directly to ket columns or
         # to both indices of a mixed state, including survival probes.
         if self.static_drift is not None and self.static_drift.diagonal:
+            return None
+        if self.positions is not None:
+            # The existing Generator already applies the compact constant
+            # drift, or integrates its original scalar program when timed.
             return None
         if self.drift_factors:
             return self.product_waiting

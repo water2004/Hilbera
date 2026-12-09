@@ -259,22 +259,35 @@ def amplitude_support(model, initial):
     relation = generator_relations(model)
     if relation is None:
         return remember(None)
+    return remember(amplitude_closure(model.space.dim, initial, (relation.drift, *relation.channels)))
+
+
+def amplitude_closure(dimension, initial, relations):
+    """One bounded Hilbert reachability engine for joint and local factors.
+
+    Relations describe already proved fixed linear actions. A tensor plan
+    supplies the complete local drift and every product component of each
+    original jump. Their union is only a safe coordinate bound; it never
+    changes the physical channel grouping used by the trajectory sampler.
+    """
+    if initial is None or len(initial) >= dimension:
+        return None
     reached = {i for i, _ in initial}
     pending, work = list(reached), 0
     while pending:
         i = pending.pop()
-        destinations = set(relation.drift.get(i, ()))
-        for channel in relation.channels:
-            destinations.update(channel.get(i, ()))
-        work += len(destinations) + len(relation.channels)
+        destinations = set()
+        for relation in relations:
+            destinations.update(relation.get(i, ()))
+        work += len(destinations) + len(relations)
         if work > _WORK_LIMIT:
-            return remember(None)
+            return None
         new = destinations - reached
         reached.update(new)
-        if len(reached) >= model.space.dim:
-            return remember(None)
+        if len(reached) >= dimension:
+            return None
         pending.extend(new)
-    return remember(frozenset((i, 0) for i in reached))
+    return frozenset((i, 0) for i in reached)
 
 
 def hermitian_support(coordinates):

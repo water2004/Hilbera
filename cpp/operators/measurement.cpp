@@ -75,6 +75,29 @@ void verify_complete(Runtime& runtime, const std::vector<std::vector<OperatorAct
 
 } // namespace
 
+std::size_t sample_outcome(Runtime& runtime, const std::vector<double>& weights,
+                           double draw, double tolerance) {
+    double total = 0;
+    for (double weight : weights) {
+        if (!std::isfinite(weight) || weight < 0)
+            throw std::invalid_argument("invalid measurement probability");
+        total += weight;
+    }
+    if (!std::isfinite(tolerance) || tolerance < 0 || !(total > 0) || std::abs(total - 1) > tolerance)
+        throw std::invalid_argument("measurement probabilities do not sum to one");
+    if (!std::isfinite(draw) || draw >= 1 || (draw < 0 && draw != -1))
+        throw std::invalid_argument("invalid measurement draw");
+    const double threshold = (draw < 0 ? runtime.uniform() : draw) * total;
+    double cumulative = 0;
+    std::size_t index = 0, last = weights.size();
+    for (; index < weights.size(); ++index) {
+        if (weights[index] > 0) last = index;
+        cumulative += weights[index];
+        if (threshold < cumulative) break;
+    }
+    return index == weights.size() ? last : index;
+}
+
 Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& state) {
     if (kraus.empty() || !kraus.front().rows() || !kraus.front().cols())
         throw std::invalid_argument("a Kraus group cannot be empty");
@@ -168,17 +191,10 @@ std::vector<std::tuple<double, Array, bool>> Measurement::outcomes(const Array& 
 std::tuple<std::size_t, Array, bool> Measurement::sample(const Array& state, bool pure, double draw, double input_tol) {
     std::lock_guard lock(runtime_->mutex);
     auto branches = probabilities(state, pure, input_tol);
-    double total = 0;
-    for (const auto& branch : branches) total += branch.probability;
-    const double threshold = (draw < 0 ? runtime_->uniform() : draw) * total;
-    double cumulative = 0;
-    std::size_t index = 0, last = branches.size();
-    for (; index < branches.size(); ++index) {
-        if (branches[index].probability > 0) last = index;
-        cumulative += branches[index].probability;
-        if (threshold < cumulative) break;
-    }
-    if (index == branches.size()) index = last;
+    std::vector<double> weights;
+    weights.reserve(branches.size());
+    for (const auto& branch : branches) weights.push_back(branch.probability);
+    const auto index = sample_outcome(*runtime_, weights, draw, std::max(tol_, input_tol));
     auto& branch = branches.at(index);
     normalize(branch, pure);
     return {index, std::move(branch.value), branch.pure};
