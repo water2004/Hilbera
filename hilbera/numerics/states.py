@@ -14,12 +14,16 @@ State = Ket | DensityOperator
 _validated = WeakKeyDictionary()
 
 
+def validated_state_buffer(expr, exe):
+    return expr.operation == "buffer" and expr.args[2] and expr.args[0].precision == exe.precision
+
+
 def state_data(state, exe):
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
     value = lowerer(exe)(state._expression)
     expr = state._expression
-    if expr.operation == "buffer" and expr.args[2] and expr.args[0].precision == exe.precision:
+    if validated_state_buffer(expr, exe):
         return value
     pure = isinstance(state, Ket)
     if pure or exe not in _validated.get(state, ()):

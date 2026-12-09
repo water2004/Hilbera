@@ -9,7 +9,7 @@ from threading import RLock
 from weakref import WeakKeyDictionary
 
 from ..algebra.expression import Expression, evaluate_scalar
-from ..algebra.linear import Operator, from_expression, from_node
+from ..algebra.linear import Operator, _Linear, from_expression, from_node
 from ..algebra.placement import resolve_ambient
 from ..algebra.states import DensityOperator, density_expression
 from .basis_order import permuted_indices, shape
@@ -75,6 +75,8 @@ def transfer(value, *, backend=None, device=None, precision=None):
     Without a target, move to the configured defaults; otherwise inherit
     unspecified attributes from the value's numerical leaves.
     """
+    if not isinstance(value, _Linear):
+        raise TypeError("transfer requires a ket, bra, operator, or scalar expression")
     expr = value._expression
     exe = (execution() if backend is device is precision is None else
            execution_for(expr, backend=backend, device=device, precision=precision))

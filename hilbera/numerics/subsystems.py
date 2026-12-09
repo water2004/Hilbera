@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import TYPE_CHECKING, overload
 
-from ..algebra.linear import Ket, SpaceError
+from ..algebra.linear import Ket, Operator, SpaceError
+from ..algebra.placement import resolve_ambient
 from ..algebra.spaces import Space, _replace_tensor_subtree, _tensor_nodes, factors
-from ..algebra.states import DensityOperator
+from ..algebra.states import DensityOperator, density
 from .basis_order import permuted_indices
-from .lowering import execution_for, numeric_value, single_history
-from .states import State, state_data
+from .lowering import changed_precision, execution_for, lowerer, numeric_value, single_history
+from .states import validated_state_buffer
 
 
 @lru_cache(maxsize=16)
@@ -29,14 +31,31 @@ def _trace_indices(exe, dims, discard, pure):
     return exe.runtime.indices(list(entries))
 
 
-def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, device=None,
-                  precision=None) -> DensityOperator:
-    """Discard a tensor subtree, addressed by space or a path of 0/1 child indices."""
-    if not isinstance(state, (Ket, DensityOperator)):
-        raise TypeError("expected a Ket or DensityOperator")
-    exe = execution_for(state._expression, backend=backend, device=device, precision=precision)
-    coords = state_data(state, exe)
-    space = state.space
+# A runtime overload registry would retain these module globals and their device caches.
+if TYPE_CHECKING:
+    @overload
+    def partial_trace(state: Ket | DensityOperator, *, over: Space | tuple[int, ...], backend=None,
+                      device=None, precision=None) -> DensityOperator: ...
+
+
+    @overload
+    def partial_trace(state: Operator, *, over: Space | tuple[int, ...], backend=None,
+                      device=None, precision=None) -> Operator: ...
+
+
+def partial_trace(state, *, over, backend=None, device=None, precision=None):
+    """Trace out a tensor subtree of an operator, or of |psi><psi| for a ket.
+
+    A space selects a unique subtree; a tuple of left/right indices selects
+    a particular occurrence. The trace and any input branch weight are retained.
+    """
+    if not isinstance(state, (Ket, Operator)):
+        raise TypeError("partial_trace requires a ket or square operator")
+    expr = resolve_ambient(state._expression)
+    pure = isinstance(state, Ket)
+    space = expr.target
+    if not pure and expr.source != space:
+        raise SpaceError("partial_trace requires a square operator on the joint space")
     if isinstance(over, Space):
         nodes = ((path, offset) for path, subtree, offset in _tensor_nodes(space) if path and subtree == over)
         match = next(nodes, None)
@@ -56,7 +75,8 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, 
     dims = tuple(factor.dim for factor in factors(space))
     discard = tuple(range(offset, offset + len(factors(discarded))))
     kept = _replace_tensor_subtree(space, path, None)
-    pure = isinstance(state, Ket)
+    exe = execution_for(expr, backend=backend, device=device, precision=precision)
+    coords = lowerer(exe)(expr)
     ix = _trace_indices(exe, dims, discard, pure)
     r = exe.runtime
     if pure:
@@ -64,5 +84,10 @@ def partial_trace(state: State, *, over: Space | tuple[int, ...], backend=None, 
         reduced = r.matmul(amplitudes, amplitudes, False, True)
     else:
         reduced = r.partial_sum(coords, ix, kept.dim, kept.dim, discarded.dim)
-    return numeric_value(reduced, exe, kept, kept, normalized=True, positive=True,
-                         single_history=single_history(state._expression))
+    # Physical state calls may reuse a previous validation only in its precision.
+    trusted = validated_state_buffer(expr, exe)
+    positive = pure or (isinstance(state, DensityOperator) and
+                        (trusted or (state._positive_by_construction and not changed_precision(expr, exe))))
+    result = numeric_value(reduced, exe, kept, kept, normalized=trusted, positive=positive,
+                           single_history=single_history(expr))
+    return density(result) if isinstance(state, DensityOperator) and not positive else result

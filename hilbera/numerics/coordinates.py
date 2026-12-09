@@ -174,15 +174,17 @@ def _basis_matrix(expressions, lower, freeze, exe):
     return change
 
 
-@overload
-def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
-           target_basis: Basis | None = None, time: float | None = None,
-           backend=None, device=None, precision=None) -> NDArray: ...
+# A runtime overload registry would retain these module globals and their device caches.
+if TYPE_CHECKING:
+    @overload
+    def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
+               target_basis: Basis | None = None, time: float | None = None,
+               backend=None, device=None, precision=None) -> NDArray: ...
 
 
-@overload
-def matrix(value: OperatorMap, *, space: Space | None = None, layout: OperatorSpace | None = None,
-           backend=None, device=None, precision=None) -> NDArray: ...
+    @overload
+    def matrix(value: OperatorMap, *, space: Space | None = None, layout: OperatorSpace | None = None,
+               backend=None, device=None, precision=None) -> NDArray: ...
 
 
 def matrix(value, *, space=None, backend=None, device=None, precision=None, **coordinates) -> NDArray:
