@@ -85,6 +85,7 @@ def test_partial_unit_occupancy_needs_explicit_input_and_output_endpoints():
     local = np.kron([[0], [1]], np.eye(M.dim))
     expected = hb.matrix(occupied) @ local @ hb.matrix(empty).conj().T
     assert_allclose(hb.matrix(create), expected)
+    assert_allclose(hb.matrix(hb.identity(source) @ (f1 @ hb.identity(source))), expected)
     assert_allclose(hb.matrix(erase), expected.conj().T)
     assert source == optional & M
     # One Bra on a complete two-sector domain coherently merges both branches.

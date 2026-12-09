@@ -651,10 +651,11 @@ def contextual_binary(operation, left, right):
                               scoped=True)
     # A state fixes its entire domain. Missing factors cannot be invented.
     if right.source is UNIT:
-        if left.operation == "identity":
+        if (left.operation == "identity" and right.target is not OPEN
+                and selected_section(right.target, left.target) is not None):
             # An explicit output endpoint may be the unfinished left half of
-            # I_T @ ket @ I_S. Keep it unresolved until the input is supplied;
-            # it does not authorize inserting missing state amplitudes.
+            # I_T @ ket @ I_S, provided the complete ket range occurs in T.
+            # Await the input without inventing unrelated state amplitudes.
             return Expression(operation, (left, right), OPEN, OPEN)
         raise SpaceError("composition requires matching physical endpoints; different-space bra and ket are not an inner product")
     return Expression(operation, (left, right), OPEN, OPEN)
