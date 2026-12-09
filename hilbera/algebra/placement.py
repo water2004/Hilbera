@@ -164,7 +164,7 @@ def _sector_include(space, paths):
         return None
     if isinstance(space, SumSpace):
         side = paths[0][0]
-        branch = space.right if side else space.left
+        branch = space.inclusion(side)
         inside = _sector_include(branch.source, _child_paths(paths, side))
         return branch if inside is None else branch @ inside
     left = _sector_include(space.left, _child_paths(paths, 0))
@@ -192,9 +192,9 @@ def _extend(expr, source, target, src, dst):
     if source == target:
         if isinstance(source, SumSpace) and src[0] and dst[0] and src[0][0] == dst[0][0]:
             side = src[0][0]
-            branch = source.right_space if side else source.left_space
+            branch = source.right if side else source.left
             inner = _extend(expr, branch, branch, _child_paths(src, side), _child_paths(dst, side))
-            blocks = (_zero(source.left_space), inner) if side else (inner, _zero(source.right_space))
+            blocks = (_zero(source.left), inner) if side else (inner, _zero(source.right))
             return Expression("sum", blocks, source, source)
         if isinstance(source, TensorSpace):
             leaves, paths = factors(source), _tensor_leaf_paths(source)
@@ -397,9 +397,7 @@ def _destination_layouts(domain, source, destination):
 
 @lru_cache(maxsize=512)
 def _identities(space):
-    if isinstance(space, SumSpace):
-        return _identities(space.left_space) | _identities(space.right_space)
-    if isinstance(space, TensorSpace):
+    if isinstance(space, (SumSpace, TensorSpace)):
         return _identities(space.left) | _identities(space.right)
     return frozenset((space,))
 

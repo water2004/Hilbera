@@ -22,7 +22,7 @@ def _covers_sum(space: Space, blocks: tuple[Space, ...]) -> bool:
     if not isinstance(space, SumSpace):
         return False
     # A nested direct sum may be retained whole, or split into its children.
-    pending = [space.right_space, space.left_space]
+    pending = [space.right, space.left]
     for block in blocks:
         while pending:
             part = pending.pop()
@@ -30,7 +30,7 @@ def _covers_sum(space: Space, blocks: tuple[Space, ...]) -> bool:
                 break
             if not isinstance(part, SumSpace):
                 return False
-            pending.extend((part.right_space, part.left_space))
+            pending.extend((part.right, part.left))
         else:
             return False
     return not pending

@@ -125,12 +125,12 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
     G, E, target = hb.HilbertSpace(g), hb.HilbertSpace(e), hb.HilbertSpace(n0, n1, n2)
     space = G | E
     layout = hb.OperatorSpace(space, blocks=(G, E))
-    excited = space.right @ e
+    excited = space.inclusion(1) @ e
     L = g @ hb.dag(e)
     decay = hb.dissipator(L)
     quiet = hb.evolution_map(decay, .2, no_jump=(L,), layout=layout, backend="native", precision="fp64")
     total = hb.evolution_map(decay, .4, space=space, device=0, precision="fp32")
-    K = (n0 @ hb.dag(space.left @ g) + n1 @ hb.dag(excited)) / sqrt(2)
+    K = (n0 @ hb.dag(space.inclusion(0) @ g) + n1 @ hb.dag(excited)) / sqrt(2)
     output = hb.kraus_map([K], backend="cuda", precision="fp64")
     chain = output @ total @ quiet
     weight = .37 * exp(-.2) / 2

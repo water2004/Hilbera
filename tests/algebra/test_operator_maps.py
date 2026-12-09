@@ -81,7 +81,7 @@ def test_encode_and_decode_validate_input_even_when_projection_is_explicit():
     with pytest.raises(SpaceError, match="space"):
         layout.encode(identity(b | a), check=False)
     with pytest.raises(SpaceError, match="space"):
-        layout.encode(space.left, check=False)
+        layout.encode(space.inclusion(0), check=False)
     with pytest.raises(ValueError, match="shape"):
         layout.decode([[1], [2]])
     with pytest.raises(ValueError, match="finite"):

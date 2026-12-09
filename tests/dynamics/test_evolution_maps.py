@@ -38,7 +38,7 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     G, E = HilbertSpace(g), HilbertSpace(e)
     HilbertSpace(vacuum, photon)
     optical = G | E
-    gg, ee = optical.left @ g, optical.right @ e
+    gg, ee = optical.inclusion(0) @ g, optical.inclusion(1) @ e
     joint = ((gg & vacuum) + (ee & photon)) / np.sqrt(2)
     click = instrument_map(Instrument({0: (dag(vacuum),), 1: (dag(photon),)}), 1)
     decay = evolution_map(dissipator(g @ dag(e)), 0.7, backend=backend)

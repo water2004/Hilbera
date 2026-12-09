@@ -98,7 +98,7 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
     B, b0, _ = _qubit()
     h_a = a1 @ dag(a1)
     model = coherent(h_a)
-    for state in (b0, a0 & a1, (A | A).left @ a0):
+    for state in (b0, a0 & a1, (A | A).inclusion(0) @ a0):
         with pytest.raises(SpaceError):
             evolve(state, model, 0, backend=backend)
         with pytest.raises(SpaceError):
@@ -118,8 +118,8 @@ def test_cross_sector_dissipation_preserves_spectator_coherence(backend):
     optical = G | E
     nv = C | optical
     psi_n = (n0 + 1j * n1) / sqrt(2)
-    initial = (nv.right @ optical.right @ e) & psi_n
-    final = (nv.right @ optical.left @ g) & psi_n
+    initial = (nv.inclusion(1) @ optical.inclusion(1) @ e) & psi_n
+    final = (nv.inclusion(1) @ optical.inclusion(0) @ g) & psi_n
     L = sqrt(2) * (g @ dag(e))
     dynamics = dissipator(L)
     duration = 0.31
@@ -166,7 +166,7 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     assert full.generator._kernel.model.space == optical & F
 
     # The same trajectory on matter and field leaves the spectator's phase intact.
-    gg = optical.left @ g
+    gg = optical.inclusion(0) @ g
     spectator = (s0 + 1j * s1) / sqrt(2)
     run = sample_evolution((gg & spectator) & vacuum, model, 0.7, rng=np.random.default_rng(17), backend="native")
     local = sample_evolution(gg & vacuum, model, 0.7, backend="native", rng=np.random.default_rng(17))
@@ -205,7 +205,7 @@ def test_block_layout_checks_state_and_generator_without_projecting():
     B, b0, _ = _qubit()
     space = A | B
     layout = OperatorSpace(space, blocks=(A, B))
-    a, b = space.left @ a0, space.right @ b0
+    a, b = space.inclusion(0) @ a0, space.inclusion(1) @ b0
     model = coherent(a @ dag(a))
     result = evolve(a, model, 0.2, layout=layout)
     op_map = evolution_map(model, 0.2, layout=layout)

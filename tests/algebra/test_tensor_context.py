@@ -43,7 +43,7 @@ def test_noncontiguous_placement_and_ambiguous_or_absent_factors():
     with pytest.raises(SpaceError, match="intermediate"):
         op @ (c1 & a0)
     O = A | C
-    assert_allclose(matrix(identity(A) @ (O.left @ a0)), matrix(O.left @ a0))
+    assert_allclose(matrix(identity(A) @ (O.inclusion(0) @ a0)), matrix(O.inclusion(0) @ a0))
     with pytest.raises(TypeError, match="not a state"):
         on(a0, A & B)
     assert_allclose(matrix(reorder(A & C, C & A, order=(1, 0)) @ (a0 & c1)), matrix(c1 & a0))
@@ -84,7 +84,7 @@ def test_linear_superoperator_lift_preserves_joint_coherences_without_completing
     excited = A | C
     restricted = kraus_map((identity(excited),), source=OperatorSpace(excited, blocks=(A, C)))
     with pytest.raises(SpaceError, match="block-restricted"):
-        restricted @ density((excited.left @ a0) & b0)
+        restricted @ density((excited.inclusion(0) @ a0) & b0)
 
 
 def test_operator_algebra_uses_the_declared_sum_or_product():

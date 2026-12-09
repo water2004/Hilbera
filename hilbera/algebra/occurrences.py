@@ -20,7 +20,7 @@ def _fits(support, space):
     if not support or support == (space,):
         return True
     if isinstance(space, SumSpace):
-        return _fits(support, space.left_space) or _fits(support, space.right_space)
+        return _fits(support, space.left) or _fits(support, space.right)
     if isinstance(space, TensorSpace):
         return any(_fits(support[:i], space.left) and _fits(support[i:], space.right)
                    for i in range(len(support) + 1))
@@ -34,7 +34,7 @@ def _occurrences(support, space, path=()):
     elif support == (space,):
         yield (path,)
     elif isinstance(space, SumSpace):
-        for side, branch in enumerate((space.left_space, space.right_space)):
+        for side, branch in enumerate((space.left, space.right)):
             if _fits(support, branch):
                 yield from _occurrences(support, branch, (*path, side))
     elif isinstance(space, TensorSpace):
@@ -100,7 +100,7 @@ def section_layout(space, paths):
         return space, (0,), None
     if isinstance(space, SumSpace):
         side = paths[0][0]
-        branch = space.right_space if side else space.left_space
+        branch = space.right if side else space.left
         return section_layout(branch, _child_paths(paths, side))
     left, a, x = section_layout(space.left, _child_paths(paths, 0))
     right, b, y = section_layout(space.right, _child_paths(paths, 1))
@@ -125,7 +125,7 @@ def _same_tensor_sites(space, source, target):
         return all(_same_tensor_sites(child, _child_paths(source, i), _child_paths(target, i))
                    for i, child in enumerate((space.left, space.right)))
     a, b = source[0][0], target[0][0]
-    return a != b or _same_tensor_sites(space.right_space if a else space.left_space,
+    return a != b or _same_tensor_sites(space.right if a else space.left,
                                         _child_paths(source, a), _child_paths(target, b))
 
 

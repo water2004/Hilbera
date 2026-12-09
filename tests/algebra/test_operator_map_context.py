@@ -95,11 +95,11 @@ def test_kraus_and_instrument_resolve_cross_sector_terms_in_declared_sum():
     projector = b0 @ dag(b0)
     instrument = Instrument({"jump": [transition], "stay": [projector]})
     assert instrument.source is None
-    state = density((joint.left @ a0) + 2j * (joint.right @ b0))
+    state = density((joint.inclusion(0) @ a0) + 2j * (joint.inclusion(1) @ b0))
     jump = instrument_map(instrument, "jump")
     stay = instrument_map(instrument, "stay")
     mixed = kraus_map([transition, projector])
-    assert_allclose(matrix(jump @ state), matrix(density(joint.right @ b1)))
+    assert_allclose(matrix(jump @ state), matrix(density(joint.inclusion(1) @ b1)))
     assert_allclose(matrix(mixed @ state), matrix((jump + stay) @ state))
 
     layout = OperatorSpace(joint, blocks=(a, b))

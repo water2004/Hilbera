@@ -133,7 +133,7 @@ def test_instrument_checks_completeness_after_zero_lifting():
     g, e = Ket(), Ket()
     G, E = HilbertSpace(g), HilbertSpace(e)
     optical = G | E
-    initial = optical.left @ g
+    initial = optical.inclusion(0) @ g
     for state in (initial, density(initial)):
         with pytest.raises(ValueError, match="incomplete instrument"):
             measurement_outcomes(state, Instrument({"g": (identity(G),)}))

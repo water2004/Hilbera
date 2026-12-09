@@ -5,9 +5,8 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from hilbera import Basis
 from hilbera import (
-    Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
+    Basis, Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
     expectation, identity, ket, matrix, on, operator, partial_trace, reorder, scalar_value, swap, trace,
 )
 
@@ -46,26 +45,40 @@ def test_dirac_operator_stays_rectangular_until_given_an_enclosing_space():
         matrix(H)
     assert_allclose(matrix(d @ d, space=G | E), np.zeros((3, 3)))
     O = G | E
-    T = O.right @ d @ dag(O.left)
+    T = O.inclusion(1) @ d @ dag(O.inclusion(0))
     assert T.source == T.target == O
     assert_allclose(matrix(H, space=O), matrix(T + dag(T)))
-    assert_allclose(matrix(T @ (O.left @ g)), matrix(O.right @ ey))
-    assert_allclose(matrix(dag(T) @ (O.right @ ey)), matrix(O.left @ g))
+    assert_allclose(matrix(T @ (O.inclusion(0) @ g)), matrix(O.inclusion(1) @ ey))
+    assert_allclose(matrix(dag(T) @ (O.inclusion(1) @ ey)), matrix(O.inclusion(0) @ g))
 
 
 def test_direct_sum_vectors_operators_and_duplicate_summands():
     s, t = Ket(), Ket()
     S = HilbertSpace(s, t)
     O = S | S
-    assert_allclose(matrix(O.left @ s), [[1], [0], [0], [0]])
-    assert_allclose(matrix(O.right @ s), [[0], [0], [1], [0]])
+    assert_allclose(matrix(O.inclusion(0) @ s), [[1], [0], [0], [0]])
+    assert_allclose(matrix(O.inclusion(1) @ s), [[0], [0], [1], [0]])
     v = s | t
     assert v.space == O
     assert_allclose(matrix(v), [[1], [0], [0], [1]])
     assert_allclose(matrix(dag(s) | dag(t)), matrix(dag(v)))
     assert scalar_value(dag(v) @ v) == 2
     z = s @ dag(s) - t @ dag(t)
-    assert_allclose(matrix(O.left @ z @ dag(O.left) + O.right @ dag(O.right)), np.diag([1, -1, 1, 1]))
+    assert_allclose(matrix(O.inclusion(0) @ z @ dag(O.inclusion(0)) + O.inclusion(1) @ dag(O.inclusion(1))), np.diag([1, -1, 1, 1]))
+
+
+def test_composite_children_and_sector_inclusion_have_distinct_types():
+    A, B = HilbertSpace(Ket()), HilbertSpace(Ket(), Ket())
+    sectors = A | B
+    for composite in (A & B, sectors):
+        assert composite.left is A and composite.right is B
+    for index, child in enumerate((A, B)):
+        include = sectors.inclusion(index)
+        assert include.source is child and include.target is sectors
+        assert_allclose(matrix(dag(include) @ include), np.eye(child.dim))
+    for invalid in (True, -1, 2):
+        with pytest.raises(ValueError, match="sector index"):
+            sectors.inclusion(invalid)
 
 
 def test_tensor_order_grouping_and_explicit_identities():
@@ -93,7 +106,7 @@ def test_tensor_reorder_moves_heterogeneous_factors_and_keeps_sums_whole():
     a0, a1, b0, b1, b2 = (Ket() for _ in range(5))
     A, B = HilbertSpace(a0, a1), HilbertSpace(b0, b1, b2)
     C = A | A
-    c = C.right @ a1
+    c = C.inclusion(1) @ a1
     source, target = (A & B) & C, C & (A & B)
     psi = (a1 & b0) & c
     permute = reorder(source, target, order=(2, 0, 1))

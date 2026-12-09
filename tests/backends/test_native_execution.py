@@ -498,7 +498,7 @@ def test_small_cross_block_coupling_is_not_treated_as_zero(environment):
     transition = g @ hb.dag(e)
     model = hb.coherent(1e-16 * (transition + hb.dag(transition)))
     with pytest.raises(ValueError, match="not invariant"):
-        hb.evolve(space.left @ g, model, 0.2, layout=layout)
+        hb.evolve(space.inclusion(0) @ g, model, 0.2, layout=layout)
 
 
 def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(environment):
@@ -815,7 +815,7 @@ def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinat
         return hb.operator(coordinates, source=source, target=T)
 
     instrument = hb.Instrument({0: [projection(0)], 1: [projection(dim)]})
-    state = ((source.left @ G.basis[3]) + 1j * (source.right @ E.basis[7])) / math.sqrt(2)
+    state = ((source.inclusion(0) @ G.basis[3]) + 1j * (source.inclusion(1) @ E.basis[7])) / math.sqrt(2)
     lower = DeviceLowerer.__call__
 
     def no_dense_kraus(self, expr):

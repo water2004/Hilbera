@@ -130,7 +130,7 @@ def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices(mon
 def test_partial_trace_does_not_descend_into_a_direct_sum_leaf():
     A, B, C, S = (_space(2) for _ in range(4))
     sectors = (A & B) | C
-    state = (sectors.left @ (A.basis[0] & B.basis[0])) & S.basis[1]
+    state = (sectors.inclusion(0) @ (A.basis[0] & B.basis[0])) & S.basis[1]
     with pytest.raises(SpaceError, match="occur once"):
         partial_trace(state, over=A & B)
     with pytest.raises(SpaceError, match="path does not exist"):

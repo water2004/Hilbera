@@ -21,10 +21,10 @@ def test_rectangular_transition_drives_in_the_declared_sum():
     dynamics = coherent(pi / 2 * transition) + coherent(pi / 2 * dag(transition))
     with pytest.raises(SpaceError, match="source layout"):
         _ = evolution_map(dynamics, 1.0).source_layout
-    result = evolve(O.left @ g, dynamics, 1.0)
+    result = evolve(O.inclusion(0) @ g, dynamics, 1.0)
     assert isinstance(result, Ket)
     assert result.space == O
-    assert_allclose(matrix(result), -1j * matrix(O.right @ ey), atol=1e-12)
+    assert_allclose(matrix(result), -1j * matrix(O.inclusion(1) @ ey), atol=1e-12)
 
 
 def test_local_dynamics_lift_only_into_a_compatible_state():

@@ -68,26 +68,22 @@ class TensorSpace(Space):
 
 @dataclass(frozen=True, slots=True)
 class SumSpace(Space):
-    left_space: Space
-    right_space: Space
+    left: Space
+    right: Space
 
     def __post_init__(self) -> None:
-        require_space(self.left_space)
-        require_space(self.right_space)
+        require_space(self.left)
+        require_space(self.right)
 
     @property
     def dim(self) -> int:
-        return self.left_space.dim + self.right_space.dim
+        return self.left.dim + self.right.dim
 
-    @property
-    def left(self) -> Operator:
-        return self._include(self.left_space, 0)
-
-    @property
-    def right(self) -> Operator:
-        return self._include(self.right_space, self.left_space.dim)
-
-    def _include(self, source: Space, offset: int) -> Operator:
+    def inclusion(self, index: int) -> Operator:
+        """Include the left (0) or right (1) summand into this direct sum."""
+        if not isinstance(index, Integral) or isinstance(index, bool) or index not in (0, 1):
+            raise ValueError("direct-sum inclusion requires a sector index of 0 or 1")
+        source, offset = (self.left, 0) if index == 0 else (self.right, self.left.dim)
         return from_expression(source, self, "include", (self.dim, source.dim, offset))
 
 

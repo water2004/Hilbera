@@ -48,7 +48,7 @@ def test_distinct_sector_paths_remain_ambiguous_even_with_an_axis_restriction():
     repeated = (A | A) & R
     with pytest.raises(SpaceError, match="ambiguous"):
         on(identity(A), repeated, axes=(0,))
-    projected = (A | A).right @ dag((A | A).right)
+    projected = (A | A).inclusion(1) @ dag((A | A).inclusion(1))
     assert_allclose(matrix(projected, space=repeated), np.diag([0, 1]))
 
 

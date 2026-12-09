@@ -12,8 +12,8 @@ def test_local_identity_in_a_sum_is_the_sector_projector():
     G, E, S = HilbertSpace(g), HilbertSpace(ex, ey), HilbertSpace(s)
     optical = G | E
     nv = optical | S
-    Jg = nv.left @ optical.left
-    Je = nv.left @ optical.right
+    Jg = nv.inclusion(0) @ optical.inclusion(0)
+    Je = nv.inclusion(0) @ optical.inclusion(1)
     Pg = on(identity(G), nv)
     assert_allclose(matrix(Pg), np.diag([1, 0, 0, 0]))
     assert_allclose(matrix(identity(G) + identity(E), space=optical), np.eye(3))
@@ -36,30 +36,30 @@ def test_transition_with_joint_support_selects_sum_sectors_and_tensor_spectators
     nuclear = (n0 + 1j * n1) / sqrt(2)
     D = g @ dag(orbital & g)
     joint = (nv & N) & F
-    initial = ((nv.right @ (orbital & g)) & nuclear) & v
-    ground = ((nv.left @ g) & nuclear) & v
+    initial = ((nv.inclusion(1) @ (orbital & g)) & nuclear) & v
+    ground = ((nv.inclusion(0) @ g) & nuclear) & v
     assert_allclose(matrix(D @ initial), matrix(ground))
 
     # The optical operator has unequal source/target tensor ranks before
     # placement. The joint term still acts on the optical and photon axes only.
     emitted = (D @ (photon @ dag(v))) @ initial
     assert emitted.space == joint
-    assert_allclose(matrix(emitted), matrix(((nv.left @ g) & nuclear) & photon))
+    assert_allclose(matrix(emitted), matrix(((nv.inclusion(0) @ g) & nuclear) & photon))
     assert_allclose(matrix(D @ ((orbital & g) & nuclear)), matrix(g & nuclear))
 
     local_interaction = identity(G) @ (n1 @ dag(n1))
     with pytest.raises(SpaceError, match="ambiguous"):
-        local_interaction @ ((nv.left @ g) & n1)
-    local_interaction = (nv.left @ dag(nv.left)) @ (n1 @ dag(n1))
-    expected = (nv.left @ g) & n1
+        local_interaction @ ((nv.inclusion(0) @ g) & n1)
+    local_interaction = (nv.inclusion(0) @ dag(nv.inclusion(0))) @ (n1 @ dag(n1))
+    expected = (nv.inclusion(0) @ g) & n1
     assert_allclose(matrix(local_interaction @ expected), matrix(expected))
-    assert not np.any(matrix(local_interaction @ ((nv.right @ (orbital & g)) & n1)))
+    assert not np.any(matrix(local_interaction @ ((nv.inclusion(1) @ (orbital & g)) & n1)))
 
     # Here the spectator is declared inside both sectors rather than outside
     # the sum. The transition preserves that same ordered nuclear space.
     resolved_sectors = (G & N) | (E & N)
-    initial = resolved_sectors.right @ ((orbital & g) & nuclear)
-    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.left @ (g & nuclear)))
+    initial = resolved_sectors.inclusion(1) @ ((orbital & g) & nuclear)
+    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(0) @ (g & nuclear)))
 
 
 def test_resolution_never_guesses_sector_identity_order_or_ket_embedding():
@@ -92,7 +92,7 @@ def test_nested_ground_occurrence_requires_a_sector_and_preserves_bound_scope():
         matrix(Hg + He)
     with pytest.raises(SpaceError, match="ambiguous"):
         matrix(Hg + He, space=nv)
-    grounded = nv.left @ Hg @ dag(nv.left)
+    grounded = nv.inclusion(0) @ Hg @ dag(nv.inclusion(0))
     energy = on(grounded + He, nv)
     assert_allclose(matrix(energy, space=F & nv), np.diag([2, 3]))
     repeated = G & G
@@ -111,8 +111,8 @@ def test_transition_across_alternating_sum_and_tensor_sectors_keeps_nuclear_cohe
     expected[4:, :2] = np.eye(2)
     assert_allclose(matrix(decay, space=system), expected)
     nuclear = (n0 + 1j * n1) / sqrt(2)
-    initial = system.left @ ((optical.left @ a) & nuclear)
-    assert_allclose(matrix(decay @ initial), matrix(system.right @ (c & nuclear)))
+    initial = system.inclusion(0) @ ((optical.inclusion(0) @ a) & nuclear)
+    assert_allclose(matrix(decay @ initial), matrix(system.inclusion(1) @ (c & nuclear)))
 
 
 def test_rectangular_subtree_and_noncontiguous_occurrence_can_have_the_same_output():

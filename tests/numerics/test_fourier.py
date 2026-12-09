@@ -107,7 +107,7 @@ def test_sum_sector_inclusion_is_zero_extension():
     a, b = space_of(2), space_of(1)
     space = a | b
     transfer = harmonic(3) * (b.basis[0] @ dag(a.basis[1]))
-    embedded = space.right @ transfer @ dag(space.left)
+    embedded = space.inclusion(1) @ transfer @ dag(space.inclusion(0))
     coefficients = modes(embedded)
     assert coefficients.keys() == {3}
     assert_array_equal(coefficients[3], [[0, 0, 0], [0, 0, 0], [0, 1, 0]])
