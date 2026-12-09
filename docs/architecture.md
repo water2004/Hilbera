@@ -9,11 +9,17 @@ are coordinates of these mathematical objects, not their physical identities.
 
 The public interface is collected in `hilbera.__all__`. A primitive
 `HilbertSpace(*kets)` declares an independent physical identity and an
-orthonormal basis. Tensor `&` and sum `|` composites are associative and
-commutative within their own composition kind. Neither distributes into the
-other as an identity rule. Their `.parts` give identified components; there
-is no public left/right tree, axis selector, reordering map or generic `on`.
-A direct sum exposes `S.inclusion(sector)` by the sector's physical identity.
+orthonormal basis. A space is the family of its legal physical configurations:
+each configuration specifies independent primitive degrees of freedom that
+coexist, and distinct configurations span orthogonal sectors of one quantum
+space. Tensor `&` combines independent configurations; sum `|` combines disjoint
+configuration families. Commutativity, associativity and distributivity follow
+from this one definition. In particular, `(G | E) & N == (G & N) | (E & N)`.
+Configuration sectors retain arbitrary quantum superpositions and coherences.
+Their `.parts` describe a canonical factored execution view, not the user's
+construction tree. Every Space exposes `S.inclusion(subspace)` for an actual
+configuration subspace. There is no public configuration manager, axis selector,
+reordering map or generic `on`.
 
 The scalar field is the internal tensor unit `UNIT`, a true Space with dimension
 one and no physical degree of freedom. A declared one-dimensional Hilbert
@@ -49,10 +55,11 @@ operator spaces, not an ordinary Hilbert-space operator.
 | Module | Responsibility | Internal dependencies |
 | --- | --- | --- |
 | `algebra/space_base.py` | Physical space protocol and the scalar tensor unit | No numerical code |
-| `algebra/spaces.py` | Persistent primitive identities, canonical products/sums, inclusions and Basis | Linear expressions |
+| `algebra/configurations.py` | Exact compressed configuration families and their set/product operations | No numerical code |
+| `algebra/spaces.py` | Persistent primitive identities, canonical factored views, inclusions and Basis | Configuration families and linear expressions |
 | `algebra/expression.py` | Immutable endpoint nodes and scalar programs | Space protocol |
 | `algebra/linear.py` | Typed views of Hilbert linear maps and ordinary algebra | Expressions and endpoint resolution |
-| `algebra/occurrences.py`, `placement.py` | Identity-selected local factors, sum sectors, shared spectators and expression endpoints | Spaces and expressions |
+| `algebra/occurrences.py`, `placement.py` | Complete local endpoint contexts, common spectators and expression endpoints | Configuration spaces and expressions |
 | `algebra/states.py` | Density designation and construction-time positivity | Linear maps |
 | `numerics/basis_order.py`, `coordinates.py`, `lowering.py` | Canonical coordinates, explicit basis conversion, storage ownership and numerical evaluation | Algebra and execution |
 | `numerics/operator_action.py`, `sparse_coordinates.py`, `tensor_support.py` | Shared structured actions, sparse coordinates and physical support lowering | Concrete expressions and numerical basis order |
@@ -71,33 +78,65 @@ precision, device and random streams are numerical concerns.
 ## Physical spaces and local maps
 
 A primitive identity is a persisted namespace plus a declaration counter, not
-an address or a hash of numerical coordinates. Each composition stores flattened,
-canonical components. A tensor product rejects overlap of primitive identities
-between simultaneously present factors. Reusing A as `A & A` cannot introduce
-a second system. Sums permit shared identities across distinct exclusive
-sectors: `(G & N) | (E & N)` contains one N in either sector. Duplicate identical
-sectors are rejected. `(G | E) & N` has a different declared sector organization;
-Hilbera does not silently identify it with the distributed expression.
+an address or a hash of numerical coordinates. The configuration family is the
+sole physical equality rule. A canonical decomposable configuration decision DAG
+stores that family exactly. Zero-suppressed decision nodes distinguish absent
+and present primitive identities, while product nodes retain maximal independent
+factors. Set operations first extract common independent factors; they do not
+force a product into a plain decision tree. Canonical factored Space objects
+are execution views of the same family. Shared subgraphs and bounded caches
+avoid expanding every configuration of an independent product of alternatives.
+Exact structural comparison follows hash checks, so a hash collision cannot identify different
+spaces. Dimension, support, intersections, differences and projections are
+computed from the symbolic structure without listing joint basis vectors.
 
-A local map `A:Hs -> Ht` in ambient endpoints `Ks -> Kt` requires occurrences
-with the same physical spectator R. It then means
+A tensor product requires disjoint primitive identity supports. `A & A` and
+`(A | B) & A` fail even if only some configuration pairs conflict. A direct sum
+requires disjoint configuration families: `A | A` and
+`((A | B) & N) | (A & N)` fail instead of losing a repeated sector's dimension.
+Distinct exclusive configurations may share identities. In
+`(G & N) | (E & N)`, N is one common factor and the canonical view recovers
+`(G | E) & N`. Independent same-dimensional spaces remain distinct. UNIT is
+the family containing the empty configuration, and can itself be a sum sector.
+
+For `A:Hs -> Ht`, the union of primitive identities in its two endpoints is the
+active support. Removing that support from an ambient configuration identifies
+its spectator context. A valid context contains each required local endpoint
+configuration, with the same spectator identities on the input and output.
+The complete extension is
 
 $$
-\widetilde A = J_t(A\otimes I_R)J_s^\dagger
+\widetilde A = \sum_R J_{t,R}(A\otimes I_R)J_{s,R}^\dagger
 $$
 
-This is the same rule for a square operator, a rectangular transition, a ket,
-a bra or a scalar. Tensor factors are routed by disjoint physical identity
-sets. No ordered subsequence search, repeated-axis assignment or tensor-tree
-parenthesis reconstruction remains. Sum-sector choices are still real choices:
-a bare N operator in `(G & N) | (E & N)` is ambiguous. `Jg @ Nop @ dag(Jg)`,
-where `Jg = S.inclusion(G & N)`, specifies one sector. It never duplicates the
-operator across every matching sector automatically.
+The sum is one linear amplitude. All contexts are represented together by a
+factored spectator space, rather than separate runtime channels. This rule
+covers square operators, rectangular transitions, kets, bras and scalars.
+There is no search for positions in the original sum/product tree. A bare N
+operator in either expression for the space above means `I_(G|E) tensor Nop`.
+`identity(G) @ Nop` restricts it to the G configuration; its completed composite
+endpoints retain that restriction on later extension.
+
+A square local action may be zero on unrelated configurations, but an entirely
+absent local endpoint is an error. An operator already declared on a composite
+local endpoint is not compressed when the ambient system contains only some
+of its required configurations. Such a projection needs explicit inclusion
+maps. With explicit ambient endpoints, complete source and target contexts are
+intersected: a context in which one endpoint is wholly absent contributes zero.
+For example, `D:E->G` on `EN|GN|EF` connects EN to GN and vanishes on EF; a
+partially present composite endpoint is still rejected. No common complete
+context is an error. True endpoint choices remain mathematical information
+rather than a request for an axis or a construction-tree path.
 
 An input state supplies an actual system. For disjoint F and M,
 `f @ psi_matter` inserts F and `dag(f) @ psi_joint` contracts it. The reusable
 map `J = f @ identity(M)` has source M and target M&F; `dag(J)` reverses the
-endpoints. A true bra-ket inner product requires matching physical identity.
+endpoints. Inferred insertion requires F to be absent from every input
+configuration; inferred contraction requires F to be a complete common tensor
+factor. Mixed presence is rejected instead of deciding whether unrelated
+configurations survive or disappear. Fixed mathematical endpoints can express
+conditional transitions between the empty configuration and an occupied one.
+A true bra-ket inner product requires matching physical identity.
 `a @ dag(b)` is a rank-one map from b.space to a.space, even when those spaces
 are different. Arbitrary incompatible products cannot invent missing input
 factors or undeclared sum sectors.
@@ -111,9 +150,11 @@ product/sum states, successfully resolved insertion/contraction and resident
 results retain their actual endpoints for the same purpose. These supply
 candidates, never a priority that suppresses another valid interpretation.
 Composition preserves right-to-left order; a local contracted intermediate
-can exist even when absent from the final sum. Independent supports determine
+can exist even when absent from the final sum. Extending a completed local
+composition is not assumed equal to first projecting each operand into an
+ambient space that lacks its intermediate sector. Independent supports determine
 their intermediate by physical membership. Resolution memoizes shared DAG
-nodes and rejects multiple distinct sector actions or endpoints.
+nodes and rejects genuinely different output endpoints.
 
 Explicit identity maps and inclusions can supply the outer endpoints of a
 product, for example `identity(T) @ X @ identity(S)`. If a shorter expression
@@ -127,10 +168,14 @@ operator gives the whole-system identity.
 ## Coordinates, serialization and caches
 
 Primitive coordinates follow basis declaration order. Composite coordinates
-use the persisted identity ordering and composition kind, independent of the
-user's written operand order. A private canonical binary view is available to
-existing structural numerical kernels; it has no independent mathematical
-identity. Tensor expressions calculate row and column permutations separately,
+follow the canonical factored view recovered from the configuration family,
+ordered by persistent identities and exact symbolic structure. Equal families
+therefore have equal default coordinates, including distributively equivalent
+expressions. Structural numerical kernels consume the canonical parts and
+resolved numerical axes; no binary view of a physical construction tree remains.
+Joint coordinate indices are computed from dimensions and primitive basis labels when numerical
+preparation needs them; no global list of configurations or basis vectors is
+stored. Tensor expressions calculate row and column permutations separately,
 which matters for rectangular maps. Default canonical cases require no
 permutation. A reordered symbolic vector is prepared once; resident arrays
 always use their endpoints' canonical coordinates. Ordinary local operators
@@ -148,20 +193,39 @@ paired basis vectors and their Dirac maps; equal dimension supplies no such
 correspondence by itself.
 
 `OperatorSpace(space, blocks=...)` describes a numerical operator-coordinate
-subspace. Blocks partition identified direct-sum sectors once, and can group
-noncontiguous sectors such as `(A | C, B)` in A|B|C. Block-list order is a real
-coordinate choice; it is part of layout equality and cache keys, not part of
-Hilbert-space identity. `_block_rows` records actual canonical Hilbert indices.
+subspace. Blocks must partition the configuration family completely and without
+overlap, regardless of how the ambient space was written. Thus blocks
+`(G & N, E & N)` are valid in `(G | E) & N`. They can be noncontiguous in default
+Hilbert coordinates. Block-list order is a real coordinate choice; it is part
+of layout equality and cache keys, not part of Hilbert-space identity.
+`_block_rows` uses the same canonical configuration inclusion as Hilbert maps.
 Layout conversion never silently drops an existing coherence. `check=False`
-on explicit encode remains the caller's request for block projection.
+on explicit encode remains the caller's request for block projection. Propagation
+must still prove that the full generator preserves the requested layout.
 
-Space serialization is versioned and retains persistent identities and
-canonical coordinate associations. Related serialized expressions and amplitude
-selectors preserve their object graph. Old ordered-space pickle records are
-rejected explicitly rather than silently reinterpreted. Recreate their physical
-declarations and import their old coordinates through an explicit Basis.
+`partial_trace(X, over=F)` first proves that the input Hilbert space equals
+`R & F`. It then contracts the full array in R/F coordinates,
+including all off-diagonal configuration blocks. Tracing N from
+`(G & N) | (E & N)` returns an operator on G|E and preserves G/E coherence.
+A factor present in only some configurations fails this proof; no sector
+projection, weighted contraction or new trace convention is inferred.
+
+Space serialization schema 2 retains persistent identities and canonical
+coordinate associations. Related serialized expressions and amplitude selectors
+preserve their object graph. Earlier space schema 1 is rejected because this
+refactor can change composite default coordinates; it is never silently
+reinterpreted. Export its coordinates with the original code and import them
+through an explicit Basis.
 Resident Runtime resources remain non-serializable; export arrays and save them
 with the physical declarations and their coordinate basis. Caches are rebuilt.
+
+Compressed symbolic size is the relevant complexity measure. Independent
+product factors remain compact even when their primitive identities interleave;
+arbitrary correlated configuration families can still require exponential space.
+No polynomial bound is claimed for all legal families. Explicit numerical
+arrays and requested coordinate index vectors necessarily scale with their
+Hilbert or operator dimensions. The implementation and measured boundaries are
+documented in [physical configurations](physical-configurations.cn.md).
 
 ## Linear density maps
 
@@ -199,8 +263,8 @@ physical placement. Physical factor commutativity does not reorder channels,
 change coherent interference within one amplitude or split the joint survival
 threshold. Models and selectors can be serialized together.
 
-The complete mathematical migration and validation are in
-[physical-space design](physical-space.cn.md), the endpoint rules in
+The current mathematical contract and validation are in
+[physical configurations](physical-configurations.cn.md), the endpoint rules in
 [local linear maps](operator-binding.cn.md), and the public signatures in
 [API reference](public-api.cn.md).
 

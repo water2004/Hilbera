@@ -6,6 +6,96 @@ The [third-stage execution study](execution-study.cn.md) reports local-operator 
 
 The [fourth-stage CPU study](cpu-parallel-study.cn.md) measures the real sparse propagation and spectral preparation on one to eight pinned CPUs, along with latency, memory and reproducible throughput for independent two-node trajectories.
 
+## Physical configuration families
+
+The 2026-12-09 comparison starts at `f595f91`; the configuration implementation
+is `94793e4`. Both load the identical local Release native extension, SHA256
+`52eb0799a9eaa9a41e84f030910fa37da91ab57281c839fdca41f4ae2c6854fb`,
+on Linux, Intel Xeon Platinum 8573C, CPython 3.12.16 and Intel oneMKL 2026.2.2.
+Execution uses native FP64, one pinned logical CPU and one Hilbera BLAS thread.
+No C++, build configuration, numerical algorithm or tolerance changed.
+
+Three pairs of fresh processes alternate version order within each pair. Each
+process reports five warm batches, with 300, 80, 300 and 80 calls per batch for
+the four rows. Model construction, reference computation and coordinate export
+are outside warm timings. The first two columns are medians across processes;
+the ratio is the median of the three paired ratios.
+
+| Operation | Baseline warm (µs) | Configuration warm (µs) | Paired new / baseline | Paired range | Maximum reference error, both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local coherent evolution, dimension 120 | 19.582 | 19.313 | 0.986 | 0.935–0.996 | $8.44\times10^{-17}$ |
+| Nonadjacent rectangular Kraus, 66 → 88 | 106.429 | 102.932 | 0.951 | 0.946–1.097 | $6.99\times10^{-18}$ |
+| Destructive measurement followed by weighted decay | 21.629 | 18.940 | 0.876 | 0.470–1.000 | $4.44\times10^{-16}$ |
+| Joint trajectory, dimension 672 | 93.802 | 100.974 | 1.078 | 0.865–1.120 | $2.78\times10^{-16}$ |
+
+The trajectory median is higher, but its paired range crosses 1 substantially;
+these three comparisons do not establish a stable warm-path regression or a
+general speedup. One baseline measurement/decay run had a 36.369 µs median,
+compared with 19.631 and 21.629 µs in the other runs. This shared host's
+scheduling variation is visible even with unchanged binaries. Absolute times
+must not be compared with earlier sessions below.
+
+Preparation and first endpoints are separate. Values are median milliseconds,
+with three-process ranges in parentheses:
+
+| Operation | Baseline preparation (ms) | New preparation (ms) | Baseline first endpoint (ms) | New first endpoint (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Local coherent evolution | 5.584 (3.926–8.042) | 4.077 (3.584–4.750) | 3.248 (2.884–7.665) | 3.809 (3.293–9.682) |
+| Rectangular Kraus | Included in first call | Included in first call | 3.490 (3.020–3.940) | 3.355 (3.023–3.425) |
+| Destructive measurement and decay | Included in first call | Included in first call | 1.584 (1.508–1.688) | 1.425 (1.215–1.936) |
+| Joint trajectory | 1.606 (1.524–5.235) | 2.395 (2.047–2.418) | 1.588 (1.325–4.857) | 1.916 (1.394–1.984) |
+
+The trajectory preparation increase of about 0.789 ms in these medians is
+reported explicitly; warm application reuses that preparation. First coherent
+and trajectory endpoints follow explicit preparation. The other first calls
+include map preparation. Three cold calls do not separate every source of
+interpreter, library initialization and scheduler variation.
+
+Peak process RSS after the four cases was 99.598 MiB for the baseline
+(99.527–99.641) and 99.621 MiB for the new version (99.469–99.680). This is a
+cumulative process high-water mark, including Python, SciPy, the Runtime and
+caches, not the allocation of one operator or kernel.
+
+The four independent references are the same small mathematical problems used
+in the previous physical-space study: a six-dimensional SciPy exponential with
+spectators, a dense rectangular $KXK^\dagger$ reference including complex
+spectator coherences, analytic weighted amplitude damping with trace 4.25,
+and a controlled one-jump trajectory at 0.13 µs with interfering amplitudes and
+endpoint 0.4 µs. Their dimensions and construction are detailed in the next
+section. The original ordered channel list and one joint waiting threshold
+remain unchanged.
+
+The new functionality is checked separately against explicit finite-set,
+NumPy and SciPy references. Those tests include nonzero cross-configuration
+coherence, a shared jump versus separate channels, FP32/FP64, general complex
+OperatorMaps, exact tensor partial traces, noncontiguous block coordinates,
+generator invariance and local matrix preparation shared across configurations.
+Equivalent distributed and factored spaces reuse the same dynamics preparation
+and map binding cache objects. No large symbolic space is converted to a
+numerical array for benchmarking.
+
+Pure symbolic runs measure construction and local matching independently of
+the native Runtime. For $\bigotimes_{i=1}^n(A_i\oplus B_i)$, the decomposable
+configuration DAG has $2n+1$ reachable nodes in both interleaved and all-A-then-B
+declaration orders. At n=128 it represents $2^{128}$ configurations using 257
+nodes. In a fresh process with allocation tracing enabled, grouped-order
+construction took 42.83 ms, first local-context recovery 11.04 ms, and
+distributed reconstruction of two factors with the other 126 factors retained
+took 14.19 ms. Construction retained/peak memory increments were 1.27/1.29 MiB;
+reachable DAG node/support/parts containers alone occupied 81.30 KiB. The full
+scale table, exact accounting and worst-case limitations are in the
+[configuration design](physical-configurations.cn.md#8-复杂度与符号实验).
+
+Arbitrary correlated families and intermediate operations can still have
+exponential size. Metadata copying, bounded cache entries and deep recursive
+decisions impose additional costs; the compact independent-factor experiment
+does not imply a polynomial bound for every input.
+
+No historical benchmark sweep, NV model, CUDA build, wheel build or GitHub
+Actions test run was performed. CUDA compatibility was reviewed at the shared
+indices/gather/place/CSR, batched local-action and original channel-group
+boundary. Device correctness and performance remain unverified on this CPU host.
+
 ## Physical-space identities and unified maps
 
 This review compares `78682047248a92815da9878ed42d892cd183253a` with the

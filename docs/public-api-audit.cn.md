@@ -1,6 +1,6 @@
 # 公共 API 系统性审查
 
-> 本文保存 `7868204` 的上一轮审查记录。其中有序空间、on、reorder、swap、整数扇区及 None 标量端点已经在后续重构中替代。当前契约以[公共 API 参考](public-api.cn.md)和[物理空间重构](physical-space.cn.md)为准，本文的历史决定不构成当前接口。
+> 本文是 `7868204` 的历史审查记录，不是当前接口规范。其中有序空间、on、reorder、swap、整数扇区及 None 标量端点已被后续重构替代；空间身份、共同自由度和局域作用现采用统一物理配置语义。当前契约以[公共 API 参考](public-api.cn.md)、[物理配置重构](physical-configurations.cn.md)和[局域映射规则](operator-binding.cn.md)为准。本文保留当时的决定与验证数据，不能据此恢复已删除接口或构造树匹配机制。
 
 本轮从远端 `main` 的 `5a40bc0822f2d411bcc111012b7c0b9a6d73e112` 建立 `refactor/public-api`。审查覆盖起点的 62 个导出名，以及这些类型的构造、属性、方法、运算、实际调用和序列化。最终普通入口导出 57 个名称，求解器扩展保留在 `hilbera.backends`。
 

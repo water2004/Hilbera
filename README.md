@@ -116,9 +116,9 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 The input state identifies the joint physical system. `electron & nucleus` and `nucleus & electron` are the same space, and `e1 & n0` and `n0 & e1` are the same physical state. In that system, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
-Each independent spin has its own persistent space identity. Tensor products are independent of factor order and parentheses. `electron & electron` is rejected: a second physical spin requires a second space declaration. The input supplies the complete system for evolution; `space=electron & nucleus` supplies it for matrix inspection. Independent local operators alone do not choose between a tensor product and a direct sum.
+Each independent spin has its own persistent space identity. A Hilbert space is determined by its allowed configurations of these identities. Tensor products describe simultaneous independent degrees of freedom; direct sums describe orthogonal alternatives that can remain in quantum superposition. Order, parentheses and distributing a product over a sum do not change the space. `electron & electron` is rejected: a second physical spin requires a second space declaration. Repeating the same configuration in a direct sum also raises an error. The input supplies the complete system for evolution; `space=electron & nucleus` supplies it for matrix inspection. Independent local operators alone do not choose between a tensor product and a direct sum.
 
-To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates use canonical physical identities, with primitive basis vectors in declaration order; changing the spelling of a composite does not change those coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization preserves these identities and uses a versioned schema. Older ordered-space pickles must be recreated from physical declarations and coordinates in their original explicit basis.
+To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates follow a canonical factorization of the physical configuration family, with primitive basis vectors in declaration order; distributively equivalent constructions use the same coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization preserves identities and coordinate associations in a versioned schema. Incompatible earlier schemas are rejected; export their coordinates with the previous code and import using their original explicit basis.
 
 ## Independent decay channels
 
@@ -244,7 +244,28 @@ initial_optical = optical.inclusion(G) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ~~~
 
-The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors: `Jg @ dag(Jg)` is the ground-state projector, where `Jg = optical.inclusion(G)`. `identity(optical)` is the full identity. Thus extending a local zeroth power and taking the zeroth power after extension remain different operations. A rotation `U_ground + identity(E)` preserves the excited sector. Direct sums also ignore sector order and parentheses; inclusion selects the identified sector. Shared degrees of freedom may occur in distinct exclusive sectors, as in `(G & nucleus) | (E & nucleus)`. An action on the nucleus alone must specify its sector when that structure offers several placements.
+The resonant pulse prepares $(|g\rangle-i|e_y\rangle)/\sqrt 2$. Here `initial_optical` supplies the direct-sum context; `D @ g` by itself still returns a ket in `E`. A local ground-state operator is zero on the other sectors: `Jg @ dag(Jg)` is the ground-state projector, where `Jg = optical.inclusion(G)`. `identity(optical)` is the full identity. Thus extending a local zeroth power and taking the zeroth power after extension remain different operations. A rotation `U_ground + identity(E)` preserves the excited sector.
+
+The same nucleus can accompany both electronic configurations:
+
+~~~python
+shared = (G & nucleus) | (E & nucleus)
+assert shared == (G | E) & nucleus
+assert hash(shared) == hash((G | E) & nucleus)
+
+common_nuclear = matrix(Iz, space=shared)
+ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
+rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
+blocked = hb.OperatorSpace(shared, blocks=(G & nucleus, E & nucleus))
+~~~
+
+`Iz` acts on the one physical nucleus in both configurations. `identity(G) @ Iz`
+restricts that action to the ground sector. The partial trace preserves the
+electronic ground/excited coherence. The explicit blocked layout instead selects
+block-diagonal operator coordinates; it rejects that coherence unless projection
+is explicitly requested, and evolution checks that its generator preserves the
+layout. `S.inclusion(A)` is available on any space containing A's configurations,
+even when S was written as a product.
 
 ### Local maps and measurement records
 
@@ -274,6 +295,12 @@ with no tensor-axis or placement command. Explicit endpoint identities also
 express a rectangular action as `identity(output) @ D @ identity(source)`.
 The scalar tensor unit is distinct from every declared one-dimensional space.
 A complete contraction returns a scalar, inspected with `scalar_value`.
+Automatic insertion requires the field to be absent in every input configuration;
+automatic contraction requires it to be a complete common factor. If its presence
+depends on the configuration, supply the mathematical input and output of the
+desired operation. A declared local composite endpoint is never silently reduced
+to only the configurations found in a larger system. See [local map rules](docs/operator-binding.cn.md)
+and [physical configurations](docs/physical-configurations.cn.md).
 
 ## Development
 

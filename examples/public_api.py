@@ -1,4 +1,4 @@
-"""Two spins, a driven two-level field record, and a destructive field measurement."""
+"""Shared spins across field configurations, coherent dynamics, and readout."""
 
 from math import exp, sqrt
 
@@ -39,6 +39,35 @@ def main():
     drive = hb.coherent(envelope * (excited_b @ (create + hb.dag(create))))
     field_vacuum = field.inclusion(vacuum_sector) @ vacuum
     field_one = field.inclusion(one_sector) @ one
+
+    # Both field configurations contain the same two physical spins. The
+    # factorization used to write the space changes neither identity nor data.
+    joint = (spins & vacuum_sector) | (spins & one_sector)
+    assert joint == spins & field
+    assert hash(joint) == hash(spins & field)
+    field_plus = (field_vacuum + field_one) / sqrt(2)
+    superposed = field_plus @ pair
+    np.testing.assert_allclose(
+        hb.matrix(excited_b @ superposed),
+        hb.matrix(field_plus @ (excited_b @ pair)),
+    )
+
+    # A physical sector projector restricts the same spin action to one
+    # configuration. Tracing out the shared spins retains field coherence.
+    occupied_spin = hb.identity(one_sector) @ excited_b
+    np.testing.assert_allclose(
+        hb.matrix(occupied_spin @ superposed),
+        hb.matrix(field_one @ (excited_b @ pair)) / sqrt(2),
+    )
+    reduced_field = hb.partial_trace(hb.density(superposed), over=spins)
+    np.testing.assert_allclose(hb.matrix(reduced_field), hb.matrix(hb.density(field_plus)))
+
+    # A block-diagonal operator layout is an explicit restriction. The full
+    # layout above includes the coherence between vacuum and one quantum.
+    diagonal = hb.OperatorSpace(joint, blocks=(spins & vacuum_sector, spins & one_sector))
+    assert diagonal.dim == 2 * spins.dim**2
+    assert hb.OperatorSpace(joint).dim == (2 * spins.dim)**2
+
     insert_field = field_vacuum @ hb.identity(spins)
     remove_field = hb.dag(insert_field)
     with_field = field_vacuum @ pair

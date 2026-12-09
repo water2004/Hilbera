@@ -76,9 +76,9 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 `Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到联合物理系统；`electron & nucleus` 与 `nucleus & electron` 是同一空间，`e1 & n0` 与 `n0 & e1` 是同一物理态。`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
-每个独立自旋都有持久的空间身份。张量积的顺序和括号不改变物理空间；`electron & electron` 会报错，第二个独立自旋需要另行声明空间。演化从输入态取得联合空间；单独检查矩阵时用 `space=electron & nucleus` 提供完整系统。只有两个局域算符时，框架仍不会猜测它们应当属于张量积还是直和。
+每个独立自旋都有持久的空间身份。整个 Hilbert 空间由这些身份所组成的合法配置决定：张量积描述独立自由度共同存在，直和描述可以量子叠加的正交配置。交换顺序、改变括号以及按分配律展开都不改变空间。`electron & electron` 会报错，第二个独立自旋需要另行声明空间；直和中重复同一物理配置也会报错。演化从输入态取得联合空间；单独检查矩阵时用 `space=electron & nucleus` 提供完整系统。只有两个局域算符时，框架仍不会猜测它们应当属于张量积还是直和。
 
-已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由持久的物理身份规范排序，原始空间内部按基矢声明顺序排列；交换组合空间的写法不会交换数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化使用带版本的物理身份格式，并保存身份与坐标关系；旧版有序空间的 pickle 需要重新声明物理空间，再按原来的显式基底导入坐标。
+已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由物理配置族的规范因子化表示确定，原始空间内部按基矢声明顺序排列；按分配律等价的空间采用同一默认数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化使用带版本的物理身份格式，并保存身份与坐标关系；不兼容的旧格式明确拒绝，应先用旧版本导出坐标，再按原来的显式基底导入。
 
 ## 自发跃迁：主方程与单条轨迹
 
@@ -197,7 +197,26 @@ initial_optical = optical.inclusion(G) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和局域项在其余扇区为零，`Jg @ dag(Jg)` 是基态投影，其中 `Jg = optical.inclusion(G)`，`identity(optical)` 则是整体恒等算符。因此，先取局域零次幂再扩展，与先扩展再取整体零次幂，仍是不同的数学操作。`U_ground + identity(E)` 在激发态扇区保持单位作用。直和也不依赖扇区顺序和括号，包含映射按空间身份选择扇区。`(G & nucleus) | (E & nucleus)` 允许同一核自由度出现在两个互斥扇区中；如果仅给出核算符而存在多个作用位置，仍须明确它的扇区范围。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和局域项在其余扇区为零，`Jg @ dag(Jg)` 是基态投影，其中 `Jg = optical.inclusion(G)`，`identity(optical)` 则是整体恒等算符。因此，先取局域零次幂再扩展，与先扩展再取整体零次幂，仍是不同的数学操作。`U_ground + identity(E)` 在激发态扇区保持单位作用。
+
+同一个核自由度可以出现在两个互斥的电子配置中：
+
+```python
+shared = (G & nucleus) | (E & nucleus)
+assert shared == (G | E) & nucleus
+assert hash(shared) == hash((G | E) & nucleus)
+
+common_nuclear = matrix(Iz, space=shared)
+ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
+rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
+blocked = hb.OperatorSpace(shared, blocks=(G & nucleus, E & nucleus))
+```
+
+`Iz` 在两个配置中的同一个核上作用，`identity(G) @ Iz` 将作用限定在基态扇区。
+这里的偏迹保留基态与激发态之间的相干。显式的 blocked 布局只选择分块对角
+算符坐标，因此默认拒绝这类块间相干；只有明确请求投影时才能丢弃它，演化还必须
+验证生成元保持该分块。任何空间都可使用 `S.inclusion(A)` 取得配置子空间 A 的
+包含映射，不要求 S 最初通过直和语法构造。
 
 ### 局域跃迁与光子记录
 
@@ -216,6 +235,11 @@ rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
 ```
 
 `J` 从物质空间映到物质与光场的联合空间，`K` 是它的伴随。旁观自由度的振幅与相干均保留。密度分支的迹保留概率权重；上例从真空测得光子的分支为零。这些写法使用普通线性代数，不需要张量轴或空间绑定命令。矩形映射需要指定端点时，可以写 `identity(output) @ D @ identity(source)`。复数域这一张量单位与任何另行声明的一维物理空间都不同；收缩全部自由度后得到 Scalar，可用 `scalar_value` 检查。
+
+自动插入要求所有输入配置均缺少该光场，自动收缩要求它是整个输入的共同张量因子。
+若该自由度只在部分配置中存在，应通过真实输入、输出端点说明所需操作。已经声明
+完整局域复合端点的映射，不会被无声截断成总系统中存在的那部分配置。
+详见[局域映射规则](docs/operator-binding.cn.md)及[物理配置表示](docs/physical-configurations.cn.md)。
 
 ## 开发
 

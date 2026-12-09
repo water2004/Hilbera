@@ -1,7 +1,9 @@
 # 公共 API 参考
 
 Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量仪器描述有限维量子系统。
-数值计算自动准备。当前入口共 54 个导出名；完整迁移表见[物理空间重构](physical-space.cn.md)。
+数值计算自动准备。当前入口共 54 个导出名，本轮没有增加公共绑定或配置管理 API。
+当前空间契约及迁移说明见[物理配置重构](physical-configurations.cn.md)；上一轮删除
+旧接口的历史迁移表保存在[物理空间重构](physical-space.cn.md)。
 
 ```python
 import hilbera as hb
@@ -16,18 +18,18 @@ psi = hb.evolve(b1 & a0, hb.coherent(H), hb.ns(100))
 H_coordinates = hb.matrix(H, space=A & B)
 ```
 
-[完整可运行示例](../examples/public_api.py)包含两个自旋、含时驱动、直和能级、光场
-插入、单次随机演化、破坏性测量、带权分支和线性求解。
+[完整可运行示例](../examples/public_api.py)展示通用空间、局域作用、演化、测量、
+带权分支及线性求解。
 
 ## 数学对象及身份
 
 | 对象 | 构造与含义 | 数学信息 |
 | --- | --- | --- |
-| `Space` | 所有 Hilbert 空间及标量张量单位的共同类型 | `dim` |
+| `Space` | 所有 Hilbert 空间及标量张量单位的共同类型 | `dim`、`inclusion(subspace)` |
 | `HilbertSpace` | `HilbertSpace(*kets)` 声明独立物理身份和正交归一基矢 | `basis`、`dim` |
-| 张量空间 | `A & B`，因子排列和括号不影响物理身份 | `parts`、`dim` |
-| 直和空间 | `A | B`，互斥扇区排列和括号不影响物理身份 | `parts`、`dim`、`inclusion(sector)` |
-| 包含映射 | `S.inclusion(A)`，以扇区或子直和的身份指定实际包含 | 确定的 `source`、`target` |
+| 张量空间 | `A & B`，组合同时存在的独立物理配置 | `parts`、`dim` |
+| 直和空间 | `A \| B`，合并互不重复、可以量子叠加的正交配置 | `parts`、`dim` |
+| 包含映射 | `S.inclusion(A)`，A 的全部配置须为 S 的配置子集 | 确定的 `source`、`target` |
 | `Basis` | `Basis(*vectors)`，已有物理空间的一组有序坐标基 | `space`、`vectors` |
 | `Ket` | `Ket()` 声明未归属的基矢；代数和 `ket` 得到一般态矢 | `source` 为标量张量单位，`target` 和 `space` 为 H |
 | `Bra` | `dag(psi)`，H 到标量张量单位的映射 | `source`、`target`、`space` |
@@ -40,17 +42,29 @@ H_coordinates = hb.matrix(H, space=A & B)
 | `OperatorMap` | 算符空间之间的线性映射 | `source/target`、`source_layout/target_layout` |
 | `OperatorSpace` | 完整 End(H) 或指定分块子空间的坐标 | `space`、`blocks`、`dim`、`indices`、`encode/decode` |
 
-原始空间以持久的独立身份判等，维数相同不代表空间相同。`A & A` 不能创造两个
-系统，会报错。直和允许不同扇区共享身份，例如 `(G & N) | (E & N)`；相同扇区
-`A | A` 不能无声复制。张量积和直和之间不自动使用分配律判等。
+原始空间以持久的独立身份判等，维数相同不代表空间相同。整个空间由合法配置族
+决定，交换律、结合律和分配律均自然成立
 
-复合对象的 `parts` 是规范化的组成，不是用户需要管理的物理左右顺序。没有公开
-left/right、整数轴选择或 reorder。不同顺序构造的同一联合态可以直接相加、作用、
-演化和测量。独立基矢只能在首次 HilbertSpace 声明时获得一次物理归属。
+```python
+S1 = (G | E) & N
+S2 = (G & N) | (E & N)
+assert S1 == S2
+assert hash(S1) == hash(S2)
+```
+
+张量积要求两端的原始身份集合独立，`A & A`、`(A | B) & A` 都报错。
+直和要求配置不重复，`A | A`、`((A | B) & N) | (A & N)` 都报错。不会通过
+集合去重改变维数。不同互斥配置可以共享同一个 N；配置本身不是经典概率分支
+
+复合对象的 `parts` 是从配置族恢复的规范因子结构，不保存用户书写时的构造树。
+没有公开 left/right、整数轴选择或 reorder。不同顺序或因子化写法构造的同一
+物理态可以直接相加、作用、演化和测量。独立基矢只能在首次 HilbertSpace 声明时
+获得一次物理归属
 
 标量端点现在返回真正的张量单位对象，显示为 `UNIT`，不再返回 None。它与
 `HilbertSpace(Ket())` 这种有身份的一维物理空间不同。常规计算无需单独导入单位
 对象；例如 `f.source` 已给出 Ket 的标量定义域，`kraus_map(f) @ 1` 可以直接制备。
+UNIT 是包含空配置的空间，也可以成为 `UNIT | A` 中的一个真实正交扇区
 
 ## 线性映射及局域作用
 
@@ -64,7 +78,7 @@ left/right、整数轴选择或 reorder。不同顺序构造的同一联合态�
 | `Scalar @ X`、`X @ Scalar` | 张量单位的局域作用，按标量乘法处理 |
 | `Operator ** n` | 非负整数幂，必须具有或能够确定同一输入、输出空间 |
 | `dag(X)` | 交换映射端点并取伴随 |
-| `a & b`、`a | b` | 显式乘积态或直和态；Bra 同样支持 |
+| `a & b`、`a \| b` | 显式乘积态或直和态；Bra 同样支持 |
 | `identity(H)`、`zero(H)` | 有明确数学空间的恒等和零映射 |
 
 普通算符不提供 `&` 或 `|`。多个独立局域算符的和与积仍需要实际联合空间确定
@@ -83,16 +97,25 @@ rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
 ```
 
 J 的定义域是 A&B，值域是 A&B&field，K 反向收缩。旁观自由度的全部相干保留。
-插入已存在的同一自由度会报错。销毁该自由度以后，可以再用同一身份插入。
+自动插入要求所有配置均缺少 field，自动收缩要求 field 是整个输入的共同张量
+因子。field 仅在部分配置中存在时自动推断报错。条件收缩或空配置到占据配置的
+跃迁使用真实的输入、输出端点或包含映射表达。销毁一个自由度后，可以再用同一
+身份插入
 
 公开 `on` 已删除。普通计算使用其输入空间；需要固定一般矩形外端点时，用实际
 恒等映射构成 `identity(T) @ X @ identity(S)`。直和中明确的投影是
 `J_A @ dag(J_A)`，其中 `J_A = S.inclusion(A)`。局域 `X**0` 在 S 上扩展得到
 A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 
-对于共享 N 的两个扇区，裸 `Nop` 不自动复制到两处。选择 G 扇区使用
-`Jg @ Nop @ dag(Jg)`，其中 `Jg = S.inclusion(G & N)`。若仍有多个实际合法作用，
-会要求补充数学端点或扇区信息。[详细端点规则](operator-binding.cn.md)
+`Nop` 在 `S=(G & N)|(E & N)` 中自然作用于两个配置中的同一个 N，等价于
+`I_(G|E) tensor Nop`。仅在 G 扇区作用使用 `identity(G) @ Nop`。已有复合端点
+的算符保留其完整范围；一般 `X:A|B -> A|B` 不会自动压缩到只含 A 的空间。
+完全找不到局域作用范围时会报错
+
+同一映射在所有合法旁观上下文中的作用合成为一个完整振幅。显式给定完整端点时，
+整个端点缺席的其他上下文贡献为零；一个被触及的复合端点仅有部分配置时则报错。
+普通局域复合保留真实中间端点，不假定任意局域扩展都保持乘法。
+仍有不同真实输出解释时需要补充数学端点。[详细端点规则](operator-binding.cn.md)
 
 旧 `swap(A, B)` 只代表坐标重排，现已移除。真正的交换量子门可以用明确对应的
 基矢构造，例如 `sum(|j_A,i_B><i_A,j_B|)`；同维数本身不指定这种对应关系。
@@ -109,12 +132,13 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 | `scalar_value(z, time=...)` | 返回 Python complex，支持普通有限数值和 Scalar |
 | `trace(X, space=...)` | 方映射的迹，支持 Scalar，保留权重 |
 | `expectation(state, X)` | 归一化物理态的平均值，输入态提供局域观测量的系统 |
-| `partial_trace(X, over=H)` | 按 H 的物理身份收缩完整张量因子子集，可不相邻 |
+| `partial_trace(X, over=H)` | 证明完整输入为 R&H 后收缩 H，包括跨配置共同因子 |
 | `density_diagnostics(rho)` | 迹、Hermitian 误差及 Hermitian 部分最小本征值 |
 | `at_time(X, time, space=...)` | 固定普通算符的含时系数，保留结构 |
 
-原始默认坐标按基矢声明顺序；组合默认坐标按持久身份及组成结构规范排序。
-`A & B` 与 `B & A` 的默认数组坐标相同。需要 B 在外层、A 在内层的数值排列时，
+原始默认坐标按基矢声明顺序；组合默认坐标由配置族恢复的规范因子结构决定。
+`A & B` 与 `B & A`，以及 `(G|E)&N` 与 `(G&N)|(E&N)` 的默认数组坐标相同。
+需要 B 在外层、A 在内层的数值排列时，
 直接使用 `Basis(*(b & a for b in B.basis for a in A.basis))`。导出传
 `target_basis=` 或 `source_basis=`；导入使用相应 Basis，一次转换到统一内部坐标。
 `ket(matrix(psi), space=psi.space)` 是默认坐标往返。
@@ -125,19 +149,22 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 瞬时时间或 Hilbert Basis。Scalar 使用 scalar_value，不强制生成 1×1 矩阵。
 
 数值导入复制输入并校验形状、类型和有限性。替代 Basis 校验正交归一性。
-导出数组精度为所选环境的 complex64 或 complex128。不同数组不能因数学空间
-相等而被当作同一坐标；导入时指定 Basis 正是其坐标契约。
+导出数组精度为所选环境的 complex64 或 complex128。相等物理空间的默认坐标
+直接兼容；自行准备了其他坐标排列的数组，必须在导入时声明相应 Basis
 
-偏迹不接受整数轴或树路径。`over=A & C` 可以收缩 A&B&C 中的 A 和 C。
-普通 Operator 输入返回普通 Operator；Ket 或密度输入返回密度候选。权重保持不变。
-收缩全部自由度得到 Scalar，使用 scalar_value 或 trace 读取。对于直和中的一个
-共享因子，先声明相应扇区映射；偏迹不擅自把跨扇区共同自由度视为全局张量因子。
+偏迹不接受整数轴或树路径。`over=A & C` 可以收缩 A&B&C 中的 A 和 C；
+`partial_trace(rho, over=N)` 在 `(G&N)|(E&N)` 上返回 G|E 上的算符，包括
+G/E 非对角块的偏迹。若 N 只在部分配置中存在，则拒绝普通偏迹，不替换成扇区
+投影或条件收缩。普通 Operator 输入返回普通 Operator；Ket 或密度输入返回密度
+候选，保留原权重。收缩全部自由度得到 Scalar；对 UNIT 偏迹保留原算符
 
 `OperatorSpace(H, blocks=(A | C, B))` 可以表达 H=A|B|C 的非连续分块。
-blocks 必须恰好覆盖各扇区一次；分块列表顺序是数值坐标顺序，包含在布局及缓存
-身份中。encode 默认拒绝块外相干；`check=False` 明确请求分块投影。decode
-补零恢复普通方算符。完整布局使用列堆叠，维数 n²；分块布局维数为各块维数平方
-之和。UNIT 上的布局支持 Scalar 的 encode/decode。
+`OperatorSpace((G|E)&N, blocks=(G&N, E&N))` 与以分配形式构造总空间的布局
+完全相同。blocks 必须是全部配置的完备、互不重叠划分；分块列表顺序是算符
+坐标顺序，包含在布局及缓存身份中。encode 默认拒绝块外相干；`check=False`
+明确请求分块投影，decode 补零恢复普通方算符。演化还会验证所声明分块是否被
+生成元保持，不因空间具有直和结构而自动删去相干。完整布局使用列堆叠，维数 n²；
+分块布局维数为各块维数平方之和。UNIT 上的布局支持 Scalar 的 encode/decode
 
 显式 `matrix(E)` 或 `solve(E,B)` 会请求完整算符坐标矩阵。n 维系统的完整
 超算符有 n⁴ 个元素，常规 `E @ X` 继续使用分阶段、局域、稀疏及批量作用。
@@ -164,6 +191,8 @@ blocks 必须恰好覆盖各扇区一次；分块列表顺序是数值坐标顺�
 `dissipator(L1) + dissipator(L2)` 则保留两个独立、有序通道。`no_jump=L` 或
 `no_jump=i` 选择省略的回收项，损失项仍保留；多个选择器可用可迭代对象。
 同一振幅重复声明时必须用原始通道序号，不能据空间排列调整通道顺序。
+同一个 L 作用于多个配置时仍是一个通道；其扩展的不同作用块不会自动拆开。
+Kraus 同样计算完整扩展振幅的 `K X K†`，保留不同旁观配置之间的相干
 
 `exp/sin/cos/sqrt/log`、Python `abs`、`.conjugate()` 和 `harmonic(omega)`
 构造 Scalar，原生求值保留。`time_coefficient(f)` 的 Python 回调只支持 CPU
@@ -199,6 +228,10 @@ Ket 或 DensityOperator，不提供空系统动力学入口。
 到 A|B，会只保留 A 扇区；在 A|B 上演化局域生成元则保留 B 的单位演化与相干。
 端点声明承担这个数学区别，不需要另一次空间绑定。
 
+完整局域 OperatorMap 在每一对旁观坐标所对应的算符块上作用，包括 G/E 这样的
+跨配置非对角块。因此 N 上的一般线性映射在 `(G|E)&N` 与 `(G&N)|(E&N)` 上
+得到相同结果；差、复数倍和转置等作用也不需要转成 Kraus 分解
+
 已声明在受限分块 OperatorSpace 上的有限映射，不自动补全到额外旁观系统。
 需要相应分块计算时，在映射构造处明确提供总系统的分块布局。
 
@@ -217,9 +250,10 @@ FP64。每次操作先取显式设置，再取唯一驻留输入设置，最后�
 BLAS 线程策略；oneMKL/OpenBLAS 选择规则保持。随机流属于各执行环境，seed
 只重置选定流；显式 rng.random() 必须返回 [0,1) 中有限实标量。
 
-符号对象图可序列化，持久身份和坐标关联得以保存。与模型关联的通道选择器应一起
-保存。空间格式已版本化，旧有序空间 pickle 明确拒绝，需要重新声明物理空间并按
-原坐标 Basis 导入。驻留 Runtime 资源不直接 pickle，先导出数组并保存对应空间。
+符号对象图可序列化，持久身份和规范坐标关联得以保存，跨进程恢复后仍保持判等及
+坐标契约。与模型关联的通道选择器应一起保存。不兼容的旧空间格式明确拒绝；
+先用旧版本导出坐标，再通过原坐标 Basis 导入。驻留 Runtime 资源不直接 pickle，
+先导出数组并保存对应空间
 
 SpaceError 表示物理端点不兼容或真实歧义；TypeError/ValueError 表示类型、坐标
 或参数不合法；执行环境和数值求解失败提供运行时错误。自定义后端仍使用
