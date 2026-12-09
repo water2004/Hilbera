@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class DensityOperator(Operator):
-    """A density on one space, with trace-one and positivity required at use."""
+    """A candidate density on one space; physical state operations check unit trace and positivity."""
 
     __slots__ = ("_positive_by_construction", "__weakref__")
 

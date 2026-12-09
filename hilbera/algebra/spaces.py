@@ -28,9 +28,6 @@ class Space(ABC):
             return NotImplemented
         return SumSpace(self, other)
 
-    def with_basis(self, *vectors: Ket) -> Basis:
-        return Basis(self, vectors)
-
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class HilbertSpace(Space):
@@ -42,7 +39,7 @@ class HilbertSpace(Space):
         if len(set(vectors)) != len(vectors):
             raise ValueError("a basis cannot contain the same ket twice")
         if any(not is_unbound(v) for v in vectors):
-            raise SpaceError("ket already belongs to a space; use with_basis to change coordinates")
+            raise SpaceError("ket already belongs to a space; use Basis(*vectors) to choose coordinates")
         object.__setattr__(self, "basis", vectors)
         for i, v in enumerate(vectors):
             bind_basis_vector(v, self, i)
@@ -94,18 +91,22 @@ class SumSpace(Space):
         return from_expression(source, self, "include", (self.dim, source.dim, offset))
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class Basis:
+    """Ordered coordinates on an existing space. Orthonormality is checked at export."""
+
     space: Space
     vectors: tuple[Ket, ...]
 
-    def __post_init__(self) -> None:
-        require_space(self.space)
-        vectors = tuple(self.vectors)
-        if len(vectors) != self.space.dim:
-            raise ValueError("a coordinate basis needs one ket per dimension")
-        if any(not isinstance(v, Ket) or v.space != self.space for v in vectors):
+    def __init__(self, *vectors: Ket):
+        if not vectors or any(not isinstance(v, Ket) for v in vectors):
+            raise TypeError("Basis requires kets from one declared space")
+        space = vectors[0].space
+        if any(v.space != space for v in vectors[1:]):
             raise SpaceError("all basis kets must belong to the same declared space")
+        if len(vectors) != space.dim:
+            raise ValueError("a coordinate basis needs one ket per dimension")
+        object.__setattr__(self, "space", space)
         object.__setattr__(self, "vectors", vectors)
 
 

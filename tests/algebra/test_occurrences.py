@@ -65,7 +65,7 @@ def test_public_operations_use_the_same_nested_sector_on_an_entangled_input():
     rng = np.random.default_rng(23)
     amplitudes = rng.normal(size=joint.dim) + 1j * rng.normal(size=joint.dim)
     amplitudes /= np.linalg.norm(amplitudes)
-    state = ket(joint, amplitudes)
+    state = ket(amplitudes, space=joint)
     acted = reference @ amplitudes
     assert_allclose(matrix(local, space=joint), reference)
     assert_allclose(matrix(on(local, joint)), reference)

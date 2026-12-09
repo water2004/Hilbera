@@ -35,7 +35,7 @@ def test_local_two_slot_measurement_preserves_entangled_spectator_phases(backend
     rng = np.random.default_rng(594)
     amplitudes = rng.normal(size=(2592, 9)) + 1j * rng.normal(size=(2592, 9))
     amplitudes /= np.linalg.norm(amplitudes)
-    psi = hb.ket(spectator & (slots[0] & slots[1]), amplitudes.ravel())
+    psi = hb.ket(amplitudes.ravel(), space=spectator & (slots[0] & slots[1]))
     basis = np.array([[1, 0, 0], [0, 1, 1], [0, 1, -1]]) / np.array([[1], [sqrt(2)], [sqrt(2)]])
     expected = amplitudes @ np.kron(basis, basis).T
     tol = 5e-7 if precision == "fp32" else 3e-14
@@ -105,8 +105,8 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
 
     a, b, c, d = [hb.HilbertSpace(*(hb.Ket() for _ in range(size))) for size in (2, 3, 3, 2)]
     source, target = a & b, c & d
-    source_basis = source.with_basis(*(x & y for x in a.basis for y in b.basis))
-    target_basis = target.with_basis(*(x & y for x in c.basis for y in d.basis))
+    source_basis = hb.Basis(*(x & y for x in a.basis for y in b.basis))
+    target_basis = hb.Basis(*(x & y for x in c.basis for y in d.basis))
     left = np.array([[1, 0], [0, 2j], [-1, 3]])
     right = np.array([[1j, 0, 2], [3, -2j, 0]])
     k = hb.operator(left, source=a, target=c) @ hb.operator(csr_matrix(right), source=b, target=d)
@@ -131,7 +131,7 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     joint = a & ((m & k) & (s & n))
     record = a.basis[0] & k.basis[1]
     bra = hb.dag(record)
-    psi = hb.ket(joint, amplitude.ravel())
+    psi = hb.ket(amplitude.ravel(), space=joint)
     surviving = m & (s & n)
     result = hb.kraus_map([bra]) @ hb.density(psi)
     column = amplitude[0, :, 1, :].ravel()
@@ -155,7 +155,7 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     x = amplitude.reshape(8, 4)[:, 0]
     for axes, expected in (((0, 1), x.reshape(2, 2, 2)[0, 1, :]),
                            ((0, 2), x.reshape(2, 2, 2)[0, :, 1])):
-        actual = hb.on(bra, repeated, axes=axes) @ hb.ket(repeated, x)
+        actual = hb.on(bra, repeated, axes=axes) @ hb.ket(x, space=repeated)
         assert actual.space is k
         assert_allclose(hb.matrix(actual).ravel(), expected)
 
@@ -163,11 +163,11 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
 def test_destructive_sandwich_accepts_the_local_bra_on_either_side():
     a, s, f = (hb.HilbertSpace(hb.Ket(), hb.Ket()) for _ in range(3))
     joint = (a & s) & f
-    field = hb.ket(a & f, np.array([1, .5j, -.2j, 2]))
+    field = hb.ket(np.array([1, .5j, -.2j, 2]), space=a & f)
     read = hb.dag(field)
     rng = np.random.default_rng(13)
     psi = rng.normal(size=8) + 1j * rng.normal(size=8)
-    rho = hb.density(hb.ket(joint, psi))
+    rho = hb.density(hb.ket(psi, space=joint))
     x = np.outer(psi, psi.conj())
     k = np.einsum('af,st->satf', np.array([[1, -.5j], [.2j, 2]]), np.eye(2)).reshape(2, 8)
     left, right = read @ rho, rho @ hb.dag(read)

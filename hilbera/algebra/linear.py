@@ -34,14 +34,14 @@ class _Linear:
     @property
     def _expression(self) -> Expression:
         if self._node is None:
-            raise SpaceError("unbound ket; assemble its HilbertSpace before using it in an expression")
+            raise SpaceError("declare this basis ket in a HilbertSpace before using it in an expression")
         return self._node
 
     def __repr__(self) -> str:
         if self._node is None:
-            return "Ket(unbound)"
+            return "Ket()"
         if self._node.source is OPEN:
-            return "Operator(contextual)"
+            return "Operator(joint space required)"
         return f"{type(self).__name__}({self.source!r} -> {self.target!r})"
 
     def __add__(self, other: _Linear) -> _Linear:
@@ -147,7 +147,7 @@ class Operator(_Linear):
         object.__setattr__(self, "_node", node)
 
     def __init__(self):
-        raise TypeError("construct an Operator with algebra or operator(matrix, source=..., target=...)")
+        raise TypeError("construct an Operator with Dirac algebra or operator(entries, source=...)")
 
     def __pow__(self, exponent: int) -> Operator:
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
@@ -325,16 +325,6 @@ def sqrt(value: Number | Scalar) -> Scalar:
 def log(value: Number | Scalar) -> Scalar:
     """The principal complex natural logarithm of a scalar."""
     return _scalar_unary("log", value)
-
-
-def abs(value: Number | Scalar) -> Scalar:
-    """The magnitude of a scalar."""
-    return _scalar_unary("abs", value)
-
-
-def conjugate(value: Number | Scalar) -> Scalar:
-    """The complex conjugate of a scalar."""
-    return _scalar_unary("conj", value)
 
 
 def time_coefficient(function: Callable[[float], Number]) -> Scalar:

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+from hilbera import Basis
 from hilbera import (
     Bra, DensityOperator, HilbertSpace, Ket, Operator, Scalar, SpaceError, dag, density,
     expectation, identity, ket, matrix, on, operator, partial_trace, reorder, scalar_value, swap, trace,
@@ -13,7 +14,7 @@ from hilbera import (
 
 def test_ordinary_kets_assemble_a_space_once():
     g, ep, em = Ket(), Ket(), Ket()
-    with pytest.raises(SpaceError, match="unbound"):
+    with pytest.raises(SpaceError, match="declare this basis ket"):
         dag(g)
     with pytest.raises(ValueError, match="twice"):
         HilbertSpace(g, g)
@@ -161,12 +162,12 @@ def test_alternative_coordinates_only_used_for_explicit_inspection():
     E = HilbertSpace(ep, em)
     ex, ey = (ep + em) / sqrt(2), (ep - em) / (1j * sqrt(2))
     py = ey @ dag(ey)
-    alternative = E.with_basis(ex, ey)
+    alternative = Basis(ex, ey)
     assert_allclose(matrix(py), [[0.5, -0.5], [-0.5, 0.5]])
     assert_allclose(matrix(py, source_basis=alternative, target_basis=alternative), np.diag([0, 1]), atol=1e-12)
     assert_allclose(matrix(py @ em), matrix(ey * (dag(ey) @ em)))
     with pytest.raises(ValueError, match="orthonormal"):
-        matrix(py, target_basis=E.with_basis(ep, ep))
+        matrix(py, target_basis=Basis(ep, ep))
 
 
 def test_explicit_matrix_import_is_copied_and_dimension_checked():
@@ -206,7 +207,7 @@ def test_density_construction_defers_trace_and_positivity_checks():
     with pytest.raises(SpaceError):
         density(a @ dag(other.basis[0]))
 
-    psi = ket(S, [1 / sqrt(2), 1j / sqrt(2)])
+    psi = ket([1 / sqrt(2), 1j / sqrt(2)], space=S)
     Y = 1j * (b @ dag(a) - a @ dag(b))
     assert expectation(psi, Y) == pytest.approx(1)
     assert expectation(density(psi), Y) == pytest.approx(1)

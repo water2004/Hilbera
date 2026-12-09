@@ -791,7 +791,7 @@ def test_fast_phase_at_a_jump_from_a_proper_krylov_subspace(environment):
     class Draws:
         random = staticmethod(iter([np.vdot(before, before).real, .25, .01]).__next__)
 
-    psi = hb.ket(space, np.pad(y, (0, dim-n)))
+    psi = hb.ket(np.pad(y, (0, dim-n)), space=space)
     end = hb.matrix(hb.evolve_once(psi, model, .027, rng=Draws())).ravel()
     expected = np.zeros(dim, complex)
     expected[n:2*n] = np.sqrt(rates) * before
@@ -892,7 +892,7 @@ def test_adaptive_multiple_jump_times_agree_with_piecewise_phases():
         random = staticmethod(iter([u for h in intervals for u in (math.exp(-h), .25)] + [.1]).__next__)
 
     psi = np.array([1., 1j]) / math.sqrt(2)
-    result = hb.evolve_once(hb.ket(space, psi), model, sum(intervals) + tail, start=start, rng=Draws(),
+    result = hb.evolve_once(hb.ket(psi, space=space), model, sum(intervals) + tail, start=start, rng=Draws(),
                             rtol=1e-11, atol=1e-13, backend="native", precision="fp64")
     t = start
     for index, h in enumerate((*intervals, tail)):
@@ -980,7 +980,7 @@ def test_stationary_diagonal_keeps_source_frequencies_until_phase_evaluation(env
     space = hb.HilbertSpace(hb.Ket(), hb.Ket(), hb.Ket())
     energies = np.array([1e8, 1e8 + .125, -1e8 - .75])
     model = hb.coherent(hb.operator(np.diag(energies), source=space, target=space))
-    psi = hb.ket(space, np.ones(3) / math.sqrt(3))
+    psi = hb.ket(np.ones(3) / math.sqrt(3), space=space)
     dt = .5
     expected = np.exp(-1j * dt * energies) / math.sqrt(3)
     tolerance = 2e-6 if environment[1] == "fp32" else 1e-13

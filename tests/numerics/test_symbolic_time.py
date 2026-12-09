@@ -7,8 +7,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from hilbera.algebra.expression import evaluate_scalar, expression_timed, scalar_modes, scalar_program, scalar_programs
-from hilbera.algebra.linear import Ket, conjugate, cos, dag, exp, harmonic, log, sin, sqrt, t, time_coefficient
-from hilbera.algebra.linear import abs as scalar_abs
+from hilbera.algebra.linear import Ket, cos, dag, exp, harmonic, log, sin, sqrt, t, time_coefficient
 from hilbera.algebra.spaces import HilbertSpace
 from hilbera.numerics import coordinates
 from hilbera.numerics.coordinates import at_time, matrix, scalar_value
@@ -18,7 +17,7 @@ from hilbera.numerics.lowering import numeric_value
 @pytest.mark.parametrize("time", [-0.75, 0.0, 1.25])
 def test_complex_scalar_arithmetic_and_functions(time):
     z = t + 2j
-    expr = exp(-z) + sin(2 * z) - cos(z / 3) + sqrt(z) - log(z) + scalar_abs(z) + conjugate(z)
+    expr = exp(-z) + sin(2 * z) - cos(z / 3) + sqrt(z) - log(z) + abs(z) + z.conjugate()
     expr += 2 ** t + z ** (1j + t) + 2 / z + dag(z)
     x = time + 2j
     expected = cmath.exp(-x) + cmath.sin(2 * x) - cmath.cos(x / 3) + cmath.sqrt(x) - cmath.log(x)
@@ -39,7 +38,7 @@ def test_scalar_inspection_validates_time_and_preserves_complex_branches():
     lower_side = complex(-1, -0.0)
     assert scalar_value(sqrt(lower_side)) == -1j
     assert scalar_value(log(lower_side)) == -cmath.pi * 1j
-    assert scalar_value(scalar_abs(lower_side)) == 1
+    assert scalar_value(abs(lower_side)) == 1
     assert scalar_value(abs(t + 2j), time=0) == 2
     assert scalar_value(t.conjugate(), time=2) == 2
 
@@ -54,7 +53,7 @@ def test_program_shares_structural_subexpressions_and_orders_registers():
         ("exp", (2,), 0j),
         ("add", (3, 3), 0j),
     ]
-    expr = scalar_abs(conjugate(log(sqrt(sin(t) / cos(-t) ** 2))))
+    expr = abs(log(sqrt(sin(t) / cos(-t) ** 2)).conjugate())
     code = scalar_program(expr._expression)
     assert {op for op, _, _ in code} == {
         "const", "time", "div", "pow", "neg", "conj", "sin", "cos", "sqrt", "log", "abs",
@@ -133,7 +132,7 @@ def test_fourier_affine_phases_have_analytic_amplitudes_and_exact_frequencies():
 
 def test_fourier_arithmetic_and_affine_cancellation():
     wave = exp(2j * t)
-    value = -(conjugate(wave) ** -2) / harmonic(3) + cos(t - t + 0.4)
+    value = -(wave.conjugate() ** -2) / harmonic(3) + cos(t - t + 0.4)
     modes = scalar_modes(value._expression)
     assert modes.keys() == {0, 1}
     assert modes[1] == -1
@@ -182,7 +181,7 @@ def test_plain_coordinate_import_freezes_column_major_bytes_without_numpy(monkey
     assert op._expression.args == (array("d", [1, 0, 3, 0, 0, 2, 4, -1]).tobytes(),)
     rows[0][0] = 99
     assert op._expression.args[0] != coordinates.frozen_matrix(rows, (2, 2))
-    ket = coordinates.ket(space, [2j, 3])
+    ket = coordinates.ket([2j, 3], space=space)
     assert ket._expression.args == (array("d", [0, 2, 3, 0]).tobytes(),)
     with pytest.raises(ValueError, match="rectangular"):
         coordinates.frozen_matrix([[1, 2], [3]], (2, 2))

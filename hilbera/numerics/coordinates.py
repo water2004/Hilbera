@@ -6,12 +6,20 @@ from array import array
 from functools import cache
 from math import isfinite
 from numbers import Number
+from typing import TYPE_CHECKING, overload
 
-from ..algebra.expression import Expression, evaluate_scalar, expression_timed
+from ..algebra.expression import Expression, evaluate_scalar, expression_timed, number
 from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_expression, from_node, real
 from ..algebra.placement import on, place, resolve_ambient
 from ..algebra.spaces import Basis, Space, require_space
 from .lowering import execution_for, lowerer, move_value, single_history
+
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from ..maps import OperatorMap
+    from .operator_space import OperatorSpace
 
 
 def _numpy():
@@ -96,29 +104,29 @@ def _sparse_entries(entries, expected_shape):
     return values, tuple(map(int, csr.indices)), tuple(map(int, csr.indptr)), expected_shape
 
 
-def ket(space: Space, coordinates) -> Ket:
-    """Import a ket in the declared basis of space, without normalization."""
+def ket(coordinates, *, space: Space) -> Ket:
+    """Import amplitudes of shape (n,) or (n, 1) in the declared basis, preserving norm."""
     require_space(space)
-    expected = (space.dim,)
+    column_shape = (space.dim, 1)
     if hasattr(coordinates, "__array__"):
         values = _numpy().asarray(coordinates)
-        if values.shape != expected:
-            raise ValueError(f"expected ket coordinates of shape {expected}, got {values.shape}")
-        columns = values.reshape((space.dim, 1))
+        if values.shape not in ((space.dim,), column_shape):
+            raise ValueError(f"expected ket coordinates of shape {(space.dim,)} or {column_shape}, got {values.shape}")
+        columns = values.reshape(column_shape)
     else:
         try:
             values = tuple(coordinates)
         except TypeError:
-            raise ValueError(f"expected ket coordinates of shape {expected}") from None
-        if len(values) != space.dim or any(not isinstance(v, Number) and hasattr(v, "__iter__") for v in values):
-            raise ValueError(f"expected ket coordinates of shape {expected}")
-        columns = [(value,) for value in values]
-    return from_expression(None, space, "array", (frozen_matrix(columns, (space.dim, 1)),))
+            raise ValueError(f"expected ket coordinates of shape {(space.dim,)} or {column_shape}") from None
+        columns = [(v,) for v in values] if all(isinstance(v, Number) for v in values) else values
+    data = _dense_entries(columns, column_shape, what="ket")[1]
+    return from_expression(None, space, "array", (data,))
 
 
-def operator(entries, *, source: Space, target: Space) -> Operator:
-    """Import a matrix with explicit domain and codomain, in their declared bases."""
+def operator(entries, *, source: Space, target: Space | None = None) -> Operator:
+    """Import a matrix in the declared endpoint bases; the default target is the source."""
     require_space(source)
+    target = source if target is None else target
     require_space(target)
     expected = (target.dim, source.dim)
     if callable(getattr(entries, "tocsr", None)):
@@ -166,16 +174,34 @@ def _basis_matrix(expressions, lower, freeze, exe):
     return change
 
 
+@overload
 def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_basis: Basis | None = None,
            target_basis: Basis | None = None, time: float | None = None,
-           backend=None, device=None, precision=None):
-    """Export coordinates. A space or source basis declares the input context.
+           backend=None, device=None, precision=None) -> NDArray: ...
 
-    The linear map determines its output; a target basis can specify that
-    endpoint explicitly. Kets retain the space in which they were constructed.
+
+@overload
+def matrix(value: OperatorMap, *, space: Space | None = None, layout: OperatorSpace | None = None,
+           backend=None, device=None, precision=None) -> NDArray: ...
+
+
+def matrix(value, *, space=None, backend=None, device=None, precision=None, **coordinates) -> NDArray:
+    """Export a detached two-dimensional NumPy array in the chosen precision.
+
+    Rows are output coordinates, columns are input coordinates. Hilbert values
+    take source_basis, target_basis and time. A finite operator map takes a
+    density-coordinate layout and exports its full matrix in those coordinates.
     """
-    if not isinstance(value, (Ket, Bra, Operator)):
-        raise TypeError("matrix requires a ket, bra, or operator")
+    if isinstance(value, (Ket, Bra, Operator)):
+        return _hilbert_matrix(value, space, backend, device, precision, **coordinates)
+    from ..maps import OperatorMap
+
+    if isinstance(value, OperatorMap):
+        return value._matrix(space=space, backend=backend, device=device, precision=precision, **coordinates)
+    raise TypeError("matrix requires a ket, bra, operator, or operator map")
+
+
+def _hilbert_matrix(value, space, backend, device, precision, *, source_basis=None, target_basis=None, time=None):
     if any(basis is not None and not isinstance(basis, Basis) for basis in (source_basis, target_basis)):
         raise SpaceError("coordinate basis does not belong to this space")
     if source_basis is not None:
@@ -207,12 +233,15 @@ def matrix(value: Ket | Bra | Operator, *, space: Space | None = None, source_ba
     return result
 
 
-def scalar_value(value: Scalar, *, time: float | None = None, backend=None, device=None, precision=None) -> complex:
+def scalar_value(value: Number | Scalar, *, time: float | None = None, backend=None, device=None, precision=None) -> complex:
     """Inspect a scalar; coordinate-derived terms reduce on their owning runtime."""
-    if not isinstance(value, Scalar):
-        raise TypeError("scalar_value requires a scalar expression")
     if time is not None:
         time = real(time, "time")
+    if not isinstance(value, Scalar):
+        result = number(value)
+        if backend is not None or device is not None or precision is not None:
+            execution_for(backend=backend, device=device, precision=precision)
+        return result
     expr = value._expression
 
     @cache
