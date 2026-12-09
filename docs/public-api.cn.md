@@ -1,6 +1,7 @@
 # 公共 API 参考
 
-Hilbera 用具有身份的 Hilbert 空间、Dirac 代数、生成元、测量仪器和算符映射表达有限维量子力学。所有普通计算都自动准备数值执行。
+Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量仪器描述有限维量子系统。
+数值计算自动准备。当前入口共 54 个导出名；完整迁移表见[物理空间重构](physical-space.cn.md)。
 
 ```python
 import hilbera as hb
@@ -9,147 +10,217 @@ a0, a1, b0, b1 = (hb.Ket() for _ in range(4))
 A, B = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
 Xa = a0 @ hb.dag(a1) + a1 @ hb.dag(a0)
 Zb = b0 @ hb.dag(b0) - b1 @ hb.dag(b1)
-H = hb.MHz(0.4 * Xa + 0.2 * Zb + 0.1 * (Xa @ Zb))
-psi = hb.evolve(a0 & b1, hb.coherent(H), hb.ns(100))
+H = hb.MHz(.4 * Xa + .2 * Zb + .1 * (Xa @ Zb))
+assert A & B == B & A
+psi = hb.evolve(b1 & a0, hb.coherent(H), hb.ns(100))
 H_coordinates = hb.matrix(H, space=A & B)
 ```
 
-完整可运行流程包括两个自旋、含时驱动、直和能级、单次随机演化、破坏性测量、带权分支及线性方程求解。[通用示例](../examples/public_api.py)
+[完整可运行示例](../examples/public_api.py)包含两个自旋、含时驱动、直和能级、光场
+插入、单次随机演化、破坏性测量、带权分支和线性求解。
 
-## 数学对象
+## 数学对象及身份
 
-| 对象 | 构造与意义 | 公开数学信息 |
+| 对象 | 构造与含义 | 数学信息 |
 | --- | --- | --- |
-| `Space` | 所有 Hilbert 空间的公共类型，用于类型判断 | `dim` |
-| `HilbertSpace` | `HilbertSpace(*kets)` 声明一组正交归一基矢及独立的物理空间身份 | `basis`、`dim` |
-| 复合空间 | `A & B` 为有序张量积，`A \| B` 为有序直和 | `left`、`right` 均为子空间，`dim` 为维数 |
-| 直和包含映射 | `S.inclusion(0)`、`S.inclusion(1)` 将左、右子空间分别嵌入 `S` | 返回具有确定端点的 `Operator` |
-| `Basis` | `Basis(*vectors)` 为已有空间选择完整坐标基，空间由基矢取得，数值导出时检查正交归一性 | `space`、`vectors` |
-| `Ket` | `Ket()` 声明尚待加入 HilbertSpace 的基矢标签，`ket(...)` 导入已有空间中的坐标 | `space`、`source`、`target` |
-| `Bra` | `dag(psi)`，表示态矢的伴随 | `space`、`source`、`target` |
-| `Operator` | Dirac 代数或 `operator(...)` 构造线性算符 | `source`、`target` |
-| `Scalar` | 内积、符号时间和标量函数得到的复标量表达式 | `.conjugate()`，支持 Python `abs(...)` |
-| `DensityOperator` | `density(psi)` 构造外积，`density(X)` 将方算符声明为密度候选 | `space`、`source`、`target` |
-| `Dynamics` | `coherent(H)`、`dissipator(L)` 及其相加得到生成元 | `hamiltonian`、有序 `channels`，已知时的 `space` |
-| `Instrument` | `Instrument({label: K, label2: (K1, K2)})` 规定可观测结果及 Kraus 分组 | 只读 `outcomes`、`source`、`target`、`refine()` |
-| `MeasurementOutcome` | 全部测量结果中的不可变记录 | `outcome`、`probability`、`state` |
-| `OperatorMap` | 作用于算符的线性映射，由以下映射构造函数生成 | `source`、`target`、`source_layout`、`target_layout` |
-| `OperatorSpace` | `OperatorSpace(H)` 为完整算符坐标，`blocks=` 选择直和的分块对角子空间 | `space`、`blocks`、`dim`、只读 `indices`、`encode`、`decode` |
+| `Space` | 所有 Hilbert 空间及标量张量单位的共同类型 | `dim` |
+| `HilbertSpace` | `HilbertSpace(*kets)` 声明独立物理身份和正交归一基矢 | `basis`、`dim` |
+| 张量空间 | `A & B`，因子排列和括号不影响物理身份 | `parts`、`dim` |
+| 直和空间 | `A | B`，互斥扇区排列和括号不影响物理身份 | `parts`、`dim`、`inclusion(sector)` |
+| 包含映射 | `S.inclusion(A)`，以扇区或子直和的身份指定实际包含 | 确定的 `source`、`target` |
+| `Basis` | `Basis(*vectors)`，已有物理空间的一组有序坐标基 | `space`、`vectors` |
+| `Ket` | `Ket()` 声明未归属的基矢；代数和 `ket` 得到一般态矢 | `source` 为标量张量单位，`target` 和 `space` 为 H |
+| `Bra` | `dag(psi)`，H 到标量张量单位的映射 | `source`、`target`、`space` |
+| `Operator` | 普通代数或 `operator` 构造 H 到 K 的一般线性映射 | `source`、`target` |
+| `Scalar` | 内积、含时系数、完全收缩后的复标量 | `source`、`target` 均为张量单位，`.conjugate()` |
+| `DensityOperator` | `density(psi)` 或 `density(X)`，保留原权重的密度候选 | `space`、`source`、`target` |
+| `Dynamics` | `coherent(H)`、`dissipator(L)` 和加法得到的生成元 | `hamiltonian`、按声明顺序的 `channels`、已知时的 `space` |
+| `Instrument` | 按可分辨结果分组的 Kraus 映射 | 只读 `outcomes`、自然 `source/target`、`refine()` |
+| `MeasurementOutcome` | 结果记录 | `outcome`、`probability`、归一化 `state` |
+| `OperatorMap` | 算符空间之间的线性映射 | `source/target`、`source_layout/target_layout` |
+| `OperatorSpace` | 完整 End(H) 或指定分块子空间的坐标 | `space`、`blocks`、`dim`、`indices`、`encode/decode` |
 
-每次 `HilbertSpace` 声明产生独立身份。同维空间之间的转换需要实际的映射。每个原始 Ket 只能加入一个空间。组合表达式的总空间由输入态或计算参数确定，直接读取其端点也需要足够的空间信息。标量端点使用 `None`，例如 Ket 的定义域和 Bra 的值域。
+原始空间以持久的独立身份判等，维数相同不代表空间相同。`A & A` 不能创造两个
+系统，会报错。直和允许不同扇区共享身份，例如 `(G & N) | (E & N)`；相同扇区
+`A | A` 不能无声复制。张量积和直和之间不自动使用分配律判等。
 
-`density(...)` 保留原来的迹。`evolve`、`sample_evolution`、`measure`、`measurement_outcomes`、`expectation` 在使用态时要求归一化及相应的物理约束。带权条件分支可直接交给 `OperatorMap`、`trace`、`matrix` 和 `partial_trace`。从分支取得归一化条件态可以显式计算 `density(X / trace(X))`，此操作要求分支权重大于零。
+复合对象的 `parts` 是规范化的组成，不是用户需要管理的物理左右顺序。没有公开
+left/right、整数轴选择或 reorder。不同顺序构造的同一联合态可以直接相加、作用、
+演化和测量。独立基矢只能在首次 HilbertSpace 声明时获得一次物理归属。
 
-## 代数和空间作用
+标量端点现在返回真正的张量单位对象，显示为 `UNIT`，不再返回 None。它与
+`HilbertSpace(Ket())` 这种有身份的一维物理空间不同。常规计算无需单独导入单位
+对象；例如 `f.source` 已给出 Ket 的标量定义域，`kraus_map(f) @ 1` 可以直接制备。
 
-| 写法 | 数学意义 |
+## 线性映射及局域作用
+
+| 写法 | 含义 |
 | --- | --- |
-| `A + B`、`A - B`、`-A` | 相同最终端点上的线性组合 |
-| `A @ B` | 从右到左复合，独立局域自由度由最终系统空间自动扩展 |
-| `ket @ bra`、`bra @ ket` | 外积和内积 |
-| `c * A`、`A / c` | 标量乘除，Dirac 表达式允许含时 `Scalar` |
-| `A ** n` | 非负整数次幂，要求相同输入输出空间 |
-| `dag(A)` | 伴随，交换定义域和值域 |
-| `psi & phi`、`psi \| phi` | 态矢的张量积和直和堆叠，Bra 同样适用 |
-| `identity(H)`、`zero(H)` | 指定空间上的恒等算符和零算符 |
-| `reorder(source, target, order=...)` | 显式重排张量因子，`order` 按输出顺序列出输入因子编号，缺省保持顺序并允许重新分组 |
-| `swap(A, B)` | 从 `A & B` 到 `B & A` 的交换映射 |
+| `X + Y`、`X - Y`、`-X` | 相同最终端点的线性组合 |
+| `X @ Y` | 从右到左复合，已有物理上下文决定合法局域扩展 |
+| `a @ dag(b)` | 从 b.space 到 a.space 的外积映射 |
+| `dag(a) @ b` | 同一空间上的内积；不同物理空间不能假装成内积 |
+| `c * X`、`X / c` | 数值或符号 Scalar 的乘除 |
+| `Scalar @ X`、`X @ Scalar` | 张量单位的局域作用，按标量乘法处理 |
+| `Operator ** n` | 非负整数幂，必须具有或能够确定同一输入、输出空间 |
+| `dag(X)` | 交换映射端点并取伴随 |
+| `a & b`、`a | b` | 显式乘积态或直和态；Bra 同样支持 |
+| `identity(H)`、`zero(H)` | 有明确数学空间的恒等和零映射 |
 
-显式选定作用范围使用 `on(value, space, *, target=..., axes=...)`。它接受普通算符、Bra 和 OperatorMap。对于 OperatorMap，第二个参数也可以是 OperatorSpace。`axes` 是严格递增的张量因子编号元组，用于选择同一空间的重复出现。重复直和扇区由 `inclusion(index)` 选定。
-
-例如对 A 上的方算符 X，取 `S = A | B`，`on(X ** 0, S)` 是 A 扇区的投影，`on(X, S) ** 0` 是 S 的恒等算符。确定范围会影响随后代数运算的意义。
+普通算符不提供 `&` 或 `|`。多个独立局域算符的和与积仍需要实际联合空间确定
+张量积或直和结构，不能仅凭局域项猜测。这个信息通常已由输入态提供。
+Scalar 的幂继续接受数值或符号 Scalar 指数，不受算符整数幂的限制。
 
 ```python
 vacuum, photon = hb.Ket(), hb.Ket()
 field = hb.HilbertSpace(vacuum, photon)
-read = hb.on(hb.dag(photon), A & field)
-insert = hb.dag(read)
+joint = vacuum @ psi
+matter = hb.dag(vacuum) @ joint
+J = vacuum @ hb.identity(A & B)
+K = hb.dag(J)
+rho_joint = hb.kraus_map(vacuum) @ hb.density(psi)
+rho_branch = hb.kraus_map(hb.dag(photon)) @ rho_joint
 ```
 
-`read` 的输入为 `A & field`，输出为 A。`insert` 保留 A 的所有振幅并插入光子态。矩形算符可用 `target=output` 明确输出总空间。OperatorMap 的输出必须具有存活的 Hilbert 空间。
+J 的定义域是 A&B，值域是 A&B&field，K 反向收缩。旁观自由度的全部相干保留。
+插入已存在的同一自由度会报错。销毁该自由度以后，可以再用同一身份插入。
 
-## 数值导入和导出
+公开 `on` 已删除。普通计算使用其输入空间；需要固定一般矩形外端点时，用实际
+恒等映射构成 `identity(T) @ X @ identity(S)`。直和中明确的投影是
+`J_A @ dag(J_A)`，其中 `J_A = S.inclusion(A)`。局域 `X**0` 在 S 上扩展得到
+A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 
-| 操作 | 坐标及返回值 |
+对于共享 N 的两个扇区，裸 `Nop` 不自动复制到两处。选择 G 扇区使用
+`Jg @ Nop @ dag(Jg)`，其中 `Jg = S.inclusion(G & N)`。若仍有多个实际合法作用，
+会要求补充数学端点或扇区信息。[详细端点规则](operator-binding.cn.md)
+
+旧 `swap(A, B)` 只代表坐标重排，现已移除。真正的交换量子门可以用明确对应的
+基矢构造，例如 `sum(|j_A,i_B><i_A,j_B|)`；同维数本身不指定这种对应关系。
+
+## 数值导入、导出及偏迹
+
+| 调用 | 坐标和结果 |
 | --- | --- |
-| `ket(entries, *, space=H)` | 接受 `(n,)` 或 `(n, 1)` 坐标，返回 Ket |
-| `operator(entries, *, source=H, target=K)` | 接受 `(dim(K), dim(H))` 的密集或 SciPy 稀疏矩阵，省略 target 时使用 H |
-| `operator_map(entries, *, source=H, target=K)` | 接受算符坐标矩阵，完整布局的形状为 `(dim(K)**2, dim(H)**2)`，端点也可传 OperatorSpace |
-| `matrix(psi)`、`matrix(bra)`、`matrix(X)` | 返回独立的二维 NumPy 数组，形状分别为 `(n, 1)`、`(1, n)`、`(m, n)` |
-| `matrix(E)` | 返回输入、输出算符坐标之间的二维 NumPy 数组 |
-| `scalar_value(z, time=...)` | 返回 Python complex，接受有限普通数值或 Scalar |
-| `trace(X, space=...)` | 返回 Python complex，保留未归一化迹 |
-| `expectation(state, X)` | 对归一化态计算期望值，局域可观测量从输入态取得总空间 |
-| `partial_trace(X, over=...)` | 对方算符线性收缩指定张量子树，Ket 输入按外积处理，保留输入权重 |
-| `density_diagnostics(rho)` | 返回 `trace`、`hermiticity_error`、Hermitian 部分的 `minimum_eigenvalue` |
-| `at_time(H, time, space=...)` | 固定算符的含时系数，返回保持结构的算符 |
+| `ket(entries, space=H, basis=None)` | 导入 `(n,)` 或 `(n,1)` 幅度，保留范数 |
+| `operator(entries, source=H, target=K, source_basis=None, target_basis=None)` | 导入矩形密集或稀疏坐标；省略 K 使用 H |
+| `operator_map(entries, source=H, target=K)` | 导入列堆叠超算符坐标，端点可使用 OperatorSpace |
+| `matrix(psi/bra/X)` | 导出独立二维 NumPy 数组，行对应输出、列对应输入 |
+| `matrix(E)` | 导出 OperatorMap 的算符坐标矩阵 |
+| `scalar_value(z, time=...)` | 返回 Python complex，支持普通有限数值和 Scalar |
+| `trace(X, space=...)` | 方映射的迹，支持 Scalar，保留权重 |
+| `expectation(state, X)` | 归一化物理态的平均值，输入态提供局域观测量的系统 |
+| `partial_trace(X, over=H)` | 按 H 的物理身份收缩完整张量因子子集，可不相邻 |
+| `density_diagnostics(rho)` | 迹、Hermitian 误差及 Hermitian 部分最小本征值 |
+| `at_time(X, time, space=...)` | 固定普通算符的含时系数，保留结构 |
 
-`partial_trace(X, over=H)` 要求 H 在联合空间中唯一出现为一个张量子树。重复出现时，非空元组 `over=(0, 1)` 按空间树先取左子树，再取其右子树。该操作保留至少一个 Hilbert 自由度，整个算符的收缩使用 `trace(X)`。Ket 或 DensityOperator 输入返回 DensityOperator，普通 Operator 输入返回普通 Operator。
+原始默认坐标按基矢声明顺序；组合默认坐标按持久身份及组成结构规范排序。
+`A & B` 与 `B & A` 的默认数组坐标相同。需要 B 在外层、A 在内层的数值排列时，
+直接使用 `Basis(*(b & a for b in B.basis for a in A.basis))`。导出传
+`target_basis=` 或 `source_basis=`；导入使用相应 Basis，一次转换到统一内部坐标。
+`ket(matrix(psi), space=psi.space)` 是默认坐标往返。
 
-数值导入复制输入数据并检查形状、数值类型及有限性。`matrix` 的数组精度由所选执行环境确定，为 `complex64` 或 `complex128`。调用 `ket(matrix(psi), space=psi.space)` 可导回同一坐标。
+`matrix` 对 Hilbert 线性映射接受 `space=`、`source_basis=`、`target_basis=` 和
+`time=`。例如 `matrix(vacuum, space=A)` 显式导出 A 到 A&field 的插入矩阵。
+对 OperatorMap 接受 `space=` 或 `layout=`；传播区间已保存在映射中，不能另传
+瞬时时间或 Hilbert Basis。Scalar 使用 scalar_value，不强制生成 1×1 矩阵。
 
-Hilbert 空间导出接受 `source_basis=`、`target_basis=` 和瞬时时间 `time=`。`space=` 指定本次求值的总输入空间。Ket 可用 `target_basis` 选择坐标。局域 Bra 在联合空间中收缩后，可以用 `target_basis` 选择存活输出的坐标。
+数值导入复制输入并校验形状、类型和有限性。替代 Basis 校验正交归一性。
+导出数组精度为所选环境的 complex64 或 complex128。不同数组不能因数学空间
+相等而被当作同一坐标；导入时指定 Basis 正是其坐标契约。
 
-OperatorMap 导出接受 `space=` 或 `layout=`。传播时间由 `evolution_map` 的区间确定。两类导出分别检查其适用参数，错误的参数直接报错。
+偏迹不接受整数轴或树路径。`over=A & C` 可以收缩 A&B&C 中的 A 和 C。
+普通 Operator 输入返回普通 Operator；Ket 或密度输入返回密度候选。权重保持不变。
+收缩全部自由度得到 Scalar，使用 scalar_value 或 trace 读取。对于直和中的一个
+共享因子，先声明相应扇区映射；偏迹不擅自把跨扇区共同自由度视为全局张量因子。
 
-`OperatorSpace.encode(X, check=True, ...)` 返回按列堆叠的一维坐标。`decode(coords)` 返回普通算符。完整布局维数为 `n**2`，分块布局维数为各块维数平方之和。分块必须按声明顺序覆盖直和。默认拒绝有非零块间相干的输入，显式 `check=False` 对输入做分块对角投影。映射复合允许将分块坐标无损扩展到更完整坐标。
+`OperatorSpace(H, blocks=(A | C, B))` 可以表达 H=A|B|C 的非连续分块。
+blocks 必须恰好覆盖各扇区一次；分块列表顺序是数值坐标顺序，包含在布局及缓存
+身份中。encode 默认拒绝块外相干；`check=False` 明确请求分块投影。decode
+补零恢复普通方算符。完整布局使用列堆叠，维数 n²；分块布局维数为各块维数平方
+之和。UNIT 上的布局支持 Scalar 的 encode/decode。
 
-显式 `matrix(E)` 和 `solve(E, B)` 会构造超算符矩阵。完整 n 维系统的超算符有 `n**4` 个元素。普通 `E @ X` 按构成它的各个作用计算，继续使用局域、稀疏、分块和批量执行能力。
+显式 `matrix(E)` 或 `solve(E,B)` 会请求完整算符坐标矩阵。n 维系统的完整
+超算符有 n⁴ 个元素，常规 `E @ X` 继续使用分阶段、局域、稀疏及批量作用。
 
-## 动力学、时间和单位
+## 动力学与测量
 
-| 量或参数 | 契约 |
+| 参数或调用 | 契约 |
 | --- | --- |
-| Hamiltonian `H` | 传给 `coherent` 的是 `H/ħ`，单位 rad/µs |
-| `MHz(x)` | 将 `H/h` 的 MHz 数值、Scalar 或 Operator 乘以 `2π` |
-| `ns(x)` | 纳秒除以 1000，得到 µs |
-| `duration` | 相对时长，有限且非负，单位 µs |
-| `start`、`t`、`breakpoints` | 绝对时刻，单位 µs，breakpoints 严格位于本区间内部 |
-| `max_step` | 正的最大积分步长，单位 µs |
-| `rtol`、`atol` | 正的相对和绝对误差容限，FP64 缺省 `1e-9`、`1e-11`，FP32 缺省 `3e-5`、`3e-7` |
-| 衰减率 `gamma` | 单位 µs⁻¹，以 `sqrt(gamma) * K` 传入 dissipator |
+| `coherent(H)` | H/ħ，单位 rad/µs |
+| `dissipator(L)` | 一个独立通道；L 包含平方根跃迁率，单位 µs⁻¹/² |
+| `MHz(x)` | H/h 的 MHz 数值、Scalar 或 Operator 乘以 2π |
+| `ns(x)` | 纳秒除以 1000，转为 µs |
+| `duration` | 有限、非负相对时长 |
+| `start`、`t`、`breakpoints` | 绝对时刻，单位 µs；breakpoints 严格位于区间内部 |
+| `max_step` | 正的最大积分步长 |
+| `rtol/atol` | FP64 默认 1e-9/1e-11，FP32 默认 3e-5/3e-7 |
+| `evolve(state, model, duration, ...)` | 确定性末态；纯态相干演化返回 Ket，耗散演化或显式 layout 返回密度 |
+| `sample_evolution(state, model, duration, rng=..., ...)` | 单次随机末态，保留输入的纯态或密度表示 |
+| `evolution_map(model, duration, no_jump=..., space=..., layout=..., ...)` | 保留权重的一般线性作用，可从输入自动取得系统 |
+| `measure(state, instrument, rng=...)` | `(label, normalized_state)` |
+| `measurement_outcomes(state, instrument)` | 按结果声明顺序返回全部 MeasurementOutcome |
 
-`coherent(H)` 加入 Hamiltonian 项，`dissipator(L)` 加入一个 Lindblad 通道。`dissipator(L1 + L2)` 先相加跃迁振幅，保留干涉。`dissipator(L1) + dissipator(L2)` 声明两个按顺序保存的独立通道。
+`dissipator(L1 + L2)` 先加振幅，再形成耗散项，保留交叉干涉。
+`dissipator(L1) + dissipator(L2)` 则保留两个独立、有序通道。`no_jump=L` 或
+`no_jump=i` 选择省略的回收项，损失项仍保留；多个选择器可用可迭代对象。
+同一振幅重复声明时必须用原始通道序号，不能据空间排列调整通道顺序。
 
-| 调用 | 输入与输出 |
+`exp/sin/cos/sqrt/log`、Python `abs`、`.conjugate()` 和 `harmonic(omega)`
+构造 Scalar，原生求值保留。`time_coefficient(f)` 的 Python 回调只支持 CPU
+和 QuTiP，CUDA 明确报错。时间及相位保持双精度。
+
+Instrument 的单项或多项 Kraus 可以是 Ket、Bra、Operator、Scalar 或有限数值。
+同一仪器中所有结果的 Kraus 项必须有共同输出空间；不支持按标签改变剩余物理
+空间。完整性在测量时检查。`Instrument.refine()` 返回
+把每个 Kraus 项分开的新仪器，标签变为 `(label,index)`。
+
+可能结果的条件态已归一化。完全破坏性测量的可能结果返回值为 1 的 Scalar，零概率
+结果返回 None。归一化单位标量也可作为制备仪器的输入。分支映射返回原始权重，
+这与条件态的归一化严格区分。
+
+完整 Bra 收缩的 Scalar 是复振幅；完整 Kraus 收缩的 Scalar 是算符上的分支权重。
+`density(Scalar)` 将它视为 UNIT 上已有的算符并保留原值，不自动取模平方。
+Scalar 可继续用于测量和算符映射；`evolve`、`sample_evolution` 的态输入仍为
+Ket 或 DensityOperator，不提供空系统动力学入口。
+
+## 算符空间映射
+
+| 操作 | 数学意义 |
 | --- | --- |
-| `evolve(state, model, duration, ...)` | 确定性末态，纯态相干演化返回 Ket，耗散或显式 layout 返回 DensityOperator，密度输入保持密度表示 |
-| `sample_evolution(state, model, duration, rng=..., ...)` | 一次随机实现的末态，Ket 输入返回 Ket，密度输入返回 DensityOperator |
-| `evolution_map(model, duration, no_jump=..., ...)` | 线性算符映射，保持任意输入算符的线性权重 |
+| `kraus_map(K, source=..., target=...)` | X → Σ KXK†，可插入或收缩自由度 |
+| `instrument_map(instrument, label, source=..., target=...)` | 指定结果的带权分支 |
+| `identity_map(H)`、`identity_map()` | 完整或指定布局的恒等映射，缺省由输入确定 |
+| `E2 @ E1` | 按先 E1 后 E2 的顺序复合 |
+| `E1 ± E2`、`c * E`、`E/c`、`-E` | 一般线性组合，c 为有限普通复数 |
+| `E @ X`、`apply(E, X, backend=..., device=..., precision=...)` | 普通算符或 Scalar 上的线性作用，保留权重 |
+| `solve(E, B, space=..., layout=..., ...)` | 求 E(X)=B，要求所选坐标矩阵方形且可逆 |
 
-以上三个入口都支持 `start`、`breakpoints`、`max_step`、`rtol`、`atol` 及执行环境。`evolution_map` 可以从作用对象取得空间。`no_jump=L`、`no_jump=i` 或它们的可迭代组合选择省略回收项的通道，损失项继续作用。索引按原声明顺序从零开始，振幅必须唯一对应一个通道，重复使用同一振幅时使用索引。
+构造时可用 Space 或 OperatorSpace 声明端点。先在 A 上构造有限演化映射再扩展
+到 A|B，会只保留 A 扇区；在 A|B 上演化局域生成元则保留 B 的单位演化与相干。
+端点声明承担这个数学区别，不需要另一次空间绑定。
 
-`exp`、`sin`、`cos`、`sqrt`、`log` 接受普通数值和 Scalar，并返回符号 Scalar。`sqrt` 和 `log` 使用主复值。Python `abs(z)` 和 `z.conjugate()` 同时适用于普通复数与 Scalar。`harmonic(omega)` 表示 `exp(1j * omega * t)`，omega 单位为 rad/µs。`time_coefficient(f)` 接受 `f(absolute_time)`，原生 CPU 和 QuTiP 支持回调，CUDA 要求可编译的符号时间表达式。
+已声明在受限分块 OperatorSpace 上的有限映射，不自动补全到额外旁观系统。
+需要相应分块计算时，在映射构造处明确提供总系统的分块布局。
 
-## 测量与一般线性映射
+一般映射返回普通 Operator，完全收缩返回 Scalar；完整恒等映射在无环境覆盖时
+可原样返回输入。`density(X)` 不改变迹，归一化态计算在使用时验证正性和单位迹。
+从非零带权分支取得归一化密度可显式使用 `density(X / trace(X))`。
 
-`measure(state, instrument, rng=...)` 返回 `(label, conditional_state)`，`measurement_outcomes(...)` 按结果声明顺序返回 MeasurementOutcome 元组。条件态已经归一化。不可能结果的 state 为 None，耗尽全部自由度的破坏性测量也返回 None。在 measurement_outcomes 的记录中，可由 probability 区分这两种情况。一个结果含多个 Kraus 算符时对其贡献求和，纯输入可以得到混合条件态。
+## 执行环境、保存和错误
 
-`Instrument.refine()` 将每个 Kraus 项定义为独立观测结果，标签成为 `(label, index)`。它改变测量可分辨的结果，适用于需要这一测量模型的情形。
+`configure` 仅修改给定项。内置 backend 为 native、cuda、qutip；QuTiP 只使用
+FP64。每次操作先取显式设置，再取唯一驻留输入设置，最后取全局默认。device
+单独给出时选择 CUDA。冲突、不可用后端和不支持的精度明确报错。
 
-| 映射操作 | 数学作用 |
-| --- | --- |
-| `kraus_map(K)`、`kraus_map((K1, K2))` | `X → Σ K X K†`，允许未归一化及一般复算符 |
-| `instrument_map(instrument, label)` | 取指定结果的带权分支映射 |
-| `identity_map(H)`、`identity_map()` | 算符上的恒等映射，后者从输入取得空间 |
-| `E2 @ E1` | 先执行 E1，再执行 E2 |
-| `E1 + E2`、`E1 - E2`、`c * E`、`E / c`、`-E` | 一般线性映射代数，系数为有限普通复数，除数须非零 |
-| `E @ X` | 返回 Operator，保留结果的迹和完整复数坐标。恒等映射可以直接返回原输入 |
-| `apply(E, X, backend=..., device=..., precision=...)` | 同一作用的显式执行环境入口 |
-| `solve(E, B, space=..., layout=..., ...)` | 求 `E @ X = B`，返回普通 Operator，要求所选坐标中方阵且可逆 |
+`transfer` 显式迁移数值对象，不改变权重、空间身份或规范坐标。`synchronize`
+等待设备完成。`configure(cpu_threads=n)` 与 `cpu_threads()` 管理、读取已有
+BLAS 线程策略；oneMKL/OpenBLAS 选择规则保持。随机流属于各执行环境，seed
+只重置选定流；显式 rng.random() 必须返回 [0,1) 中有限实标量。
 
-一般映射的输出按普通算符处理。完整恒等映射在沿用输入环境时直接返回原对象，因此 DensityOperator 输入会保留其类型。正性、保迹性或概率解释由具体的构造决定。固定的 Scalar 系数可以先用 `scalar_value` 求值后乘到有限时间映射上。
+符号对象图可序列化，持久身份和坐标关联得以保存。与模型关联的通道选择器应一起
+保存。空间格式已版本化，旧有序空间 pickle 明确拒绝，需要重新声明物理空间并按
+原坐标 Basis 导入。驻留 Runtime 资源不直接 pickle，先导出数组并保存对应空间。
 
-## 执行环境与错误
-
-`configure(backend="native", precision="fp64", seed=7)` 更新给定的全局默认项。内置 backend 名称为 `"native"`、`"cuda"`、`"qutip"`。QuTiP 使用 FP64。`device` 仅为 CUDA 的非负设备编号，单独指定 device 会选择 CUDA。
-
-每项设置按本次显式参数、输入驻留数值、全局默认的顺序取得。输入有冲突时显式给出冲突的设置。构造映射阶段指定的设置属于该阶段的数学计算约定，外层 `apply`、`matrix`、`solve` 的设置决定其余阶段及最终结果的环境。
-
-`transfer(value, ...)` 返回已经驻留的数值叶子的迁移或精度转换结果，保留数学结构及权重。省略目标设置时迁移到全局默认。尚未求值的符号表达式在数值调用时选择环境。`synchronize(...)` 等待选定环境完成工作。`configure(cpu_threads=n)` 设置进程内 Hilbera 的 BLAS 线程上限，`cpu_threads()` 读取它。Intel oneMKL 与 OpenBLAS 的选择由已有后端规则完成。
-
-每个 backend、device、precision 环境有连续随机流，`seed` 重置所选流。`sample_evolution` 和 `measure` 还接受具有 `random()` 的显式 RNG，其每次返回值应为 `[0, 1)` 中的有限实数标量。布尔值、复数和数组均会报错。需要自定义求解器时，通过 `hilbera.backends.Backend` 扩展动力学接口。[后端契约](architecture.md#numerical-boundary)
-
-空间不兼容和位置歧义抛出 `SpaceError`，形状、数值和参数错误抛出 TypeError 或 ValueError，数值求解或后端不可用抛出有说明的运行时错误。显式选择不支持的精度或后端会报错。
-
-所有已构成的数学对象按不可变值使用，导出的 NumPy 数组独立于内部数据。Ket 标签在加入 HilbertSpace 时取得一次空间身份。符号模型可序列化，相关模型、符号态和通道选择器应作为一个对象图一起保存。对数值演化得到的驻留态，先用 `matrix` 导出坐标并连同空间声明保存，恢复时使用 `ket` 或 `operator`，密度态再用 `density` 声明。驻留 Runtime 资源本身不支持 pickle，数值缓存由执行层管理。完整迁移关系和本轮验证边界见审查记录。[公共 API 审查](public-api-audit.cn.md)
+SpaceError 表示物理端点不兼容或真实歧义；TypeError/ValueError 表示类型、坐标
+或参数不合法；执行环境和数值求解失败提供运行时错误。自定义后端仍使用
+`hilbera.backends.Backend`。[架构和数值边界](architecture.md)

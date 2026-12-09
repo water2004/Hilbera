@@ -1,234 +1,208 @@
 # Architecture
 
-Hilbera implements finite-dimensional quantum mechanics. A model supplies
-the spaces, Hamiltonian terms, collapse decomposition, and instruments. The
-caller supplies time intervals and decides what to do with a measurement
-result. A new experiment should compose these parts using ordinary Python.
+Hilbera implements finite-dimensional quantum mechanics. Models supply physical
+spaces, linear maps, Hamiltonians, ordered collapse channels and instruments.
+Callers choose intervals and interpret measurement results. Numerical arrays
+are coordinates of these mathematical objects, not their physical identities.
 
 ## Public mathematical boundary
 
-The public mathematical interface is collected in `hilbera.__all__`. Spaces
-carry physical identity. Dirac expressions carry their local domains and
-codomains. A state or explicit calculation space supplies the complete
-system for local actions. Primitive spaces are declared with
-`HilbertSpace(*kets)`, ordered composites with `&` and `|`, and
-alternative coordinates with `Basis(*vectors)`. Both composite types
-expose `left` and `right` child spaces. A direct sum supplies its canonical
-injections through `inclusion(0)` and `inclusion(1)`.
+The public interface is collected in `hilbera.__all__`. A primitive
+`HilbertSpace(*kets)` declares an independent physical identity and an
+orthonormal basis. Tensor `&` and sum `|` composites are associative and
+commutative within their own composition kind. Neither distributes into the
+other as an identity rule. Their `.parts` give identified components; there
+is no public left/right tree, axis selector, reordering map or generic `on`.
+A direct sum exposes `S.inclusion(sector)` by the sector's physical identity.
 
-Numerical imports use `ket(entries, space=H)`,
-`operator(entries, source=H, target=K)`, and
-`operator_map(entries, source=H, target=K)`. Omitting the target uses the
-source. An explicit `OperatorSpace` can select a full or block-restricted
-domain and codomain for the last operation. The resulting mathematical
-objects expose their endpoints. Expression nodes, positivity proofs and
-ordered generator node lists are private.
+The scalar field is the internal tensor unit `UNIT`, a true Space with dimension
+one and no physical degree of freedom. A declared one-dimensional Hilbert
+space is different. Every Hilbert linear expression has a source and target:
+kets `UNIT -> H`, bras `H -> UNIT`, operators `H -> K`, scalars `UNIT -> UNIT`.
+`OPEN` denotes missing mathematical context, never a scalar endpoint.
+Scalar arithmetic and time programs stay symbolic; numerical scalar arrays
+are only required by operations that actually use coordinate storage.
 
-`matrix(value)` exports a two-dimensional host NumPy array.
-Hilbert-space values accept basis and instantaneous time options. Finite
-operator maps accept operator-coordinate layouts and carry their own
-evolution intervals. Inapplicable options raise an error. Scalar
-inspection uses `scalar_value`, and operator-coordinate vectors use
-`OperatorSpace.encode/decode`.
+Numerical imports are `ket(entries, space=H, basis=...)`,
+`operator(entries, source=H, target=K, source_basis=..., target_basis=...)`,
+and `operator_map(entries, source=H, target=K)`. The omitted target is the
+source. `Basis(*vectors)` chooses explicit Hilbert coordinates. Operator maps
+use column-stacked coordinates or an explicitly declared `OperatorSpace`.
+Imports convert alternative Hilbert bases to canonical resident coordinates.
+`matrix` explicitly exports host coordinates, `scalar_value` evaluates scalars,
+and `OperatorSpace.encode/decode` handles operator-coordinate vectors.
 
-`coherent(H) + dissipator(L)` constructs a `Dynamics` generator.
-Its `hamiltonian` and ordered `channels` expose mathematical operators.
-`evolve` computes an ensemble endpoint. `sample_evolution` computes
-one sampled endpoint, retaining the input's ket or density representation.
-`evolution_map` produces a linear action that retains branch weights.
-All three accept absolute start times, breakpoints and solver tolerances.
+`coherent(H) + dissipator(L)` builds a generator. `evolve` returns an ensemble
+endpoint, `sample_evolution` returns one sampled endpoint, and `evolution_map`
+retains the full linear operator action and branch weights. Symbolic absolute
+time, breakpoints, tolerances and execution settings retain their existing
+contracts. `Dynamics.channels` preserves original declaration order.
 
-`on(value, space, target=..., axes=...)` fixes a mathematical scope and
-occurrence. Its public dispatch covers ordinary operators, bras and
-operator maps, while Hilbert placement remains in the algebra layer.
-`E @ X` and `apply(E, X, **settings)` share one numerical implementation.
-`solve(E, B)` solves the linear equation in operator coordinates.
-Map execution prepares automatically.
+`Instrument` and `kraus_map` accept all Hilbert linear maps, including kets
+and scalars. A complete contraction returns a Scalar. A complete destructive
+measurement returns the normalized unit scalar for a possible outcome, and
+None for a zero-probability outcome. OperatorMap remains a linear map on
+operator spaces, not an ordinary Hilbert-space operator.
 
-General map results are ordinary operators. A full identity map can return its
-input unchanged when no environment override is requested, preserving a density
-input's designation. `density(X)` designates a
-density candidate and retains its trace. State computations validate
-normalization and positivity at use. `partial_trace` contracts arbitrary
-square operators linearly and retains their weights. The returned
-representation is a density for ket or density inputs, and an ordinary
-operator for an ordinary operator input.
+## Modules and dependencies
 
-Built-in numerical environments are selected by `"native"`, `"cuda"`
-and `"qutip"`. An advanced custom solver extension uses
-`Backend` from `hilbera.backends`. The user reference and complete
-review decisions are documented in [public API](public-api.cn.md) and
-[API review](public-api-audit.cn.md).
-
-## Modules and Dependencies
-
-| Module | Owns | Depends on inside Hilbera |
+| Module | Responsibility | Internal dependencies |
 | --- | --- | --- |
-| `algebra/expression.py` | Typed symbolic nodes, scalar programs, exact scalar modes | Space types for annotation only |
-| `algebra/linear.py` | Kets, bras, maps, scalar expressions and algebra | Expressions and contextual placement for mismatched endpoints |
-| `algebra/spaces.py` | Primitive spaces, composites, bases, tensor traversal and explicit space maps | Linear maps |
-| `algebra/occurrences.py`, `algebra/placement.py` | Occurrences in ordered space trees, common spectators, endpoint constraints and structural binding | Spaces and expressions |
-| `numerics/tensor_support.py` | Active axes and independent Hamiltonian contributions, preserving each collapse amplitude | Concrete, bound operators |
-| `algebra/states.py` | Density designation and structural positivity | Linear maps |
-| `numerics/execution.py` | Default settings, input-based environment selection, migration and continuing random streams | Built-in adapter names and lazy native runtime factories |
-| `numerics/coordinates.py`, `lowering.py` | Coordinate import/export, typed expression evaluation and storage ownership | Algebra and execution |
-| `numerics/operator_action.py`, `sparse_coordinates.py` | Shared lowering to Hilbert-space actions and bounded symbolic sparse coordinates | Bound expressions, basis order and execution |
-| `numerics/fourier.py` | Separate scalar coefficients from constant terms; retain exact frequencies | Algebra |
-| `numerics/lindblad_structure.py`, `tensor_drift.py` | Analyze Fourier drift, Hamiltonian Hermiticity, layout leakage and exact tensor support | Placed operators and bounded coordinates |
-| `numerics/states.py`, `subsystems.py` | State validation, expectations, density diagnostics and partial trace | Algebra and coordinates |
-| `numerics/basis_order.py`, `operator_space.py` | Basis permutations; full and blocked density coordinates and grouping | Spaces and execution |
-| `maps.py` | Operator-map expressions, layout binding, application and solve interfaces | Algebra, instruments and numerical map execution |
-| `numerics/map_execution.py` | Stage environments, streamable actions, explicit endpoint matrices and factorizations | Bound map terms, prepared density flows and Kraus actions |
-| `dynamics/model.py` | Coherent terms and individual Lindblad terms | Algebra |
-| `dynamics/backend.py`, `preparation.py` | Backend contract, binding, channel selection and reuse of prepared generators and flows | Dynamics model, layouts and built-in adapter factories |
-| `backends/native.py`, `native_generator.py` | Implement the native adapter contract, assemble scalar programs and prepare numerical actions | Bound model and common numerical structure |
-| `backends/structured_density.py` | Choose, prepare and reuse native density flows | Common layout analysis and the native propagation API |
-| `backends/qutip.py` | Optional deterministic and sampled adapter | Backend contract and QuTiP |
-| `cpp/` | Runtime array operations, CPU/CUDA storage, native integration, propagation and sampling | nanobind, Eigen, OpenBLAS/LAPACK and optional CUDA libraries |
-| `dynamics/evolution.py` | Public evolution, time boundaries and normalized state checks | Preparation, maps and numerical states |
-| `measurement/instrument.py` | Typed groups of Kraus operators and optional refinement | Algebra |
-| `measurement/channels.py`, `operations.py` | Kraus preparation and layout checks; probabilities, conditional states and sampling | Instrument, shared operator actions and numerical states |
+| `algebra/space_base.py` | Physical space protocol and the scalar tensor unit | No numerical code |
+| `algebra/spaces.py` | Persistent primitive identities, canonical products/sums, inclusions and Basis | Linear expressions |
+| `algebra/expression.py` | Immutable endpoint nodes and scalar programs | Space protocol |
+| `algebra/linear.py` | Typed views of Hilbert linear maps and ordinary algebra | Expressions and endpoint resolution |
+| `algebra/occurrences.py`, `placement.py` | Identity-selected local factors, sum sectors, shared spectators and expression endpoints | Spaces and expressions |
+| `algebra/states.py` | Density designation and construction-time positivity | Linear maps |
+| `numerics/basis_order.py`, `coordinates.py`, `lowering.py` | Canonical coordinates, explicit basis conversion, storage ownership and numerical evaluation | Algebra and execution |
+| `numerics/operator_action.py`, `sparse_coordinates.py`, `tensor_support.py` | Shared structured actions, sparse coordinates and physical support lowering | Concrete expressions and numerical basis order |
+| `numerics/operator_space.py` | Full or blocked operator coordinates and lossless layout conversions | Physical spaces and execution |
+| `numerics/fourier.py`, `lindblad_structure.py`, `tensor_drift.py` | Exact scalar modes, invariant structure and factored waiting drift | Concrete maps and bounded coordinates |
+| `maps.py`, `numerics/map_execution.py` | Operator-map algebra, endpoints, staged application, matrix/LU caches and solves | Algebra, instruments and numerical flows |
+| `measurement/` | Kraus grouping, completeness, branch probabilities and conditioning | Shared Hilbert actions and state validation |
+| `dynamics/` | Generators, preparation, ordered collapse selectors and public evolution | Algebra, layouts and backend contracts |
+| `backends/` | Native CPU/CUDA and optional QuTiP adapters | Shared numerical structures and native runtime |
+| `cpp/` | Existing structured actions, propagation, storage, BLAS and sampling | Eigen, nanobind, LP64 BLAS/LAPACK and optional CUDA |
 
-There is no runtime dependency from algebra to numerical code. Measurement
-does not import evolution. The root `__init__.py` collects the public names;
-internal imports target the defining module. Extensions load when an execution
-is selected. Pure mathematical definitions need no numerical package. NumPy
-is optional for explicit array input and output; QuTiP is an optional solver
-adapter. The scalar program format, array handles and solver objects are private.
+Algebra does not import NumPy, Runtime, CUDA or solver implementations. Internal
+imports target owning modules, not the public entry point. Backend selection,
+precision, device and random streams are numerical concerns.
 
-## Space Context
+## Physical spaces and local maps
 
-A primitive basis belongs to one Hilbert space. A composite records the ordered
-sum or tensor tree of those identities. A position is a path in that tree. The
-same primitive may occupy several positions. Only spaces and vectors have
-public `&` and `|` operations. Linear maps carry their domain and codomain,
-including maps imported from sparse coordinates or resident arrays.
+A primitive identity is a persisted namespace plus a declaration counter, not
+an address or a hash of numerical coordinates. Each composition stores flattened,
+canonical components. A tensor product rejects overlap of primitive identities
+between simultaneously present factors. Reusing A as `A & A` cannot introduce
+a second system. Sums permit shared identities across distinct exclusive
+sectors: `(G & N) | (E & N)` contains one N in either sector. Duplicate identical
+sectors are rejected. `(G | E) & N` has a different declared sector organization;
+Hilbera does not silently identify it with the distributed expression.
 
-For a map $A:H_s\to H_t$ on declared endpoints $K_s,K_t$, binding selects
-an ordered occurrence of each local endpoint and a common spectator space $R$.
-The selected coordinates define isometries $J_s:H_s\otimes R\to K_s$ and
-$J_t:H_t\otimes R\to K_t$. The resulting map is
+A local map `A:Hs -> Ht` in ambient endpoints `Ks -> Kt` requires occurrences
+with the same physical spectator R. It then means
 
 $$
-\widetilde A=J_t(A\otimes I_R)J_s^\dagger
+\widetilde A = J_t(A\otimes I_R)J_s^\dagger
 $$
 
-An occurrence has one path per local tensor factor. A sum selects a sector,
-and a tensor node partitions the ordered factors between its children. An
-untouched tensor subtree contributes all its coordinates to the spectator.
-Source and target keep the same ordered spectator identities. Changed runs of
-local factors lie in the same gaps between spectators. Their lengths may
-differ. An explicit permutation or inclusion specifies a different wiring.
-In a common ambient space, an endomorphism uses the same site twice. A
-rectangular map can cross a sum boundary. Distinct paths count separately
-even for a zero matrix or equal output spaces.
+This is the same rule for a square operator, a rectangular transition, a ket,
+a bra or a scalar. Tensor factors are routed by disjoint physical identity
+sets. No ordered subsequence search, repeated-axis assignment or tensor-tree
+parenthesis reconstruction remains. Sum-sector choices are still real choices:
+a bare N operator in `(G & N) | (E & N)` is ambiguous. `Jg @ Nop @ dag(Jg)`,
+where `Jg = S.inclusion(G & N)`, specifies one sector. It never duplicates the
+operator across every matching sector automatically.
 
-For example, a dipole $D:E\to G$ sends a ket on $E$ to $G$. In $E\oplus G$
-it fills the off-diagonal block, and on $E\otimes R$ it can produce
-$G\otimes R$. Exact input endpoints give the ordinary map when acting on a
-state. `on(D, source, target=output)` fixes both ends. Pure tensor replacement
-preserves the input grouping when replacing a subtree or replacing the same
-number of ordered factors. A destructive bra removes its selected factors.
-The adjoint of that bound map reinserts them in the same positions. For a
-repeated tensor factor, `on(op, pair, axes=(0,))` specifies the input
-occurrence. For repeated sectors use their inclusions, e.g.
-`joint.inclusion(0) @ op @ dag(joint.inclusion(0))`.
+An input state supplies an actual system. For disjoint F and M,
+`f @ psi_matter` inserts F and `dag(f) @ psi_joint` contracts it. The reusable
+map `J = f @ identity(M)` has source M and target M&F; `dag(J)` reverses the
+endpoints. A true bra-ket inner product requires matching physical identity.
+`a @ dag(b)` is a rank-one map from b.space to a.space, even when those spaces
+are different. Arbitrary incompatible products cannot invent missing input
+factors or undeclared sum sectors.
 
-Addition on matching endpoints and composition on a shared endpoint produce
-concrete maps. A combination of different local actions can instead carry
-open endpoints. A state, `on`, or the input passed to an evaluation supplies
-the enclosing system. Every summand must share the final endpoints. Products
-act from right to left, passing the output of one action to the next.
-Declared outer endpoints also constrain which intermediate is possible.
-A locally composable sequence may use its own known intermediate. If an
-enclosing intermediate requires a new declaration, bind the adjacent
-stages explicitly. Each bound operand retains its own endpoints on subsequent
-extensions. In a direct sum, lifting a local zeroth power gives a sector
-projector. Taking the zeroth power of the lifted map gives the full identity.
+Concrete matching endpoints compose directly. Different local endomorphisms
+can retain an open expression until an input, a coordinate request with a
+space, or explicit mathematical endpoints determine tensor versus sum structure.
+Coordinate imports declare endpoints, as do identities and inclusions;
+their containing expressions can therefore supply a joint scope. Completed
+product/sum states, successfully resolved insertion/contraction and resident
+results retain their actual endpoints for the same purpose. These supply
+candidates, never a priority that suppresses another valid interpretation.
+Composition preserves right-to-left order; a local contracted intermediate
+can exist even when absent from the final sum. Independent supports determine
+their intermediate by physical membership. Resolution memoizes shared DAG
+nodes and rejects multiple distinct sector actions or endpoints.
 
-`matrix(expr, space=...)` uses the scope for that evaluation. `on` returns
-a map with concrete endpoints. A density operand also supplies its declared
-space for inspection, including the middle of `K @ rho @ dag(K)`. A scope
-on one operand can supply the enclosing space only when all operands fit.
-Memoization reuses the binding of a shared node at the same endpoints. Lowering keeps ordered tensor lifts, sum blocks, or the required
-structural inclusions. Recovery of numerical support consumes the resulting
-concrete maps.
+Explicit identity maps and inclusions can supply the outer endpoints of a
+product, for example `identity(T) @ X @ identity(S)`. If a shorter expression
+still permits different mathematical maps, it remains ambiguous: a sector
+projector is directly `J @ dag(J)`. `matrix(X, space=S)` resolves a single
+coordinate request without changing X. A concrete subexpression retains its
+own endpoints on later extension. Thus local `X**0` extends to a sector
+projector, while taking the zeroth power after constructing the whole-system
+operator gives the whole-system identity.
 
-The implementation review and independent reference cases are recorded in
-the [space binding study](operator-binding.cn.md).
+## Coordinates, serialization and caches
 
-## Linear Density Maps
+Primitive coordinates follow basis declaration order. Composite coordinates
+use the persisted identity ordering and composition kind, independent of the
+user's written operand order. A private canonical binary view is available to
+existing structural numerical kernels; it has no independent mathematical
+identity. Tensor expressions calculate row and column permutations separately,
+which matters for rectangular maps. Default canonical cases require no
+permutation. A reordered symbolic vector is prepared once; resident arrays
+always use their endpoints' canonical coordinates. Ordinary local operators
+keep native tensor lifts without expanding a full dense joint matrix. Changing
+the written factor order does not introduce repeated resident-coordinate
+conversions. Existing noncontiguous native kernels can still require their
+usual gather/restore operations. General nonlocal tensor expressions can
+require a cached internal coordinate permutation.
 
-An `OperatorMap` retains the mathematics of a Kraus group or instrument outcome,
-an evolution interval with its model and selected collapse channels,
-identity, a composition, a sum or difference, a scalar multiple, or explicit coordinates.
-Binding checks the source and target spaces and chooses layouts. It passes
-the resulting target of one map to the next, so a destructive measurement
-can remove a tensor factor without normalizing the surviving operator.
-Arithmetic branches must agree on the Hilbert endpoints. Composition may
-embed a blocked output into a wider input layout and arithmetic can use a
-shared wider output layout. No implicit narrowing drops coordinates. A
-difference of maps need not be positive. A no-jump selection keeps loss
-and omits only the selected recycling terms. A declaration's zero-based slot
-in the ordered collapse list identifies the physical channel. An operator
-selector must match one slot by amplitude identity and occurrence after
-binding. Use slots for duplicate declarations, e.g. `no_jump=(1,)` for the
-second occurrence of a reused amplitude. Explicit placement and storage
-transfer preserve the identifying information. Freezing a genuinely
-time-dependent amplitude produces another amplitude. Jointly serializing a
-symbolic model and its selectors preserves their relationship.
+A `Basis` may explicitly export B-before-A coordinates of the same physical
+A&B space. Importing with that Basis converts back to canonical coordinates.
+Numerical coordinate permutations are not physical gates. The removed old
+`swap(A,B)` merely changed coordinates. A real SWAP is expressed with actual
+paired basis vectors and their Dirac maps; equal dimension supplies no such
+correspondence by itself.
 
-The Hilbert endpoints, numerical layouts, and executable preparations are
-separate. `source`, `target`, `source_layout`, and `target_layout` do not
-lower operators or construct solvers. An `OperatorSpace` may specify an
-ordered direct-sum partition; its numeric indices are generated only when
-needed. `on(mapping, space)` fixes its mathematical domain. An
-`OperatorSpace` can be passed as that context. For a map with known local
-endpoints, `on(mapping, joint, axes=(0, 2))`
-fixes its input occurrence. For equal input and output tensor ranks, selected
-nonadjacent axes receive the ordered output factors. For an arity change,
-group the local input into a subtree or qualify the original Kraus maps with
-their output space. Kraus maps,
-instruments, and ordinary operator application use the same rectangular
-Hilbert-space action as dynamics. Evolution maps use the backend's linear
-density flow. A blocked layout is checked on the entire selected operator
-space, including cancellations between Kraus terms. Local Kraus actions
-group spectator indices without expanding identity factors, even when a
-measurement removes a factor.
+`OperatorSpace(space, blocks=...)` describes a numerical operator-coordinate
+subspace. Blocks partition identified direct-sum sectors once, and can group
+noncontiguous sectors such as `(A | C, B)` in A|B|C. Block-list order is a real
+coordinate choice; it is part of layout equality and cache keys, not part of
+Hilbert-space identity. `_block_rows` records actual canonical Hilbert indices.
+Layout conversion never silently drops an existing coherence. `check=False`
+on explicit encode remains the caller's request for block projection.
 
-`matrix(mapping)` explicitly constructs the coordinate matrix.
-`solve(mapping, rhs)` uses the right-hand side to infer the source when the
-endpoint relation permits it. For ambiguous relations, such as an
-unbound destructive operation, the caller supplies the source. Explicit
-materialization and solves can reuse combined endpoint matrices and LU
-factorizations on the selected device. Heterogeneous stages keep their own
-settings. A composition forwards packed coordinates to each stage without
-building its matrix. Addition and subtraction apply both branches to the
-same input and resolve a common destination; explicit settings on
-`apply`, `matrix`, or `solve` resolve conflicts and supplement stage settings
-where they are not pinned. Explicit matrices of heterogeneous maps apply
-the stages to batches of basis operators and are not substituted for
-ordinary application. Their error includes any intermediate FP32 rounding.
-For a full local map $F$, the compressed input is $J_s^\dagger X J_s$.
-Apply $F$ to each block indexed by a pair of spectator coordinates. The
-result $Y$ enters the selected output as $J_tYJ_t^\dagger$. This applies also to
-imported coordinate maps without a Kraus decomposition. A reduced block layout
-defines the action only on its retained coordinates. Binding a local
-Hamiltonian and then evolving the entire sum includes free evolution of the
-other sectors. Extending an already bound local density map to one sector
-projects the input onto that sector.
+Space serialization is versioned and retains persistent identities and
+canonical coordinate associations. Related serialized expressions and amplitude
+selectors preserve their object graph. Old ordered-space pickle records are
+rejected explicitly rather than silently reinterpreted. Recreate their physical
+declarations and import their old coordinates through an explicit Basis.
+Resident Runtime resources remain non-serializable; export arrays and save them
+with the physical declarations and their coordinate basis. Caches are rebuilt.
 
-The symbolic time `t` is absolute and in microseconds. Solvers carry the
-interval length separately from the absolute start, so rounding the end
-time does not change a constant propagator. Time-dependent intervals must
-have a representable interior time. Scalar arithmetic and elementary
-functions share one register program. `harmonic(omega)`
-lowers to `exp(1j * omega * t)`. Fourier analysis recognizes declared affine
-phases, then combines modes through supported algebra, including direct sums
-and integer operator powers. It never samples a Python callback to infer a
-spectrum. At a boundary, `at_time` fixes scalars while retaining the operator
-expression. A change of coordinates in a physical model must transform the
-state, Hamiltonian and collapse terms consistently.
+## Linear density maps
+
+An OperatorMap retains a Kraus group, an instrument outcome, an evolution
+interval, identity, a linear combination, a composition or explicit coordinates.
+Constructors already supply mathematical endpoints: `kraus_map(..., source=,
+target=)`, `instrument_map(..., source=, target=)`, `operator_map(..., source=,
+target=)` and `evolution_map(..., space=, layout=)`. Ordinary application takes
+its context from the input operator. There is no additional public binding stage.
+
+All Kraus terms must reach the same physical output. `kraus_map(f) @ rho_M`
+prepares F while preserving every M coherence; `kraus_map(dag(f)) @ rho_MF`
+returns the weighted contracted branch. Complete contraction returns a scalar
+weight on UNIT. The latter can be used by another preparation map or a general
+operator-map solve. Conditional measurement states are separately normalized.
+
+Extending a finite map already constructed on one sum sector projects onto that
+sector. Evolving a local Hamiltonian on the whole sum leaves its complementary
+sector evolving with the identity, including the appropriate cross-sector
+coherences. These are distinct mathematical operations and keep distinct
+constructor endpoints. A full local map applies to every pair of spectator
+coordinates, including off-diagonal pairs. Block-restricted maps only define
+their action on their explicitly retained coordinate subspace.
+
+Applications execute heterogeneous stages in order without materializing a
+superoperator. Composition and addition permit lossless layout expansion.
+Explicit `matrix(E)` and `solve(E,B)` can materialize coordinate matrices and
+reuse bounded matrix/LU caches. Stage settings, absolute evolution intervals,
+solver tolerances and callback-dependent cache restrictions remain unchanged.
+
+A no-jump selector removes only the selected recycling terms and keeps their
+losses. The original collapse declaration order determines integer channel
+indices. An operator selector identifies a unique declared amplitude and its
+physical placement. Physical factor commutativity does not reorder channels,
+change coherent interference within one amplitude or split the joint survival
+threshold. Models and selectors can be serialized together.
+
+The complete mathematical migration and validation are in
+[physical-space design](physical-space.cn.md), the endpoint rules in
+[local linear maps](operator-binding.cn.md), and the public signatures in
+[API reference](public-api.cn.md).
 
 ## Numerical Boundary
 

@@ -197,7 +197,7 @@ initial_optical = optical.inclusion(G) @ g
 psi_exciting = evolve(initial_optical, coherent(MHz(H_opt_mhz)), ns(25))
 ```
 
-共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和局域项在其余扇区为零，`identity(optical) @ identity(G)` 是基态投影，`identity(optical)` 则是整体恒等算符。因此，先取局域零次幂再扩展，与先扩展再取整体零次幂，仍是不同的数学操作。`U_ground + identity(E)` 在激发态扇区保持单位作用。直和也不依赖扇区顺序和括号，包含映射按空间身份选择扇区。`(G & nucleus) | (E & nucleus)` 允许同一核自由度出现在两个互斥扇区中；如果仅给出核算符而存在多个作用位置，仍须明确它的扇区范围。
+共振脉冲制备 $(|g\rangle-i|e_y\rangle)/\sqrt 2$。这里 `initial_optical` 提供了完整的直和空间；单独计算 `D @ g` 时，结果仍在 `E` 中。直和局域项在其余扇区为零，`Jg @ dag(Jg)` 是基态投影，其中 `Jg = optical.inclusion(G)`，`identity(optical)` 则是整体恒等算符。因此，先取局域零次幂再扩展，与先扩展再取整体零次幂，仍是不同的数学操作。`U_ground + identity(E)` 在激发态扇区保持单位作用。直和也不依赖扇区顺序和括号，包含映射按空间身份选择扇区。`(G & nucleus) | (E & nucleus)` 允许同一核自由度出现在两个互斥扇区中；如果仅给出核算符而存在多个作用位置，仍须明确它的扇区范围。
 
 ### 局域跃迁与光子记录
 

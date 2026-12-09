@@ -6,6 +6,99 @@ The [third-stage execution study](execution-study.cn.md) reports local-operator 
 
 The [fourth-stage CPU study](cpu-parallel-study.cn.md) measures the real sparse propagation and spectral preparation on one to eight pinned CPUs, along with latency, memory and reproducible throughput for independent two-node trajectories.
 
+## Physical-space identities and unified maps
+
+This review compares `78682047248a92815da9878ed42d892cd183253a` with the
+final implementation at `7b6b37c`. Both use the identical local Release native
+extension (SHA256
+`52eb0799a9eaa9a41e84f030910fa37da91ab57281c839fdca41f4ae2c6854fb`),
+Linux, Intel Xeon Platinum 8573C, CPython 3.12.16 and Intel oneMKL 2026.2.2.
+Execution uses native FP64, one pinned logical CPU and one Hilbera BLAS
+thread. C++, build configuration, numerical algorithms, precision and
+accuracy requirements are unchanged. Model construction and coordinate
+exports are outside the warm timings.
+
+Five pairs of fresh processes alternate the two versions. Each process
+reports the median of nine warm batches, with 300, 80, 300 and 80 calls per
+batch for the four rows respectively. The first two timing columns are
+medians across processes; the ratio is the median of the five *paired*
+ratios, so it need not equal the quotient of those two medians.
+
+| Operation | Baseline warm (µs) | Physical-space warm (µs) | Paired new / baseline | Paired range | Maximum reference error, both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local coherent evolution, dimension 120 | 45.427 | 35.658 | 0.833 | 0.634–0.996 | $8.44\times10^{-17}$ |
+| Nonadjacent rectangular Kraus, 66 → 88 | 250.102 | 199.844 | 0.898 | 0.660–1.044 | $6.99\times10^{-18}$ |
+| Destructive measurement followed by weighted decay | 41.180 | 38.404 | 0.997 | 0.603–1.205 | $4.44\times10^{-16}$ |
+| Joint trajectory, dimension 672 | 240.600 | 211.728 | 0.928 | 0.824–1.173 | $2.78\times10^{-16}$ |
+
+The final paired measurements show no consistent warm-path regression;
+they do not establish a general speedup. Even the unchanged baseline ran
+roughly twice as slowly as in the preceding session, so absolute durations
+should not be compared across sessions. A separate same-process comparison
+of the earlier metadata candidate at `2218078` randomly alternated 41 pairs
+of batches. Its paired median ratios were 0.955,
+1.023, 0.954 and 0.972 respectively; all four p10–p90 ranges crossed 1.
+Scheduling noise on this shared host is material at these durations.
+
+Preparation and first endpoints are measured separately. Values are median
+milliseconds, with five-process ranges in parentheses:
+
+| Operation | Baseline preparation (ms) | New preparation (ms) | Baseline first endpoint (ms) | New first endpoint (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Local coherent evolution | 7.177 (5.757–12.333) | 10.752 (5.823–11.684) | 7.779 (5.760–9.612) | 5.412 (3.607–7.643) |
+| Rectangular Kraus | Included in first call | Included in first call | 9.400 (4.054–18.426) | 7.904 (5.564–11.701) |
+| Destructive measurement and decay | Included in first call | Included in first call | 2.438 (1.503–5.085) | 3.526 (1.586–8.403) |
+| Joint trajectory | 3.994 (1.624–4.824) | 3.038 (1.734–5.861) | 4.036 (2.613–7.114) | 3.735 (1.815–5.784) |
+
+For coherent evolution and trajectories, the first endpoint follows
+explicit preparation. The other two first calls include map preparation.
+The larger preparation median for local coherent evolution and larger
+first measurement/decay endpoint remain visible here; warm application
+does not pay preparation again. Five first calls on this noisy host do not
+establish whether these preparation differences persist on another system.
+
+The independent references are:
+
+- A six-dimensional SciPy matrix exponential acting on two physical factors
+  of dimensions 2 and 3, with spectators of dimensions 5 and 4; explicit
+  index maps check the full 120-dimensional ket.
+- A local 6 → 8 rectangular matrix on two nonadjacent physical factors,
+  with an eleven-dimensional spectator. An independently assembled map
+  checks $K\rho K^\dagger$, including complex spectator coherences, on the
+  full 66 → 88 Hilbert spaces.
+- An analytic two-level amplitude-decay solution after destructive
+  contraction. The unnormalized output trace is 4.25; off-diagonal entries
+  and the trace are checked without normalizing the branch.
+- Analytic interfering amplitudes and phases for a 672-dimensional joint
+  trajectory. Controlled random draws fix one jump at 0.13 µs and the final
+  endpoint at 0.4 µs, retaining one survival threshold and the original
+  ordered channel list.
+
+The first candidate had a repeatable roughly 5 µs regression in the
+measurement/decay path. Profiling identified repeated compound-space hashes
+and `Number` ABC checks. Immutable spaces now cache their hashes and
+recompute them after deserialization; common linear objects are dispatched
+before the numeric ABC. A 10,000-call profile fell from 1.32 million calls /
+0.763 s to 1.12 million / 0.678 s (baseline: 1.05 million / 0.651 s). Hash
+cost fell from 0.059 s to 0.018 s. This changed metadata preparation, not
+numerical tolerances or propagation.
+
+A separate cold-resolution comparison at `2218078` constructs three independent sector
+transitions with explicit product input and output spaces. Timing excludes
+object construction, lowering and export. Across 41 randomly alternating
+pairs with fresh physical identities, the baseline and new medians were
+1.545 ms and 1.429 ms. The paired ratio median was 0.888, with p10–p90 of
+0.370–1.491. Both agree exactly with an independent 8 × 8 reference. The
+wide range does not support a quantitative speedup claim.
+
+Structural regressions additionally check local native actions, independent
+waiting factors, Kraus application without superoperator materialization,
+noncontiguous invariant blocks, FP32/FP64 and coordinate-layout cache
+isolation. No NV simulation, old full benchmark campaign, CUDA build or
+package build was run. CUDA compatibility was reviewed at the existing
+indices/gather/place/CSR and native-action boundary; GPU timings and GPU
+correctness are unverified in this CPU-only environment.
+
 ## Public API
 
 The public API review compares `5a40bc0` with `refactor/public-api` on Linux,
