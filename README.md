@@ -176,21 +176,31 @@ for absolute time, `breakpoints=` for known discontinuities, and
 default tolerances; use FP64 when small rates, detunings, or tight tolerances
 require it. Time and scalar phase remain double precision in both modes.
 
-Repeated calls automatically reuse numerical preparations. Native density
-evolution uses the generator and this input's known support to select invariant
-coordinates automatically. Write `evolve(rho, dynamics, duration)` or apply an
-ordinary `evolution_map`; no layout or optimization switch is needed. The
-selection can include irregular coordinates and cross-sector coherences. A
-direct sum alone never implies a block-diagonal density operator.
+Repeated calls automatically reuse numerical preparations. Native execution
+combines proved reachable coordinates with local tensor actions. Kets and
+operators can keep compact Runtime arrays between calls; missing coordinates
+mean exact zeros on the unchanged physical space. Evolution, Kraus operations,
+local measurement and partial trace can continue from this storage, and a new
+generator can enlarge it. Irregular support and cross-sector coherences remain
+valid: a direct sum alone never implies a block-diagonal density operator.
 
-Proved support can pass through later evolution, Kraus operations, measurement
-and partial trace. A new generator can enlarge it. Numerical execution still
-returns a state on the complete physical space, and preserves branch weights
-and every possible coherent jump contribution. When a proof is unavailable or
-too expensive, execution uses the existing full representation. Time-dependent
-coefficients are considered throughout the interval, without inferring a
-permanent zero from one instant. See the [automatic structure study](docs/automatic-structure-study.cn.md)
-for the implemented paths, costs and remaining limits.
+For `psi = psi_A & psi_B`, ordinary `evolve` can propagate the existing local
+factors directly. Coherent sums of a few products, and products of local mixed
+states, can also remain factored. Their norms and collective-jump weights
+include all Gram cross terms. Sampled evolution still uses one joint survival
+threshold and the original ordered channels; it does not sample independent
+local trajectories. FP32 stochastic execution retains the established waiting
+path where compressed survival errors would violate its phase accuracy.
+
+The executor compares complete, restricted and locally restricted tensor
+problems, including preparation, batch width and data movement. It expands a
+product sum when its management and contraction costs exceed the ordinary
+representation. No small nonzero term or Schmidt coefficient is truncated.
+`matrix` explicitly exports the full mathematical object; `matrix(E)` and
+`solve(E, rhs)` keep the complete map domain. There is no public layout or
+storage switch. See [structured execution](docs/structured-execution-study.cn.md)
+for measured benefits and regressions, and run the generic
+[structured execution example](examples/structured_execution.py).
 
 ## Photon measurement and conditional state
 

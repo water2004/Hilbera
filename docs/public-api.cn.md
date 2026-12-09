@@ -3,7 +3,7 @@
 Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量仪器描述有限维量子系统。
 数值计算自动准备。当前入口共 53 个导出名，普通演化自动选择有效坐标，
 不提供公共布局对象或优化开关。本轮迁移见[旧手动布局接口迁移](#旧手动布局接口迁移)，
-数学依据和性能见[自动结构化执行研究](automatic-structure-study.cn.md)。空间表示
+数学依据和性能见[统一结构化执行研究](structured-execution-study.cn.md)。空间表示
 见[物理配置重构](physical-configurations.cn.md)，更早的接口历史保存在
 [物理空间重构](physical-space.cn.md)
 
@@ -194,6 +194,40 @@ weighted = E @ (0.3 * rho0)
 `breakpoints` 仍决定数值分段，`start` 仍是绝对时刻。Python 标量回调不能改变
 它所乘的固定算符端点；对其系数按整个区间可能非零处理，不采样未来值猜测支撑。
 自动优化不截断小非零项，不进行额外的物理近似，也不改变随机通道或联合等待阈值
+
+### 连续驻留与精确乘积结构
+
+上述调用的返回值仍是原有 Ket、DensityOperator 或 Operator。内部既可以保存完整
+数组，也可以只保存已证明的坐标，或者使用已有 tensor/add 表达式保留局域数值叶。
+调用者不需要转换状态类型，也不能指定存储策略。下一次演化、带权映射、局域测量
+及偏迹能够继续使用已保留的结构；新的相互作用使支撑或乘积项数增加时自动调整
+
+```python
+psi = psi_A & psi_B
+psi = hb.evolve(psi, dynamics_A + dynamics_B, dt)
+psi = (L_A + 1j * L_B) @ psi
+psi = psi / hb.scalar_value(hb.dag(psi) @ psi).real**0.5
+psi = hb.evolve(psi, hb.coherent(H_A + H_B), dt)
+
+# 普通算符的局域组合仍使用现有 @ 和完整数学上下文
+rho = hb.density(hb.identity(A & B) @ rho_A @ rho_B)
+rho = hb.evolve(rho, dynamics_A + dynamics_B, dt)
+reduced = hb.partial_trace(rho, over=B)
+```
+
+这里按整个态的范数归一化，假设该分支的范数非零。实际条件演化通常使用
+`sample_evolution` 或 `measure` 返回的归一化结果；带权分支使用 `evolution_map`
+及 `kraus_map`，避免把分支权重隐式改成一。有限乘积和的归一化包含不同乘积项
+之间的复相位和 Gram 交叉项，不是分别把每一项归一化后相加
+
+局域密度传播在每个旁观坐标对上执行，包含非对角相干；不能只根据两个约化密度
+来决定联合算符支撑。算符映射仍接受一般复数、非 Hermitian、未归一化输入。
+同一个映射对不同输入可以采用不同执行问题，显式导出和求解始终使用完整定义域
+
+结构来自声明表达式、严格可达关系及已有数值叶的零语义。不对任意稠密数组做
+Schmidt/SVD 分解，不用阈值猜测零元。未知后端返回的完整数组不会自动继承一个
+可能比实际数值存储更小的支撑证明。数值迁移只移动或转换已有叶，不重新从下溢
+或抵消得到的零数值中推断数学结构
 
 ## 动力学与测量
 

@@ -66,7 +66,9 @@ operator spaces, not an ordinary Hilbert-space operator.
 | `numerics/operator_action.py`, `sparse_coordinates.py`, `tensor_support.py` | Shared structured actions, sparse coordinates and physical support lowering | Concrete expressions and numerical basis order |
 | `numerics/density_coordinates.py` | Private full or arbitrary effective density coordinates, packing and tensor batches | Physical spaces and execution |
 | `numerics/support.py`, `effective_space.py` | Boolean expression support, input reachability and bounded proof reuse | Concrete expressions and existing coordinate budgets |
-| `numerics/fourier.py`, `lindblad_structure.py`, `tensor_drift.py` | Exact scalar modes, invariant structure and factored waiting drift | Concrete maps and bounded coordinates |
+| `numerics/resident.py` | Exact coordinate payloads and shared Runtime operations at representation boundaries | Existing support, coordinate maps, lowering and Runtime |
+| `numerics/factor_states.py` | Finite product views of existing tensor/add expressions, Gram contractions and local dispatch | Existing linear expressions, support and numerical leaves |
+| `numerics/fourier.py`, `lindblad_structure.py`, `tensor_drift.py`, `exact_coefficients.py` | Scalar modes, bounded exact coefficient proofs and factored waiting drift | Concrete maps and bounded coordinates |
 | `maps.py`, `numerics/map_execution.py` | Operator-map algebra, endpoints, staged application, matrix/LU caches and solves | Algebra, instruments and numerical flows |
 | `measurement/` | Kraus grouping, completeness, branch probabilities and conditioning | Shared Hilbert actions and state validation |
 | `dynamics/` | Generators, preparation, ordered collapse selectors and public evolution | Algebra, effective coordinates and backend contracts |
@@ -206,8 +208,9 @@ Old maps defined only on restricted operator subspaces are not automatically
 extended; the current general map import requires its complete matrix on End(H).
 
 `partial_trace(X, over=F)` first proves that the input Hilbert space equals
-`R & F`. It then contracts the full array in R/F coordinates,
-including all off-diagonal configuration blocks. Tracing N from
+`R & F`. It contracts local product factors or the resident coordinate selection
+when available, and otherwise uses the existing full-array contraction. Every
+path includes off-diagonal configuration blocks. Tracing N from
 `(G & N) | (E & N)` returns an operator on G|E and preserves G/E coherence.
 A factor present in only some configurations fails this proof; no sector
 projection, weighted contraction or new trace convention is inferred.
@@ -399,15 +402,140 @@ order and silent-channel selection; no input-specific proof narrows a cached
 mathematical map. An unknown or over-budget proof uses the full existing action.
 QuTiP and custom adapters retain their full-coordinate execution contract.
 
-Numerical resident arrays currently remain full Hilbert vectors or density
-matrices. Metadata survives between calls, while propagation uses compressed
-coordinates where useful. The measured 72-dimensional pack/unpack overhead was
-about 2.2 percent of a warm call, insufficient to justify another resident
-array protocol in this change. Very large joint density arrays remain a storage
-boundary. Hilbert reachable support is retained on pure-state results, but this
-change does not add a compressed pure-state or finite-product-sum executor.
-Those representations and time-dependent factorized waiting flows are discussed
-in the [automatic-structure study](automatic-structure-study.cn.md).
+### Exact resident state and execution representations
+
+Three layers remain distinct. The Expression carries the complete mathematical
+endpoints. `support.py` and the shared closures carry conservative mathematical
+proofs. Numerical leaves carry Runtime arrays, either complete or selected by
+`CoordinateData`. Its ordered canonical indices map a k-by-1 Runtime array to
+the complete rows-by-columns shape; omitted entries mean exact zero. The
+payload cannot change a Space or an OperatorMap domain.
+
+Tensor products and coherent sums retain the existing tensor/add/scale nodes,
+whose leaves can themselves be compact. `ProductTerms` is a temporary execution
+view of these nodes, not a new public state type or a second expression graph.
+It groups factors by physical endpoints, independently of written parentheses
+and factor order. Immutable shared factors are reused. No numerical SVD of an
+arbitrary imported array is used to infer product structure.
+
+For deterministic evolution and evolution maps, if the state contains an
+opaque entangled AB leaf times C, finer independent
+generator groups A/B/C are coarsened to AB/C by their physical intersections.
+The same local solver then propagates AB. The reverse case, a coupled AB
+generator acting on separate A/B/C input factors, also merges the necessary
+groups. Coarsening is only attempted after ordinary alignment fails and is
+shared by deterministic state evolution and linear evolution maps.
+
+`DeviceLowerer.resident` uses the existing bounded lowerer cache. Its ordinary
+call is an explicit full-array boundary for consumers which need an array.
+State reading, staged maps, trace, inner products, local actions, Kraus maps,
+normalization and partial trace first use resident storage. Compact actions
+reuse Runtime gather/place/linear/SpMM and existing Hilbert operators. General
+PSD validation, an unsupported linear action and explicit `matrix` export may
+materialize complete coordinates. These are fallbacks in the same execution
+system, not separate algebra or solver implementations.
+
+Density normalization includes transpose partners before the Hermitian
+correction. Compact normalization can then check and correct stored entries
+without creating the full matrix. A precision transfer moves only stored
+values and preserves the coordinate relation; underflow does not delete an
+index from its proof. A full opaque backend result receives no narrower
+certificate inferred solely from its ideal generator. Its small numerical
+residuals remain present at the next stage. Native selected propagation can
+certify zeros because those coordinates do not exist in its output storage.
+
+`evolution_map` keeps its full endpoints while each input obtains its own
+coordinate selection. Consecutive evolution leaves consume compact values
+directly and retain their outputs. `matrix(E)` still acts on a complete basis,
+and `solve(E, rhs)` materializes/factors the complete mathematical map. The
+support of one rhs never licenses a restricted general linear solve.
+
+### Local effective density coordinates
+
+An effective selection no longer disables `LocalDensityFlow` or
+`ProductDensityFlow`. `RestrictedDensityBatch` resolves each joint coordinate
+into an active bra/ket pair and a spectator bra/ket pair. All actual slices
+participate, including different spectator indices and non-Hermitian inputs.
+The shared closure proves that every distinct slice is invariant under each
+local generator. Reduced density matrices are not used as support proofs.
+
+The union of local rows and occupied spectator columns supplies a rectangular
+cover. Missing entries receive exact zeros; a complete cover is only a
+permutation. Failure to prove each slice closed returns to the global restricted
+flow. Optional geometry analysis is bounded and visits only coordinates touched
+by the selection, not the whole joint Hilbert basis.
+
+`_TensorDensityChoice` compares the global restricted flow, local restricted
+flows on this cover, and the existing full local tensor flows. Costs include
+local nonzeros, norm/frequency bounds, duration/tolerance, batch width,
+preparation reuse and gather/zero-fill traffic. A page-sized dense problem
+skips optional slice planning. A cover without any size reduction has no
+separate compact candidate; a reduction in spectator columns alone can still
+justify compact tensor execution. Existing native solvers still select and verify
+the actual Taylor, Chebyshev, Arnoldi, spectral or Fourier algorithm.
+These are operation estimates, not a guarantee of fastest execution on every
+processor. Measured losing cases and limits are reported in the
+[structured execution study](structured-execution-study.cn.md).
+
+### Finite product sums and joint trajectories
+
+For K coherent products, inner products and jump weights sum all K-by-K Gram
+cross terms with the original complex coefficients. The entire state is
+normalized. Rescaling a local factor compensates its coefficient; no term
+probabilities are substituted for a coherent sum. Severe cancellation or
+nonfinite intermediate Gram arithmetic uses the complete existing array
+calculation. Coarse measurement combines distinct Kraus branches as densities
+after normalization of their complete amplitudes, retaining the rare-outcome
+underflow protection.
+
+Independent deterministic local evolution propagates unique local leaves and
+rebuilds the same expression structure. Local mixed operators use the same
+linear density flows; general complex sums do not acquire a positivity or
+normalization assumption. Product management is chosen by stored entries,
+Gram work and the number of local dispatches. An expensive sum becomes ordinary
+joint coordinates once, so later calls do not repeatedly factor and expand it.
+Exact symbolic duplicates can merge; no nonzero Schmidt coefficient is dropped.
+
+Compact ket preparation uses the same amplitude closure as density support
+analysis. It restricts the complete G, including the full L†L losses, and all
+original jumps on a safe closure for the interval. It does not replace an
+outgoing L with PLP and then recompute its loss. An unsafe selection is rejected.
+The next call can enlarge the closure under its new generator.
+
+The native trajectory loop accepts ordinary coordinates or finite products.
+Both representations use its single survival threshold, event root search,
+ordered complete jump amplitudes and RNG draws. Local factors can carry local
+effective coordinates. A jump may grow the number of products; the same loop
+then switches to ordinary joint coordinates, restricted to its proved safe
+closure when available. This changes the state action, not the sampled process.
+FP32 stochastic product/reduced-ket execution remains protected: small survival
+errors can shift an event enough to violate fast conditional-phase accuracy.
+FP32 coherent and density reductions remain supported.
+
+### Proving a common time-dependent waiting factorization
+
+The finite-Fourier proof forms every pair of modes within each original L
+before summing its contribution to G. It then proves a common factor grouping
+for all resulting difference frequencies. Distinct factors need to commute
+at arbitrary two times; a single factor need not commute with itself at
+different times. A bounded exact coefficient domain treats declared binary
+constants as Gaussian rationals from the leaves, before multiplication or
+addition. No rounded cancellation or underflow can certify a missing edge.
+
+`LindbladStructure.exact_drift_modes` shares that proof among tensor grouping,
+time-independence detection and the waiting-frequency bound. This also fixes
+the previous case where floating mode cancellation could remove a real fast
+cross loss and silently reduce the event integrator's frequency protection.
+Unsupported exact constants and over-budget analysis retain conservative
+general execution. Numerical propagation still uses the selected Runtime
+precision; exact arithmetic is restricted to preparation proofs.
+
+For non-Fourier models with independently local complete channels and proved
+local Hermitian H, NoJumpFlow wraps the existing Generator no-jump amplitude
+action. This reuses its scalar VM, callbacks and adaptive integration, with
+the original absolute-time interval. Mutable callback values are evaluated
+again on each call. Unknown collective callback cross-loss cancellation is
+not established by time sampling; such a model remains joint.
 
 ### Native execution
 
@@ -449,8 +577,9 @@ The selected silent channels $S$ still contribute to $G$.
 **Structure and representation.** The adapter resolves tensor support,
 Hermiticity, constant or finite Fourier modes, and the automatically proved input closure.
 A product waiting drift requires a proof about the full sum of losses.
-Its local propagators act on every amplitude of the joint ket, or on both axes of the complete mixed state. Spectator
-pairs form separate columns for density evolution. Boolean reachability proves
+Its local propagators act on retained state factors when available, or on
+every spectator column of a joint ket. Mixed states retain both bra/ket axes.
+Spectator pairs form separate columns for density evolution. Boolean reachability proves
 closure from all possible Hamiltonian and whole-channel amplitude entries.
 The existing coefficient assembly additionally verifies outgoing coefficients.
 For non-Fourier projected actions the native executor accepts a private boolean
@@ -543,6 +672,8 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 | Owner | Retention and workspace |
 | --- | --- |
 | Model and coordinate preparation | Each execution retains up to 32 prepared generators. Each prepared model retains eight effective-coordinate/channel flows. Symbolic coefficients and native operators are reusable across intervals. Host coordinate and mode-pair budgets limit optional proof construction. |
+| Exact coordinate state | Numerical leaves own only their stored Runtime values. Canonical indices and support can be shared with a layout. Geometry plans share a 16 MiB estimated budget and 256-entry limit; they do not retain whole numerical states. The lowerer's existing 16 MiB/512-entry cache accounts for compact indices as well as value payload. |
+| Product expression views | Existing expressions own local numerical leaves. Weak bounded analysis caches retain structural successes and failures without owning expired input states. Operation-local dictionaries reuse identical factor propagation and Gram overlaps. Full expansion releases the need for future product dispatch. |
 | Native propagation | Integration stages, Arnoldi bases, polynomial terms and matrix batches are operation workspace. Speculative square exponentials have an 8 MiB working estimate that counts simultaneous matrices and element width. Explicit full requests separately own the output. Both sparse and factored recycling flows budget 256 MiB for dense exponential scratch on an explicit request. |
 | Waiting and harmonic flows | Fixed endpoints are kept within their flow's entry and byte limits. A contracting amplitude basis is prepared on demand when another uncached duration can use it. Root-search probes and random event delays have temporary endpoints. Coarse/fine period matrices are keyed by phase, cycle budget and solver options. Every new input still gets the endpoint check. |
 | Constant density flows | Each execution has separate 256 MiB payload budgets for spectral bases and explicitly generated constant endpoints. Keys identify the model, exact retained coordinate order and silent channels across flow recreation without owning expired model operands. A closed-sector flow retains its last requested duration. A timed sparse flow can release its host coefficient dictionaries after uploading CSR. |

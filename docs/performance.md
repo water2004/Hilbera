@@ -1,6 +1,98 @@
 # Native performance
 
-## Automatic effective density coordinates
+## Exact resident and tensor execution
+
+The [structured execution study](structured-execution-study.cn.md) compares
+this work with its actual starting revision `ab9e51c`. It includes the final
+representation design, independent references, first-call preparation,
+multi-stage timings, actual Runtime storage, Python metadata and process RSS.
+The public API chooses the representation; these are not manually separated
+local-solver prototypes.
+
+Measurements use Linux AMD EPYC 9V74 Release CPU builds with the same compiler settings and
+LP64 OpenBLAS, FP64, one pinned logical CPU and one BLAS thread. Three fresh
+processes alternate revision order. The factor cases use `rtol=1e-9`,
+`atol=1e-11`; the local restricted-density cases use `1e-10` and `1e-12`.
+Each process records first use and medians of repeated ordinary calls. A
+five-stage chain consumes each preceding resident result. Explicit matrix
+export is outside these call times and is reported separately in the study.
+
+| Ordinary task | First call, old/new ms | Warm call, old/new ms | Five stages, old/new ms | Stored complex entries, old/new |
+| --- | ---: | ---: | ---: | ---: |
+| 168-dimensional complex density with 256 effective coordinates | 7.4065 / 8.2332 | 0.10150 / 0.06967 | 1.05452 / 0.35141 | 28,224 / 256 |
+| Independent 64×64 product ket | 5.137 / 4.674 | 0.2656 / 0.08755 | 1.5355 / 0.4522 | 4,096 / 128 |
+| Two coherent products, 64×64 | 5.752 / 4.741 | 0.2824 / 0.1644 | 1.8043 / 0.8352 | 4,096 / 256 |
+| Independent mixed factors, 16×17 | 99.320 / 5.337 | 19.323 / 0.1814 | 97.046 / 0.7854 | 73,984 / 545 |
+| Complex operator evolution/Kraus chain, 12×13 | 38.986 / 5.502 | 5.1268 / 0.2163 | 27.040 / 1.1387 | 24,336 / 313 |
+| Compact 64-coordinate Kraus action in dimension 64 | 0.818 / 1.366 | 0.16684 / 0.03827 | 0.98664 / 0.19641 | 4,096 / 64 |
+
+The first density task actually propagates two local 16-coordinate problems,
+each with 16 spectator-pair columns. It preserves a general complex input
+whose two partial traces vanish. Its five-stage chain performs zero complete
+state scatters instead of five. The product ket propagates 64×1 local arrays
+instead of 64×64 spectator batches. Independent mixed factors use 256×1 and
+289×1 instead of 256×289 and 289×256. All are recorded execution shapes.
+
+Process peak RSS changes from 46.27 to 32.26 MiB for the first density task,
+121.34 to 53.55 MiB for local mixed factors, and 96.07 to 53.63 MiB for the
+complex operator chain. RSS includes the interpreter, model, preparations,
+allocator reserves and temporary peaks. It is not a state-only allocation.
+State and plan metadata have nonzero costs; the study reports them separately.
+Independent SciPy references give errors below 2.4e-15 across these density
+comparisons and below 6e-17 in the factor cases.
+
+There are measured losing cases. A full-support 32×32 sum of two products
+originally took about 0.194 ms on the new factor path. Accounting for local
+dispatch and Gram cost selects the ordinary array; its final warm call is
+0.06896 ms versus 0.06337 ms before this work. A 899/900-coordinate density
+chooses the original complete tensor flow and keeps complete storage. It
+still needs two boundary scatters per stage; its five-stage time improves
+from 1.39007 to 1.19746 ms, while peak RSS increases by about 0.87 MiB.
+
+In the 72-dimensional four-sector model, stored density entries are now
+1,800 / 324 / 2,016 / 3,096 / 5,184 for the five respective physical
+conditions. Earlier propagation already used those dimensions; this change
+keeps compact results between stages. The 324-coordinate warm call improves
+from 0.11803 to 0.06525 ms. The 3,096-coordinate warm call regresses from
+1.5436 to 1.7197 ms, with a nearly unchanged five-stage total. RSS does not
+decrease uniformly. Complete export can also be slower because it explicitly
+pays the joint-array construction previously performed before returning.
+
+Native finite-product trajectories use the original joint stochastic loop.
+A physical 64×64 example has two local 16-dimensional safe supports; after
+a collective jump its two coherent terms occupy 64 stored complex entries,
+with a 256-coordinate safe fallback. A timed collective test matches an
+independent DOP853 event to 3.23e-13 and its conditional amplitudes to
+2.38e-12. Non-Fourier local symbolic programs and CPU callbacks reuse the
+original integrator. FP32 sampled compression remains disabled where
+survival error amplifies a fast phase beyond its original accuracy contract.
+
+The public stochastic calls also expose a substantial first-use tradeoff:
+
+| Fixed-draw trajectory | First call, old/new ms | Warm call, old/new ms | State entries, old/new | Peak RSS, old/new MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 64×64, two 16-coordinate local supports, two products after the jump | 116.590 / 1381.881 | 8.01442 / 0.22745 | 4096 / 64 | 86.47 / 102.74 |
+| Fourier collective channels, physical dimension 144 | 6.568 / 27.500 | 1.81441 / 0.36145 | 144 / 4 | 71.17 / 71.06 |
+
+These use three alternating fresh processes on CPU 4, one thread, the same
+three explicit draws and no advance preparation. The 64×64 comparison has
+independent-reference errors below 2.8e-16. Its smaller state does not imply
+smaller RSS: complete exact drift proofs, original channel actions and local
+propagators remain resident. Based on the measured medians, about 163 and 15
+subsequent warm calls respectively would amortize the extra first-call time;
+those are estimates, not measurements of an additional long experiment.
+One-off or short use of these two models has no total-time benefit. The
+current representation choice cannot assume an unknown future reuse count.
+
+Final local validation: **528 passed, 117 skipped**. The new generic structured
+execution example also runs successfully. CUDA has source compatibility review
+only; this CPU study does not claim device performance or validation.
+
+The following sections are historical studies. They retain their original
+versions, hardware, APIs and implementation limits; their absolute times
+must not be combined with the new measurements above.
+
+## Automatic effective density coordinates (previous study)
 
 The [automatic structure study](automatic-structure-study.cn.md) compares
 `e25252e` with `790c849` on Linux, AMD EPYC 9V74, native FP64 and LP64
@@ -27,9 +119,9 @@ provides the reference. The propagation interval is 0.15 µs, with
 The automatic call spends 1.698 ms in effective-coordinate analysis on first
 use and 4.66 µs on warm reuse. Density-flow preparation takes 29.83 ms.
 Warm packing and unpacking together take 21.6 µs, about 2.2% of the public
-warm call. Results therefore retain the existing full resident arrays plus
-support proofs; this study does not justify a separate compressed resident
-storage system. Consecutive calls on each preceding resident result take
+warm call. At that revision, results retained full resident arrays plus
+support proofs. The subsequent structured-execution work above changed that
+storage boundary. Consecutive calls on each preceding resident result took
 1.160 ms, compared with 1.029 ms using the previous manual blocks.
 
 | Changed physical condition | Automatic coordinates | Previous full / automatic first (ms) | Previous full / automatic warm (ms) |
