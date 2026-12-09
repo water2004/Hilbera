@@ -7,9 +7,11 @@ Hilbera is a finite-dimensional quantum mechanics library. The examples below pu
 ## Install and configure
 
 The CPU wheels for Windows and manylinux x86-64 include LP64 OpenBLAS and
-LAPACK. Install with `pip install hilbera` once the release is on PyPI. No
-CUDA components are installed for CPU use. The wheels use CPython's stable
-ABI starting at 3.11 on regular (GIL-enabled) builds.
+LAPACK. On Intel x86-64, Hilbera automatically uses the LP64 Intel oneMKL
+runtime installed as a dependency; other processors use OpenBLAS. Install
+with `pip install hilbera` once the release is on PyPI. No CUDA components
+are installed for CPU use. The wheels use CPython's stable ABI starting at
+3.11 on regular (GIL-enabled) builds.
 
 **CUDA wheels are Windows x86-64 only.** Install `pip install "hilbera[cuda]"`
 and select `hb.configure(backend="cuda", precision="fp64")`. The extra pulls
@@ -63,15 +65,14 @@ restarts only the selected stream; simply switching environments does not.
 Seed each environment you use to reproduce a mixed-backend run, or supply
 an explicit `rng` to the sampling operations.
 
-`hb.configure(cpu_threads=2)` sets the process-wide thread limit for the
-OpenBLAS instance linked to Hilbera. `hb.cpu_threads()` reports the effective
-limit. By default Hilbera keeps OpenBLAS's startup choice, capped by the process
-CPU affinity where available. The Windows wheel starts its private BLAS pool
-on the first parallel BLAS call. To run independent trajectories in several
-processes, call `hb.configure(cpu_threads=1)` in each worker's initializer,
-before any numerical work. This leaves other BLAS libraries and the process
-environment unchanged. A source build linked to a system OpenBLAS uses that
-library's own pool startup policy.
+`hb.configure(cpu_threads=2)` sets Hilbera's BLAS thread limit for the process;
+`hb.cpu_threads()` reports it. By default Hilbera takes the chosen library's
+startup limit, capped by CPU affinity where available. Intel oneMKL uses a
+thread-local limit scoped to Hilbera's calls. The Windows wheel's private
+OpenBLAS pool starts at the first parallel call. To run independent
+trajectories in several processes, call `hb.configure(cpu_threads=1)` in each
+worker's initializer. A source build sharing a system OpenBLAS shares its
+thread setting with other users of that same library.
 
 ## Electron–nuclear hyperfine Hamiltonian
 

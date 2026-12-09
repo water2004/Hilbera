@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from importlib.metadata import distribution
 import math
 from os import getpid
 from pathlib import Path
@@ -45,13 +46,22 @@ def windows_threads():
         api.CloseHandle(handle)
 
 
+def library_loaded(path):
+    if sys.platform == "win32":
+        module = ctypes.WinDLL("kernel32").GetModuleHandleW
+        module.argtypes = [ctypes.c_wchar_p]
+        module.restype = ctypes.c_void_p
+        return bool(module(str(path)))
+    return str(path) in Path("/proc/self/maps").read_text()
+
+
 def verify(wheel):
     if sys.platform == "win32":
         assert "hilbera._core" not in sys.modules
         startup_threads = windows_threads()
     hb.configure(cpu_threads=1)
     if sys.platform == "win32":
-        assert windows_threads() <= startup_threads, "OpenBLAS started its pool before configure"
+        assert windows_threads() <= startup_threads, "BLAS started its pool before configure"
     from hilbera import _core
 
     with ZipFile(wheel) as archive:
@@ -64,17 +74,19 @@ def verify(wheel):
     package_dir = Path(hb.__file__).resolve().parent
     assert package_dir.is_relative_to(Path(sys.prefix).resolve())
     lib = (package_dir.parent / library).resolve()
-    if sys.platform == "win32":
-        module = ctypes.WinDLL("kernel32").GetModuleHandleW
-        module.argtypes = [ctypes.c_wchar_p]
-        module.restype = ctypes.c_void_p
-        assert module(str(lib)), lib
-    else:
-        assert str(lib) in Path("/proc/self/maps").read_text(), lib
+    assert library_loaded(lib), lib
     blas = ctypes.CDLL(str(lib)).openblas_get_config
     blas.restype = ctypes.c_char_p
     config = blas().decode()
     assert "OpenBLAS 0.3.34" in config and "USE64BITINT" not in config, config
+
+    mkl_dist = distribution("mkl")
+    mkl_name = "mkl_rt.3.dll" if sys.platform == "win32" else "libmkl_rt.so.3"
+    mkl_file, = (file for file in mkl_dist.files if file.name == mkl_name)
+    mkl_path = mkl_dist.locate_file(mkl_file).resolve()
+    assert library_loaded(mkl_path) == _core.intel_cpu(), mkl_path
+    mkl_max = ctypes.CDLL(str(mkl_path)).MKL_Get_Max_Threads if _core.intel_cpu() else None
+    mkl_limit = mkl_max() if mkl_max else None
 
     g, e = hb.Ket(), hb.Ket()
     hb.HilbertSpace(g, e)
@@ -104,14 +116,19 @@ def verify(wheel):
     assert abs(excited - math.exp(-0.4)) < 1e-12
     if sys.platform == "win32":
         assert windows_threads() <= startup_threads, "BLAS started workers with a one-thread limit"
-        hb.configure(cpu_threads=2)
+    hb.configure(cpu_threads=2)
+    if sys.platform == "win32":
         before_gemm = windows_threads()
         assert before_gemm <= startup_threads, "changing the limit started idle workers"
-        if hb.cpu_threads() == 2:
-            ones = runtime.full(512, 512, 1)
-            product = runtime.matmul(ones, ones)
-            assert struct.unpack_from("dd", runtime.download(product)) == (512., 0.)
+    if hb.cpu_threads() == 2:
+        ones = runtime.full(512, 512, 1)
+        product = runtime.matmul(ones, ones)
+        assert struct.unpack_from("dd", runtime.download(product)) == (512., 0.)
+        if sys.platform == "win32" and not _core.intel_cpu():
             assert len(windows_threads() - before_gemm) == 1, "parallel BLAS did not start its worker"
+    if mkl_max:
+        assert mkl_max() == mkl_limit, "Hilbera changed the shared oneMKL thread limit"
+        print("selected Intel oneMKL", mkl_dist.version, mkl_path)
     print(sys.version.split()[0], config, lib)
 
 

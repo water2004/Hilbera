@@ -34,19 +34,22 @@ PyPy builds.
   nanobind, OpenBLAS and Reference LAPACK. The
   [license texts](../packaging/licenses/) also carry the Windows
   compiler-runtime notices. Eigen is used as headers; the wheel does not
-  install Eigen or a separate LAPACK library. The wheel's external Python
-  runtime dependency is `nanobind-backend`.
+  install Eigen or a separate LAPACK library.
+- The Windows and Linux x86-64 wheels also declare Intel's
+  [oneMKL runtime](https://pypi.org/project/mkl/) as an install dependency,
+  without copying Intel libraries into the Hilbera wheel. pip cannot select
+  dependencies by CPU vendor, so the dependency is installed on AMD too.
+  The runtime is opened only on Intel x86-64. No oneAPI toolkit is needed.
 
 The workflow audits the repaired wheel with `abi3audit --strict`. Two fresh
 virtual environments install the same wheel as a binary on CPython 3.11
 and 3.14, outside the checkout and without a build-time BLAS search path.
-The smoke test checks that the loaded OpenBLAS is the copy inside the wheel
-and exercises FP32/FP64 time-dependent evolution, trajectories, measurement,
-FP64 spectral decomposition, and the CPU thread setting and query. The
-Windows smoke test also checks worker creation before and after a parallel
-matrix product. A source build still requires a compatible LP64 OpenBLAS
-with LAPACK and a supported compiler and inherits that OpenBLAS's startup
-behavior.
+The smoke test checks the packaged OpenBLAS and whether oneMKL is loaded
+on the intended CPU. It exercises FP32/FP64 time-dependent evolution,
+trajectories, measurement, FP64 spectral decomposition, and the CPU thread
+setting and query. On Windows it also checks lazy OpenBLAS workers when
+OpenBLAS is selected. A source build still requires a compatible LP64
+OpenBLAS with LAPACK and a supported compiler.
 
 Use manual dispatch once the workflow is on the default branch. For an
 explicit development-branch check, a maintainer can push a `wheel-check-*`

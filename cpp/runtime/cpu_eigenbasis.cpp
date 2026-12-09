@@ -5,15 +5,6 @@
 #include <cmath>
 #include <limits>
 
-// LP64 Fortran ABI, including the trailing lengths of the character arguments.
-static_assert(sizeof(int) == 4);
-static_assert(sizeof(hb::Complex) == 2 * sizeof(double));
-extern "C" void zgeev_(const char* jobvl, const char* jobvr, const int* n,
-                       hb::Complex* a, const int* lda, hb::Complex* w,
-                       hb::Complex* vl, const int* ldvl, hb::Complex* vr, const int* ldvr,
-                       hb::Complex* work, const int* lwork, double* rwork, int* info,
-                       std::size_t jobvl_len, std::size_t jobvr_len);
-
 namespace hb::cpu_detail {
 
 bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values, Complex* vectors) {
@@ -34,8 +25,8 @@ bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values,
     std::vector<double> rwork(2 * rows);
     const std::shared_lock lock(host_blas::thread_limit);
     const auto geev = [&](Complex* work) {
-        zgeev_(&jobvl, &jobvr, &n, matrix.data(), &n, values, &vl, &ldvl, vectors, &n,
-               work, &lwork, rwork.data(), &info, 1, 1);
+        host_blas::geev(&jobvl, &jobvr, &n, matrix.data(), &n, values, &vl, &ldvl, vectors, &n,
+                        work, &lwork, rwork.data(), &info);
     };
     geev(&query);
     const auto recommended = std::ceil(query.real());

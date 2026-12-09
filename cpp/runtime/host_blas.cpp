@@ -1,9 +1,15 @@
 #include "host_blas.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -11,23 +17,42 @@
 #endif
 #include <windows.h>
 #include <bitset>
-#elif defined(__linux__)
-#include <sched.h>
+#if defined(_M_X64)
+#include <intrin.h>
 #endif
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <sched.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+#endif
+
+static_assert(sizeof(int) == 4);
+using Complex = std::complex<double>;
+static_assert(sizeof(Complex) == 2 * sizeof(double));
 
 extern "C" char* openblas_get_config();
 extern "C" int openblas_get_num_threads();
 extern "C" int openblas_get_num_procs();
 extern "C" void openblas_set_num_threads(int);
+// OpenBLAS's LP64 Fortran ABI includes the character argument lengths.
+extern "C" void zgeev_(const char*, const char*, const int*, Complex*, const int*, Complex*,
+                       Complex*, const int*, Complex*, const int*, Complex*, const int*,
+                       double*, int*, std::size_t, std::size_t);
 
 namespace hb::host_blas {
 
 std::shared_mutex thread_limit;
+std::array<Symbol, static_cast<std::size_t>(Routine::count)> mkl_routines{};
 
 namespace {
 
-int available_processors() {
-    const int reported = (std::max)(1, openblas_get_num_procs());
+using SetMklThreads = int (*)(int);
+SetMklThreads set_mkl_threads_local = nullptr;
+int mkl_threads = 0;
+
+int available_processors(int reported) {
     int affinity = 0;
 #if defined(_WIN32)
     DWORD_PTR process = 0, system = 0;
@@ -38,39 +63,142 @@ int available_processors() {
     if (sched_getaffinity(0, sizeof(mask), &mask) == 0)
         affinity = CPU_COUNT(&mask);
 #endif
-    return affinity > 0 ? (std::min)(reported, affinity) : reported;
+    const int count = (std::max)(1, reported);
+    return affinity > 0 ? (std::min)(count, affinity) : count;
+}
+
+bool environment_matches(const char* name, const char* expected) {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return true;
+    std::string setting(value);
+    for (auto& ch : setting)
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return setting == expected;
+}
+
+void initialize_mkl(const std::filesystem::path& path, int requested) {
+#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32)
+    using Handle = HMODULE;
+    const auto unload = [](Handle handle) { FreeLibrary(handle); };
+    const Handle handle = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!handle)
+        throw std::runtime_error("could not load Intel oneMKL (Windows error " +
+                                 std::to_string(GetLastError()) + ")");
+    const auto lookup = [handle](const char* name) {
+        return reinterpret_cast<Symbol>(GetProcAddress(handle, name));
+    };
+#else
+    using Handle = void*;
+    const auto unload = [](Handle handle) { dlclose(handle); };
+    const Handle handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) throw std::runtime_error(std::string("could not load Intel oneMKL: ") + dlerror());
+    const auto lookup = [handle](const char* name) {
+        return reinterpret_cast<Symbol>(dlsym(handle, name));
+    };
+#endif
+    std::unique_ptr<std::remove_pointer_t<Handle>, decltype(unload)> module(handle, unload);
+    const auto symbol = [&](const char* name) {
+        if (auto address = lookup(name)) return address;
+        throw std::runtime_error(std::string("Intel oneMKL is missing ") + name);
+    };
+
+    // Use the C service entry points: on Windows the lowercase names may
+    // be Fortran aliases. Never change a conflicting shared MKL layer.
+    using Layer = int (*)(int);
+    const auto interface_layer = reinterpret_cast<Layer>(symbol("MKL_Set_Interface_Layer"));
+    const auto threading_layer = reinterpret_cast<Layer>(symbol("MKL_Set_Threading_Layer"));
+    constexpr int query = -1, lp64 = 0, intel_openmp = 0;
+    const int current_interface = interface_layer(query), current_threading = threading_layer(query);
+    if ((current_interface != query && current_interface != lp64) ||
+        (current_interface == query && !environment_matches("MKL_INTERFACE_LAYER", "LP64")))
+        throw std::runtime_error("Hilbera requires the Intel oneMKL LP64 interface");
+    if ((current_threading != query && current_threading != intel_openmp) ||
+        (current_threading == query && !environment_matches("MKL_THREADING_LAYER", "INTEL")))
+        throw std::runtime_error("Hilbera requires the Intel OpenMP threading layer of oneMKL");
+
+    decltype(mkl_routines) routines;
+#define HB_LOOKUP_BLAS(name) routines[static_cast<std::size_t>(Routine::name)] = symbol(#name);
+    HB_EIGEN_BLAS_ROUTINES(HB_LOOKUP_BLAS)
+    HB_LOOKUP_BLAS(zgeev)
+#undef HB_LOOKUP_BLAS
+    const auto set_local = reinterpret_cast<SetMklThreads>(symbol("MKL_Set_Num_Threads_Local"));
+    const auto max_threads = reinterpret_cast<int (*)()>(symbol("MKL_Get_Max_Threads"));
+    if (interface_layer(lp64) != lp64 || threading_layer(intel_openmp) != intel_openmp)
+        throw std::runtime_error("could not initialize the LP64 Intel OpenMP oneMKL runtime");
+    const int available = available_processors(static_cast<int>(std::thread::hardware_concurrency()));
+    mkl_threads = (std::min)(requested ? requested : (std::max)(1, max_threads()), available);
+    set_mkl_threads_local = set_local;
+    mkl_routines = routines;
+    // Hold the runtime (and its kernel entry points) until process exit.
+    module.release();
+#else
+    (void)path;
+    (void)requested;
+    throw std::runtime_error("Intel oneMKL is unavailable on this platform");
+#endif
 }
 
 } // namespace
 
-void initialize() {
-    static std::once_flag initialized;
-    std::call_once(initialized, [] {
-        const std::unique_lock lock(thread_limit);
-        const char* config = openblas_get_config();
-        if (std::strstr(config, "USE64BITINT") || std::strstr(config, "NO_LAPACK "))
-            throw std::runtime_error("Hilbera requires LP64 OpenBLAS with LAPACK enabled");
+bool intel_cpu() {
+#if defined(_WIN32) && defined(_M_X64)
+    int id[4]{};
+    __cpuid(id, 0);
+    return id[1] == 0x756e6547 && id[3] == 0x49656e69 && id[2] == 0x6c65746e; // GenuineIntel
+#elif defined(__linux__) && defined(__x86_64__)
+    unsigned size, vendor0, vendor1, vendor2;
+    __cpuid(0, size, vendor0, vendor2, vendor1);
+    return vendor0 == 0x756e6547 && vendor1 == 0x49656e69 && vendor2 == 0x6c65746e;
+#else
+    return false;
+#endif
+}
 
-        // Keep the library's startup policy and user environment, but never
-        // let the initial limit exceed the CPUs the process can schedule on.
-        const int available = available_processors();
-        if (openblas_get_num_threads() > available)
-            openblas_set_num_threads(available);
-    });
+void initialize(const std::filesystem::path& mkl, int requested) {
+    const std::unique_lock lock(thread_limit);
+    if (!mkl.empty()) {
+        initialize_mkl(mkl, requested);
+        return;
+    }
+    const char* config = openblas_get_config();
+    if (std::strstr(config, "USE64BITINT") || std::strstr(config, "NO_LAPACK "))
+        throw std::runtime_error("Hilbera requires LP64 OpenBLAS with LAPACK enabled");
+    const int current = openblas_get_num_threads();
+    const int limit = (std::min)(requested ? requested : current, available_processors(openblas_get_num_procs()));
+    if (current != limit) openblas_set_num_threads(limit);
 }
 
 int threads() {
     const std::shared_lock lock(thread_limit);
-    return openblas_get_num_threads();
+    return set_mkl_threads_local ? mkl_threads : openblas_get_num_threads();
 }
 
 void set_threads(int requested) {
     if (requested < 1)
         throw std::invalid_argument("cpu_threads must be positive");
     const std::unique_lock lock(thread_limit);
-    const int limit = (std::min)(requested, available_processors());
-    if (limit != openblas_get_num_threads())
-        openblas_set_num_threads(limit);
+    if (set_mkl_threads_local) {
+        mkl_threads = (std::min)(requested, available_processors(static_cast<int>(std::thread::hardware_concurrency())));
+    } else {
+        const int limit = (std::min)(requested, available_processors(openblas_get_num_procs()));
+        if (limit != openblas_get_num_threads()) openblas_set_num_threads(limit);
+    }
+}
+
+MklThreads::MklThreads() : previous_(set_mkl_threads_local(mkl_threads)) {}
+MklThreads::~MklThreads() { set_mkl_threads_local(previous_); }
+
+void geev(const char* jobvl, const char* jobvr, const int* n, Complex* a, const int* lda, Complex* w,
+          Complex* vl, const int* ldvl, Complex* vr, const int* ldvr, Complex* work, const int* lwork,
+          double* rwork, int* info) {
+    if (const auto mkl = mkl_routines[static_cast<std::size_t>(Routine::zgeev)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&geev)>(mkl)(jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr, work, lwork, rwork, info);
+    } else {
+        zgeev_(jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr, work, lwork, rwork, info, 1, 1);
+    }
 }
 
 } // namespace hb::host_blas

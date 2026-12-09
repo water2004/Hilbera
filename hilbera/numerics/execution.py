@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import cache
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, distribution
 from math import isfinite
 from numbers import Integral
 from os import environ, name
@@ -20,6 +21,7 @@ class Execution:
         self.fp32 = precision == "fp32"
         self.epsilon = 2.0**(-23 if self.fp32 else -52)
         core = _core_module()
+        _initialize_cpu_blas()
         seed = randbits(64)
         if backend == "cuda":
             cuda = _cuda_module()
@@ -111,6 +113,34 @@ def _execution(backend, device, precision):
 
 _defaults = ("native", 0, "fp64")
 _lock = RLock()
+_cpu_blas_ready = False
+
+
+def _mkl_library():
+    try:
+        runtime = distribution("mkl")
+    except PackageNotFoundError as error:
+        raise RuntimeError("the Intel oneMKL runtime is missing; reinstall Hilbera with its dependencies") from error
+    library = "mkl_rt.3.dll" if name == "nt" else "libmkl_rt.so.3"
+    for file in runtime.files or ():
+        if file.name == library:
+            path = runtime.locate_file(file).resolve()
+            if path.is_file():
+                return path
+    raise RuntimeError(f"the installed Intel oneMKL wheel is missing {library}")
+
+
+def _initialize_cpu_blas(threads=None):
+    # Called under _lock before constructing a Runtime, including the host
+    # linear algebra used in CUDA's small projected problems.
+    global _cpu_blas_ready
+    core = _core_module()
+    if _cpu_blas_ready:
+        if threads is not None:
+            core.set_cpu_threads(int(threads))
+        return
+    core.initialize_cpu_blas(_mkl_library() if core.intel_cpu() else "", int(threads or 0))
+    _cpu_blas_ready = True
 
 
 def _backend_name(backend, device):
@@ -141,9 +171,8 @@ def validate_selection(backend, device, precision):
 def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threads=None):
     """Update supplied defaults; a device ordinal alone selects CUDA.
 
-    Previously evaluated objects retain their environment. cpu_threads sets a
-    process-wide limit for Hilbera's own OpenBLAS instance. seed reseeds the
-    chosen stream.
+    Previously evaluated objects retain their environment. cpu_threads limits
+    Hilbera's BLAS kernels. seed reseeds the chosen stream.
     """
     name = validate_selection(backend, device, precision)
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**64):
@@ -159,10 +188,10 @@ def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threa
             precision = precision or _defaults[2]
             validate_selection(name, device, precision)
             ordinal = _defaults[1] if device is None else int(device)
-            chosen = _execution(name, ordinal if name == "cuda" else None, precision)
         if cpu_threads is not None:
-            _core_module().set_cpu_threads(int(cpu_threads))
+            _initialize_cpu_blas(cpu_threads)
         if update:
+            chosen = _execution(name, ordinal if name == "cuda" else None, precision)
             _defaults = name, ordinal, precision
     if seed is not None:
         # A CPU solver callback may inspect the current defaults while running.
@@ -170,8 +199,10 @@ def configure(*, backend=None, device=None, precision=None, seed=None, cpu_threa
 
 
 def cpu_threads():
-    """Return Hilbera's current OpenBLAS thread limit, not an active worker count."""
-    return _core_module().cpu_threads()
+    """Return Hilbera's current BLAS thread limit, not an active worker count."""
+    with _lock:
+        _initialize_cpu_blas()
+        return _core_module().cpu_threads()
 
 
 def execution_defaults():

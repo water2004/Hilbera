@@ -6,7 +6,7 @@ Hilbera 用态矢、算符和演化生成元描述有限维量子系统。以下
 
 ## 安装与配置
 
-Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK，适用于 CPython 3.11 起带 GIL 的常规版本。正式发布后用 `pip install hilbera` 安装，不会下载任何 CUDA 依赖。
+Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK。Intel x86-64 处理器自动使用随依赖安装的 LP64 oneMKL，其它处理器使用 OpenBLAS。适用于 CPython 3.11 起带 GIL 的常规版本。正式发布后用 `pip install hilbera` 安装，不会下载 CUDA 依赖。
 
 **CUDA wheel 暂只支持 Windows x86-64。** 用 `pip install "hilbera[cuda]"` 安装匹配的 CUDA 伴随包及 NVIDIA 运行库，再用 `hb.configure(backend="cuda", precision="fp64")` 选择后端。需要 Turing 或更新架构的 NVIDIA 显卡，以及支持 CUDA 13.2 或更新版本的驱动；无需 CUDA Toolkit、编译器或手动配置 DLL 路径。PyPI 发布前可[安装本地构建产物](docs/distribution.md#cuda-wheel)。
 
@@ -34,7 +34,7 @@ hb.configure(backend="native", precision="fp64", seed=7)
 
 显式切换会迁移本次计算所需的数据，原对象保持原来的存储。同一块 GPU 上的 FP32/FP64 转换在设备上完成。`hb.transfer(value, backend=..., device=..., precision=...)` 可以单独迁移数值对象；不指定目标的 `hb.transfer(value)` 迁移到全局缺省环境。`matrix` 显式把坐标导出到主机。每个执行环境的随机流由演化和测量连续使用。要复现跨环境的随机过程，可以分别为用到的环境设定种子，或向抽样操作显式传入 `rng`。
 
-`hb.configure(cpu_threads=2)` 设置 Hilbera 所链接的 OpenBLAS 实例在当前进程里的线程上限，`hb.cpu_threads()` 返回实际生效的上限。默认沿用 OpenBLAS 的启动设置，并在能取得 CPU 亲和性信息时按可用逻辑核数限制上限。Windows wheel 在第一次需要并行 BLAS 运算时才创建自己的线程池。用多个进程跑独立轨迹时，在工作进程的初始化函数里先调用 `hb.configure(cpu_threads=1)` 即可，无需设置环境变量，也不会改变 NumPy 或 SciPy 的线程池。源码构建若链接系统 OpenBLAS，线程池何时创建由系统库决定。
+`hb.configure(cpu_threads=2)` 设置 Hilbera 在当前进程中的 BLAS 线程上限，`hb.cpu_threads()` 返回上限。默认沿用所用数值库的启动设置，再按可用逻辑核数限幅。oneMKL 的线程限制只在 Hilbera 调用时生效；Windows wheel 的 OpenBLAS 到第一次并行调用才建线程池。多进程跑独立轨迹时，在各 worker 的初始化函数中调用 `hb.configure(cpu_threads=1)` 即可。源码构建若与其它库共用同一个系统 OpenBLAS 实例，也会共用它的线程设置。
 
 ## 电子与核：从超精细哈密顿量到演化
 

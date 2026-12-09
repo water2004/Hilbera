@@ -43,10 +43,12 @@
   nanobind wrappers. Bind using native enum names.
 - CPU builds require LP64 OpenBLAS with LAPACK. Fail on a missing or
   incompatible dependency rather than shipping a slower build variant.
-- Treat the OpenBLAS thread limit as process state. Let OpenBLAS schedule
-  its kernels; never change its thread count from a numerical operation or
-  change the process environment to configure it. Keep the bundled Windows
-  pool lazy. Verify repaired CPU wheels without an external BLAS or CUDA.
+- Select Intel oneMKL automatically on Windows or Linux Intel x86-64;
+  other CPUs use OpenBLAS. Keep BLAS choice out of the physics API and
+  keep both providers LP64. Install oneMKL from its runtime wheel.
+- Treat the BLAS thread limit as process policy. Never change the process
+  environment or another library's thread limit. Keep the Windows OpenBLAS
+  pool lazy and scope oneMKL's thread override to Hilbera's calls.
 - Build the Windows CUDA companion from the same revision and MSVC toolchain
   as the CPU wheel. Keep it optional and load NVIDIA DLLs from the installed
   runtime wheels only when CUDA is selected. Audit both wheels for ABI3 and

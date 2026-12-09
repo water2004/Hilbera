@@ -1,5 +1,5 @@
 #include "sparse_exponential.hpp"
-#include "runtime/host_blas.hpp"
+#include "runtime/eigen_blas.hpp"
 
 #include <unsupported/Eigen/MatrixFunctions>
 

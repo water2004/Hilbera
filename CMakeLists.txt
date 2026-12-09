@@ -49,7 +49,7 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/propagation/chebyshev.cpp cpp/propagation/exponential.cpp
         cpp/propagation/sparse_exponential.cpp cpp/propagation/spectral.cpp)
     target_include_directories(_core PRIVATE cpp)
-    target_link_libraries(_core PRIVATE Eigen3::Eigen LAPACK::LAPACK)
+    target_link_libraries(_core PRIVATE Eigen3::Eigen LAPACK::LAPACK ${CMAKE_DL_LIBS})
     target_compile_definitions(_core PRIVATE
         HILBERA_RUNTIME_ABI="${HILBERA_RUNTIME_ABI}" EIGEN_DONT_PARALLELIZE EIGEN_MPL2_ONLY EIGEN_USE_BLAS)
     install(TARGETS _core LIBRARY DESTINATION hilbera RUNTIME DESTINATION hilbera)

@@ -200,18 +200,16 @@ continuing random stream. A seed resets only the selected stream; binding,
 preparation, and migration do not draw random numbers. An explicit
 `rng.random()` overrides the runtime stream for that operation.
 
-`configure(cpu_threads=...)` sets a limit on Hilbera's linked OpenBLAS
-instance. It is not part of the execution cache key and is not stored on
-models or runtimes. Initialization keeps OpenBLAS's environment and default
-choice, capped by the process affinity where available; the library then
-selects the workers for each call. A shared lock allows concurrent BLAS calls
-but excludes thread-limit changes during a call. Sparse actions and tiny
-products do not take that lock. Other BLAS instances are not configured by
-Hilbera; a source build that shares a system BLAS with another extension
-necessarily shares its setting. On Windows the wheel's private OpenBLAS
-defers worker creation until the first parallel BLAS call, so an initial
-`configure(cpu_threads=...)` also controls pool allocation. The loader
-does not change the process environment.
+Host linear algebra selects Intel oneMKL on Windows or Linux Intel x86-64
+and OpenBLAS otherwise, once before numerical execution. Eigen's BLAS
+calls and LAPACK's general eigensolver use that same provider. The sparse
+and structured kernels are unchanged. `configure(cpu_threads=...)` is a
+process-level policy, independent of models, precision, and runtime caches.
+The library's initial choice is capped by available CPU affinity. A shared
+lock excludes limit changes during an active call. Intel oneMKL applies the
+limit only to the calling thread for each Hilbera kernel and restores the
+previous setting. The private Windows OpenBLAS pool starts on its first
+parallel call; system OpenBLAS builds follow the shared library's policy.
 
 Small CPU projections onto a tall basis and the corresponding single-vector
 updates stream the basis on the caller when its stored matrix fits the L2
@@ -384,7 +382,7 @@ and larger orders can use the constant-action kernels.
 
 ### Runtime and ABI
 
-CPU uses LP64 OpenBLAS with LAPACK and Eigen; CUDA supplies cuBLAS,
+CPU uses LP64 BLAS/LAPACK and Eigen; CUDA supplies cuBLAS,
 cuSPARSE, cuSOLVER and native kernels through `cpp/runtime/`.
 CMake watches and hashes the normalized contents of
 `cpp/runtime/runtime.hpp`. Relocating that header does not change the hash.

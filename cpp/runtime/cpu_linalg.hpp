@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eigen_blas.hpp"
 #include "runtime.hpp"
 
 #include <Eigen/Core>

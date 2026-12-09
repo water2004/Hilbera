@@ -12,6 +12,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/complex.h>
+#include <nanobind/stl/filesystem.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -27,8 +28,9 @@ using namespace nb::literals;
 NB_MODULE(_core, module) {
     using namespace hb;
     using nogil = nb::call_guard<nb::gil_scoped_release>;
-    host_blas::initialize();
     module.attr("runtime_abi") = runtime_abi;
+    module.def("intel_cpu", &host_blas::intel_cpu);
+    module.def("initialize_cpu_blas", &host_blas::initialize, "mkl_path"_a, "threads"_a, nogil());
     module.def("cpu_threads", &host_blas::threads, nogil());
     module.def("set_cpu_threads", &host_blas::set_threads, "requested"_a, nogil());
     static_assert(sizeof(Complex) == 2 * sizeof(double));
