@@ -60,7 +60,8 @@ std::vector<Index> matrix_permutation(const Expr& expr,std::size_t rows,std::siz
 ResidentLeaf::ResidentLeaf(std::shared_ptr<Context> context,Resident data,bool normalized,
                            bool positive,bool single_history,algebra::CoordinateRelationPtr proof)
     : context(std::move(context)),data(std::move(data)),normalized(normalized),positive(positive),
-      single_history(single_history),proof(this->data.compact()?this->data.support():std::move(proof)) {}
+      single_history(single_history),proof(this->data.compact()
+          ?structure::intersect_relation(this->data.support(),proof):std::move(proof)) {}
 Context::Context(std::shared_ptr<Runtime> runtime,std::string backend)
     :runtime(std::move(runtime)),backend(std::move(backend)) {
     if(!this->runtime) throw std::invalid_argument("execution requires a Runtime");
@@ -164,9 +165,10 @@ void Context::trim() {
         }
     }
 }
-void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();order_.clear();bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();materializations_.clear(); }
-std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_; }
+void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();materializations_.clear();operator_materializations_.clear(); }
+std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_; }
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::materializations()const {std::lock_guard lock(runtime->mutex);return materializations_;}
+std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::operator_materializations()const {std::lock_guard lock(runtime->mutex);return operator_materializations_;}
 Expr Context::buffer(const Resident& data,const Space& source,const Space& target,bool normalized,
                      bool positive,bool single_history,algebra::CoordinateRelationPtr proof) {
     if(source.numeric_dim()!=data.cols || target.numeric_dim()!=data.rows)
@@ -314,9 +316,14 @@ OperatorAction Context::action(const Expr& input,std::size_t columns) {
 OperatorAction Context::prepare_action(const Expr& expr,std::size_t columns) {
     auto& rt=*runtime;const auto rows=expr->target.numeric_dim(),cols=expr->source.numeric_dim();
     const auto& op=expr->operation;const auto& args=expr->children;
+    auto record_dense=[&] {
+        auto shape=std::make_pair(rows,cols);
+        if(operator_materializations_.size()<64||operator_materializations_.count(shape))
+            ++operator_materializations_[shape];
+    };
     if(op=="identity"||(op=="power"&&expr->integer==0)) return OperatorAction::identity(rows);
     if(op=="zero") return OperatorAction::zero(rows,cols);
-    if(op=="array"||op=="buffer") return OperatorAction(dense(expr));
+    if(op=="array"||op=="buffer") {record_dense();return OperatorAction(dense(expr));}
     if(op=="csr") {
         // Explicit sparse arrays already own their numerical coordinates. A
         // symbolic analysis budget must not prevent their general execution.
@@ -370,6 +377,7 @@ OperatorAction Context::prepare_action(const Expr& expr,std::size_t columns) {
                 if(dense<=sparse&&!diagonal) {
                     std::vector<Complex> values(checked_area(rows,cols));
                     for(const auto& e:*coords)values[e.first.first+rows*e.first.second]=e.second;
+                    record_dense();
                     return OperatorAction(rt.upload(rows,cols,values.data()));
                 }
                 return sparse_action(rt,rows,cols,*coords);
@@ -394,6 +402,7 @@ OperatorAction Context::prepare_action(const Expr& expr,std::size_t columns) {
         if(!diagonal && dense_bytes<=std::max<long double>(4096,sparse_bytes)) {
             std::vector<Complex> data(checked_area(rows,cols));
             for(const auto& e:*entries) data[e.first.first+rows*e.first.second]=e.second;
+            record_dense();
             return OperatorAction(rt.upload(rows,cols,data.data()));
         }
         return sparse_action(rt,rows,cols,*entries);
@@ -464,11 +473,59 @@ Resident Context::kraus(const std::vector<Expr>& expressions,const Resident& val
     }
     return linear(rt,contributions,std::vector<Complex>(contributions.size(),1));
 }
+Context::TraceIndices Context::trace_indices(const Space& space,const Space& kept,const Space& discarded,bool pure) {
+    // This cache contains only mathematical endpoint views and Runtime index
+    // buffers. It never anchors an input state, expression or prepared model.
+    auto found=std::find_if(traces_.begin(),traces_.end(),[&](const auto& entry) {
+        return entry.space==space && entry.kept==kept && entry.discarded==discarded;
+    });
+    if(found!=traces_.end()) {
+        const auto& selected=pure ? found->pure : found->mixed;
+        if(selected.count) {
+            const auto result=selected;
+            traces_.splice(traces_.begin(),traces_,found);
+            return result;
+        }
+    }
+    auto geometry=tensor_geometry(space,kept);
+    std::vector<Index> indices;
+    if(pure)indices=std::move(geometry.gather);
+    else {
+        const auto out=kept.numeric_dim(),dimension=space.numeric_dim(),count=discarded.numeric_dim();
+        indices.reserve(checked_area(checked_area(out,out),count));
+        for(std::size_t j=0;j<out;++j)for(std::size_t i=0;i<out;++i)for(std::size_t r=0;r<count;++r)
+            indices.push_back(geometry.gather[i+out*r]+dimension*geometry.gather[j+out*r]);
+    }
+    bool identity=pure;
+    for(std::size_t i=0;identity && i<indices.size();++i)identity=indices[i]==static_cast<Index>(i);
+    TraceIndices result{identity ? Indices{} : runtime->indices(indices),indices.size(),identity};
+    constexpr std::size_t budget=8*1024*1024;
+    const auto bytes=result.values.size*sizeof(Index);
+    if(bytes>budget)return result;
+    if(found==traces_.end()) {
+        traces_.push_front({space,kept,discarded,{},{}});
+        found=traces_.begin();
+    }
+    (pure ? found->pure : found->mixed)=result;
+    trace_bytes_+=bytes;
+    traces_.splice(traces_.begin(),traces_,found);
+    while(traces_.size()>32 || trace_bytes_>budget) {
+        trace_bytes_-=(traces_.back().pure.values.size+traces_.back().mixed.values.size)*sizeof(Index);
+        traces_.pop_back();
+    }
+    return result;
+}
 Resident Context::partial_trace(const Resident& input,const Space& space,const Space& kept,const Space& discarded,bool pure) {
     std::lock_guard lock(runtime->mutex);auto& rt=*runtime;
-    auto data=pure?projector(rt,input):input;
-    if(discarded.is_unit()) return data;
+    if(discarded.is_unit())return pure ? projector(rt,input) : input;
     const auto dimension=space.numeric_dim(),out=kept.numeric_dim();
+    if(pure && !input.compact()) {
+        const auto plan=trace_indices(space,kept,discarded,true);
+        const auto amplitudes=plan.identity ? input.values.view(out,discarded.numeric_dim()) :
+            runtime_ops::gather(rt,input.values,plan.values,out,discarded.numeric_dim());
+        return Resident(runtime_ops::product(rt,amplitudes,amplitudes,false,true));
+    }
+    auto data=pure?projector(rt,input):input;
     std::map<std::size_t,std::pair<std::size_t,std::size_t>> cache;
     auto split=[&](std::size_t index) {
         auto found=cache.find(index);if(found!=cache.end()) return found->second;
@@ -487,11 +544,8 @@ Resident Context::partial_trace(const Resident& input,const Space& space,const S
         }
         return coordinate_action(rt,data,entries,std::vector<Index>(selected.begin(),selected.end()),out,out);
     }
-    auto geometry=tensor_geometry(space,kept);auto count=discarded.numeric_dim();
-    std::vector<Index> indices;indices.reserve(checked_area(out,out)*count);
-    for(std::size_t j=0;j<out;++j) for(std::size_t i=0;i<out;++i) for(std::size_t r=0;r<count;++r)
-        indices.push_back(geometry.gather[i+out*r]+dimension*geometry.gather[j+out*r]);
-    return Resident(runtime_ops::partial_sum(rt,data.values,rt.indices(indices),out,out,count));
+    const auto plan=trace_indices(space,kept,discarded,false);
+    return Resident(runtime_ops::partial_sum(rt,data.values,plan.values,out,out,discarded.numeric_dim()));
 }
 Expr Context::transfer(const Expr& expression) {
     ContextTransaction transaction(*this,expression);

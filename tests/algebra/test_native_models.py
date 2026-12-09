@@ -50,6 +50,27 @@ def test_map_and_instrument_children_have_native_shared_ownership():
     assert parent.source == parent.target == system
 
 
+def test_extending_bound_map_releases_the_native_child_graph():
+    class Coefficient:
+        def __call__(self, time):
+            return 1 + time
+
+    active, spectator = space(), space()
+    coefficient = Coefficient()
+    reference = weakref.ref(coefficient)
+    amplitude = hb.time_coefficient(coefficient) * hb.identity(active)
+    original = hb.kraus_map(amplitude, source=active)
+    bound = original._native.bind(active._native)
+    extended = bound.bind((active & spectator)._native)
+    assert extended.kind == "local" and extended.children[0].id == bound.id
+    del coefficient, amplitude, original, bound
+    gc.collect()
+    assert reference() is not None  # The extended native child still owns it.
+    del extended
+    gc.collect()
+    assert reference() is None  # No child -> cached extension -> child cycle.
+
+
 def test_concurrent_native_model_binding_reuses_exact_endpoints():
     active, spectator = space(), space()
     a, b = active.basis

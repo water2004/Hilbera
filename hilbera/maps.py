@@ -18,7 +18,7 @@ from .measurement.instrument import Instrument, kraus_group, place_kraus, wrap_i
 from .numerics.coordinates import _numpy, export_array, frozen_matrix
 from .numerics.execution import validate_selection
 from .numerics.lowering import numeric_value, storage_info
-from .numerics.map_execution import coordinates, select_plan
+from .numerics.map_execution import coordinates, select_plan, execute_map
 from .numerics.density_coordinates import DensityCoordinates
 
 _UNPINNED = (None, None, None)
@@ -283,21 +283,8 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
                 raise TypeError("an operator-map input scalar must be a finite number, not a boolean")
         else:
             raise SpaceError("operator map requires an endomorphism, including a scalar on the tensor unit")
-    if other._expression.source is OPEN:
-        try:
-            expr = resolve_ambient(other._expression)
-        except ContextRequired:
-            expr = place_square(other._expression, mapping._input_layout().space)
-        other = from_node(expr)
-    space = other.source
-    if space != other.target:
-        raise SpaceError("operator map requires an endomorphism on a declared space")
-    bound = mapping._bind(mapping._input_layout(space))
-    if bound.kind == "identity" and backend is device is precision is None:
-        return other
-    owners, single = storage_info(other._expression)
-    plan = select_plan(bound, owners, backend, device, precision)
-    return from_node(wrap_expression(plan.apply(other._expression._native)))
+    native = execute_map(mapping._native, other._expression._native, backend, device, precision)
+    return other if native is other._expression._native else from_node(wrap_expression(native))
 
 
 def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None,
@@ -312,29 +299,11 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
                 raise TypeError("a scalar rhs must be a finite number, not a boolean")
         else:
             raise SpaceError("rhs must be an endomorphism on the map's target space")
-    if space is None:
-        try:
-            expr = resolve_ambient(rhs._expression)
-        except ContextRequired:
-            source = mapping._input_layout()  # A declared map can bind a contextual rhs.
-        else:
-            if expr.source != expr.target:
-                raise SpaceError("rhs must be an endomorphism on the map's target space")
-            source = mapping._source_for(expr.source)
-            rhs = from_node(expr)
-    else:
-        source = mapping._input_layout(space)
-    bound = mapping._bind(source)
-    if source.dim != bound.target.dim:
-        raise ValueError("solve requires a square operator map")
-    owners, single = storage_info(rhs._expression)
-    plan = select_plan(bound, owners, backend, device, precision)
-    expression = rhs._expression
-    if expression.source is OPEN:
-        expression = place_square(expression, bound.target.space)
-    if expression.source != bound.target.space or expression.target != bound.target.space:
-        raise SpaceError("rhs must act on the map's declared target space")
-    return from_node(wrap_expression(plan.solve(expression._native)))
+    if space is not None:
+        require_space(space)
+    native = execute_map(mapping._native, rhs._expression._native, backend, device, precision,
+                         solve=True, space=None if space is None else space._native)
+    return from_node(wrap_expression(native))
 
 
 def _layout(endpoint: Space) -> DensityCoordinates:

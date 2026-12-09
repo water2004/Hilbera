@@ -73,6 +73,30 @@ def test_measurement_cache_does_not_keep_instrument_or_state_wrappers_alive():
     assert hb.expectation(result.state, hb.identity(system)) == pytest.approx(1)
 
 
+def test_dense_partial_trace_reuses_geometry_without_retaining_input_values():
+    first, middle, last = (hb.HilbertSpace(*(hb.Ket() for _ in range(n))) for n in (2, 3, 2))
+    system = first & middle & last
+    rng = np.random.default_rng(3917)
+    references = []
+    for _ in range(2):
+        amplitudes = rng.normal(size=12) + 1j*rng.normal(size=12)
+        state = hb.ket(amplitudes, space=system)
+        references.append(weakref.ref(state))
+        reduced = hb.partial_trace(state, over=first & last)
+        local = amplitudes.reshape(2, 3, 2).transpose(1, 0, 2).reshape(3, 4)
+        assert_allclose(hb.matrix(reduced), local @ local.conj().T, atol=3e-14)
+        # Reuse the same space geometry on an arbitrary, non-Hermitian input.
+        entries = rng.normal(size=(12, 12)) + 1j*rng.normal(size=(12, 12))
+        operator = hb.operator(entries, source=system)
+        traced = hb.partial_trace(operator, over=first & last)
+        # Both discarded indices agree; retained off-diagonal entries survive.
+        expected = np.einsum("abcadc->bd", entries.reshape(2, 3, 2, 2, 3, 2))
+        assert_allclose(hb.matrix(traced), expected, atol=3e-14)
+        del state
+    gc.collect()
+    assert all(reference() is None for reference in references)
+
+
 def test_bidirectional_precision_transfer_and_cross_runtime_callback_conflict():
     # Isolate the lock regression: a failure must time out this subprocess,
     # rather than leave the full local test process with blocked worker threads.

@@ -15,6 +15,7 @@ public:
     std::vector<Index> positions() const;
     algebra::CoordinateRelationPtr support() const;
     std::optional<std::vector<std::vector<Index>>> blocks() const;
+    std::size_t storage_bytes() const;
     bool operator==(const DensityCoordinates&) const;
     Indices indices(const std::shared_ptr<Runtime>& runtime,std::size_t columns=1) const;
     Array pack(Runtime& runtime,const Resident& data,bool check=true) const;
@@ -61,6 +62,7 @@ public:
                             const std::vector<std::size_t>&axes,const algebra::Space&active);
     Array group(const std::shared_ptr<Runtime>&runtime,const Array&values) const;
     Array restore(const std::shared_ptr<Runtime>&runtime,const Array&values,std::size_t columns) const;
+    std::size_t storage_bytes() const;
 private:
     struct IndexCache{std::weak_ptr<Runtime> runtime;std::size_t columns;Indices output,input;};
     mutable std::vector<IndexCache> indices_;

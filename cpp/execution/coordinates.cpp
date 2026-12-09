@@ -112,7 +112,10 @@ Resident retained(Runtime& rt, Array values, std::vector<Index> positions,
 }
 Array materialize(Runtime& rt, const Resident& value) {
     if (!value.compact()) return value.values.view(value.rows,value.cols);
-    return runtime_ops::placed(rt, {value.values}, {rt.indices(value.coordinates->positions)}, value.rows, value.cols);
+    auto result = runtime_ops::placed(rt, {value.values}, {rt.indices(value.coordinates->positions)}, value.rows, value.cols);
+    rt.coordinate_expansion_count.fetch_add(1, std::memory_order_relaxed);
+    rt.coordinate_expanded_values.fetch_add(result.size(), std::memory_order_relaxed);
+    return result;
 }
 Array gather(Runtime& rt, const Resident& value, const std::vector<Index>& positions,
              std::size_t rows, std::size_t cols) {

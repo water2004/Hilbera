@@ -29,6 +29,7 @@ Array dense(Runtime&rt,std::size_t size,const SparseEntries&entries){std::vector
 std::optional<std::vector<std::size_t>> positions(const DensityCoordinatesPtr&coordinates){if(!coordinates->selection)return {};return std::vector<std::size_t>(coordinates->selection->positions.begin(),coordinates->selection->positions.end());}
 std::vector<std::size_t> channels(const std::vector<Index>&silent){return {silent.begin(),silent.end()};}
 std::vector<Rational> frequencies(const SparseModes&modes){std::vector<Rational>result;for(const auto&[w,e]:modes)result.push_back(w);return result;}
+std::size_t sparse_metadata_bytes(const SparseModes&modes){std::size_t bytes=sizeof(modes);for(const auto&[w,entries]:modes)bytes+=sizeof(w)+sizeof(entries)+64+(w.bit_size()+7)/8+entries.size()*(sizeof(algebra::Coordinate)+sizeof(Complex)+48);return bytes;}
 std::optional<SparseModes> density_modes(const Groups&groups,const DensityCoordinatesPtr&coordinates,const std::vector<Index>&silent){return structure::density_generator_modes(groups,coordinates->dimension,positions(coordinates),channels(silent));}
 
 std::shared_ptr<Kernel> amplitude_kernel(const std::shared_ptr<Kernel>&kernel,const Groups&groups){
@@ -38,11 +39,12 @@ std::shared_ptr<Kernel> amplitude_kernel(const std::shared_ptr<Kernel>&kernel,co
     SparseEntries shifted=h;for(std::size_t i=0;i<d;++i){auto z=entry(shifted,i,i)-center;if(z!=Complex{})shifted[{i,i}]=z;else shifted.erase({i,i});}
     auto csr=structure::csr_entries(d,shifted);auto leaf=std::make_shared<algebra::SparseLeaf>(std::move(csr.values),std::vector<std::size_t>(csr.columns.begin(),csr.columns.end()),std::vector<std::size_t>(csr.offsets.begin(),csr.offsets.end()));auto expression=algebra::make_expression("csr",{},kernel->space,kernel->space,false,{},0,{},std::move(leaf));return std::make_shared<Kernel>(kernel->context,kernel->space,std::vector<Expr>{expression},kernel->channels);
 }
-std::unique_ptr<LinearFlow> feed_forward(const std::shared_ptr<Runtime>&rt,std::size_t size,const SparseModes&modes){
+std::unique_ptr<LinearFlow> feed_forward(const std::shared_ptr<Runtime>&rt,std::size_t size,const SparseModes&modes,std::size_t*storage=nullptr){
     std::vector<SparseEntries>harmonics;for(const auto&[w,e]:modes)if(w)harmonics.push_back(e);auto support=structure::feed_forward_support(mode(modes,Rational(0)),harmonics);if(!support)return {};auto&sources=support->first;auto&targets=support->second;std::size_t inner=sources.size()+targets.size(),item=rt->fp32?8:16;long double matrix_size=static_cast<long double>(inner)*inner;if(harmonics.size()*matrix_size>std::max<long double>((8u<<20)/item,2.L*size*size))return {};
     std::map<std::size_t,std::size_t>index;for(auto i:targets)index[i]=index.size();for(auto i:sources)index[i]=index.size();std::set<std::size_t>input(sources.begin(),sources.end()),output(targets.begin(),targets.end());SparseEntries blocks;for(const auto&[ij,z]:mode(modes,Rational(0)))if((output.count(ij.first)&&output.count(ij.second))||(input.count(ij.first)&&input.count(ij.second)))blocks[{index.at(ij.first),index.at(ij.second)}]=z;
     std::vector<std::tuple<double,double,Array>>feed;
     for(const auto&[w,entries]:modes)if(w){auto block=blocks;for(const auto&[ij,z]:entries)block[{index.at(ij.first),index.at(ij.second)}]=z;std::vector<Complex>diagonals;double lo=std::numeric_limits<double>::infinity(),hi=-lo;for(std::size_t i=0;i<inner;++i){Complex z=entry(block,i,i)+Complex(0,i>=targets.size()?w.real64():0);diagonals.push_back(z);lo=std::min(lo,z.imag());hi=std::max(hi,z.imag());}double center=lo/2+hi/2,limit=rt->fp32?std::numeric_limits<float>::max():std::numeric_limits<double>::max();if(!std::isfinite(center))return {};for(std::size_t i=0;i<inner;++i){if(std::abs(diagonals[i].imag()-center)>limit)return {};block[{i,i}]=diagonals[i]-Complex(0,center);}feed.emplace_back(w.real64(),center,dense(*rt,inner,block));}
+    if(storage)*storage=(size*size+feed.size()*inner*inner)*item+(sources.size()+targets.size())*sizeof(Index);
     return std::make_unique<LinearFlow>(rt,dense(*rt,size,mode(modes,Rational(0))),std::move(feed),std::vector<Index>(sources.begin(),sources.end()),std::vector<Index>(targets.begin(),targets.end()));
 }
 struct ClosedBlocks {
@@ -52,6 +54,12 @@ struct ClosedBlocks {
     std::optional<Indices>other;
     std::size_t other_count=0,size=0;
     std::optional<double>duration;
+    std::size_t storage_bytes(std::size_t item)const{
+        std::size_t bytes=sizeof(*this)+(other?other->size*sizeof(Index):0);
+        for(const auto&ix:indices)bytes+=sizeof(ix)+ix.size*sizeof(Index);
+        for(const auto&g:generators)bytes+=g.size()*item*(operators.empty()?1:2);
+        return bytes;
+    }
     std::optional<Array> apply(Runtime&rt,const Array&state,const Options&options){
         if(state.cols!=1)return {};if(other&&rt.max_abs(runtime_ops::gather(rt,state,*other,other_count,1))!=0)return {};
         if(!duration||*duration!=options.duration){operators.clear();for(const auto&g:generators)operators.emplace_back(exponential(rt,g,options.duration));duration=options.duration;}
@@ -85,7 +93,7 @@ class BasicDensityPlan final:public DensityPlan {
     std::unique_ptr<ClosedBlocks>closed_;
     std::optional<Array>endpoint_;
     double endpoint_duration_=0,endpoint_rtol_=0;
-    std::size_t bytes_=0,endpoint_preparations_=0,direct_actions_=0;
+    std::size_t bytes_=0,feed_bytes_=0,endpoint_preparations_=0,direct_actions_=0;
     std::optional<Array> cached(const Options&o)const{if(endpoint_&&endpoint_duration_==o.duration&&endpoint_rtol_<=o.rtol)return endpoint_;return {};}
     void retain(Array value,const Options&o){if(value.size()*(context->runtime->fp32?8:16)<=256u*1024*1024){endpoint_=std::move(value);++endpoint_preparations_;endpoint_duration_=o.duration;endpoint_rtol_=o.rtol;}}
     Array diagonal_apply(const Array&value,const Options&o){auto&rt=*context->runtime;if(rates_.empty()||!o.duration)return value;if(rates_.size()==1&&rates_[0].first==0)return runtime_ops::diagonal_exp(rt,rates_[0].second,value,o.duration);std::vector<Array>arrays;std::vector<Complex>weights;for(const auto&[w,a]:rates_){double half=w*(o.duration/2);arrays.push_back(a);weights.push_back(half==0?Complex(o.duration):o.duration*std::exp(Complex(0,w*o.start))*std::exp(Complex(0,half))*std::sin(half)/half);}return runtime_ops::diagonal_exp(rt,runtime_ops::combination(rt,arrays,weights),value,1);}
@@ -113,7 +121,7 @@ public:
     BasicDensityPlan(std::shared_ptr<Kernel>kernel,DensityCoordinatesPtr coordinates,std::vector<Index>silent,
                      std::optional<Groups>groups={},std::optional<SparseModes>modes={})
       :DensityPlan(kernel->context,std::move(coordinates),owners(kernel)),kernel_(std::move(kernel)),silent_(std::move(silent)){
-        ContextTransaction transaction(*context.lock(),ownership_terms);
+        auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);
         if(!groups&&kernel_->verified_hamiltonian())groups=kernel_->analysis->sparse_modes([&](const Expr&e){return context->scalar(e);});
         unrecycled_=silent_.size()==kernel_->channels.size();static_endpoint_=!kernel_->analysis->timed||(unrecycled_&&groups&&stationary((*groups)[0]));
         bool amplitude=unrecycled_&&!this->coordinates->restricted()&&groups&&stationary((*groups)[0])&&stationary((*groups)[1])&&!diagonal((*groups)[0]);
@@ -122,19 +130,19 @@ public:
         if(!structured){if(!this->coordinates->restricted())invariant_=true;else{auto closure=effective_density_coordinates(kernel_->space,kernel_->coherent,kernel_->channels,this->coordinates->support(),silent_);invariant_=closure->support()&&*closure->support()==*this->coordinates->support();}}
     }
     Array apply(const Array&value,const Options&requested)override{
-        auto&rt=*context->runtime;ContextTransaction transaction(*context.lock(),ownership_terms);auto options=kernel_->options(requested);
+        auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);auto&rt=*owner->runtime;auto options=kernel_->options(requested);
         if(closed_)if(auto result=closed_->apply(rt,value,options))return *result;
         if(diagonal_)return diagonal_apply(value,options);if(linear_)return linear_->apply(value,options);
-        if(sparse_){if(feed_modes_&&value.cols*options.duration*fastest_/(tau/8)>feed_work_){feed_=feed_forward(context->runtime,coordinates->size,*feed_modes_);feed_modes_.reset();}if(feed_)return feed_->apply(value,options);if(auto result=cached(options))return runtime_ops::product(rt,*result,value,false,false);if(auto basis=spectral(options,value.cols,false))if(auto result=basis->apply(value,options.duration,options.rtol))return *result;++direct_actions_;return sparse_->apply(value,options);}
+        if(sparse_){if(feed_modes_&&value.cols*options.duration*fastest_/(tau/8)>feed_work_){feed_=feed_forward(context->runtime,coordinates->size,*feed_modes_,&feed_bytes_);feed_modes_.reset();}if(feed_)return feed_->apply(value,options);if(auto result=cached(options))return runtime_ops::product(rt,*result,value,false,false);if(auto basis=spectral(options,value.cols,false))if(auto result=basis->apply(value,options.duration,options.rtol))return *result;++direct_actions_;return sparse_->apply(value,options);}
         if(coordinates->restricted()){++direct_actions_;return kernel_->core()->density_projected(value,options,coordinates->selection->positions,silent_,invariant_);}
         if(static_endpoint_&&!unrecycled_)if(auto result=cached(options))return runtime_ops::product(rt,*result,value,false,false);
         ++direct_actions_;return kernel_->core()->density(value,options,silent_);
     }
     Array matrix(const Options&requested)override{
-        auto&rt=*context->runtime;ContextTransaction transaction(*context.lock(),ownership_terms);auto options=kernel_->options(requested);
+        auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);auto&rt=*owner->runtime;auto options=kernel_->options(requested);
         if(diagonal_){auto weights=diagonal_apply(runtime_ops::full(rt,coordinates->size,1,1.),options);std::vector<Index>ix;ix.reserve(coordinates->size);for(std::size_t i=0;i<coordinates->size;++i)ix.push_back(i*(coordinates->size+1));return runtime_ops::placed(rt,{weights},{rt.indices(ix)},coordinates->size,coordinates->size);}
         if(linear_)if(auto result=linear_->matrix(options))return *result;
-        if(sparse_){if(fastest_){if(feed_modes_){feed_=feed_forward(context->runtime,coordinates->size,*feed_modes_);feed_modes_.reset();}if(feed_)if(auto result=feed_->matrix(options))return *result;}else{if(auto result=cached(options))return *result;std::optional<Array>result;if(auto basis=spectral(options,coordinates->size,true))result=basis->matrix(options.duration,options.rtol);if(!result)result=sparse_->matrix(options);if(result){retain(*result,options);return *result;}}}
+        if(sparse_){if(fastest_){if(feed_modes_){feed_=feed_forward(context->runtime,coordinates->size,*feed_modes_,&feed_bytes_);feed_modes_.reset();}if(feed_)if(auto result=feed_->matrix(options))return *result;}else{if(auto result=cached(options))return *result;std::optional<Array>result;if(auto basis=spectral(options,coordinates->size,true))result=basis->matrix(options.duration,options.rtol);if(!result)result=sparse_->matrix(options);if(result){retain(*result,options);return *result;}}}
         else if(!linear_&&!coordinates->restricted()&&static_endpoint_){if(!unrecycled_)if(auto result=cached(options))return *result;if(auto result=kernel_->core()->density_matrix(options,silent_)){if(!unrecycled_)retain(*result,options);return *result;}}
         return DensityPlan::matrix(options);
     }
@@ -147,7 +155,12 @@ public:
                 {"direct_actions",direct_actions_},{"closed_blocks",closed_?closed_->generators.size():0}};
     }
     std::string strategy()const override{return diagonal_?"diagonal":linear_?"dense":sparse_?"sparse":coordinates->restricted()?"projected":"general";}
-    std::size_t storage_bytes()const override{return bytes_+(endpoint_?endpoint_->size()*(context->runtime->fp32?8:16):0);}
+    std::size_t storage_bytes()const override{
+        const auto item=context->runtime->fp32?8:16;
+        return sizeof(*this)+bytes_+feed_bytes_+silent_.capacity()*sizeof(Index)+ownership_terms.capacity()*sizeof(Expr)
+             +(endpoint_?endpoint_->size()*item:0)+(closed_?closed_->storage_bytes(item):0)
+             +(feed_modes_?sparse_metadata_bytes(*feed_modes_):0);
+    }
 };
 
 class LocalDensityPlan final:public DensityPlan {
@@ -156,7 +169,21 @@ class LocalDensityPlan final:public DensityPlan {
     std::shared_ptr<RestrictedDensityBatch>batch_;
     struct Permutation{std::size_t columns,active,rest;Indices forward,reverse;};
     std::vector<Permutation>permutations_;
-    Permutation permutation(std::size_t columns){for(const auto&p:permutations_)if(p.columns==columns)return p;auto p=density_permutation(coordinates->space,axes_,columns);Permutation result{columns,p.active,p.spectators,context->runtime->indices(p.gather),context->runtime->indices(p.restore)};if(permutations_.size()>=4)permutations_.erase(permutations_.begin());permutations_.push_back(result);return result;}
+    Permutation permutation(std::size_t columns){
+        for(const auto&p:permutations_)if(p.columns==columns)return p;
+        auto p=density_permutation(coordinates->space,axes_,columns);
+        Permutation result{columns,p.active,p.spectators,context->runtime->indices(p.gather),context->runtime->indices(p.restore)};
+        constexpr std::size_t limit=16u<<20;
+        const auto cost=(result.forward.size+result.reverse.size)*sizeof(Index);
+        if(cost<=limit){
+            std::size_t retained=0;for(const auto&entry:permutations_)retained+=(entry.forward.size+entry.reverse.size)*sizeof(Index);
+            while(!permutations_.empty()&&(permutations_.size()>=4||retained+cost>limit)){
+                retained-=(permutations_.front().forward.size+permutations_.front().reverse.size)*sizeof(Index);permutations_.erase(permutations_.begin());
+            }
+            permutations_.push_back(result);
+        }
+        return result;
+    }
 public:
     LocalDensityPlan(DensityCoordinatesPtr coordinates,std::shared_ptr<Kernel>kernel,std::vector<std::size_t>axes,
                      std::vector<Index>silent,std::shared_ptr<RestrictedDensityBatch>batch={},
@@ -165,20 +192,24 @@ public:
         auto local=batch_?batch_->local:density_coordinates(kernel->space);local_=std::make_shared<BasicDensityPlan>(std::move(kernel),std::move(local),std::move(silent),std::move(groups),std::move(modes));
     }
     Array apply(const Array&value,const Options&options)override{
-        auto runtime=context->runtime;ContextTransaction transaction(*context.lock(),ownership_terms);
+        auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);auto runtime=owner->runtime;
         if(batch_){auto grouped=batch_->group(runtime,value);return batch_->restore(runtime,local_->apply(grouped,options),value.cols);}
         auto p=permutation(value.cols);auto grouped=runtime_ops::gather(*runtime,value,p.forward,p.active*p.active,p.rest*p.rest*value.cols);auto result=local_->apply(grouped,options);return runtime_ops::gather(*runtime,result,p.reverse,coordinates->size,value.cols);
     }
     std::vector<std::size_t>propagation_dimensions()const override{return local_->propagation_dimensions();}
     std::map<std::string,std::size_t>diagnostics()const override{return local_->diagnostics();}
     std::string strategy()const override{return batch_?"tensor-restricted":"tensor-full";}
-    std::size_t storage_bytes()const override{return local_->storage_bytes();}
+    std::size_t storage_bytes()const override{
+        std::size_t bytes=sizeof(*this)+axes_.capacity()*sizeof(std::size_t)+local_->storage_bytes()+(batch_?batch_->storage_bytes():0);
+        for(const auto&entry:permutations_)bytes+=sizeof(entry)+(entry.forward.size+entry.reverse.size)*sizeof(Index);
+        return bytes;
+    }
 };
 class ProductDensityPlan final:public DensityPlan {
     std::vector<std::shared_ptr<DensityPlan>>flows_;
 public:
     ProductDensityPlan(std::vector<std::shared_ptr<DensityPlan>>flows):DensityPlan(flows.front()->context,flows.front()->coordinates,owners(flows)),flows_(std::move(flows)){}
-    Array apply(const Array&value,const Options&options)override{auto result=value;for(const auto&flow:flows_)result=flow->apply(result,options);return result;}
+    Array apply(const Array&value,const Options&options)override{auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);auto result=value;for(const auto&flow:flows_)result=flow->apply(result,options);return result;}
     std::vector<std::size_t>propagation_dimensions()const override{std::vector<std::size_t>dimensions;for(const auto&flow:flows_){auto local=flow->propagation_dimensions();dimensions.insert(dimensions.end(),local.begin(),local.end());}return dimensions;}
     std::map<std::string,std::size_t>diagnostics()const override{std::map<std::string,std::size_t>result;for(const auto&flow:flows_)for(const auto&[key,value]:flow->diagnostics())result[key]+=value;return result;}
     std::string strategy()const override{return "tensor";}
@@ -228,19 +259,30 @@ public:
         global_.size=coordinates->size;for(const auto&spec:specifications_){compact_=compact_||spec.batch->size<coordinates->dimension*coordinates->dimension;if(spec.work.columns){for(auto slot:spec.batch->slots)global_.entries+=(*spec.work.columns)[slot%spec.batch->local->size];}else global_.entries+=spec.work.entries*coordinates->size/std::max(1.,spec.work.size);global_.norm+=spec.work.norm;global_.frequency=std::max(global_.frequency,spec.work.frequency);global_.timed=global_.timed||spec.work.timed;global_.diagonal=global_.diagonal&&spec.work.diagonal;}
     }
     Array apply(const Array&value,const Options&options)override{
-        ContextTransaction transaction(*context.lock(),ownership_terms);std::vector<std::string>candidates{"restricted","tensor-full"};if(compact_)candidates.insert(candidates.begin()+1,"tensor-restricted");double best=std::numeric_limits<double>::infinity();for(const auto&name:candidates){double amount=cost(name,value,options);if(amount<best){best=amount;selected_=name;}}
+        auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);std::vector<std::string>candidates{"restricted","tensor-full"};if(compact_)candidates.insert(candidates.begin()+1,"tensor-restricted");double best=std::numeric_limits<double>::infinity();for(const auto&name:candidates){double amount=cost(name,value,options);if(amount<best){best=amount;selected_=name;}}
         auto flow=prepare(selected_);Array result;if(selected_=="tensor-full"){auto full=coordinates->unpack(*context->runtime,value).view(coordinates->dimension*coordinates->dimension,value.cols);result=coordinates->pack_columns(*context->runtime,flow->apply(full,options));}else result=flow->apply(value,options);previous_[selected_]=std::make_tuple(options.start,options.duration,options.rtol,options.atol,options.max_step);return result;
     }
     std::vector<std::size_t>propagation_dimensions()const override{auto it=flows_.find(selected_);return it==flows_.end()?std::vector<std::size_t>{coordinates->size}:it->second->propagation_dimensions();}
     std::map<std::string,std::size_t>diagnostics()const override{auto found=flows_.find(selected_);return found==flows_.end()?std::map<std::string,std::size_t>{}:found->second->diagnostics();}
     std::string strategy()const override{return selected_;}
-    std::size_t storage_bytes()const override{std::size_t result=0;for(const auto&[name,flow]:flows_)result+=flow->storage_bytes();return result;}
+    std::size_t storage_bytes()const override{
+        std::size_t result=sizeof(*this);
+        for(const auto&spec:specifications_){
+            result+=sizeof(spec)+spec.batch->storage_bytes();
+            if(spec.groups)for(const auto&group:*spec.groups)result+=sparse_metadata_bytes(group);
+            if(spec.modes)result+=sparse_metadata_bytes(*spec.modes);
+            if(spec.work.columns)result+=spec.work.columns->capacity()*sizeof(std::size_t);
+            if(spec.full_work.columns)result+=spec.full_work.columns->capacity()*sizeof(std::size_t);
+        }
+        for(const auto&[name,flow]:flows_)result+=flow->storage_bytes();
+        return result;
+    }
 };
 } // namespace
 
 std::shared_ptr<LinearFlow> density_feed(const std::shared_ptr<Runtime>&runtime,std::size_t size,const structure::SparseModes&modes){std::lock_guard lock(runtime->mutex);return feed_forward(runtime,size,modes);}
 Array DensityPlan::matrix(const Options&options){
-    auto&rt=*context->runtime;ContextTransaction transaction(*context.lock(),ownership_terms);std::size_t dim=coordinates->size,workspace=checked_area(coordinates->dimension,coordinates->dimension),batch=std::max<std::size_t>(1,8192/std::max<std::size_t>(1,workspace));checked_area(dim,dim);std::vector<Array>outputs;
+    auto owner=context.lock();ContextTransaction transaction(*owner,ownership_terms);auto&rt=*owner->runtime;std::size_t dim=coordinates->size,workspace=checked_area(coordinates->dimension,coordinates->dimension),batch=std::max<std::size_t>(1,8192/std::max<std::size_t>(1,workspace));checked_area(dim,dim);std::vector<Array>outputs;
     for(std::size_t start=0;start<dim;start+=batch){auto count=std::min(batch,dim-start);std::vector<Index>indices;for(std::size_t i=0;i<count;++i)indices.push_back(start+i*(dim+1));auto identity=runtime_ops::placed(rt,{runtime_ops::full(rt,count,1,1.)},{rt.indices(indices)},dim,count);outputs.push_back(apply(identity,options));}return runtime_ops::join_columns(rt,dim,outputs);
 }
 
@@ -269,15 +311,15 @@ struct DensityPlanCache {
     std::deque<Entry> entries;
     void trim(){
         std::size_t bytes=0;
-        for(const auto& e:entries) bytes+=e.plan->storage_bytes()+256+(e.coordinates->restricted()?e.coordinates->size*sizeof(Index):0);
+        for(const auto& e:entries) bytes+=e.plan->storage_bytes()+256+e.coordinates->storage_bytes();
         while(!entries.empty()&&(entries.size()>32||bytes>256u*1024*1024)) {
-            const auto& e=entries.front();bytes-=e.plan->storage_bytes()+256+(e.coordinates->restricted()?e.coordinates->size*sizeof(Index):0);entries.pop_front();
+            const auto& e=entries.front();bytes-=e.plan->storage_bytes()+256+e.coordinates->storage_bytes();entries.pop_front();
         }
     }
 };
 std::pair<std::size_t,std::size_t> density_cache_info(const std::shared_ptr<Context>&context){
     std::lock_guard lock(context->runtime->mutex);std::size_t bytes=0,count=0;
-    if(context->density_plans){context->density_plans->trim();count=context->density_plans->entries.size();for(const auto&e:context->density_plans->entries)bytes+=e.plan->storage_bytes()+256+(e.coordinates->restricted()?e.coordinates->size*sizeof(Index):0);}
+    if(context->density_plans){context->density_plans->trim();count=context->density_plans->entries.size();for(const auto&e:context->density_plans->entries)bytes+=e.plan->storage_bytes()+256+e.coordinates->storage_bytes();}
     return {count,bytes};
 }
 static bool reusable(const std::shared_ptr<Kernel>& kernel){

@@ -99,14 +99,25 @@ template<class T> class Reader {
     }
 public:
     Reader(ProofBudget& b,const ScalarValueResolver&r):budget(b),scalar(r){}
-    CoordinatesOf<T> read(const Expr&expression){auto known=saved.find(expression->id);if(known!=saved.end())return known->second;auto result=visit(expression);Index cost=std::max<Index>(1,result.size());if(cost<=32768-retained&&saved.size()<1024){saved.emplace(expression->id,result);retained+=cost;}return result;}
+    CoordinatesOf<T> read(const Expr&expression){
+        auto account=[&](const CoordinatesOf<T>&entries){for(const auto&[ij,z]:entries){if constexpr(std::is_same_v<T,ExactComplex>)budget.coefficient(z.bit_size());else budget.coefficient(128);}budget.spend(entries.size());};
+        auto known=saved.find(expression->id);
+        if(known!=saved.end()){account(known->second);return known->second;}
+        ProofFrame frame(budget);auto result=visit(expression);account(result);
+        Index cost=std::max<Index>(1,result.size());
+        if(cost<=32768-retained&&saved.size()<1024){account(result);saved.emplace(expression->id,result);retained+=cost;}
+        return result;
+    }
 };
 } // namespace
 CSR csr_entries(Index rows,const SparseEntries&entries){if(rows>=std::size_t(std::numeric_limits<std::int64_t>::max())||entries.size()>std::size_t(std::numeric_limits<std::int64_t>::max()))throw std::overflow_error("CSR dimensions exceed the Runtime index range");CSR result;result.offsets.assign(rows+1,0);result.columns.reserve(entries.size());result.values.reserve(entries.size());for(const auto&[ij,z]:entries){if(ij.first>=rows)throw std::out_of_range("sparse coordinate exceeds row count");if(ij.second>std::size_t(std::numeric_limits<std::int64_t>::max()))throw std::overflow_error("CSR column exceeds the Runtime index range");++result.offsets[ij.first+1];result.columns.push_back(static_cast<std::int64_t>(ij.second));result.values.push_back(z);}for(Index i=0;i<rows;++i)result.offsets[i+1]+=result.offsets[i];return result;}
-std::optional<SparseEntries> sparse_coordinates(const Expr&expr,const ScalarValueResolver&scalar,Index limit){ProofBudget budget;budget.entries=limit;try{return Reader<std::complex<double>>(budget,scalar).read(expr);}catch(const Unproved&){return {};}catch(const UnsupportedScalar&){return {};}catch(const std::overflow_error&){return {};}}
+std::optional<SparseEntries> sparse_coordinates(const Expr&expr,const ScalarValueResolver&scalar,ProofBudget&budget){try{return Reader<std::complex<double>>(budget,scalar).read(expr);}catch(const Unproved&){return {};}catch(const UnsupportedScalar&){return {};}catch(const std::overflow_error&){return {};}}
+std::optional<SparseEntries> sparse_coordinates(const Expr&expr,const ScalarValueResolver&scalar,Index limit){ProofBudget budget;budget.entries=limit;return sparse_coordinates(expr,scalar,budget);}
 std::optional<ExactEntries> exact_coordinates(const Expr&expr,ProofBudget&budget){try{const ScalarValueResolver scalar;return Reader<ExactComplex>(budget,scalar).read(expr);}catch(const Unproved&){return {};}catch(const UnsupportedScalar&){return {};}catch(const std::overflow_error&){return {};}}
 SparseEntries sparse_adjoint(const SparseEntries&e){return adjoint(e);}ExactEntries exact_adjoint(const ExactEntries&e){return adjoint(e);}
 void sparse_accumulate(SparseEntries&a,const SparseEntries&b,std::complex<double>z){ProofBudget budget;accumulate(a,b,z,budget);}
+void sparse_accumulate(SparseEntries&a,const SparseEntries&b,std::complex<double>z,ProofBudget&budget){accumulate(a,b,z,budget);}
 void exact_accumulate(ExactEntries&a,const ExactEntries&b,const ExactComplex&z,ProofBudget&budget){accumulate(a,b,z,budget);}
 SparseEntries sparse_multiply(const SparseEntries&a,const SparseEntries&b,Index limit){ProofBudget budget;budget.entries=limit;return multiply(a,b,budget);}ExactEntries exact_multiply(const ExactEntries&a,const ExactEntries&b,ProofBudget&budget){return multiply(a,b,budget);}
+SparseEntries sparse_multiply(const SparseEntries&a,const SparseEntries&b,ProofBudget&budget){return multiply(a,b,budget);}
 } // namespace hb::structure

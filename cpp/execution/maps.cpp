@@ -1,6 +1,7 @@
 #include "execution/maps.hpp"
 #include "execution/density_plan.hpp"
 #include "execution/products.hpp"
+#include "algebra/placement.hpp"
 #include "operators/measurement.hpp"
 #include "structure/relations.hpp"
 #include "runtime/runtime_ops.hpp"
@@ -135,7 +136,7 @@ void map_cache_limits(Context& context,std::size_t bytes,std::size_t entries) {
 std::string MapPlan::key()const {std::ostringstream out;env_keys(*this,out);return out.str();}
 std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,const EnvironmentResolver& resolve,const ExternalEvolution& external) {
     if(!map->bound)throw std::invalid_argument("map execution requires resolved mathematical endpoints");
-    auto plan=std::make_shared<MapPlan>();plan->map=map;plan->external=external;
+    auto plan=std::make_shared<MapPlan>();plan->map=map;
     const auto& kind=map->kind;
     if(kind=="compose") {
         auto right=prepare_map(map->children[1],owners,resolve,external);
@@ -155,14 +156,16 @@ std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,co
         plan->output=resolve(actual,map->selection);
     }
     plan->single_history=plan->single_history||plan->output->runtime->fp32;
-    for(const auto& child:plan->children){plan->homogeneous=plan->homogeneous&&child->homogeneous&&child->output==plan->output;plan->has_callback=plan->has_callback||child->has_callback;plan->contains_evolution=plan->contains_evolution||child->contains_evolution;plan->single_history=plan->single_history||child->single_history;}
+    plan->requires_adapter=kind=="evolution"&&!native(*plan);
+    if(plan->requires_adapter)plan->external=external;
+    for(const auto& child:plan->children){plan->homogeneous=plan->homogeneous&&child->homogeneous&&child->output==plan->output;plan->has_callback=plan->has_callback||child->has_callback;plan->contains_evolution=plan->contains_evolution||child->contains_evolution;plan->single_history=plan->single_history||child->single_history;plan->requires_adapter|=child->requires_adapter;}
     return plan;
 }
 std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_ptr<Context> output) {
     if(plan->output==output)return plan;
     auto out=std::make_shared<MapPlan>();out->map=plan->map;out->output=std::move(output);out->children={std::move(plan)};
     out->external=out->children[0]->external;out->exported=true;out->homogeneous=false;out->has_callback=out->children[0]->has_callback;
-    out->contains_evolution=out->children[0]->contains_evolution;out->single_history=out->output->runtime->fp32||out->children[0]->single_history;return out;
+    out->contains_evolution=out->children[0]->contains_evolution;out->single_history=out->output->runtime->fp32||out->children[0]->single_history;out->requires_adapter=out->children[0]->requires_adapter;return out;
 }
 Expr MapPlan::apply(const Expr& input) {
     if(input->source!=map->source||input->target!=map->source)throw std::invalid_argument("operator must act on the map's declared space");
@@ -297,5 +300,35 @@ Expr MapPlan::solve(const Expr& rhs) {
             entry.factor=factor;pool.put(std::move(entry));}}
     std::lock_guard lock(rt.mutex);auto result=rt.solve(*factor,value);auto n=map->source.numeric_dim();
     return output->buffer(Resident(result.view(n,n)),map->source,map->source,false,false,single_history||storage_info(rhs).single_history);
+}
+Expr apply_map(const MapPtr& mapping,const Expr& input,const EnvironmentResolver& resolve,
+               const ExternalEvolution& external,bool export_selected) {
+    Expr state;
+    try {state=algebra::resolve_ambient(input);}
+    catch(const algebra::ContextRequired&) {state=algebra::place_square(input,algebra::map_input_space(mapping));}
+    if(state->source!=state->target)throw algebra::AlgebraError("operator map requires an endomorphism on a declared space");
+    auto bound=algebra::bind_map(mapping,algebra::map_input_space(mapping,state->source));
+    if(bound->kind=="identity"&&!export_selected)return state;
+    auto plan=prepare_map(bound,storage_info(state).owners,resolve,external);
+    if(export_selected)plan=export_map(plan,resolve({plan->output},{}));
+    return plan->apply(state);
+}
+Expr solve_map(const MapPtr& mapping,const Expr& input,const Space& requested,
+               const EnvironmentResolver& resolve,const ExternalEvolution& external,bool export_selected) {
+    Expr state=input;Space source=requested;
+    if(source.is_empty()) {
+        try {
+            state=algebra::resolve_ambient(input);
+            if(state->source!=state->target)throw algebra::AlgebraError("rhs must be an endomorphism on the map's target space");
+            source=algebra::map_source_for(mapping,state->source);
+        } catch(const algebra::ContextRequired&) {source=algebra::map_input_space(mapping);}
+    }
+    auto bound=algebra::bind_map(mapping,source);
+    if(bound->source.dim()!=bound->target.dim())throw std::invalid_argument("solve requires a square operator map");
+    if(state->open())state=algebra::place_square(state,bound->target);
+    if(state->source!=bound->target||state->target!=bound->target)throw algebra::AlgebraError("rhs must act on the map's declared target space");
+    auto plan=prepare_map(bound,storage_info(state).owners,resolve,external);
+    if(export_selected)plan=export_map(plan,resolve({plan->output},{}));
+    return plan->solve(state);
 }
 } // namespace hb::execution

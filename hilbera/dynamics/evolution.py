@@ -118,7 +118,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
         native = _core.evolve_native(exe._native, state._expression._native, model._native,
             native_options, pure, getattr(state, "_positive_by_construction", False), sample, draw)
         expression = wrap_expression(native)
-        if pure and (sample or not model._collapse_terms):
+        if pure and native.source.is_unit():
             return from_node(expression)
         return density_expression(expression, positive_by_construction=True)
 

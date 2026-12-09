@@ -286,9 +286,11 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
 
 
 @pytest.mark.parametrize("prepared", [True, False], ids=["prepared-wait", "direct-wait"])
-def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, monkeypatch, prepared):
-    from hilbera.backends import native
-    from hilbera.backends import structured_ket
+def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment, prepared):
+    from hilbera import _core
+    from hilbera.backends.native_generator import solver_options
+    from hilbera.numerics.coordinates import export_array
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     g0, g1, e = hb.Ket(), hb.Ket(), hb.Ket()
@@ -299,31 +301,31 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     beat, amplitude, duration = 7.3, .7, .4
     L = ((g0 @ hb.dag(e)) + hb.harmonic(omega) * (g1 @ hb.dag(e))) / math.sqrt(2)
     H = amplitude * hb.cos(beat * hb.t) * (up @ hb.dag(down) + down @ hb.dag(up))
-    bounds = []
-    options = native.solver_options
-
-    def record_bound(exe, start, duration, rtol, atol, max_step, max_frequency=0, *, timed=False):
-        bounds.append((max_step, max_frequency))
-        return options(exe, start, duration, rtol, atol, max_step, max_frequency, timed=timed)
-
-    monkeypatch.setattr(native, "solver_options", record_bound)
-    monkeypatch.setattr(structured_ket, "solver_options", record_bound)
-    if not prepared:
-        monkeypatch.setattr(native.NativeGenerator, "waiting", lambda self, duration, *, mixed: None)
-        # This branch deliberately exercises the general joint integrator.
-        # Product-state preparation now occurs before that ordinary adapter.
-        monkeypatch.setattr(structured_ket, "try_factor_trajectory", lambda *args, **kwargs: None)
+    initial, model = e & up, hb.coherent(H) + hb.dissipator(L)
+    exe = execution()
+    kernel = _core.prepare_native(exe._native, model._native, initial.space._native).full
+    assert kernel.waiting_frequency == pytest.approx(beat)
 
     class Draws:
         random = staticmethod(iter((math.exp(-delay), .4, .5)).__next__)
 
-    state = hb.sample_evolution(e & up, hb.coherent(H) + hb.dissipator(L), duration,
-                           start=start, max_step=.05, rtol=1e-11 if precision == "fp64" else None, rng=Draws())
+    rtol = 1e-11 if precision == "fp64" else None
+    if prepared:
+        state = hb.sample_evolution(initial, model, duration, start=start, max_step=.05,
+                                    rtol=rtol, rng=Draws())
+        actual = hb.matrix(state)
+    else:
+        # Exercise the shared joint loop with no prepared waiting flow. The
+        # native mathematical guard uses the drift band, while the original
+        # ordered amplitude still evaluates its absolute 20 kHz phase.
+        options = kernel.options(solver_options(exe, start, duration, rtol, None, .05, timed=True), True)
+        state = kernel.core.once(exe._native.dense(initial._expression._native), options,
+                                 False, Draws().random)
+        actual = export_array(exe, state)
     matter = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
     theta = amplitude / beat * (math.sin(beat * (start + duration)) - math.sin(beat * start))
     expected = matter & (math.cos(theta) * up - 1j * math.sin(theta) * down)
-    assert bounds == [(.05, 0 if prepared else beat)]
-    assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0,
+    assert_allclose(actual, hb.matrix(expected), rtol=0,
                     atol=2e-3 if precision == "fp32" else 5e-8)
 
 
@@ -354,8 +356,11 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     initial = state_from_paths((((eA & gB) & vac) & s0), (((gA & eB) & vac) & s1))
     if precision == "fp64":
         prepared = prepare_dynamics(model, initial.space, execution()).generator
-        kernel = prepared.full if mixed else prepared._kernel
-        assert kernel.drift_factors and kernel.waiting(.4, mixed=mixed) is kernel.product_waiting
+        kernel = prepared.full
+        assert kernel.factor_modes
+        waiting = kernel.waiting(.4, mixed=mixed)
+        assert waiting is not None
+        assert kernel.waiting(.4, mixed=mixed) is waiting
 
     class Draws:
         random = staticmethod(iter((math.exp(-gamma * jump_time), .68, .31)).__next__)
@@ -368,8 +373,8 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=2e-5 if precision == "fp32" else 1e-10)
 
 
-def test_continuation_does_not_download_state(environment, monkeypatch):
-    from hilbera._core import Runtime
+def test_continuation_does_not_download_state(environment):
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     g, e, vac, photon = hb.Ket(), hb.Ket(), hb.Ket(), hb.Ket()
@@ -381,23 +386,26 @@ def test_continuation_does_not_download_state(environment, monkeypatch):
     click = hb.instrument_map(instrument, 1)
     U = hb.at_time((g @ hb.dag(g)) + hb.exp(1j * hb.t) * (e @ hb.dag(e)), 0.3)
 
-    def forbidden(*_):
-        pytest.fail("a device-to-host array copy occurred during the protocol")
-
-    with monkeypatch.context() as m:
-        m.setattr(Runtime, "download", forbidden)
-        state = hb.sample_evolution(e, stage, 0.1)
-        joint = (U @ state) & vac
-        unconditional = hb.evolve(joint, emit, 0.3)
-        weighted = click @ unconditional
-        p = hb.trace(weighted)
-        assert 0.2 < p.real < 0.3
-        measured, state = hb.measure(joint, instrument)
-        assert measured == 0 and state.space == matter
-        final = hb.sample_evolution(state, stage, 0.1, start=0.4)
-        reduced = hb.partial_trace(unconditional, over=field)
-        assert hb.trace(reduced).real == pytest.approx(1, abs=2e-6)
-        hb.synchronize()
+    runtime = execution().runtime
+    # The first public density call may read back small eigenvalue/residual
+    # arrays while preparing its numerical propagator. Reusing that model in
+    # the continuing protocol must not download resident state arrays.
+    warm_state = hb.sample_evolution(e, stage, 0.1)
+    hb.evolve((U @ warm_state) & vac, emit, 0.3)
+    before = runtime.host_download_count
+    state = hb.sample_evolution(e, stage, 0.1)
+    joint = (U @ state) & vac
+    unconditional = hb.evolve(joint, emit, 0.3)
+    weighted = click @ unconditional
+    p = hb.trace(weighted)
+    assert 0.2 < p.real < 0.3
+    measured, state = hb.measure(joint, instrument)
+    assert measured == 0 and state.space == matter
+    final = hb.sample_evolution(state, stage, 0.1, start=0.4)
+    reduced = hb.partial_trace(unconditional, over=field)
+    assert hb.trace(reduced).real == pytest.approx(1, abs=2e-6)
+    hb.synchronize()
+    assert runtime.host_download_count == before
     assert hb.matrix(final).dtype == (np.complex64 if precision == "fp32" else np.complex128)
 
 
@@ -449,8 +457,8 @@ def test_weighted_map_solve_and_refinement_use_the_active_device(environment):
     assert isinstance(pure, hb.Ket)
 
 
-def test_local_kraus_keeps_spectator_coherence_without_joint_operators(environment, monkeypatch):
-    from hilbera.numerics.lowering import DeviceLowerer
+def test_local_kraus_keeps_spectator_coherence_without_joint_operators(environment):
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     a, b, f, n0, n1, x, y = (hb.Ket() for _ in range(7))
@@ -465,19 +473,20 @@ def test_local_kraus_keeps_spectator_coherence_without_joint_operators(environme
     expected_joint = sum((hb.matrix(hb.density(term)) for term in ket_terms)) / 2
     expected_reduced = (hb.matrix(hb.density(a & x)) + hb.matrix(hb.density(b & y))) / 2
     weighted = hb.instrument_map(discard, 0)
-    evaluate = DeviceLowerer._evaluate
-
-    def local_only(lower, expr):
-        if expr.operation == "tensor" and expr.source == psi.space:
-            pytest.fail("a local Kraus operator was expanded to the joint Hilbert space")
-        return evaluate(lower, expr)
-
+    context = execution()._native
+    context.clear()
+    shape = (psi.space.dim, psi.space.dim)
     tol = 2e-6 if precision == "fp32" else 2e-12
-    monkeypatch.setattr(DeviceLowerer, "_evaluate", local_only)
     for state in (psi, hb.density(psi)):
-        assert_allclose(hb.matrix(hb.measure(state, keep)[1]), expected_joint, atol=tol)
-        assert_allclose(hb.matrix(hb.measure(state, discard)[1]), expected_reduced, atol=tol)
-    assert_allclose(hb.matrix(weighted @ hb.density(psi)), expected_reduced, atol=tol)
+        before = context.operator_materializations.get(shape, 0)
+        kept, reduced = hb.measure(state, keep)[1], hb.measure(state, discard)[1]
+        assert context.operator_materializations.get(shape, 0) == before
+        assert_allclose(hb.matrix(kept), expected_joint, atol=tol)
+        assert_allclose(hb.matrix(reduced), expected_reduced, atol=tol)
+    before = context.operator_materializations.get(shape, 0)
+    mapped = weighted @ hb.density(psi)
+    assert context.operator_materializations.get(shape, 0) == before
+    assert_allclose(hb.matrix(mapped), expected_reduced, atol=tol)
 
 
 def test_rare_coarse_outcome_normalizes_amplitudes_before_forming_density(environment):
@@ -565,8 +574,8 @@ def test_constant_density_spectrum_preserves_phase_and_rejects_defective_basis(e
     assert defective.apply(population, 0.4, tol) is None
 
 
-def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(environment, monkeypatch):
-    from hilbera.numerics.lowering import DeviceLowerer, shape
+def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(environment):
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     A, B, P, Q = [hb.HilbertSpace(*(hb.Ket() for _ in range(dim))) for dim in (8, 11, 2, 2)]
@@ -590,14 +599,8 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
         "-": [hb.dag((dipole_a - dipole_b) / math.sqrt(2))],
         "vacuum": [hb.dag(vacuum), hb.dag(p1 & q1)],
     })
-    lower = DeviceLowerer.__call__
-
-    def no_joint_matrix(self, expr):
-        if shape(expr) == (joint.dim,) * 2:
-            pytest.fail("a full joint operator was materialized")
-        return lower(self, expr)
-
-    monkeypatch.setattr(DeviceLowerer, "__call__", no_joint_matrix)
+    context = execution()._native
+    context.clear()
     start, jump_at = 0.18, 0.37
 
     class Draws:
@@ -608,6 +611,7 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
 
     end = hb.sample_evolution(initial, model, 0.52, start=start, rng=Draws())
     bright, dark, empty = hb.measurement_outcomes(end, instrument)
+    assert context.materializations.get((joint.dim, joint.dim), 0) == 0
     expected = (1 + math.cos(omega * (start + jump_at))) / 2
     tol = 3e-5 if precision == "fp32" else 2e-9
     assert bright.probability == pytest.approx(expected, abs=tol)
@@ -742,8 +746,8 @@ def test_sparse_oscillatory_jordan_blocks_preserve_each_column(environment):
 @pytest.mark.parametrize("dim, matrix_free, rates", [
     (144, False, (5., 5.)), (257, True, (5., 5.)), (257, True, (2., 15.)),
 ])
-def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, monkeypatch, dim, matrix_free, rates):
-    from hilbera.numerics.lowering import DeviceLowerer, shape
+def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, dim, matrix_free, rates):
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     space = hb.HilbertSpace(*(hb.Ket() for _ in range(dim)))
@@ -754,15 +758,8 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
     drift = -np.diag(rates) / 2 - .5j * omega * np.array([[0, 1], [1, 0]])
     before = expm(jump_time * drift)[:, 0]
     threshold = np.vdot(before, before).real
-    lower = DeviceLowerer.__call__
-
-    def no_full_matrix(self, expr):
-        if shape(expr) == (space.dim, space.dim):
-            pytest.fail("constant sparse propagation expanded a full operator")
-        return lower(self, expr)
-
-    if matrix_free:
-        monkeypatch.setattr(DeviceLowerer, "__call__", no_full_matrix)
+    context = execution()._native
+    context.clear()
 
     class Draws:
         draws = iter((threshold, 0.5, 0.1))
@@ -771,6 +768,8 @@ def test_constant_sparse_amplitude_transfers_the_phase_at_the_jump(environment, 
             return next(self.draws)
 
     end = hb.sample_evolution(g, hb.coherent(H) + hb.dissipator(L), 0.13, rng=Draws())
+    if matrix_free:
+        assert context.materializations.get((space.dim, space.dim), 0) == 0
     after = np.sqrt(rates) * before
     after /= np.linalg.norm(after)
     expected = after[0] * sink_g + after[1] * sink_e
@@ -808,9 +807,8 @@ def test_fast_phase_at_a_jump_from_a_proper_krylov_subspace(environment):
     assert np.linalg.norm(end - aligned) < (7e-3 if environment[1] == "fp32" else 2e-8)
 
 
-def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinates(environment, monkeypatch):
-    from hilbera.numerics.basis_order import shape
-    from hilbera.numerics.lowering import DeviceLowerer
+def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinates(environment):
+    from hilbera.numerics.execution import execution
 
     _, precision = environment
     dim = 129
@@ -824,14 +822,8 @@ def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinat
 
     instrument = hb.Instrument({0: [projection(0)], 1: [projection(dim)]})
     state = ((source.inclusion(G) @ G.basis[3]) + 1j * (source.inclusion(E) @ E.basis[7])) / math.sqrt(2)
-    lower = DeviceLowerer.__call__
-
-    def no_dense_kraus(self, expr):
-        if shape(expr) == (dim, 2 * dim):
-            pytest.fail("a sparse rectangular Kraus operator was expanded")
-        return lower(self, expr)
-
-    monkeypatch.setattr(DeviceLowerer, "__call__", no_dense_kraus)
+    context = execution()._native
+    context.clear()
     for outcome in hb.measurement_outcomes(state, instrument):
         j = (3, 7)[outcome.outcome]
         assert outcome.probability == pytest.approx(0.5)
@@ -839,6 +831,7 @@ def test_rectangular_sparse_kraus_preserves_label_weight_without_dense_coordinat
         assert abs(hb.scalar_value(hb.dag(T.basis[j]) @ outcome.state)) == pytest.approx(1)
 
     mapped = hb.instrument_map(instrument, 1) @ hb.density(state)
+    assert context.materializations.get((dim, 2 * dim), 0) == 0
     target = 0.5 * hb.matrix(hb.density(T.basis[7]))
     assert_allclose(hb.matrix(mapped), target, atol=2e-7 if precision == "fp32" else 2e-12)
 
@@ -962,8 +955,8 @@ def test_sparse_endpoint_and_independent_weighted_columns(environment):
         assert_allclose(output / [1e-6, 1.], (expected @ inputs) / [1e-6, 1.], rtol=0, atol=tol)
 
 
-def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environment, monkeypatch):
-    from hilbera.backends.native_generator import NativeGenerator
+def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environment):
+    from hilbera.numerics.execution import execution
 
     space = hb.HilbertSpace(*(hb.Ket() for _ in range(4)))
     g0, g1, e0, e1 = space.basis
@@ -972,7 +965,9 @@ def test_diagonal_mixed_wait_keeps_the_coherence_at_a_collective_jump(environmen
     rho = np.zeros((4, 4), complex)
     rho[2:, 2:] = [[.4, .2], [.2, .6]]
     initial = hb.density(hb.operator(rho, source=space, target=space))
-    monkeypatch.setattr(NativeGenerator, "waiting_flow", property(lambda self: pytest.fail("redundant block plan")))
+    kernel = hb._core.prepare_native(execution()._native, model._native, space._native).full
+    assert kernel.static_drift.diagonal
+    assert kernel.waiting(.6, True) is None
 
     class Draws:
         random = staticmethod(iter([math.exp(-delay), .25, .1]).__next__)

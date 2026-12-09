@@ -346,7 +346,10 @@ MapPtr bind_map(const MapPtr& map,const Space& source,const Space& target) {
     }
     auto out=bind_impl(map,source,target);
     if(!target.is_empty() && out->target!=target)throw AlgebraError("requested target does not match this operator map's output space");
-    if(out!=map) {
+    // Extending an already-bound view creates a local node whose child is this
+    // view. Keeping that extension strongly on its child would close a native
+    // ownership cycle. Original models may own their independent bound views.
+    if(out!=map && !map->bound) {
         std::lock_guard lock(map->mutex);
         // A callback cannot run here; a concurrent identical preparation may
         // have completed while the pure mathematical analysis ran unlocked.

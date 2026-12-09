@@ -73,44 +73,32 @@ def test_cross_precision_revalidates_states_and_keeps_branch_weight():
         hb.evolve(hb.density(upgraded), free, .2)
 
 
-def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeypatch):
-    from hilbera._core import Runtime
-
+def test_resident_cuda_continuation_and_same_device_precision_cast(cuda):
     a, b, vac, photon = (hb.Ket() for _ in range(4))
     matter, field = hb.HilbertSpace(a, b), hb.HilbertSpace(vac, photon)
     drive = hb.coherent(a @ hb.dag(b) + b @ hb.dag(a))
     probe = hb.Instrument({0: hb.dag(vac), 1: hb.dag(photon)})
     cpu = hb.evolve(a, drive, .1, backend="native", precision="fp64")
-    copy_from = Runtime.copy_from
-    copies = []
-
-    def count(target, source, data):
-        copies.append((source.device, source.fp32, target.device, target.fp32))
-        return copy_from(target, source, data)
-
-    def no_export(*_):
-        pytest.fail("device-resident continuation exported a full array")
-
+    double = execution("cuda", device=0, precision="fp64")
+    downloads = (cuda.runtime.host_download_count, double.runtime.host_download_count)
     try:
         hb.configure(backend="native", precision="fp32")
         hb.configure(device=0)
         hb.configure(cpu_threads=hb.cpu_threads())
         assert execution() is execution(device=0) is cuda
         hb.configure(backend="native", precision="fp64")
-        with monkeypatch.context() as m:
-            m.setattr(Runtime, "copy_from", count)
-            m.setattr(Runtime, "download", no_export)
-            psi = hb.sample_evolution(cpu, drive, .2, device=0, precision="fp32")
-            psi = hb.sample_evolution(psi, drive, .2)
-            joint = psi & vac
-            outcome, psi = hb.measure(joint, probe, precision="fp64")
-            assert outcome == 0 and psi.space is matter
-            assert storage_owners(psi._expression) == {execution("cuda", device=0, precision="fp64")}
-            reduced = hb.partial_trace(joint, over=field)
-            assert storage_owners(reduced._expression) == {cuda}
-            assert hb.expectation(psi, b @ hb.dag(b)).real == pytest.approx(sin(.5)**2, abs=2e-7)
-            continued = hb.evolve(psi, drive, .2)
-            assert copies == [(-1, False, 0, True), (0, True, 0, False)]
+        psi = hb.sample_evolution(cpu, drive, .2, device=0, precision="fp32")
+        assert storage_owners(psi._expression) == {cuda}
+        psi = hb.sample_evolution(psi, drive, .2)
+        joint = psi & vac
+        outcome, psi = hb.measure(joint, probe, precision="fp64")
+        assert outcome == 0 and psi.space is matter
+        assert storage_owners(psi._expression) == {double}
+        reduced = hb.partial_trace(joint, over=field)
+        assert storage_owners(reduced._expression) == {cuda}
+        assert hb.expectation(psi, b @ hb.dag(b)).real == pytest.approx(sin(.5)**2, abs=2e-7)
+        continued = hb.evolve(psi, drive, .2)
+        assert (cuda.runtime.host_download_count, double.runtime.host_download_count) == downloads
         cpu_again = hb.evolve(continued, drive, .1, backend="native")
         assert hb.matrix(cpu_again).dtype == np.complex128
         assert_allclose(hb.matrix(cpu_again), [[cos(.8)], [-1j * sin(.8)]], atol=2e-7)
@@ -118,8 +106,7 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda, monkeyp
         hb.configure(backend="native", precision="fp64")
 
 
-def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypatch):
-    from hilbera.numerics import map_execution
+def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda):
 
     g, e, n0, n1, n2 = (hb.Ket() for _ in range(5))
     G, E, target = hb.HilbertSpace(g), hb.HilbertSpace(e), hb.HilbertSpace(n0, n1, n2)
@@ -136,15 +123,14 @@ def test_heterogeneous_maps_stream_blocked_and_rectangular_stages(cuda, monkeypa
     expected = weight * np.diag([1 - exp(-.4), exp(-.4), 0])
     rho = .37 * hb.density(excited)
 
-    def no_matrix(*_):
-        pytest.fail("applying a composed map materialized a superoperator")
-
-    with monkeypatch.context() as m:
-        m.setattr(map_execution, "coordinates", no_matrix)
-        actual = chain @ rho
-        assert actual.source is actual.target is target
-        assert storage_owners(actual._expression) == {execution("cuda", device=0, precision="fp64")}
-        assert hb.trace(actual) == pytest.approx(weight, abs=1e-7)
+    contexts = [execution("native", precision="fp64")._native, cuda._native,
+                execution("cuda", device=0, precision="fp64")._native]
+    materializations = [context.map_cache_info["materializations"] for context in contexts]
+    actual = chain @ rho
+    assert actual.source is actual.target is target
+    assert storage_owners(actual._expression) == {execution("cuda", device=0, precision="fp64")}
+    assert hb.trace(actual) == pytest.approx(weight, abs=1e-7)
+    assert [context.map_cache_info["materializations"] for context in contexts] == materializations
     assert_allclose(hb.matrix(actual), expected, atol=1e-7)
     assert_allclose(hb.matrix(chain) @ hb.matrix(rho).ravel(order="F"), expected.ravel(order="F"), atol=1e-7)
 
@@ -172,8 +158,7 @@ def test_map_arithmetic_and_solve_resolve_conflicting_executions(cuda):
     assert_allclose(hb.matrix(hb.apply(M, solution, **settings)), hb.matrix(rho), atol=2e-7)
 
 
-def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypatch):
-    from hilbera._core import Runtime
+def test_map_defaults_and_factor_cache_follow_the_effective_environment():
 
     g, e = hb.Ket(), hb.Ket()
     hb.HilbertSpace(g, e)
@@ -181,14 +166,8 @@ def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypa
     step = hb.evolution_map(decay, .2)
     pinned = hb.evolution_map(decay, .2, backend="native", precision="fp64")
     rhs = hb.density(e)
-    factor = Runtime.factor
-    calls = []
-
-    def count(runtime, values):
-        calls.append(runtime)
-        return factor(runtime, values)
-
-    monkeypatch.setattr(Runtime, "factor", count)
+    native = execution("native", precision="fp64")._native
+    before = native.map_cache_info["factorizations"]
     try:
         hb.configure(precision="fp32")
         result = step @ rhs
@@ -197,6 +176,6 @@ def test_map_defaults_and_factor_cache_follow_the_effective_environment(monkeypa
         assert hb.matrix(step @ result).dtype == np.complex64
         assert hb.matrix(step @ rhs).dtype == np.complex128
         assert_allclose(hb.matrix(hb.solve(pinned, rhs)), hb.matrix(first))
-        assert len(calls) == 1
+        assert native.map_cache_info["factorizations"] == before + 1
     finally:
         hb.configure(backend="native", precision="fp64")

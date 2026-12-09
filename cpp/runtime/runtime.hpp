@@ -3,6 +3,7 @@
 #include "runtime/transaction.hpp"
 
 #include <complex>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,11 @@ public:
     const int device; // -1 for CPU
     // An opaque CPU coefficient may inspect another operator on the same runtime.
     RuntimeMutex mutex;
+    // Private diagnostics for actual compact-to-complete array copies.
+    // These hold no arrays and are not execution-policy inputs.
+    std::atomic<std::uint64_t> coordinate_expansion_count{0};
+    std::atomic<std::uint64_t> coordinate_expanded_values{0};
+    std::atomic<std::uint64_t> host_download_count{0};
 
     Runtime(bool single, int ordinal) : fp32(single), device(ordinal) {}
     virtual ~Runtime() = default;

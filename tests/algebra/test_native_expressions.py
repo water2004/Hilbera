@@ -57,6 +57,32 @@ def test_shared_native_scalar_program_is_safe_during_concurrent_evaluation():
     assert_allclose(values, np.exp(1.3j * times) + np.cos(.7 * times)**2)
 
 
+def test_time_freezing_does_not_promote_rounded_zero_to_an_exact_proof():
+    from hilbera.numerics.support import support
+
+    ground, excited = hb.HilbertSpace(hb.Ket(), hb.Ket()).basis
+    transition = ground @ hb.dag(excited)
+    for coefficient in (hb.t + 1e16 + 1 - 1e16, 1e-300 * (hb.t + 1) * 1e-300):
+        fixed = hb.at_time(coefficient * transition, 0)
+        assert_allclose(hb.matrix(fixed), 0, rtol=0, atol=0)
+        assert support(fixed._expression) == frozenset({(0, 1)})
+    exact_zero = hb.at_time(hb.sin(hb.t) * transition, 0)
+    assert support(exact_zero._expression) == frozenset()
+
+    seen = []
+
+    def callback(time):
+        seen.append(time)
+        return 0.
+
+    wave = hb.time_coefficient(callback)
+    fixed = hb.at_time((wave + wave) * transition, 0)
+    assert seen == [0.]
+    assert_allclose(hb.matrix(fixed), 0, rtol=0, atol=0)
+    assert support(fixed._expression) == frozenset({(0, 1)})
+    assert seen == [0.]
+
+
 def test_python_scalar_callback_can_reenter_and_preserves_its_exception():
     class CallbackFailure(Exception):
         pass
@@ -177,3 +203,25 @@ def test_external_backend_metadata_cycle_is_visible_to_python_gc():
     gc.collect()
     assert reference() is None
     assert map_reference() is None
+
+
+@pytest.mark.parametrize("kind", ["analysis", "products"])
+def test_derived_native_views_anchor_callback_ownership(kind):
+    from hilbera import _core
+
+    a, b = (hb.HilbertSpace(hb.Ket(), hb.Ket()) for _ in range(2))
+    callback = _CyclicCallback()
+    if kind == "analysis":
+        expression = hb.time_coefficient(callback) * hb.identity(a)
+        owner = _core.LindbladAnalysis(a._native, [expression._expression._native], [])
+    else:
+        expression = hb.time_coefficient(callback) * (a.basis[0] & b.basis[0])
+        owner = _core.product_terms(expression._expression._native)
+    callback.root = owner
+    reference = weakref.ref(callback)
+    del expression, callback
+    gc.collect()
+    assert reference() is not None
+    del owner
+    gc.collect()
+    assert reference() is None

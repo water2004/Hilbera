@@ -15,7 +15,9 @@ def _space(n):
 
 
 @pytest.mark.parametrize("precision,tolerance", [("fp64", 2e-12), ("fp32", 3e-6)])
-def test_map_chain_kraus_trace_and_transfer_do_not_materialize(monkeypatch, precision, tolerance):
+def test_map_chain_kraus_trace_and_transfer_do_not_materialize(precision, tolerance):
+    from hilbera.numerics.execution import execution
+
     matter, field = _space(6), _space(3)
     a, b = matter.basis[:2]
     x = field.basis[1]
@@ -28,19 +30,19 @@ def test_map_chain_kraus_trace_and_transfer_do_not_materialize(monkeypatch, prec
     assert isinstance(first._expression.args[1], CoordinateData)
     assert first._expression.args[1].size == 4
 
-    def forbidden(*args):
-        raise AssertionError("this operation must keep the proved coordinate storage")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(CoordinateData, "materialize", forbidden)
-        second = wait @ first
-        selected = hb.kraus_map(hb.identity(matter) @ hb.dag(x)) @ second
-        assert selected.source == selected.target == matter
-        assert hb.trace(selected).real == pytest.approx(.23, abs=tolerance)
-        traced = hb.partial_trace(second, over=field)
-        moved = hb.transfer(traced, precision="fp64" if precision == "fp32" else "fp32")
-        assert isinstance(moved._expression.args[1], CoordinateData)
-        assert moved._expression.args[1].size == 4
+    other_precision = "fp64" if precision == "fp32" else "fp32"
+    runtimes = (execution_for(first._expression).runtime,
+                execution("native", precision=other_precision).runtime)
+    before = tuple(runtime.coordinate_expansion_count for runtime in runtimes)
+    second = wait @ first
+    selected = hb.kraus_map(hb.identity(matter) @ hb.dag(x)) @ second
+    assert selected.source == selected.target == matter
+    assert hb.trace(selected).real == pytest.approx(.23, abs=tolerance)
+    traced = hb.partial_trace(second, over=field)
+    moved = hb.transfer(traced, precision=other_precision)
+    assert isinstance(moved._expression.args[1], CoordinateData)
+    assert moved._expression.args[1].size == 4
+    assert tuple(runtime.coordinate_expansion_count for runtime in runtimes) == before
     u = expm(-.6j * hb.matrix(h))
     expected = .23 * np.outer(u[:, 0], u[:, 0].conj())
     assert_allclose(hb.matrix(selected), expected, atol=tolerance)
@@ -80,21 +82,22 @@ def test_explicit_map_matrix_and_solve_keep_the_complete_domain():
     assert_allclose(hb.matrix(solved), hb.matrix(arbitrary), atol=3e-13)
 
 
-def test_compact_ket_outer_product_and_reordered_partial_trace(monkeypatch):
+def test_compact_ket_outer_product_and_reordered_partial_trace():
     field, matter = _space(3), _space(5)
     psi = (matter.basis[0]&field.basis[1]) + 1j*(matter.basis[3]&field.basis[1])
     pure = hb.evolve(psi/np.sqrt(2), hb.coherent(hb.zero(psi.space)), 0)
     assert isinstance(pure._expression.args[1], CoordinateData)
-    with monkeypatch.context() as patch:
-        patch.setattr(CoordinateData, "materialize", lambda *args: (_ for _ in ()).throw(AssertionError("expanded")))
-        reduced = hb.partial_trace(pure, over=field)
-        assert hb.trace(reduced) == pytest.approx(1)
+    runtime = execution_for(pure._expression).runtime
+    before = runtime.coordinate_expansion_count
+    reduced = hb.partial_trace(pure, over=field)
+    assert hb.trace(reduced) == pytest.approx(1)
+    assert runtime.coordinate_expansion_count == before
     vector = np.array([1, 0, 0, 1j, 0])/np.sqrt(2)
     assert_allclose(hb.matrix(reduced), np.outer(vector, vector.conj()), atol=2e-15)
 
 
 @pytest.mark.parametrize("pure", [False, True])
-def test_local_measurement_preserves_compact_storage_and_rng(monkeypatch, pure):
+def test_local_measurement_preserves_compact_storage_and_rng(pure):
     matter, field = _space(7), _space(3)
     a, b = matter.basis[:2]
     zero, one, two = field.basis
@@ -109,10 +112,11 @@ def test_local_measurement_preserves_compact_storage_and_rng(monkeypatch, pure):
             draws.append(.75)
             return .75
 
-    with monkeypatch.context() as patch:
-        patch.setattr(CoordinateData, "materialize", lambda *a: (_ for _ in ()).throw(AssertionError("expanded")))
-        outcomes = hb.measurement_outcomes(state, instrument)
-        label, selected = hb.measure(state, instrument, rng=Fixed())
+    runtime = execution_for(state._expression).runtime
+    before = runtime.coordinate_expansion_count
+    outcomes = hb.measurement_outcomes(state, instrument)
+    label, selected = hb.measure(state, instrument, rng=Fixed())
+    assert runtime.coordinate_expansion_count == before
     assert [branch.probability for branch in outcomes] == pytest.approx([.5, .5, 0])
     assert label == 1 and draws == [.75]
     assert isinstance(selected._expression.args[1], CoordinateData)

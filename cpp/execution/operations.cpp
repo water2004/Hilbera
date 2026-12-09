@@ -318,15 +318,7 @@ OperationValue partial_trace_expression(Context& context,const Expr& original,co
     if(auto result=factor_partial_trace(context,expression,discarded,pure))
         return {result,false,positive,normalized};
     const auto value=context.resident(expression);
-    const auto reduced=[&]() {
-        if(pure && !value.compact()) {
-            const auto geometry=tensor_geometry(space,kept);
-            const auto amplitudes=runtime_ops::gather(*context.runtime,value.values,context.runtime->indices(geometry.gather),
-                                                     kept.numeric_dim(),discarded.numeric_dim());
-            return Resident(runtime_ops::product(*context.runtime,amplitudes,amplitudes,false,true));
-        }
-        return context.partial_trace(value,space,kept,discarded,pure);
-    }();
+    const auto reduced=context.partial_trace(value,space,kept,discarded,pure);
     const auto result=context.buffer(reduced,kept,kept,normalized,positive,storage_info(expression).single_history,
         reduced.compact() ? CoordinateRelationPtr{} : structure::traced_relation(expression,kept,discarded,pure));
     return {result,false,positive,normalized};

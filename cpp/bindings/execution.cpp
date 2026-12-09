@@ -113,6 +113,11 @@ void bind_execution(nb::module_& module) {
             for(const auto& event:events)out[nb::make_tuple(event.first.first,event.first.second)]=event.second;
             return out;
         })
+        .def_prop_ro("operator_materializations",[](const Context& context){
+            auto events=context.operator_materializations();nb::dict out;
+            for(const auto& event:events)out[nb::make_tuple(event.first.first,event.first.second)]=event.second;
+            return out;
+        })
         .def("map_cache_limits",&map_cache_limits,nogil())
         .def_prop_ro("map_cache_info",[](Context& context){
             MapCacheInfo info;{nb::gil_scoped_release release;info=map_cache_info(context);}

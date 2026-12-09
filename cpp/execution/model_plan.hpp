@@ -29,7 +29,7 @@ public:
            std::vector<algebra::Expr> coherent, std::vector<algebra::Expr> channels,
            std::optional<std::vector<Index>> positions = {},
            std::shared_ptr<structure::LindbladAnalysis> analysis = {});
-    std::shared_ptr<Generator> core();
+    std::shared_ptr<Generator> core(bool prepare_drift=true);
     bool verified_hamiltonian();
     std::shared_ptr<Kernel> restricted(const std::vector<Index>& positions,
                                        std::size_t byte_budget=std::numeric_limits<std::size_t>::max());

@@ -63,10 +63,11 @@ void bind_plans(nb::module_& module) {
         .def("coherent",&PreparedModel::coherent,nogil())
         .def("once",&PreparedModel::sample,"state"_a,"options"_a,"mixed"_a=false,
              "uniform"_a.none()=nb::none(),"observe"_a.none()=nb::none(),nogil());
-    module.def("prepare_native",[](std::shared_ptr<Context> context,const algebra::DynamicsPtr& model) {
-        if(model->space.is_empty()) throw std::invalid_argument("native preparation requires a physical system space");
-        return prepare_model(context,model->space,model->coherent,model->collapse);
-    },nogil());
+    module.def("prepare_native",[](std::shared_ptr<Context> context,const algebra::DynamicsPtr& model,const algebra::Space& requested) {
+        auto space=requested.is_empty()?model->space:requested;
+        if(space.is_empty()) throw std::invalid_argument("native preparation requires a physical system space");
+        return prepare_model(context,space,model->coherent,model->collapse);
+    },"context"_a,"model"_a,"space"_a=algebra::Space{},nogil());
     module.def("evolve_native",[](std::shared_ptr<Context> context,const algebra::Expr& state,
            const algebra::DynamicsPtr& model,const EvolutionOptions& options,bool pure,bool positive,bool sampled,
            UniformCallback uniform,JumpObserver observe) {

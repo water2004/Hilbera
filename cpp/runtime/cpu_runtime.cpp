@@ -262,6 +262,7 @@ public:
     }
 
     std::vector<Complex> download(const Array& a) override {
+        host_download_count.fetch_add(1, std::memory_order_relaxed);
         if (a.size() == 0) return {};
         if (std::holds_alternative<Registers>(storage(a))) {
             const auto* values = register_data(a);

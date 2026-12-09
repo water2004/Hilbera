@@ -56,7 +56,7 @@ bool Kernel::verified_hamiltonian() {
     if(!verified_) verified_=analysis->verified_hamiltonian(runtime_ops::storage_epsilon(*context->runtime),[&](const Expr& e){return context->scalar(e);});
     return *verified_;
 }
-std::shared_ptr<Generator> Kernel::core() {
+std::shared_ptr<Generator> Kernel::core(bool prepare_drift) {
     ContextTransaction lock(*context.lock(),coherent,channels);
     if(core_) return core_;
     std::vector<Expr> coefficients;
@@ -83,7 +83,10 @@ std::shared_ptr<Generator> Kernel::core() {
         auto n=positions?positions->size():space.numeric_dim();
         groups.front().emplace_back(OperatorAction::zero(n,n),zero,zero);
     }
-    auto drift=static_drift();
+    // A supplied exact local waiting flow already performs the full drift.
+    // Its fallback generator only needs Hamiltonian and ordered amplitudes;
+    // preparing a second joint loss action would be unused work.
+    auto drift=prepare_drift?static_drift():std::optional<OperatorAction>{};
     auto candidate=std::make_shared<Generator>(context->runtime,std::move(code.instructions),std::move(groups),
                          std::move(code.callbacks),verified_hamiltonian(),std::move(drift));
     core_=candidate;return candidate;
@@ -173,7 +176,8 @@ std::optional<OperatorAction> Kernel::static_drift() {
     drift_=sparse_action(*context->runtime,n,n,entries,true);return drift_;
 }
 double Kernel::waiting_frequency() {
-    if(static_drift()) return 0.;
+    // The guard is mathematical. It must neither build a numerical drift nor
+    // use a rounded sparse cancellation to certify a constant one.
     auto exact=analysis->exact_drift_terms();
     if(exact) {double bound=0.;for(const auto& mode:*exact) bound=std::max(bound,std::abs(mode.first.real64()));return bound;}
     return analysis->max_frequency([&](const Expr& e){return context->scalar(e);});
@@ -217,7 +221,7 @@ Options Kernel::options(const Options& requested,bool waiting) {
     if(context->runtime->fp32 && out.rtol<8*runtime_ops::storage_epsilon(*context->runtime))
         throw std::invalid_argument("rtol below the fp32 resolution; choose fp64 for this tolerance");
     if(analysis->timed&&out.duration && !(std::nextafter(out.start,out.start+out.duration)<std::nextafter(out.start+out.duration,out.start)))
-        throw std::invalid_argument("time interval has no representable interior; change the time origin");
+        throw std::invalid_argument("no representable interior time for time-dependent evolution; change the time origin");
     auto frequency=waiting?waiting_frequency():analysis->max_frequency([&](const Expr& e){return context->scalar(e);});
     if(frequency>0) out.max_step=std::min(out.max_step,(tau/8)/frequency);
     return out;

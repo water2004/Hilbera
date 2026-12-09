@@ -15,7 +15,11 @@ std::int64_t python_hash(std::size_t value) {
     return result == -1 ? -2 : result;
 }
 nb::tuple archive_python(Config root) {
-    const auto state = archive(std::move(root));
+    ConfigArchive state;
+    {
+        nb::gil_scoped_release release;
+        state=archive(std::move(root));
+    }
     nb::list records;
     for (const auto& r : state.records) {
         if (r.kind == ConfigKind::product) records.append(nb::make_tuple(1, nb::tuple(nb::cast(r.parts))));
@@ -28,6 +32,7 @@ Config restore_python(nb::tuple state) {
     ConfigArchive a{nb::cast<std::size_t>(state[0]), {}};
     for (const auto& raw : nb::cast<nb::tuple>(state[1])) {
         auto record = nb::cast<nb::tuple>(raw);
+        if(record.size()==0)throw std::invalid_argument("invalid configuration DAG archive record");
         const auto kind = nb::cast<int>(record[0]);
         if (kind == 1 && record.size() == 2)
             a.records.push_back({ConfigKind::product, {}, 0, 0, nb::cast<std::vector<std::size_t>>(record[1])});
@@ -49,6 +54,7 @@ Space space_restore(nb::tuple state) {
     std::vector<Primitive> atoms;
     for (const auto& raw : nb::cast<nb::tuple>(state[1])) {
         auto p = nb::cast<nb::tuple>(raw);
+        if(p.size()!=2)throw std::invalid_argument("invalid native primitive-space archive record");
         atoms.push_back({nb::cast<Identity>(p[0]), nb::cast<std::size_t>(p[1])});
     }
     nb::gil_scoped_release release;

@@ -76,7 +76,18 @@ public:
     void clear();
     std::size_t cache_bytes() const;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations()const;
+    // Actual complete operator preparation, excluding state validation/export.
+    std::map<std::pair<std::size_t,std::size_t>,std::size_t> operator_materializations()const;
 private:
+    struct TraceIndices { Indices values; std::size_t count=0; bool identity=false; };
+    struct TraceEntry {
+        algebra::Space space,kept,discarded;
+        TraceIndices pure,mixed;
+    };
+    std::list<TraceEntry> traces_;
+    std::size_t trace_bytes_=0;
+    TraceIndices trace_indices(const algebra::Space& space,const algebra::Space& kept,
+                               const algebra::Space& discarded,bool pure);
     struct ResidentEntry { std::weak_ptr<const algebra::Expression> owner; Resident data; std::size_t bytes; };
     struct ActionEntry { std::weak_ptr<const algebra::Expression> owner; OperatorAction action; std::size_t bytes; };
     std::unordered_map<std::uint64_t, ResidentEntry> residents_;
@@ -84,6 +95,7 @@ private:
     std::list<std::pair<bool,std::uint64_t>> order_;
     std::size_t bytes_ = 0;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations_;
+    std::map<std::pair<std::size_t,std::size_t>,std::size_t> operator_materializations_;
     Resident evaluate(const algebra::Expr& expression);
     OperatorAction prepare_action(const algebra::Expr& expression, std::size_t columns);
     void trim();

@@ -12,6 +12,7 @@ ExactComplex constant_visit(const Expr& expression, ProofBudget& budget,
                             std::unordered_map<std::uint64_t, ExactComplex>& saved) {
     auto found = saved.find(expression->id);
     if (found != saved.end()) return found->second;
+    ProofFrame frame(budget);
     budget.spend();
     const auto& operation = expression->operation;
     std::vector<ExactComplex> args;
@@ -66,6 +67,15 @@ template<typename T> class ModeReader {
     const ModesResolver& resolver;
     std::unordered_map<std::uint64_t, std::optional<Modes>> saved;
     std::unordered_map<std::uint64_t, std::optional<Affine<T>>> affine_saved;
+    std::size_t retained=0;
+    void account(const Modes& modes){
+        budget.storage(modes.size());budget.spend(modes.size());
+        for(const auto&[frequency,value]:modes){
+            budget.coefficient(frequency.bit_size());
+            if constexpr(std::is_same_v<T,ExactComplex>)budget.coefficient(value.bit_size());
+            else budget.coefficient(128);
+        }
+    }
     Modes product(const Modes& a, const Modes& b) {
         if (a.size() && b.size() > budget.entries/a.size()) throw Unproved("Fourier product budget exceeded");
         Modes result;
@@ -89,8 +99,10 @@ template<typename T> class ModeReader {
     std::optional<Affine<T>> affine(const Expr& node) {
         auto known = affine_saved.find(node->id);
         if (known != affine_saved.end()) return known->second;
+        ProofFrame frame(budget);
         auto result = affine_impl(node);
-        affine_saved.emplace(node->id, result);
+        if(result){budget.coefficient(result->slope.bit_size());if constexpr(std::is_same_v<T,ExactComplex>)budget.coefficient(result->offset.bit_size());}
+        if(affine_saved.size()<1024)affine_saved.emplace(node->id, result);
         return result;
     }
     std::optional<Affine<T>> affine_impl(const Expr& node) {
@@ -205,9 +217,15 @@ public:
     ModeReader(ProofBudget& b,const ModesResolver& r):budget(b),resolver(r){}
     std::optional<Modes> read(const Expr& expression) {
         auto known=saved.find(expression->id);
-        if(known!=saved.end()) return known->second;
+        if(known!=saved.end()){if(known->second)account(*known->second);return known->second;}
+        ProofFrame frame(budget);
         auto result=visit(expression);
-        saved.emplace(expression->id,result);
+        if(result)account(*result);
+        const auto cost=result?std::max<std::size_t>(1,result->size()):1;
+        if(cost<=32768-retained&&saved.size()<1024){
+            if(result)account(*result);
+            saved.emplace(expression->id,result);retained+=cost;
+        }
         return result;
     }
 };

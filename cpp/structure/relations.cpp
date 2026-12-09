@@ -1,4 +1,5 @@
 #include "structure/relations.hpp"
+#include "structure/scalar_proof.hpp"
 #include "algebra/placement.hpp"
 #include <algorithm>
 #include <iterator>
@@ -92,6 +93,7 @@ class SupportReader {
     Index limit;
     ProofBudget budget;
     std::unordered_map<std::uint64_t,RelationPtr> saved;
+    Index retained=0;
     RelationPtr visit(const Expr& node) {
         budget.spend();
         const auto& op=node->operation;
@@ -103,6 +105,13 @@ class SupportReader {
         }
         if(op=="zero")return empty_relation();
         if(op=="scalar")return node->value==std::complex<double>{}?empty_relation():finite_relation({{0,0}});
+        if(node->scalar() && !node->timed && op!="numeric_scalar") {
+            // Frozen constant arithmetic keeps its mathematical DAG. Only
+            // the shared exact proof may turn that DAG into strict zero.
+            try {return exact_constant(node,budget)?unknown_relation():empty_relation();}
+            catch(const Unproved&) {}
+            catch(const std::domain_error&) {return unknown_relation();}
+        }
         if(op=="basis")return finite_relation({{numeric_index(node->integer),0}});
         if(op=="identity"){
             if(rows>limit)return unknown_relation();
@@ -136,8 +145,11 @@ class SupportReader {
         if(op=="scale")return empty(read(args[0]))?empty_relation():read(args[1]);
         if(op=="add"){
             std::vector<Expr> pending=args;std::set<Coordinate> out;
+            std::unordered_set<std::uint64_t> visited;
             while(!pending.empty()){
-                auto term=pending.back();pending.pop_back();budget.spend();
+                auto term=pending.back();pending.pop_back();
+                if(!visited.insert(term->id).second)continue;
+                budget.spend();
                 if(term->operation=="add"){pending.insert(pending.end(),term->children.begin(),term->children.end());continue;}
                 auto proof=read(term);if(full(proof))return unknown_relation();
                 budget.spend(proof->entries.size());out.insert(proof->entries.begin(),proof->entries.end());
@@ -193,10 +205,13 @@ public:
     RelationPtr read(const Expr& expression){
         auto known=saved.find(expression->id);if(known!=saved.end())return known->second;
         if(limit==coordinate_capacity)if(auto value=lookup(expression))return value;
+        ProofFrame frame(budget);
         auto result=visit(expression);
         Index rows=expression->target.numeric_dim(),cols=expression->source.numeric_dim();
         if(!full(result)&&!product_exceeds(rows,cols,limit)&&result->entries.size()==rows*cols)result=unknown_relation();
-        saved.emplace(expression->id,result);if(limit==coordinate_capacity)remember(expression,result);return result;
+        const auto cost=std::max<Index>(1,result->entries.size());
+        if(cost<=32768-retained&&saved.size()<1024){saved.emplace(expression->id,result);retained+=cost;}
+        if(limit==coordinate_capacity)remember(expression,result);return result;
     }
 };
 struct UnionFind {

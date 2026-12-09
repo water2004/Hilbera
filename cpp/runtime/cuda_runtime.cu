@@ -350,6 +350,7 @@ public:
     }
 
     std::vector<Complex> download(const Array& a) override {
+        host_download_count.fetch_add(1, std::memory_order_relaxed);
         Call call(*this);
         const auto single = allocation(a.storage).kind == Kind::complex32;
         check_array(a, single ? Kind::complex32 : Kind::complex64);

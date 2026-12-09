@@ -25,7 +25,7 @@ def _external(interval, space, silent, context, columns, materialize):
     return columns
 
 
-def select_plan(bound, owners, backend, device, precision):
+def _language_selection(backend, device, precision):
     defaults = execution_defaults()
     if backend is not None or device is not None or precision is not None:
         backend = validate_selection(backend, device, precision)
@@ -40,6 +40,20 @@ def select_plan(bound, owners, backend, device, precision):
         return execution(selected_backend, device=selected_device, precision=selected_precision,
             owners=tuple(_core.context_execution(context) for context in contexts), defaults=defaults)._native
 
+    return choose
+
+
+def execute_map(mapping, expression, backend, device, precision, *, solve=False, space=None):
+    choose = _language_selection(backend, device, precision)
+    selected = backend is not None or device is not None or precision is not None
+    if solve:
+        return _core.solve_operator_map(mapping, expression, space or _core.MathSpace(), choose, _external, selected)
+    return _core.apply_operator_map(mapping, expression, choose, _external, selected)
+
+
+def select_plan(bound, owners, backend, device, precision):
+    defaults = execution_defaults()
+    choose = _language_selection(backend, device, precision)
     plan = _core.prepare_map_plan(bound._native, tuple(owner._native for owner in owners), choose, _external)
     if backend is not None or device is not None or precision is not None:
         output = execution(backend, device=device, precision=precision, owners=(plan.output,), defaults=defaults)

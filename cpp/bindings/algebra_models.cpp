@@ -17,7 +17,9 @@ namespace {
 std::vector<ChannelSelector> selectors(nb::tuple input) {
     std::vector<ChannelSelector> out;
     for(auto item:input) {
-        if(PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) {
+        if(PyBool_Check(item.ptr()))
+            throw std::invalid_argument("select a distinct collapse channel with a declared amplitude or its zero-based index");
+        if(PyLong_Check(item.ptr())) {
             try { out.emplace_back(nb::cast<std::size_t>(item)); }
             catch(const nb::cast_error&) { out.emplace_back(std::numeric_limits<std::size_t>::max()); }
         } else {

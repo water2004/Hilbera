@@ -15,9 +15,13 @@ std::optional<OperatorModes> numerical_modes(const OperatorTerms&terms,const Sca
     ModesResolver resolver;if(resolve)resolver=[&](const Expr&e)->std::optional<NumericModes>{if(e->timed)return {};return NumericModes{{Rational(0),resolve(e)}};};
     for(const auto&t:terms){auto modes=scalar_modes(t.coefficient,resolver);if(!modes)return {};for(const auto&[w,z]:*modes)if(z!=std::complex<double>{})result[w].push_back({z,t.action});}return result;
 }
-std::optional<SparseModes> lower_modes(const OperatorModes&modes,const ScalarValueResolver&scalar){
+std::optional<SparseModes> lower_modes(const OperatorModes&modes,const ScalarValueResolver&scalar,ProofBudget*work=nullptr){
+    ProofBudget own;auto&budget=work?*work:own;
     SparseModes result;Index stored=0;
-    for(const auto&[w,terms]:modes){auto&entries=result[w];for(const auto&[z,expr]:terms){auto source=sparse_coordinates(expr,scalar);if(!source)return {};sparse_accumulate(entries,*source,z);}stored+=entries.size();if(stored>coordinate_capacity)return {};}return result;
+    try{
+        for(const auto&[w,terms]:modes){auto&entries=result[w];for(const auto&[z,expr]:terms){auto source=sparse_coordinates(expr,scalar,budget);if(!source)return {};sparse_accumulate(entries,*source,z,budget);}stored+=entries.size();budget.storage(stored);}
+        return result;
+    }catch(const Unproved&){return {};}
 }
 SparseModes numerical(const ExactSparseModes&modes){SparseModes result;for(const auto&[w,entries]:modes)for(const auto&[ij,z]:entries)result[w].emplace(ij,z.numeric());return result;}
 std::vector<Index> digits(Index index,const std::vector<Index>&dims){std::vector<Index> result(dims.size());for(Index i=dims.size();i;--i){result[i-1]=index%dims[i-1];index/=dims[i-1];}return result;}
@@ -27,6 +31,7 @@ ExactComplex at(const ExactEntries&entries,Index i,Index j){auto found=entries.f
 bool hermitian(const SparseModes&values,double tolerance){for(const auto&[w,entries]:values){auto other=values.find(-w);for(const auto&[ij,z]:entries){std::complex<double> partner;if(other!=values.end()){auto found=other->second.find({ij.second,ij.first});if(found!=other->second.end())partner=std::conj(found->second);}if(std::abs(z-partner)>tolerance*(1+std::abs(z)))return false;}}return true;}
 }
 std::optional<std::map<Rational,Expr>> operator_fourier(const Expr&expression,const ScalarValueResolver&resolve){
+    try{
     auto terms=operator_terms(expression);auto modes=numerical_modes(terms,resolve);if(!modes)return {};
     std::map<Rational,Expr> result;
     for(const auto&[w,group]:*modes){
@@ -36,12 +41,22 @@ std::optional<std::map<Rational,Expr>> operator_fourier(const Expr&expression,co
     }
     if(result.empty())result.emplace(Rational{},make_expression("zero",{},expression->source,expression->target));
     return result;
+    }catch(const Unproved&){return {};}
 }
 LindbladAnalysis::LindbladAnalysis(Space system,std::vector<Expr>h,std::vector<Expr>l):space(std::move(system)),coherent(std::move(h)),channels(std::move(l)){
     AnalysisTimer timer{mutex_,counters_,"expression_analysis_ns"};
     bool split=factors(space).size()>1;groups.emplace_back();
-    for(const auto&e:coherent){auto terms=operator_terms(e,split);groups[0].insert(groups[0].end(),terms.begin(),terms.end());}
-    for(const auto&e:channels)groups.push_back(operator_terms(e,split));
+    auto read=[&](const Expr&e){
+        try{return operator_terms(e,split);}
+        catch(const Unproved&){
+            // Optional factor discovery may exhaust its budget on a large
+            // sum. The general numerical model can retain the native action
+            // intact, and needs only genuinely time-varying coefficients.
+            return operator_terms(e,false);
+        }
+    };
+    for(const auto&e:coherent){auto terms=read(e);groups[0].insert(groups[0].end(),terms.begin(),terms.end());}
+    for(const auto&e:channels)groups.push_back(read(e));
     for(const auto&g:groups)for(const auto&t:g)timed=timed||t.coefficient->timed;
 }
 std::optional<std::vector<OperatorModes>> LindbladAnalysis::modes(const ScalarValueResolver&resolve)const{
@@ -109,7 +124,29 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
                 else{std::vector<Index> axes;for(auto i:t.action.axes)axes.push_back(std::find(components[group].begin(),components[group].end(),i)-components[group].begin());expression=tensor_lift(t.action.expression,result[group].space,axes);}
                 auto coordinates=exact_coordinates(expression,budget);if(!coordinates)throw Unproved("local drift coordinates unavailable");exact_accumulate(exact[group][t.frequency],*coordinates,t.coefficient,budget);
             }
-            std::vector<FactorModes> nonzero;for(Index i=0;i<result.size();++i){for(auto it=exact[i].begin();it!=exact[i].end();)if(it->second.empty())it=exact[i].erase(it);else ++it;if(!exact[i].empty()){result[i].modes=numerical(exact[i]);nonzero.push_back(std::move(result[i]));}}
+            std::vector<FactorModes> nonzero;
+            for(Index i=0;i<result.size();++i){
+                for(auto it=exact[i].begin();it!=exact[i].end();)if(it->second.empty())it=exact[i].erase(it);else ++it;
+                if(exact[i].empty())continue;
+                // Removing one untouched spectator is not the end of the
+                // factor proof. Complementary local selectors can disappear
+                // only after their exact losses are added. Refine this local
+                // exact relation before preparing a larger numerical factor.
+                if(result[i].axes.size()>1){
+                    std::vector<Expr> coherent_local;
+                    for(const auto&term:groups[0]){
+                        auto action=tensor_action(term.action);
+                        if(!std::includes(result[i].axes.begin(),result[i].axes.end(),action.axes.begin(),action.axes.end()))continue;
+                        if(action.axes.empty())coherent_local.push_back(identity_expression(result[i].space));
+                        else{std::vector<Index>axes;for(auto axis:action.axes)axes.push_back(std::find(result[i].axes.begin(),result[i].axes.end(),axis)-result[i].axes.begin());coherent_local.push_back(tensor_lift(action.expression,result[i].space,axes));}
+                    }
+                    if(auto refined=factorized_modes(result[i].space,exact[i],coherent_local)){
+                        for(auto&part:*refined){for(auto&axis:part.axes)axis=result[i].axes[axis];nonzero.push_back(std::move(part));}
+                        continue;
+                    }
+                }
+                result[i].modes=numerical(exact[i]);nonzero.push_back(std::move(result[i]));
+            }
             factors_=std::move(nonzero);return factors_;
         }
         // Conditional selectors and other nonlocal symbolic products may still
@@ -126,10 +163,11 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
             auto separated=factorized_modes(space,*loss_values,local_h);
             if(separated){
                 bool valid=true;
+                ProofBudget local_budget;local_budget.entries=coordinate_capacity/4;
                 for(const auto&term:groups[0]){
                     auto action=tensor_action(term.action);
                     if(action.axes.size()==leaves.size()){valid=false;break;}
-                    auto coefficients=exact_scalar_modes(term.coefficient);if(!coefficients){valid=false;break;}
+                    auto coefficients=exact_scalar_modes(term.coefficient,local_budget);if(!coefficients){valid=false;break;}
                     Index group=0;
                     if(action.axes.empty()){
                         if(separated->empty())separated->push_back({{0},leaves[0],{}});
@@ -144,8 +182,9 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
                     auto&part=(*separated)[group];Expr local;
                     if(action.axes.empty())local=identity_expression(part.space);
                     else{std::vector<Index>axes;for(auto axis:action.axes)axes.push_back(std::find(part.axes.begin(),part.axes.end(),axis)-part.axes.begin());local=tensor_lift(action.expression,part.space,axes);}
-                    ProofBudget local_budget;auto entries=exact_coordinates(local,local_budget);if(!entries){valid=false;break;}
-                    for(const auto&[w,z]:*coefficients){SparseEntries numbers;for(const auto&[ij,a]:*entries)numbers.emplace(ij,(ExactComplex(std::complex<double>(0,-1))*z*a).numeric());sparse_accumulate(part.modes[w],numbers);}
+                    auto entries=exact_coordinates(local,local_budget);if(!entries){valid=false;break;}
+                    for(const auto&[w,z]:*coefficients){SparseEntries numbers;for(const auto&[ij,a]:*entries){auto value=ExactComplex(std::complex<double>(0,-1))*z*a;local_budget.coefficient(value.bit_size());numbers.emplace(ij,value.numeric());}sparse_accumulate(part.modes[w],numbers,1.,local_budget);}
+                    std::size_t retained=0;for(const auto&factor:*separated)for(const auto&[w,values]:factor.modes){local_budget.spend();retained+=values.size();}local_budget.storage(retained);
                 }
                 if(valid){std::sort(separated->begin(),separated->end(),[](const FactorModes&a,const FactorModes&b){return a.axes<b.axes;});factors_=std::move(separated);return factors_;}
             }
@@ -155,10 +194,10 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
 }
 std::optional<std::vector<SparseModes>> LindbladAnalysis::sparse_modes(const ScalarValueResolver&resolve)const{
     AnalysisTimer timer{mutex_,counters_,"numeric_sparse_preparation_ns"};
-    auto coefficients=modes(resolve);if(!coefficients)return {};std::vector<SparseModes> amplitudes;Index stored=0;
-    try{for(const auto&group:*coefficients){auto values=lower_modes(group,resolve);if(!values)return {};for(const auto&[w,e]:*values)stored+=e.size();if(stored>coordinate_capacity)return {};amplitudes.push_back(std::move(*values));}
-        SparseModes drift;for(const auto&[w,e]:amplitudes[0])sparse_accumulate(drift[w],e,{0,-1});
-        Index pairs=0;for(Index channel=1;channel<amplitudes.size();++channel){const auto&group=amplitudes[channel];pairs+=group.size()*group.size();if(pairs>8192)return {};for(const auto&[w,a]:group)for(const auto&[v,b]:group)sparse_accumulate(drift[w-v],sparse_multiply(sparse_adjoint(b),a),-.5);}
+    auto coefficients=modes(resolve);if(!coefficients)return {};std::vector<SparseModes> amplitudes;Index stored=0;ProofBudget budget;
+    try{for(const auto&group:*coefficients){auto values=lower_modes(group,resolve,&budget);if(!values)return {};for(const auto&[w,e]:*values)stored+=e.size();budget.storage(stored);amplitudes.push_back(std::move(*values));}
+        SparseModes drift;for(const auto&[w,e]:amplitudes[0])sparse_accumulate(drift[w],e,{0,-1},budget);
+        Index pairs=0;for(Index channel=1;channel<amplitudes.size();++channel){const auto&group=amplitudes[channel];pairs+=group.size()*group.size();if(pairs>8192)return {};SparseModes adjoints;for(const auto&[w,e]:group)adjoints.emplace(w,sparse_adjoint(e));for(const auto&[w,a]:group)for(const auto&[v,b]:adjoints)sparse_accumulate(drift[w-v],sparse_multiply(b,a,budget),-.5,budget);}
         for(auto it=drift.begin();it!=drift.end();)if(it->second.empty())it=drift.erase(it);else ++it;
         amplitudes.insert(amplitudes.begin(),std::move(drift));return amplitudes;
     }catch(const Unproved&){return {};}
@@ -216,6 +255,7 @@ std::map<std::string,std::uint64_t> LindbladAnalysis::diagnostics()const{
 }
 
 std::optional<std::vector<FactorModes>> factorized_modes(const Space&space,const ExactSparseModes&values,const std::vector<Expr>&coherent){
+    try{
     auto leaves=factors(space);if(leaves.size()<2)return {};if(values.empty())return std::vector<FactorModes>{};Index dimension=space.numeric_dim();
     ProofBudget budget;budget.entries=coordinate_capacity/4;std::vector<Index> dims;for(const auto&leaf:leaves)dims.push_back(leaf.numeric_dim());
     if(dimension>budget.entries/leaves.size())return {};std::vector<std::vector<Index>> supports;for(Index i=0;i<leaves.size();++i)supports.push_back({i});for(const auto&e:coherent)if(e->operation!="zero"){auto local=tensor_action(e);if(local.axes.size()<leaves.size())supports.push_back(std::move(local.axes));}
@@ -225,20 +265,23 @@ std::optional<std::vector<FactorModes>> factorized_modes(const Space&space,const
     std::vector<FactorModes> result;for(Index k=0;k<components.size();++k){auto local=factor_space(leaves,components[k]);sizes.push_back(local.numeric_dim());for(auto axis:components[k])owner[axis]=k;result.push_back({components[k],local,{}});}
     for(const auto&[frequency,entries]:values){
         std::vector<ExactEntries> local(components.size());std::vector<std::map<Coordinate,Index>> counts(components.size());
-        for(const auto&[ij,z]:entries)if(ij.first!=ij.second){const auto&a=coordinates(ij.first),&b=coordinates(ij.second);Index group=components.size();for(Index i=0;i<dims.size();++i)if(a[i]!=b[i]){if(group==components.size())group=owner[i];else if(owner[i]!=group)return {};}
+        for(const auto&[ij,z]:entries)if(ij.first!=ij.second){budget.spend(1+dims.size());budget.coefficient(z.bit_size());const auto&a=coordinates(ij.first),&b=coordinates(ij.second);Index group=components.size();for(Index i=0;i<dims.size();++i)if(a[i]!=b[i]){if(group==components.size())group=owner[i];else if(owner[i]!=group)return {};}
             Coordinate key{local_index(a,components[group],dims),local_index(b,components[group],dims)};auto known=local[group].find(key);if(known!=local[group].end()&&known->second!=z)return {};local[group][key]=z;++counts[group][key];}
         for(Index k=0;k<components.size();++k)for(const auto&[ij,count]:counts[k])if(count!=dimension/sizes[k])return {};
         auto base=at(entries,0,0);std::vector<std::vector<ExactComplex>> diagonals(components.size());
-        for(Index k=0;k<components.size();++k){std::vector<Index> shape;for(auto axis:components[k])shape.push_back(dims[axis]);for(Index i=0;i<sizes[k];++i){auto row=digits(i,shape);Index position=0;for(Index axis=0;axis<row.size();++axis)position+=row[axis]*strides[components[k][axis]];ExactComplex z=at(entries,position,position)-base;if(k==0)z+=base;diagonals[k].push_back(z);if(z)local[k][{i,i}]=z;}}
-        for(Index i=0;i<dimension;++i){const auto&row=coordinates(i);ExactComplex total;for(Index k=0;k<components.size();++k)total+=diagonals[k][local_index(row,components[k],dims)];if(total!=at(entries,i,i))return {};}
+        for(Index k=0;k<components.size();++k){std::vector<Index> shape;for(auto axis:components[k])shape.push_back(dims[axis]);for(Index i=0;i<sizes[k];++i){budget.spend(1+shape.size());auto row=digits(i,shape);Index position=0;for(Index axis=0;axis<row.size();++axis)position+=row[axis]*strides[components[k][axis]];ExactComplex z=at(entries,position,position)-base;if(k==0)z+=base;budget.coefficient(z.bit_size());diagonals[k].push_back(z);if(z)local[k][{i,i}]=z;}}
+        for(Index i=0;i<dimension;++i){const auto&row=coordinates(i);ExactComplex total;for(Index k=0;k<components.size();++k){budget.spend(1+total.bit_size()/64);total+=diagonals[k][local_index(row,components[k],dims)];budget.coefficient(total.bit_size());}if(total!=at(entries,i,i))return {};}
         for(Index k=0;k<components.size();++k)if(!local[k].empty())for(const auto&[ij,z]:local[k])result[k].modes[frequency][ij]=z.numeric();
     }
     result.erase(std::remove_if(result.begin(),result.end(),[](const FactorModes&f){return f.modes.empty();}),result.end());return result;
+    }catch(const Unproved&){return {};}
 }
 
 std::optional<SparseModes> density_generator_modes(const std::vector<SparseModes>&groups,Index dimension,
                                                   const std::optional<std::vector<Index>>&positions,
                                                   const std::vector<Index>&silent){
+    try{
+    ProofBudget budget;
     if(groups.size()<2)return {};
     Index size;
     if(positions)size=positions->size();else{if(dimension&&dimension>std::numeric_limits<Index>::max()/dimension)return {};size=dimension*dimension;}
@@ -250,7 +293,7 @@ std::optional<SparseModes> density_generator_modes(const std::vector<SparseModes
     if(!positions){long double work=2.0L*dimension*factored;for(Index i=2;i<groups.size();++i)if(active(i-2))for(const auto&[w,e]:groups[i])if(static_cast<long double>(e.size())*e.size()>work)return {};}
     using Columns=std::map<Index,std::vector<std::pair<Index,std::complex<double>>>>;
     using ColumnPtr=std::shared_ptr<const Columns>;
-    auto columns=[](const SparseEntries&e,bool conjugate)->ColumnPtr{auto out=std::make_shared<Columns>();for(const auto&[ij,z]:e)(*out)[ij.second].push_back({ij.first,conjugate?std::conj(z):z});return out;};
+    auto columns=[&](const SparseEntries&e,bool conjugate)->ColumnPtr{budget.spend(e.size());auto out=std::make_shared<Columns>();for(const auto&[ij,z]:e)(*out)[ij.second].push_back({ij.first,conjugate?std::conj(z):z});return out;};
     struct Terms{std::vector<ColumnPtr> left,right;std::vector<std::pair<ColumnPtr,ColumnPtr>> recycling;};
     std::map<Rational,Terms> terms;
     for(const auto&[w,e]:drift){terms[w].left.push_back(columns(e,false));terms[-w].right.push_back(columns(e,true));}
@@ -267,16 +310,17 @@ std::optional<SparseModes> density_generator_modes(const std::vector<SparseModes
     std::map<Index,Index> compressed;if(positions)for(Index i=0;i<positions->size();++i)compressed.emplace((*positions)[i],i);
     SparseModes result;Index stored=0;
     for(const auto&[w,group]:terms){SparseEntries entries;
-        for(Index col=0;col<size;++col){Index position=positions?(*positions)[col]:col;Index i=position%dimension,j=position/dimension;std::map<Index,std::complex<double>> column;
-            for(const auto&a:group.left){auto it=a->find(i);if(it!=a->end())for(const auto&[row,z]:it->second)column[row+j*dimension]+=z;}
-            for(const auto&b:group.right){auto it=b->find(j);if(it!=b->end())for(const auto&[row,z]:it->second)column[i+row*dimension]+=z;}
-            for(const auto&[a,b]:group.recycling){auto left=a->find(i),right=b->find(j);if(left==a->end()||right==b->end())continue;for(const auto&[row,c]:left->second)for(const auto&[other,d]:right->second){column[row+other*dimension]+=c*d;if(stored+entries.size()+column.size()>coordinate_capacity)return {};}}
+        for(Index col=0;col<size;++col){budget.spend(1+group.left.size()+group.right.size()+group.recycling.size());Index position=positions?(*positions)[col]:col;Index i=position%dimension,j=position/dimension;std::map<Index,std::complex<double>> column;
+            for(const auto&a:group.left){auto it=a->find(i);if(it!=a->end()){budget.spend(it->second.size());for(const auto&[row,z]:it->second)column[row+j*dimension]+=z;}}
+            for(const auto&b:group.right){auto it=b->find(j);if(it!=b->end()){budget.spend(it->second.size());for(const auto&[row,z]:it->second)column[i+row*dimension]+=z;}}
+            for(const auto&[a,b]:group.recycling){auto left=a->find(i),right=b->find(j);if(left==a->end()||right==b->end())continue;budget.spend(left->second.size()*right->second.size());for(const auto&[row,c]:left->second)for(const auto&[other,d]:right->second){column[row+other*dimension]+=c*d;if(stored+entries.size()+column.size()>coordinate_capacity)return {};}}
             for(const auto&[row,z]:column)if(z!=std::complex<double>{}){Index selected=row;if(positions){auto it=compressed.find(row);if(it==compressed.end())throw std::invalid_argument("density coordinate selection is not invariant: generator leakage");selected=it->second;}entries.emplace(Coordinate{selected,col},z);}
             if(stored+entries.size()>coordinate_capacity)return {};
         }
         if(!entries.empty()){stored+=entries.size();result.emplace(w,std::move(entries));}
     }
     return result;
+    }catch(const Unproved&){return {};}
 }
 bool triangular_jordan_edge(const SparseEntries&entries){
     std::optional<bool> upper;std::map<Index,Index> closest;

@@ -24,3 +24,10 @@ MinGW-w64 source: https://github.com/mingw-w64/mingw-w64/releases
 The Windows wheel redistributes msvcp140.dll from the Microsoft Visual C++
 Redistributable, subject to the build toolchain's Microsoft license terms:
 https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
+
+Boost.Multiprecision and its required Boost headers are compiled into the
+main extension under Boost Software License 1.0 (boost.txt). The reproducible
+build uses Boost 1.90.0; no Boost shared libraries or GMP are linked.
+Source: https://www.boost.org/releases/1.90.0/
+Windows header archive: https://archives.boost.io/release/1.90.0/source-nodocs/boost_1_90_0.tar.bz2
+SHA256: e3140d87a2907fafa5599fd9d4fe9edee88ee1fbddbc7cd0efde9953e95ce30b

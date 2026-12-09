@@ -40,6 +40,7 @@ struct ProofBudget {
     std::size_t work = 1u << 24;
     std::size_t bits = 16384;
     std::size_t byte_work = 64u << 20;
+    std::size_t depth = 0;
     void coefficient(std::size_t width) {
         if (width > 4*bits) throw Unproved("exact coefficient exceeds bit budget");
         // Count all created coefficient storage conservatively, including
@@ -56,6 +57,19 @@ struct ProofBudget {
     void storage(std::size_t amount) const {
         if (amount > entries) throw Unproved("structural proof storage budget exceeded");
     }
+};
+
+// Recursive readers may stop a proof before exhausting the native call stack.
+// This does not limit the mathematical DAG or its numerical evaluation.
+struct ProofFrame {
+    ProofBudget& budget;
+    explicit ProofFrame(ProofBudget& value):budget(value){
+        if(budget.depth>=512)throw Unproved("structural proof nesting budget exceeded");
+        ++budget.depth;
+    }
+    ~ProofFrame(){--budget.depth;}
+    ProofFrame(const ProofFrame&)=delete;
+    ProofFrame& operator=(const ProofFrame&)=delete;
 };
 
 class Rational {

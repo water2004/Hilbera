@@ -11,10 +11,9 @@ namespace nb=nanobind;
 namespace hb::bindings {
 ForeignOwner::ForeignOwner(nb::handle value):object(value.ptr()){Py_INCREF(object);}
 ForeignOwner::~ForeignOwner(){
-    if(object&&Py_IsInitialized()){
-        nb::gil_scoped_acquire acquire;
-        Py_DECREF(object);
-    }
+    // Use the same teardown-aware release guard as nanobind's std::function
+    // and shared_ptr adapters, including native destruction on worker threads.
+    if(object)nb::detail::py_deleter{object}(nullptr);
 }
 nb::object ForeignOwner::get()const{
     if(!object)throw std::runtime_error("foreign callback ownership was cleared by garbage collection");

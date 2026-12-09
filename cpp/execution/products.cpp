@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -267,7 +268,7 @@ Expr resident_products(Context& context,const ProductView& view){
             auto data=context.resident(part);auto expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));
             it=prepared.emplace(part->id,expression).first;
         }local.push_back(it->second);}
-        rows.push_back({literal(context.scalar(row.coefficient)),std::move(local)});
+        rows.push_back({context.transfer(row.coefficient),std::move(local)});
     }
     return product_expression({view.source,view.target,view.groups,std::move(rows)});
 }
@@ -336,7 +337,7 @@ Expr factor_normalized(Context& context,const Expr& state,double weight,bool pur
                 false,false,storage_info(part).single_history,structure::expression_support(part)))).first;
         }local.push_back(it->second.second);if(it->second.first)logarithm+=std::log(it->second.first);}
         const Complex balanced=coefficient==Complex{} ? Complex{} : coefficient/std::abs(coefficient)*std::exp(logarithm);
-        rows.push_back({literal(balanced),std::move(local)});
+        rows.push_back({numeric_scalar(balanced),std::move(local)});
     }
     return product_expression({view->source,view->target,view->groups,std::move(rows)});
 }
@@ -353,7 +354,11 @@ Expr factor_partial_trace(Context& context,const Expr& state,const Space& over,b
             if(it==cache.end()){
                 Expr value;
                 if(subset(active_ids,discarded)){
-                    auto data=context.resident(part);std::lock_guard lock(context.runtime->mutex);value=literal(trace(*context.runtime,data));
+                    const auto proof=structure::expression_support(part);
+                    const bool zero=proof&&!proof->unknown&&std::none_of(proof->entries.begin(),proof->entries.end(),
+                        [](const auto& coordinate){return coordinate.first==coordinate.second;});
+                    if(zero)value=literal(0.);
+                    else{auto data=context.resident(part);std::lock_guard lock(context.runtime->mutex);value=numeric_scalar(trace(*context.runtime,data));}
                 }else{
                     std::vector<Space> selected;for(const auto& factor:factors(over))if(subset(factor.identities(),active_ids))selected.push_back(factor);
                     const auto local_over=tensor_product(selected);Identities shared;std::set_intersection(active_ids.begin(),active_ids.end(),discarded.begin(),discarded.end(),std::back_inserter(shared));
@@ -377,11 +382,11 @@ ProductPtr imported_products(Context& context,const ProductView& view){
     ContextTransaction transaction(context,dependencies(view));
     auto result=std::make_shared<ProductView>(view);for(auto& row:result->terms){row.coefficient=context.transfer(row.coefficient);for(auto& part:row.parts)part=context.transfer(part);}return result;
 }
-ProductPtr scaled_products(const ProductView& view,Complex coefficient){auto result=std::make_shared<ProductView>(view);auto weight=literal(coefficient);for(auto& row:result->terms)row.coefficient=product_coefficient(weight,row.coefficient);return result;}
+ProductPtr scaled_products(const ProductView& view,Complex coefficient){auto result=std::make_shared<ProductView>(view);auto weight=numeric_scalar(coefficient);for(auto& row:result->terms)row.coefficient=product_coefficient(weight,row.coefficient);return result;}
 ProductPtr linear_products(const std::vector<ProductPtr>& values,const std::vector<Complex>& coefficients){
     if(values.empty()||values.size()!=coefficients.size())throw std::invalid_argument("product combination requires matching values and coefficients");
     std::vector<ProductTerm> rows;
-    for(std::size_t i=0;i<values.size();++i){const auto weight=literal(coefficients[i]);for(const auto& row:values[i]->terms)rows.push_back({product_coefficient(weight,row.coefficient),row.parts});}
+    for(std::size_t i=0;i<values.size();++i){const auto weight=numeric_scalar(coefficients[i]);for(const auto& row:values[i]->terms)rows.push_back({product_coefficient(weight,row.coefficient),row.parts});}
     try{auto result=aligned(values[0]->source,values[0]->target,rows);return result&&result->profitable(false) ? result : ProductPtr{};}catch(const Unfactored&){return {};}
 }
 ProductValue combine_products(Context& context,const std::vector<ProductValue>& values,const std::vector<Complex>& coefficients){
@@ -505,6 +510,10 @@ struct ProductTrajectory::Impl {
     std::vector<std::vector<ProductTerm>> jumps;
     CompiledScalars scalars;
     std::vector<std::vector<std::pair<Complex,Index>>> jump_weights;
+    // These relations depend only on the model. The old preparation rebuilt
+    // them for every input before it could find an existing coordinate plan.
+    std::vector<std::vector<structure::Adjacency>> local_relations;
+    std::vector<bool> known_relations;
     bool usable=false;
     struct Selection{
         std::shared_ptr<Kernel> reduced;
@@ -517,6 +526,13 @@ struct ProductTrajectory::Impl {
         std::vector<Index> joint;
     };
     std::map<std::vector<std::vector<Index>>,std::shared_ptr<Selection>> selections;
+    struct InputSelection {
+        std::vector<CoordinateRelationPtr> supports;
+        std::weak_ptr<Selection> selection;
+        std::size_t entries;
+    };
+    std::deque<InputSelection> input_selections;
+    std::size_t support_entries=0;
     explicit Impl(const std::shared_ptr<Kernel>& kernel):original(kernel),context(std::shared_ptr<Context>(kernel->context)){
         if(context.lock()->runtime->fp32)return;
         leaves=factors(kernel->space);
@@ -540,26 +556,50 @@ struct ProductTrajectory::Impl {
         scalars=compile_scalars(*context.lock(),timed);std::size_t root=0;
         for(const auto& channel:jumps){std::vector<std::pair<Complex,Index>> weights;for(const auto& term:channel)
             weights.emplace_back(term.coefficient->timed ? Complex(1) : context.lock()->scalar(term.coefficient),term.coefficient->timed ? scalars.roots.at(root++) : Index(-1));jump_weights.push_back(std::move(weights));}
+        for(std::size_t k=0;k<partition.size();++k){
+            std::vector<structure::Adjacency> relations;
+            bool known=true;
+            if(auto it=callback_factors.find(axes[k]);it!=callback_factors.end()){
+                const auto& local=it->second;auto proof=structure::generator_relations(local->coherent,local->channels);
+                if(!proof)known=false;
+                else{relations.push_back(proof->drift);relations.insert(relations.end(),proof->channels.begin(),proof->channels.end());}
+            }
+            if(auto it=modes.find(axes[k]);it!=modes.end())for(const auto& [frequency,entries]:it->second){
+                structure::Adjacency relation;
+                for(const auto& [ij,value]:entries)relation[ij.second].push_back(ij.first);
+                relations.push_back(std::move(relation));
+            }
+            for(const auto& channel:jumps){
+                for(const auto& row:channel){
+                    const auto& part=row.parts[k];if(part->operation=="identity")continue;
+                    const auto support=structure::expression_support(part);
+                    if(!support||support->unknown){known=false;break;}
+                    structure::Adjacency relation;for(const auto& [i,j]:support->entries)relation[j].push_back(i);
+                    relations.push_back(std::move(relation));
+                }
+                if(!known)break;
+            }
+            local_relations.push_back(std::move(relations));known_relations.push_back(known);
+        }
         usable=true;
     }
-    std::vector<std::vector<Index>> coordinates(const ProductView& view){
+    std::vector<CoordinateRelationPtr> input_supports(const ProductView& view){
+        std::vector<CoordinateRelationPtr> output;
+        for(std::size_t k=0;k<partition.size();++k){
+            CoordinateRelationPtr proof;
+            for(const auto& row:view.terms){
+                const auto part=structure::expression_support(row.parts[k]);
+                proof=proof?structure::union_relation(proof,part):part;
+                if(!proof||proof->unknown)break;
+            }
+            output.push_back(proof?proof:structure::unknown_relation());
+        }
+        return output;
+    }
+    std::vector<std::vector<Index>> coordinates(const std::vector<CoordinateRelationPtr>& initial){
         std::vector<std::vector<Index>> output;
         for(std::size_t k=0;k<partition.size();++k){
-            auto proof=structure::empty_relation();
-            for(const auto& row:view.terms)proof=structure::union_relation(proof,structure::expression_support(row.parts[k]));
-            std::vector<structure::Adjacency> relations;
-            if(proof&&!proof->unknown){
-                if(auto it=callback_factors.find(axes[k]);it!=callback_factors.end()){
-                    const auto& local=it->second;auto known=structure::generator_relations(local->coherent,local->channels);
-                    if(!known)proof={};else{relations.push_back(known->drift);relations.insert(relations.end(),known->channels.begin(),known->channels.end());}
-                }
-                if(auto it=modes.find(axes[k]);it!=modes.end())for(const auto& [frequency,entries]:it->second){structure::Adjacency relation;for(const auto& [ij,value]:entries)relation[ij.second].push_back(ij.first);relations.push_back(std::move(relation));}
-                for(const auto& channel:jumps){
-                    for(const auto& row:channel){const auto part=row.parts[k];if(part->operation=="identity")continue;const auto support=structure::expression_support(part);if(!support||support->unknown){proof={};break;}structure::Adjacency relation;for(const auto& [i,j]:support->entries)relation[j].push_back(i);relations.push_back(std::move(relation));}
-                    if(!proof)break;
-                }
-            }
-            const auto reached=structure::amplitude_closure(partition[k].numeric_dim(),proof,relations);
+            const auto reached=known_relations[k]?structure::amplitude_closure(partition[k].numeric_dim(),initial[k],local_relations[k]):structure::unknown_relation();
             std::vector<Index> selected;
             if(reached&&!reached->unknown){for(const auto& [i,j]:reached->entries)selected.push_back(i);std::sort(selected.begin(),selected.end());selected.erase(std::unique(selected.begin(),selected.end()),selected.end());}
             else{selected.resize(partition[k].numeric_dim());std::iota(selected.begin(),selected.end(),0);}
@@ -628,14 +668,40 @@ struct ProductTrajectory::Impl {
         }
         // Prepare only this selected numerical generator. A factored model does
         // not build the unused full joint generator before its local flows.
-        result->core=selected->core();
+        result->core=selected->core(false);
         return result;
     }
     std::shared_ptr<Selection> selection(const ProductView& view){
-        const auto selected=coordinates(view);if(auto it=selections.find(selected);it!=selections.end())return it->second;
-        auto result=prepare(selected);
+        auto supports=input_supports(view);
+        for(auto it=input_selections.begin();it!=input_selections.end();){
+            auto plan=it->selection.lock();
+            if(!plan){support_entries-=it->entries;it=input_selections.erase(it);continue;}
+            bool same=it->supports.size()==supports.size();
+            if(same)for(std::size_t i=0;i<supports.size();++i)
+                same=same&&(supports[i]==it->supports[i]||*supports[i]==*it->supports[i]);
+            if(same)return plan;
+            ++it;
+        }
+        const auto selected=coordinates(supports);
+        auto found=selections.find(selected);
+        auto result=found==selections.end()?prepare(selected):found->second;
+        if(found!=selections.end()&&!result)return {};
         if(!result){std::vector<std::vector<Index>> full;for(const auto& space:partition){std::vector<Index> indices(space.numeric_dim());std::iota(indices.begin(),indices.end(),0);full.push_back(std::move(indices));}if(full!=selected)result=prepare(full);}
-        if(selections.size()>=8)selections.erase(selections.begin());selections.emplace(selected,result);return result;
+        if(found==selections.end()){
+            if(selections.size()>=8)selections.erase(selections.begin());
+            selections.emplace(selected,result);
+        }
+        // Retain coordinate metadata only, never an input expression or state
+        // array. A weak plan reference cannot extend an evicted numerical plan.
+        std::size_t entries=0;for(const auto& support:supports)entries+=support->entries.size();
+        constexpr std::size_t limit=65536;
+        if(result&&entries<=limit){
+            while(!input_selections.empty()&&(input_selections.size()>=8||support_entries+entries>limit)){
+                support_entries-=input_selections.front().entries;input_selections.pop_front();
+            }
+            input_selections.push_back({std::move(supports),result,entries});support_entries+=entries;
+        }
+        return result;
     }
 };
 ProductTrajectory::ProductTrajectory(const std::shared_ptr<Kernel>& kernel):impl_(std::make_unique<Impl>(kernel)){}
@@ -668,7 +734,7 @@ Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,
     std::vector<ProductTerm> rows;
     for(std::size_t i=0;i<terms.size();++i){std::vector<Expr> local;
         for(std::size_t k=0;k<terms[i].size();++k){std::lock_guard lock(runtime.mutex);auto data=retained(runtime,terms[i][k],selection->positions[k],plan.partition[k].numeric_dim(),1);local.push_back(context.buffer(data,Space::unit(),plan.partition[k],false,false,storage_info(state).single_history,data.support()));}
-        rows.push_back({literal(coefficients[i]),std::move(local)});
+        rows.push_back({numeric_scalar(coefficients[i]),std::move(local)});
     }
     return product_expression({Space::unit(),state->target,partition,std::move(rows)});
 }
@@ -702,7 +768,7 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
                 it=memo.emplace(key,local_evolution(context,row.parts[k],models[k],options,!density_output,selected)).first;
             }parts.push_back(it->second);
         }
-        rows.push_back({literal(context->scalar(row.coefficient)),std::move(parts)});
+        rows.push_back({context->transfer(row.coefficient),std::move(parts)});
     }
     ProductPartition actual;for(const auto& part:rows[0].parts)actual.emplace_back(part->source,part->target);
     ProductView result{density_output ? space : Space::unit(),space,std::move(actual),std::move(rows)};

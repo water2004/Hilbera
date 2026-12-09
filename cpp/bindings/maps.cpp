@@ -11,6 +11,28 @@ namespace nb=nanobind;
 using namespace nb::literals;
 namespace hb::bindings {
 using namespace execution;
+namespace {
+struct LanguageAdapters {
+    ForeignOwnerPtr callback;
+    EnvironmentResolver resolve;
+    ExternalEvolution external;
+    LanguageAdapters(nb::object choose,nb::object adapter) {
+        auto choice=std::make_shared<ForeignOwner>(choose);
+        resolve=[choice](const Contexts& owners,const std::shared_ptr<const algebra::StageMetadata>& stage){
+            nb::gil_scoped_acquire acquire;
+            return nb::cast<std::shared_ptr<Context>>(choice->get()(owners,stage_object(stage)));
+        };
+        if(!adapter.is_none()) {
+            callback=std::make_shared<ForeignOwner>(adapter);
+            external=[owner=callback](const algebra::IntervalPtr& interval,const algebra::Space& space,
+                const std::vector<Index>& silent,std::shared_ptr<Context> context,const Array& value,bool matrix){
+                nb::gil_scoped_acquire acquire;
+                return nb::cast<Array>(owner->get()(interval,space,silent,std::move(context),value,matrix));
+            };
+        }
+    }
+};
+}
 void bind_maps(nb::module_& module) {
     using nogil=nb::call_guard<nb::gil_scoped_release>;
     nb::class_<MapPlan>(module,"NativeMapPlan",nb::dynamic_attr())
@@ -24,26 +46,24 @@ void bind_maps(nb::module_& module) {
         .def("solve",&MapPlan::solve,nogil());
     module.def("prepare_map_plan",[](const algebra::MapPtr& map,const Contexts& owners,
            nb::object choose,nb::object external) {
-        auto choice=std::make_shared<ForeignOwner>(choose);
-        EnvironmentResolver resolver=[choice](const Contexts& owners,const std::shared_ptr<const algebra::StageMetadata>& stage) {
-            nb::gil_scoped_acquire acquire;
-            return nb::cast<std::shared_ptr<Context>>(choice->get()(owners,stage_object(stage)));
-        };
-        ForeignOwnerPtr callback;
-        ExternalEvolution adapter;
-        if(!external.is_none()){
-            callback=std::make_shared<ForeignOwner>(external);
-            adapter=[callback](const algebra::IntervalPtr& interval,const algebra::Space& space,
-                const std::vector<Index>& silent,std::shared_ptr<Context> context,const Array& value,bool matrix){
-                nb::gil_scoped_acquire acquire;
-                return nb::cast<Array>(callback->get()(interval,space,silent,std::move(context),value,matrix));
-            };
-        }
+        LanguageAdapters adapters(choose,external);
         std::shared_ptr<MapPlan> result;
-        {nb::gil_scoped_release release;result=prepare_map(map,owners,resolver,adapter);}
-        if(callback)result->adapter_metadata=std::make_shared<PythonStage>(callback);
+        {nb::gil_scoped_release release;result=prepare_map(map,owners,adapters.resolve,adapters.external);}
+        if(result->requires_adapter && adapters.callback)result->adapter_metadata=std::make_shared<PythonStage>(adapters.callback);
         return result;
     },"map"_a,"owners"_a,"choose"_a,"external"_a.none()=nb::none());
+    module.def("apply_operator_map",[](const algebra::MapPtr& map,const algebra::Expr& state,
+                   nb::object choose,nb::object external,bool selected){
+        LanguageAdapters adapters(choose,external);
+        nb::gil_scoped_release release;
+        return apply_map(map,state,adapters.resolve,adapters.external,selected);
+    },"map"_a,"state"_a,"choose"_a,"external"_a.none(),"selected"_a);
+    module.def("solve_operator_map",[](const algebra::MapPtr& map,const algebra::Expr& state,const algebra::Space& space,
+                   nb::object choose,nb::object external,bool selected){
+        LanguageAdapters adapters(choose,external);
+        nb::gil_scoped_release release;
+        return solve_map(map,state,space,adapters.resolve,adapters.external,selected);
+    },"map"_a,"state"_a,"space"_a,"choose"_a,"external"_a.none(),"selected"_a);
     module.def("export_map_plan",&export_map,nogil());
 }
 }

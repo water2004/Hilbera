@@ -67,7 +67,7 @@ Expr expression_new(const std::string& operation,nb::tuple args,Space source,Spa
     std::vector<std::size_t> indices;
     std::shared_ptr<const LeafData> leaf;
     Rational frequency;
-    if(operation=="scalar")value=nb::cast<ScalarValue>(args[0]);
+    if(operation=="scalar"||operation=="numeric_scalar")value=nb::cast<ScalarValue>(args[0]);
     else if(operation=="time") {
         if(args.size()) {
             if(!PyCallable_Check(args[0].ptr()))throw std::invalid_argument("time_coefficient requires a callable");
@@ -113,7 +113,7 @@ Expr expression_new(const std::string& operation,nb::tuple args,Space source,Spa
 nb::tuple expression_args(const Expr& expr) {
     const auto& op=expr->operation;
     if(op=="buffer")return resident_arguments(expr);
-    if(op=="scalar")return nb::make_tuple(expr->value);
+    if(op=="scalar"||op=="numeric_scalar")return nb::make_tuple(expr->value);
     if(op=="time")return expr->leaf ? nb::make_tuple(callback_object(expr)) : nb::tuple();
     if(op=="harmonic") {
         const auto fraction=nb::module_::import_("fractions").attr("Fraction");

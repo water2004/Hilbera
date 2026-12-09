@@ -51,6 +51,37 @@ def test_restore_rejects_conflicting_metadata_for_one_live_identity():
         _core.MathSpace.restore_primitive(original._identity, 3)
 
 
+def test_cross_thread_restored_identity_cannot_change_basis_dimension():
+    original = primitive(2)
+    # Interning is weak and thread-local, so comparison must check exact
+    # declaration metadata independently of a process-wide registry.
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        altered = workers.submit(_core.MathSpace.restore_primitive, original._identity, 3).result()
+    with pytest.raises(hb.SpaceError, match="inconsistent primitive dimensions"):
+        original._native == altered
+    with pytest.raises(hb.SpaceError, match="inconsistent primitive dimensions"):
+        _core.space_tensor_quotient(original._native, altered)
+
+
+def test_empty_family_unit_and_declared_one_dimension_have_distinct_meanings():
+    empty, unit, declared = _core.MathSpace(), _core.MathSpace.unit(), primitive(1)._native
+    assert empty.dim == 0 and empty.family.count == 0
+    assert unit.dim == declared.dim == 1
+    assert unit.family.count == declared.family.count == 1
+    assert empty != unit and unit != declared and empty != declared
+    assert empty.is_empty() and not empty.is_unit()
+    assert unit.is_unit() and not declared.is_unit()
+    assert empty.family != cfg.ONE
+
+
+def test_native_space_restore_rejects_malformed_or_misordered_records():
+    with pytest.raises(ValueError, match="archive record"):
+        _core.configuration_restore((2, ((),)))
+    # Node 3 declares z above child a, violating exact decision-variable order.
+    with pytest.raises(ValueError, match="variable order"):
+        _core.configuration_restore((3, ((0, ("a", 0), 0, 1), (0, ("z", 0), 0, 2))))
+
+
 def test_concurrent_native_set_and_context_operations_share_immutable_inputs():
     a, b, n = primitive(2), primitive(3), primitive(2)
     left, right = (a | b) & n, (a & n) | (b & n)

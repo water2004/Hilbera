@@ -111,6 +111,15 @@ NB_MODULE(_core, module) {
         .def_ro("duration", &Options::duration)
         .def_ro("rtol", &Options::rtol);
     nb::class_<Runtime>(module, "Runtime")
+        .def_prop_ro("host_download_count", [](const Runtime& runtime) {
+            return runtime.host_download_count.load(std::memory_order_relaxed);
+        })
+        .def_prop_ro("coordinate_expansion_count", [](const Runtime& runtime) {
+            return runtime.coordinate_expansion_count.load(std::memory_order_relaxed);
+        })
+        .def_prop_ro("coordinate_expanded_values", [](const Runtime& runtime) {
+            return runtime.coordinate_expanded_values.load(std::memory_order_relaxed);
+        })
         .def_ro("fp32", &Runtime::fp32)
         .def_ro("device", &Runtime::device)
         .def_prop_ro("eigenbasis_limit", &Runtime::eigenbasis_limit)

@@ -44,8 +44,20 @@ if(NOT HILBERA_CUDA_WHEEL)
         OUTPUT_VARIABLE HILBERA_BOOST_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
     )
+    set(HILBERA_BOOST_ROOT "" CACHE PATH "Boost header root for source builds")
     find_path(HILBERA_BOOST_INCLUDE_DIR boost/multiprecision/cpp_int.hpp
-        HINTS "${HILBERA_BOOST_PREFIX}/include" REQUIRED)
+        HINTS "${HILBERA_BOOST_ROOT}" "${HILBERA_BOOST_ROOT}/include"
+              "$ENV{BOOST_ROOT}" "$ENV{BOOST_ROOT}/include"
+              "${HILBERA_BOOST_PREFIX}/include")
+    if(NOT HILBERA_BOOST_INCLUDE_DIR)
+        message(FATAL_ERROR "Boost 1.87+ headers are required. Set HILBERA_BOOST_ROOT or BOOST_ROOT to the directory containing boost/. No Boost libraries need to be built.")
+    endif()
+    file(STRINGS "${HILBERA_BOOST_INCLUDE_DIR}/boost/version.hpp" HILBERA_BOOST_VERSION_LINE
+        REGEX "^#define BOOST_VERSION [0-9]+$")
+    string(REGEX REPLACE ".*BOOST_VERSION ([0-9]+).*" "\\1" HILBERA_BOOST_VERSION "${HILBERA_BOOST_VERSION_LINE}")
+    if(HILBERA_BOOST_VERSION LESS 108700 OR HILBERA_BOOST_VERSION GREATER_EQUAL 200000)
+        message(FATAL_ERROR "Hilbera requires Boost headers >=1.87,<2")
+    endif()
     set(BLA_VENDOR OpenBLAS)
     set(BLA_SIZEOF_INTEGER 4)
     set(BLA_PREFER_PKGCONFIG OFF)

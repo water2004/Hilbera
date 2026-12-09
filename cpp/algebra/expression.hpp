@@ -87,6 +87,9 @@ Expr with_scope(const Expr& expr);
 Expr with_operand(const Expr& expr, std::shared_ptr<const Operand> operand);
 Expr as_placement(const Expr& expr, const Expr& original, std::vector<Space> occurrence);
 Expr literal(ScalarValue value);
+// A computed scalar has a floating value but no exact coefficient certificate.
+// In particular a rounded zero cannot remove mathematical support.
+Expr numeric_scalar(ScalarValue value);
 Expr zero_expression(const Space& space);
 Expr identity_expression(const Space& space);
 Expr inclusion_expression(const Space& ambient, const Space& local);

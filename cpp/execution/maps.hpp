@@ -23,7 +23,7 @@ public:
     std::vector<std::shared_ptr<MapPlan>> children;
     ExternalEvolution external;
     std::shared_ptr<const algebra::StageMetadata> adapter_metadata;
-    bool exported=false,homogeneous=true,has_callback=false,contains_evolution=false,single_history=false;
+    bool exported=false,homogeneous=true,has_callback=false,contains_evolution=false,single_history=false,requires_adapter=false;
     algebra::Expr apply(const algebra::Expr& state);
     Array columns(const Array& value,std::shared_ptr<Context> owner);
     Array matrix(bool retain=true);
@@ -35,4 +35,8 @@ private:
 std::shared_ptr<MapPlan> prepare_map(const algebra::MapPtr& bound,const Contexts& owners,
                                    const EnvironmentResolver& resolver,const ExternalEvolution& external={});
 std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_ptr<Context> output);
+algebra::Expr apply_map(const algebra::MapPtr&,const algebra::Expr&,const EnvironmentResolver&,
+                       const ExternalEvolution& = {},bool export_selected=false);
+algebra::Expr solve_map(const algebra::MapPtr&,const algebra::Expr&,const algebra::Space&,
+                       const EnvironmentResolver&,const ExternalEvolution& = {},bool export_selected=false);
 } // namespace hb::execution

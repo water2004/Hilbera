@@ -8,11 +8,12 @@ from hilbera import (
     HilbertSpace, Ket, SpaceError, coherent, dag,
     density, dissipator, evolution_map, evolve, sample_evolution, matrix, identity, trace,
 )
+from hilbera import _core
 from hilbera.backends import BUILTINS, Backend
 from hilbera.dynamics.preparation import prepare_dynamics
 from hilbera.numerics.execution import execution
 from hilbera.algebra.linear import from_node
-from hilbera.algebra.placement import place, place_amplitude
+from hilbera.algebra.placement import place_amplitude
 
 
 @pytest.fixture(params=("native", "qutip"))
@@ -144,7 +145,11 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
         term, = bound._coherent_terms
         assert term.source == term.target == bound.space
         result = BUILTINS["native"].prepare(bound, execution=execution)
-        assert result._kernel.model.space == h.source
+        assert result._native.full.space == bound.space._native
+        component, = result._native.components
+        _, kernel, channel_ids = component
+        assert kernel.space == h.source._native
+        assert not channel_ids
         preparations.append((bound.space, execution.precision))
         return result
 
@@ -167,7 +172,13 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     D = g @ dag(e)
     model = coherent(D + dag(D)) + dissipator(D @ (photon @ dag(vacuum)))
     full = prepare_dynamics(model, (optical & S) & F, execution("native"))
-    assert full.generator._kernel.model.space == optical & F
+    native = full.generator._native
+    assert native.full.space == ((optical & S) & F)._native
+    component, = native.components
+    _, kernel, channel_ids = component
+    assert kernel.space == (optical & F)._native
+    assert channel_ids == [0]
+    assert _core.space_tensor_quotient(native.full.space, kernel.space) == S._native
 
     # The same trajectory on matter and field leaves the spectator's phase intact.
     gg = optical.inclusion(G) @ g
@@ -183,34 +194,66 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
     l_a = a0 @ dag(a1)
     space = A & B
     model = dissipator(l_a)
-    generator = prepare_dynamics(model, space, execution(backend)).generator
-    prepared_type = type(generator)
-    original = prepared_type.operator_flow
-    built = []
+    exe = execution(backend)
+    if backend == "native":
+        exe._native.clear()
+        generator = _core.prepare_native(exe._native, model._native, space._native)
+        assert generator.full.space == space._native
+        assert _core.density_cache_info(exe._native) == (0, 0)
+    else:
+        # QuTiP remains a Python Backend: its adapter's flow cache is still
+        # part of that language boundary and must retain its own contract.
+        generator = prepare_dynamics(model, space, exe).generator
+        prepared_type = type(generator)
+        original = prepared_type.operator_flow
+        built = []
 
-    def operator_flow(prepared, coordinates, silent):
-        built.append((prepared, coordinates))
-        return original(prepared, coordinates, silent)
+        def operator_flow(prepared, coordinates, silent):
+            built.append((prepared, coordinates))
+            return original(prepared, coordinates, silent)
 
-    monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
+        monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
     initial = a1 & b0
     op_map = evolution_map(model, 0.4, space=space, backend=backend)
     assert op_map.source == op_map.target == space
-    assert not built
-    assert_allclose(matrix(evolve(initial, model, 0.4, backend=backend)),
-                    matrix(op_map @ density(initial)), atol=2e-9)
+    if backend == "native":
+        assert _core.density_cache_info(exe._native) == (0, 0)
+    else:
+        assert not built
+    evolved = evolve(initial, model, 0.4, backend=backend)
+    mapped = op_map @ density(initial)
+    assert_allclose(matrix(evolved), matrix(mapped), atol=2e-9)
     if backend == "native":
         # A normalized tiny state can choose joint effective coordinates,
         # while the linear map keeps the already-declared product. Both use
-        # the same density-flow contract on the two occupied populations.
-        assert {coordinates.dim for _, coordinates in built} == {2}
-        assert {coordinates.space for _, coordinates in built} <= {A, space}
+        # Native density plans on the two occupied populations. Looking up
+        # these plans after the public calls must not prepare unused copies.
+        cache_info = _core.density_cache_info(exe._native)
+        assert cache_info[0] > 0
+        plans = []
+        for local_space, state in ((space, initial), (A, a1)):
+            prepared = _core.prepare_native(exe._native, model._native, local_space._native)
+            coordinates = _core.effective_density_coordinates(
+                local_space._native, prepared.full.coherent_terms, prepared.full.channels,
+                _core.expression_support(density(state)._expression._native), ())
+            assert coordinates.space == local_space._native and coordinates.dim == 2
+            plan = _core.prepare_density(prepared, coordinates, ())
+            assert _core.density_cache_info(exe._native) == cache_info
+            assert _core.prepare_density(prepared, coordinates, ()) is plan
+            plans.append((prepared, coordinates, plan))
+        assert generator is _core.prepare_native(exe._native, model._native, space._native)
+        assert generator.full.space == op_map.source._native == op_map.target._native
     else:
         assert len(built) == 1 and built[0][0] is generator
-    prepared_count = len(built)
+        prepared_count = len(built)
     evolve(initial, model, 0.4, backend=backend)
     op_map @ density(initial)
-    assert len(built) == prepared_count
+    if backend == "native":
+        assert _core.density_cache_info(exe._native) == cache_info
+        for prepared, coordinates, plan in plans:
+            assert _core.prepare_density(prepared, coordinates, ()) is plan
+    else:
+        assert len(built) == prepared_count
     assert isinstance(sample_evolution(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)
 
 
@@ -249,25 +292,27 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
 
     from hilbera.backends import structured_density
 
-    flow = structured_density.DensityFlow
-    active_spaces = {a0.space, f0.space}
-    prepared_spaces = []
+    def obsolete_python_flow(*args, **kwargs):
+        raise AssertionError("ordinary Native evolution must prepare density plans in C++")
 
-    def only_active(kernel, *args, **kwargs):
-        assert kernel.model.space in active_spaces
-        prepared_spaces.append(kernel.model.space)
-        return flow(kernel, *args, **kwargs)
-
-    monkeypatch.setattr(structured_density, "DensityFlow", only_active)
+    monkeypatch.setattr(structured_density, "DensityFlow", obsolete_python_flow)
+    exe = execution("native")
+    exe._native.clear()
+    active_spaces = {a0.space._native, f0.space._native}
     for model in (coherent(h_a + h_f) + c, coherent(h_a) + coherent(h_f) + c, coherent(dag(h_a + h_f)) + c):
+        prepared = _core.prepare_native(exe._native, model._native, psi.space._native)
+        assert prepared.full.space == psi.space._native
+        assert {kernel.space for _, kernel, _ in prepared.components} == active_spaces
         assert_allclose(matrix(evolve(density(psi), model, .4, backend="native")), expected, atol=2e-9)
         assert_allclose(matrix(evolution_map(model, .4, backend="native") @ density(psi)), expected, atol=2e-9)
-    assert set(prepared_spaces) == active_spaces
+        before = _core.density_cache_info(exe._native)
+        plan = _core.prepare_density(prepared, _core.DensityCoordinates(psi.space._native), ())
+        assert _core.density_cache_info(exe._native) == before
+        assert plan.strategy == "tensor" and plan.propagation_dimensions == [4, 4]
+        assert _core.prepare_density(prepared, plan.coordinates, ()) is plan
 
 
 def test_channel_physical_identities_survive_cache_eviction():
-    from hilbera.dynamics.preparation import _preparer
-
     A, g, e = _qubit()
     B, b0, b1 = _qubit()
     space = A & B
@@ -277,8 +322,10 @@ def test_channel_physical_identities_survive_cache_eviction():
     survival = exp(-0.5)
     expected = np.diag([0, 0, survival * (1 - survival), survival**2])
     assert_allclose(matrix(evolution_map(model, 0.5, no_jump=(first,)) @ initial), expected, atol=1e-12)
-    _preparer.cache_clear()
-    place.cache_clear()
+    context = execution("native")._native
+    assert _core.density_cache_info(context)[0] > 0
+    context.clear()
+    assert _core.density_cache_info(context) == (0, 0)
     quiet = evolution_map(model, 0.5, no_jump=(first,))
     assert_allclose(matrix(quiet @ initial), expected, atol=1e-12)
     with pytest.raises(ValueError, match="distinct collapse"):

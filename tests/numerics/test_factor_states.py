@@ -264,3 +264,16 @@ def test_exact_shared_factor_is_retained_without_numeric_rank_detection():
     reference = np.kron(expm(-.2j * hb.matrix(coupling(A, .3))) @ hb.matrix(a[0]),
                         expm(-.2j * hb.matrix(coupling(B, .4))) @ hb.matrix((b[0] + 1j*b[1])/np.sqrt(2)))
     assert_allclose(hb.matrix(out), reference, atol=2e-11)
+
+
+def test_normalized_product_keeps_support_of_a_rounded_scalar_zero():
+    from hilbera.numerics.support import support
+
+    a, b = space(16), space(17)
+    coefficient = (hb.sin(0) + 1e16 + 1) - 1e16
+    assert hb.scalar_value(coefficient) == 0
+    state = (a.basis[0] & b.basis[0]) + coefficient * (a.basis[1] & b.basis[1])
+    result = factor_normalized(state, 1., execution())
+    assert support(result._expression) == support(state._expression)
+    assert (18, 0) in support(result._expression)
+    assert_allclose(hb.matrix(result), hb.matrix(a.basis[0] & b.basis[0]), atol=0)

@@ -136,6 +136,10 @@ Expr literal(ScalarValue value) {
     if (!finite(value)) throw std::invalid_argument("scalar coefficient must be finite");
     return make_expression("scalar", {}, Space::unit(), Space::unit(), false, value);
 }
+Expr numeric_scalar(ScalarValue value) {
+    if (!finite(value)) throw std::invalid_argument("computed scalar must be finite");
+    return make_expression("numeric_scalar", {}, Space::unit(), Space::unit(), false, value);
+}
 Expr zero_expression(const Space& space) {
     return space.is_unit() ? literal(0.) : make_expression("zero", {}, space, space);
 }
@@ -220,7 +224,7 @@ ScalarProgram scalar_programs(const std::vector<Expr>& expressions, const Scalar
         const auto& op = expr->operation;
         const auto& args = expr->children;
         std::size_t result;
-        if (op == "scalar") result = emit("const", {}, expr->value);
+        if (op == "scalar" || op == "numeric_scalar") result = emit("const", {}, expr->value);
         else if (op == "time") result = emit(expr->leaf ? "callback" : "time", {}, {}, expr->leaf ? expr : Expr{});
         else if (op == "harmonic") {
             auto coefficient = emit("const", {}, ScalarValue(0, expr->frequency.real64()));
@@ -245,6 +249,10 @@ ScalarProgram scalar_programs(const std::vector<Expr>& expressions, const Scalar
 }
 ScalarValue evaluate_scalar(const Expr& expr, std::optional<double> time, const ScalarResolver& resolve) {
     if (time && !std::isfinite(*time)) throw std::invalid_argument("time must be finite");
+    if (expr->operation == "scalar" || expr->operation == "numeric_scalar") {
+        if (!finite(expr->value)) throw std::invalid_argument("non-finite expression");
+        return expr->value;
+    }
     const auto program = scalar_programs({expr}, resolve);
     std::vector<ScalarValue> registers;
     registers.reserve(program.instructions.size());
@@ -291,6 +299,7 @@ bool scalar_is_real(const Expr& expr) {
     return real(expr);
 }
 Expr freeze_expression(const Expr& expr, double time, const ScalarResolver& resolve) {
+    if (!std::isfinite(time)) throw std::invalid_argument("time must be finite");
     std::unordered_map<std::uint64_t, Expr> memo;
     std::function<Expr(const Expr&)> visit = [&](const Expr& node) -> Expr {
         if (!node->timed) return node;
@@ -299,14 +308,38 @@ Expr freeze_expression(const Expr& expr, double time, const ScalarResolver& reso
         // once even when it participates in several separate scalar roots.
         // Coordinate-derived scalars then reach their resolver with fixed
         // mathematical children, just like an explicitly frozen operator.
-        std::vector<Expr> children;
-        for (const auto& child : node->children) children.push_back(visit(child));
-        Expr result = make_expression(node->operation, std::move(children), node->source, node->target,
+        Expr result;
+        const auto& op = node->operation;
+        if (op == "time") {
+            result = node->leaf ? numeric_scalar(evaluate_scalar(node, time, resolve)) : literal(time);
+        } else if (op == "harmonic") {
+            // A rounded phase is a numerical value, not an exact rational
+            // coefficient or a proof that its original frequency vanished.
+            result = node->frequency ? numeric_scalar(evaluate_scalar(node, time, resolve)) : literal(1.);
+        } else {
+            std::vector<Expr> children;
+            for (const auto& child : node->children) {
+                auto fixed = visit(child);
+                if (!node->scalar() && child->scalar() && child->timed)
+                    evaluate_scalar(fixed, {}, resolve);
+                children.push_back(std::move(fixed));
+            }
+            result = make_expression(op, std::move(children), node->source, node->target,
                                      node->scoped, node->value, node->integer, node->indices, node->leaf, node->frequency);
-        if (node->scalar()) result = literal(evaluate_scalar(result, time, resolve));
+            const bool arithmetic = op == "reciprocal" || op == "scale" || op == "mul" ||
+                op == "dag" || op == "conj" || op == "add" || op == "div" || op == "pow" ||
+                op == "neg" || op == "exp" || op == "sin" || op == "cos" || op == "sqrt" ||
+                op == "log" || op == "abs";
+            if (node->scalar() && !arithmetic)
+                result = numeric_scalar(evaluate_scalar(result, {}, resolve));
+            // Retain the constant mathematical DAG. Folding its floating
+            // result into a literal would turn rounded zero into exact zero.
+        }
         memo.emplace(node->id, result);
         return result;
     };
-    return visit(expr);
+    auto result = visit(expr);
+    if (expr->scalar() && expr->timed) evaluate_scalar(result, {}, resolve);
+    return result;
 }
 } // namespace hb::algebra

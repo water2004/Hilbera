@@ -230,6 +230,25 @@ Space difference_space(const Space& a, const Space& b) {
 Space tensor_quotient(const Space& s, const Space& over) {
     if (s.is_empty() || over.is_empty()) return {};
     verify_shared_atoms(s,over);
+    if(over.is_unit())return s;
+    if(s==over)return Space::unit();
+    // Most contractions select complete canonical factors. Their independence
+    // is already proved by the configuration Product node; do not rediscover it
+    // by projecting and rebuilding the same decision DAG on every call.
+    if(s.kind()==SpaceKind::tensor) {
+        const auto selected=factors(over);
+        std::vector<Space> remaining;
+        std::size_t matched=0;
+        for(const auto& part:s.parts()) {
+            if(std::find(selected.begin(),selected.end(),part)!=selected.end())++matched;
+            else remaining.push_back(part);
+        }
+        if(matched==selected.size()) {
+            if(remaining.empty())return Space::unit();
+            if(remaining.size()==1)return remaining.front();
+            return tensor_product(remaining);
+        }
+    }
     if (!std::includes(s.identities().begin(), s.identities().end(), over.identities().begin(), over.identities().end())) return {};
     const auto rest = family_project(s.family(), subtract_ids(s.identities(), over.identities()));
     if (!equal(family_product(over.family(), rest), s.family())) return {};
@@ -320,6 +339,37 @@ std::vector<std::size_t> tensor_indices(const Space& first, const Space& second,
     if (tensor_product({first, second}) != target) throw AlgebraError("tensor coordinate endpoints do not match");
     const auto n = first.numeric_dim(), m = second.numeric_dim(), total = target.numeric_dim();
     std::vector<std::size_t> out; out.reserve(total);
+    if(total==0)return out;
+    // Independent Product factors already have canonical local coordinates,
+    // including a factor that is itself a direct sum. Align these whole factors
+    // with integer strides instead of expanding every physical basis label.
+    const auto left=factors(first),right=factors(second),joint=factors(target);
+    std::vector<Space> input=left;input.insert(input.end(),right.begin(),right.end());
+    if(input.size()==joint.size()) {
+        std::vector<std::size_t> strides(joint.size()),mapped(input.size()),dimensions;
+        std::size_t stride=1;
+        for(std::size_t k=joint.size();k>0;--k) {
+            strides[k-1]=stride;stride*=joint[k-1].numeric_dim();
+        }
+        bool aligned=true;
+        for(std::size_t k=0;k<input.size();++k) {
+            const auto found=std::find(joint.begin(),joint.end(),input[k]);
+            if(found==joint.end()){aligned=false;break;}
+            mapped[k]=strides[static_cast<std::size_t>(found-joint.begin())];
+            dimensions.push_back(input[k].numeric_dim());
+        }
+        if(aligned) {
+            for(std::size_t k=0;k<total;++k) {
+                std::size_t remainder=k,index=0;
+                for(std::size_t axis=input.size();axis>0;--axis) {
+                    index+=(remainder%dimensions[axis-1])*mapped[axis-1];
+                    remainder/=dimensions[axis-1];
+                }
+                out.push_back(index);
+            }
+            return out;
+        }
+    }
     for (std::size_t i = 0; i < n; ++i) {
         auto before = coordinate_at(first, i);
         for (std::size_t j = 0; j < m; ++j) {

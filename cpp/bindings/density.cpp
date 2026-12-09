@@ -26,6 +26,7 @@ void bind_density(nb::module_&m){
       .def_ro("dim",&DensityCoordinates::size)
       .def_ro("dimension",&DensityCoordinates::dimension)
       .def_prop_ro("restricted",&DensityCoordinates::restricted)
+      .def_prop_ro("storage_bytes",&DensityCoordinates::storage_bytes,nogil())
       .def_prop_ro("positions",[](const DensityCoordinates&d){return d.selection?nb::object(nb::tuple(nb::cast(d.selection->positions))):nb::object(nb::none());})
       .def_prop_ro("all_positions",[](const DensityCoordinates&d){return nb::tuple(nb::cast(d.positions()));})
       .def_prop_ro("position_bytes",[](const DensityCoordinates&d){auto p=d.positions();return nb::bytes(p.data(),p.size()*sizeof(Index));})
@@ -46,6 +47,7 @@ void bind_density(nb::module_&m){
       .def_ro("slots",&RestrictedDensityBatch::slots).def_ro("columns",&RestrictedDensityBatch::columns)
       .def_ro("size",&RestrictedDensityBatch::size).def_ro("complete",&RestrictedDensityBatch::complete).def_ro("identity",&RestrictedDensityBatch::identity)
       .def_ro("patterns",&RestrictedDensityBatch::patterns)
+      .def_prop_ro("storage_bytes",&RestrictedDensityBatch::storage_bytes,nogil())
       .def("group",[](const RestrictedDensityBatch&b,const std::shared_ptr<Runtime>&rt,const Array&a){std::lock_guard lock(rt->mutex);return b.group(rt,a);},nogil())
       .def("restore",[](const RestrictedDensityBatch&b,const std::shared_ptr<Runtime>&rt,const Array&a,std::size_t columns){std::lock_guard lock(rt->mutex);return b.restore(rt,a,columns);},nogil());
     nb::class_<DensityPlan>(m,"DensityPlan",nb::is_weak_referenceable(),nb::dynamic_attr())
@@ -53,8 +55,8 @@ void bind_density(nb::module_&m){
       .def("apply",&DensityPlan::apply,nogil()).def("matrix",&DensityPlan::matrix,nogil())
       .def_prop_ro("diagnostics",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.diagnostics();},nogil())
       .def_prop_ro("strategy",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.strategy();},nogil())
-      .def_prop_ro("propagation_dimensions",&DensityPlan::propagation_dimensions)
-      .def_prop_ro("storage_bytes",&DensityPlan::storage_bytes);
+      .def_prop_ro("propagation_dimensions",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.propagation_dimensions();},nogil())
+      .def_prop_ro("storage_bytes",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.storage_bytes();},nogil());
     m.def("density_cache_info",&density_cache_info,nogil());
     m.def("prepare_density",[](std::shared_ptr<Kernel>kernel,DensityCoordinatesPtr coordinates,const std::vector<Index>&silent){
         std::shared_ptr<DensityPlan> value;

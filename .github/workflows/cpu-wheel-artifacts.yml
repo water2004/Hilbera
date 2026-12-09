@@ -51,6 +51,16 @@ jobs:
           python -m pip install cmake==4.5.1 delvewheel==1.13.4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PIP_BUILD_CONSTRAINT = Join-Path $PWD 'packaging/wheel-build-constraints.txt'
+          # cmeel-boost publishes no Windows wheels. Only portable headers
+          # are required; never build or ship Boost binary libraries.
+          $boostTar = Join-Path $env:RUNNER_TEMP boost-headers-1.90.0.tar.bz2
+          $boost = Join-Path $env:RUNNER_TEMP boost_1_90_0
+          Invoke-WebRequest 'https://archives.boost.io/release/1.90.0/source-nodocs/boost_1_90_0.tar.bz2' -OutFile $boostTar
+          if ((Get-FileHash -Algorithm SHA256 $boostTar).Hash -ne 'e3140d87a2907fafa5599fd9d4fe9edee88ee1fbddbc7cd0efde9953e95ce30b') {
+              throw 'Boost header archive does not match the pinned SHA-256'
+          }
+          tar -xf $boostTar -C $env:RUNNER_TEMP boost_1_90_0/boost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tar = Join-Path $env:RUNNER_TEMP OpenBLAS-0.3.34.tar.gz
           $source = Join-Path $env:RUNNER_TEMP OpenBLAS-0.3.34
           $build = Join-Path $env:RUNNER_TEMP hilbera-openblas-build
@@ -84,7 +94,7 @@ jobs:
 
           $env:CMAKE_PREFIX_PATH = $root
           $env:CMAKE_LIBRARY_PATH = Join-Path $root lib
-          $env:CMAKE_ARGS = '-DHILBERA_CUDA=OFF'
+          $env:CMAKE_ARGS = "-DHILBERA_CUDA=OFF -DHILBERA_BOOST_ROOT=`"$boost`""
           $dlls = Join-Path $root bin
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

@@ -127,6 +127,7 @@ def test_equivalent_configurations_reuse_model_and_operator_map_preparation():
     h = hb.operator([[1, .3j], [-.3j, 2]], source=N)
     model = hb.coherent(h)
     exe = execution("native", precision="fp64")
-    assert prepare_dynamics(model, left, exe) is prepare_dynamics(model, right, exe)
+    first, second = prepare_dynamics(model, left, exe), prepare_dynamics(model, right, exe)
+    assert first.generator._native is second.generator._native
     channel = hb.evolution_map(model, .1)
     assert channel._bind(channel._input_layout(left)) is channel._bind(channel._input_layout(right))
