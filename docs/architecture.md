@@ -461,6 +461,15 @@ It groups factors by physical endpoints, independently of written parentheses
 and factor order. Immutable shared factors are reused. No numerical SVD of an
 arbitrary imported array is used to infer product structure.
 
+Preserving a proved decomposition and choosing an algorithm for one operation
+are separate decisions. A local linear action, scalar multiplication,
+normalization, or independent propagation retains its existing product terms
+even when a small full array would make that operation cheaper. The
+`ProductView::preserves` check prices an already proved output view; term counts
+never establish a factorization. A temporary full workspace for validation or
+export does not replace the immutable input expression. Conversely, a general
+joint numerical result cannot reuse old local values as a product certificate.
+
 For deterministic evolution and evolution maps, if the state contains an
 opaque entangled AB leaf times C, finer independent
 generator groups A/B/C are coarsened to AB/C by their physical intersections.
@@ -468,6 +477,14 @@ The same local solver then propagates AB. The reverse case, a coupled AB
 generator acting on separate A/B/C input factors, also merges the necessary
 groups. Coarsening is only attempted after ordinary alignment fails and is
 shared by deterministic state evolution and linear evolution maps.
+
+Local density maps use the same physical intersections for rectangular maps,
+ket insertion and bra contraction. A map touching A inside an opaque AB factor
+acts on AB and retains separate C and D factors. Unchanged resident spectators
+reuse their existing immutable leaves. Product reading shares identical local
+compositions and adjoints within a read; a product of identity maps remains an
+identity when it meets a coarse numerical leaf. This avoids evaluating an
+identity on AB merely because AB is not split into separate A and B arrays.
 
 `ExecutionContext::resident` owns the bounded numerical preparation cache.
 `DeviceLowerer` is only a language view. Its ordinary call explicitly requests
@@ -551,9 +568,11 @@ underflow protection.
 Independent deterministic local evolution propagates unique local leaves and
 rebuilds the same expression structure. Local mixed operators use the same
 linear density flows; general complex sums do not acquire a positivity or
-normalization assumption. Product management is chosen by stored entries,
-Gram work and the number of local dispatches. An expensive sum becomes ordinary
-joint coordinates once, so later calls do not repeatedly factor and expand it.
+normalization assumption. Stored entries, Gram work and local dispatches still
+price algorithms and genuinely growing representations. They do not erase an
+unchanged known decomposition. Complete local collapse amplitudes with identical
+spectator leaves are added locally before pricing rank growth. An expensive
+growing sum can become ordinary coordinates without dropping a nonzero term.
 Exact symbolic duplicates can merge; no nonzero Schmidt coefficient is dropped.
 
 Product views reuse the prepared model's independent components and the
@@ -583,6 +602,35 @@ flow, so evicting the selection also releases its retained numerical preparation
 FP32 stochastic product/reduced-ket execution remains protected: small survival
 errors can shift an event enough to violate fast conditional-phase accuracy.
 FP32 coherent and density reductions remain supported.
+
+An empty collapse-channel list selects coherent execution for both `evolve`
+and `sample_evolution`, consumes no random values and does not require a
+stochastic product plan. This includes FP32, Fourier coefficients and CPU time
+callbacks. With one active open-system component and a product input, the
+ordinary local Kernel samples that component while the other factors remain
+unchanged. Its normalization is compensated in the complete state coefficient;
+two-stage scaling protects very small local weights. Several active components
+or a coherent sum with different spectators still require the joint trajectory
+loop and all Gram cross terms.
+
+A timed local Kernel can use its existing waiting propagator while the state
+retains its product representation. The generic joint-input guard for local
+timed propagation remains in place. Native restricted execution can return its
+own exact selected coordinates; full local execution returns its actual local
+array without certifying missing entries from the ideal generator alone.
+Coarse stochastic partitions reuse the existing Kernel and NoJumpFlow machinery
+with one joint event process. When several complete-channel components include
+a coupled AB activity block, AB/C forms the outer representation before AB
+rank growth can erase independent C. AB may use a local joint array while its
+Kernel retains a finer waiting factorization. A wholly collective model without
+independent components retains the original fine trajectory partition.
+The four-entry coarse-plan family has a 64 MiB
+estimated retention limit, uses weak reverse subscriptions, and charges its
+retained numerical plans to the original trajectory preparation.
+
+The [structure-preservation review](structure-preservation-study.cn.md) gives
+the continuous public-call contracts, actual state storage, matched first/warm
+measurements, numerical references and remaining representation costs.
 
 ### Proving a common time-dependent waiting factorization
 

@@ -1,9 +1,78 @@
 # Native performance
 
-## Native performance audit: 16372ac / a208272 / 99b6fbf
+## Structure preservation across consecutive operations: cfc55d3 to 1620949
+
+The [structure-preservation review](structure-preservation-study.cn.md) follows
+ordinary public outputs through local drives, record insertion, collective
+trajectories, local open-system evolution, measurement and continuation. The
+Native core retains proved products and finite coherent sums through
+structure-preserving operations, reuses unaffected resident leaves, and keeps
+local waiting algorithms compatible with the state representation. No public
+optimization switch or experiment-specific rule was added.
+
+Both revisions use Linux AMD EPYC 9V74, GCC 14.2 Release, LP64 OpenBLAS/LAPACK
+0.3.31 and one pinned CPU/BLAS thread. Each route has three fresh processes;
+each process records a first chain and seven warm chains. Timings precede state
+inspection, preparation queries and independent references. FP64 uses the usual
+`rtol=1e-9`, `atol=1e-11`; FP32 uses the same precision policy in both revisions.
+The separate-factor route is a baseline reference; the fixed route uses the
+same whole-state public calls as the baseline actual route. The report records
+the corrected reference timing boundary, process ranges and separate cohorts.
+
+Each cell below is **first / warm complete chain**, in milliseconds.
+
+| Continuous task | Baseline actual | Baseline separate factors | Fixed actual |
+| --- | ---: | ---: | ---: |
+| FP64 evolve drives, 4×4 + shared records | 5.819311 / 0.252652 | 2.894751 / 0.152520 | 2.958746 / 0.213922 |
+| FP64 sampled drives, 2×2 + shared records | 2.304863 / 0.171570 | 2.511864 / 0.143987 | 2.602678 / 0.158679 |
+| FP32 sampled drives, 16×16 + shared records | 5.050135 / 0.810845 | 4.370184 / 0.882679 | 4.742432 / 0.824872 |
+| FP64 local Fourier + coherent continuation, 16×128 | 1.657324 / 0.484432 | 0.750136 / 0.142865 | 0.710240 / 0.096195 |
+
+The Fourier warm chain is 5.04 times faster. Its actual returned state changes
+from 2,048 joint resident values to 16 local resident values plus an unchanged
+128-value host spectator leaf. The separate-factor reference has 2 resident
+plus 128 host values; the fixed local waiting flow intentionally retains its
+actual 16-coordinate output. Its following coherent call retains the same
+factorization. Host payloads and Runtime resident values are counted separately.
+
+For the 4×4 record chain, the two drive outputs now hold eight resident values
+in separate A/B factors, matching the reference, and the collective output
+retains two coherent terms with 28 values instead of a 144-value joint array.
+The 2×2 drive output still stores four values but keeps the A/B decomposition;
+its later jump legitimately reaches the full-coordinate cost fallback.
+FP32 drives retain two compact local factors with eight values rather than a
+16-value joint selection. The optical FP32 stochastic guard remains active,
+so that stage still returns the same 2,304-coordinate joint state.
+
+There are measured costs. The tiny sampled chain's first median is higher,
+and the FP32 complete warm chain does not speed up. The 4×4 fixed warm chain
+still costs more than the manually separate-factor reference. Keeping and
+validating exact structure has nonzero management cost. The existing 4,096
+collective first call remains about 5 ms (5.213590 to 4.973449), with 64 resident
+values and two coherent terms. Its main warm cohort rises from 0.071367 to
+0.086491 ms. A separate three-pair confirmation gives 0.073371 to 0.075143 ms
+and paired overheads of 2.4%, 5.7% and 8.9%; it does not replace the original
+slower observations. No seconds-scale preparation regression reappears.
+
+![Consecutive operation timings and state representation](figures/structure-preservation.svg)
+
+Independent references compare all complex amplitudes without phase fitting.
+Fixed shared-record errors are at most 1.7e-16 in FP64 and 6.1e-8 in FP32;
+Fourier is 4.4e-12 and the 4,096 case 2.6e-16. The two coherent drive stages
+consume zero random values; the controlled optical stage consumes three and
+keeps the original channel order. The focused tests additionally compare event
+times, full channel weights, local effective coordinates, partial entanglement,
+coarse common partitions, rectangular maps, conditional mixed states and
+precision migration. Model preparation remains shared by ordinary calls.
+
+Final local validation: **635 passed, 119 skipped**. There are 35 new focused
+structure-preservation instances. Windows/CUDA execution is unverified; no
+CUDA build, distribution wheel, CI run, tag or main merge was performed.
+
+## Historical Native performance audit: 16372ac / a208272 / 99b6fbf
 
 The [Native performance audit](native-performance-audit.cn.md) records the
-current implementation, exact-work attribution, bounded ownership, ordinary
+previous audit, exact-work attribution, bounded ownership, ordinary
 public timings, adjacent cold lifecycles, memory costs and remaining limits.
 C++ remains the only mathematical and primary numerical core. This audit
 repairs repeated coordinate work, missing local/endpoint preparation reuse,
