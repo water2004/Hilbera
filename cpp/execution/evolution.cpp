@@ -64,7 +64,15 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
     ContextTransaction transaction(*context,h,l,state);
     auto model=prepare_model(context,space,h,l);
     const auto& bound_h=model->full->coherent;const auto& bound_l=model->full->channels;
-    if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe,true,model)) return result;
+    // Local Fourier waiting treats the joint ket as multiple columns of the
+    // driven factor. Restricting the joint coordinates loses that propagator.
+    const bool local_timed=sampled&&!bound_l.empty()&&model->components.size()==1
+        &&model->components[0].channel_ids.size()==bound_l.size()
+        &&model->components[0].kernel->analysis->timed
+        &&NoJumpFlow::fits(model->components[0].kernel->space.numeric_dim(),1);
+    if(!local_timed){
+        if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe,true,model)) return result;
+    }
     auto stages=intervals(options);auto proof=structure::expression_support(state);
     const bool single=storage_info(state).single_history;
     validate_expression(*context,state,pure,positive);
@@ -80,11 +88,19 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
     };
     if(stages.empty()) return context->buffer(data,pure?Space::unit():space,space,true,!pure,single,proof);
     if(pure) {
-        auto relations=structure::generator_relations(bound_h,bound_l);
-        proof=structure::amplitude_closure(relations,space.numeric_dim(),proof);
-        auto positions=amplitude_positions(proof);
-        auto compact=(!sample||!rt.fp32)&&!positions.empty()&&positions.size()<space.numeric_dim()
-            ?model->full->restricted(positions,compact_budget(*model)):std::shared_ptr<Kernel>{};
+        // A proved drift may act by local propagators on a non-product ket.
+        // Keep its tensor axes when there is no reduced plan reusing that flow.
+        const bool factored_wait=sample&&!local_timed&&model->components.empty()&&!model->full->factor_modes().empty();
+        std::vector<Index> positions;
+        std::shared_ptr<Kernel> compact;
+        if(!local_timed&&(!sample||!rt.fp32)){
+            auto relations=structure::generator_relations(bound_h,bound_l);
+            proof=structure::amplitude_closure(relations,space.numeric_dim(),proof);
+            positions=amplitude_positions(proof);
+            if(!positions.empty()&&positions.size()<space.numeric_dim())
+                compact=model->full->restricted(positions,compact_budget(*model));
+            if(factored_wait&&compact&&!compact->waiting(stages.front().second))compact.reset();
+        }
         // The transaction and Runtime lock outlive this guard, including an
         // exception. A reused local waiting flow can grow its retained
         // endpoints even when the current state is no longer a product sum.

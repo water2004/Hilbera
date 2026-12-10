@@ -197,6 +197,79 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
         // G fallback remains available for coordinate-defined Hamiltonians.
         std::vector<Expr> local_h;
         for(const auto&term:groups[0])if(term.action->operation!="zero")local_h.push_back(term.action);
+        // A common record can couple the support of several losses before
+        // complementary selectors have been added. Sum those terms on each
+        // Hamiltonian component and its spectators, not on the joint system.
+        auto grouped_loss=[&]() -> std::optional<std::vector<FactorModes>> {
+            std::vector<std::vector<Index>> coherent_supports;
+            std::vector<TensorAction> h_actions;
+            for(const auto& expression:local_h){
+                h_actions.push_back(tensor_action(expression));
+                if(!h_actions.back().axes.empty())coherent_supports.push_back(h_actions.back().axes);
+            }
+            const auto anchors=support_components(coherent_supports);
+            if(anchors.size()<2)return {};
+            const auto spectators=anchors.size();
+            std::vector<Index> owners(leaves.size(),spectators);
+            for(Index i=0;i<anchors.size();++i)for(auto axis:anchors[i])owners[axis]=i;
+            std::vector<std::set<Index>> selected(anchors.size()+1);
+            std::vector<std::vector<const LocalTerm*>> grouped(selected.size());
+            for(const auto& term:local){
+                auto group=spectators;
+                for(auto axis:term.action.axes){
+                    if(owners[axis]==spectators)continue;
+                    if(group!=spectators&&group!=owners[axis])return {};
+                    group=owners[axis];
+                }
+                if(term.action.axes.empty())group=0;
+                selected[group].insert(term.action.axes.begin(),term.action.axes.end());
+                grouped[group].push_back(&term);
+            }
+            ProofBudget budget;budget.entries=coordinate_capacity/4;
+            std::vector<FactorModes> result;
+            std::set<Index> occupied;
+            for(Index i=0;i<grouped.size();++i){
+                if(grouped[i].empty())continue;
+                std::vector<Index> axes(selected[i].begin(),selected[i].end());
+                if(axes.empty())axes=anchors.front();
+                auto part=factor_space(leaves,axes);
+                const auto lift=[&](const TensorAction& action){
+                    if(action.axes.empty())return identity_expression(part);
+                    std::vector<Index> positions;
+                    for(auto axis:action.axes)positions.push_back(std::lower_bound(axes.begin(),axes.end(),axis)-axes.begin());
+                    return tensor_lift(action.expression,part,positions);
+                };
+                ExactSparseModes exact;
+                for(const auto* term:grouped[i]){
+                    auto source=exact_coordinates(lift(term->action),budget);
+                    if(!source)return {};
+                    exact_accumulate(exact[term->frequency],*source,term->coefficient,budget);
+                }
+                for(auto it=exact.begin();it!=exact.end();)if(it->second.empty())it=exact.erase(it);else ++it;
+                if(exact.empty())continue;
+                std::vector<Expr> h;
+                for(const auto& action:h_actions){
+                    if(!action.axes.empty()&&std::includes(axes.begin(),axes.end(),action.axes.begin(),action.axes.end()))
+                        h.push_back(lift(action));
+                }
+                auto refined=factorized_modes(part,exact,h);
+                if(!refined)refined=std::vector<FactorModes>{{{},part,numerical(exact)}};
+                for(auto& factor:*refined){
+                    if(factor.axes.empty())factor.axes=axes;
+                    else for(auto& axis:factor.axes)axis=axes[axis];
+                    for(auto axis:factor.axes)if(!occupied.insert(axis).second)return {};
+                    result.push_back(std::move(factor));
+                }
+            }
+            if(result.size()<2)return {};
+            std::sort(result.begin(),result.end(),[](const FactorModes& a,const FactorModes& b){return a.axes<b.axes;});
+            return result;
+        };
+        try {
+            if(auto grouped=grouped_loss()){
+                factors_=std::move(grouped);account_factor_storage();return factors_;
+            }
+        }catch(const Unproved&){}
         LindbladAnalysis loss(space,{},channels);
         auto loss_values=loss.exact_drift_modes();
         if(loss_values){

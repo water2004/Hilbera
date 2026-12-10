@@ -1,6 +1,7 @@
 """Independent references for input-dependent exact evolution coordinates."""
 
-from math import exp, sqrt
+from math import exp, log, sqrt
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -100,6 +101,41 @@ def test_loss_cross_terms_survive_suppressed_recycling_and_channel_identity():
         assert_allclose(hb.matrix(result), expected, atol=2e-11)
         assert abs(hb.matrix(result)[1, 2]) > .1
         assert 0 < hb.trace(result).real < 1
+
+
+def test_large_shared_record_proves_local_waits_without_splitting_the_jump():
+    from hilbera import _core
+    from hilbera.numerics.execution import execution
+
+    A, B, first, second = _space(64), _space(64), _space(3), _space(3)
+    a0, a1 = A.basis[:2]
+    b0, b1 = B.basis[:2]
+    v1, a_path1, b_path1 = first.basis
+    v2, a_path2, b_path2 = second.basis
+    L_A, L_B = a0 @ hb.dag(a1), b0 @ hb.dag(b1)
+    P_empty2 = v2 @ hb.dag(v2)
+    P_occupied1 = a_path1 @ hb.dag(a_path1) + b_path1 @ hb.dag(b_path1)
+    P_occupied2 = a_path2 @ hb.dag(a_path2) + b_path2 @ hb.dag(b_path2)
+    L_first = L_A @ (a_path1 @ hb.dag(v1)) @ P_empty2 + L_B @ (b_path1 @ hb.dag(v1)) @ P_empty2
+    L_second = L_A @ P_occupied1 @ (a_path2 @ hb.dag(v2)) + L_B @ P_occupied1 @ (b_path2 @ hb.dag(v2))
+    H = .35 * (a1 @ hb.dag(a1)) + .6 * (b1 @ hb.dag(b1))
+    model = hb.coherent(H)
+    for L in (L_first, L_second, L_A @ P_occupied2, L_B @ P_occupied2):
+        model += hb.dissipator(L)
+    space = A & B & first & second
+    native = execution("native", precision="fp64")._native
+    kernel = _core.prepare_native(native, model._native, space._native).full
+    assert [axes for (axes,) in kernel.factor_modes] == [[0], [1]]
+
+    # One joint jump with a fixed survival threshold produces a coherent
+    # superposition of the two paths, including the relative waiting phase.
+    initial = (((a1 & b0) + (a0 & b1)) / sqrt(2)) & v1 & v2
+    jump_time = -log(.9)
+    expected = (a0 & b0) & ((np.exp(-.35j*jump_time) * a_path1
+                             + np.exp(-.6j*jump_time) * b_path1) / sqrt(2)) & v2
+    rng = SimpleNamespace(random=iter((.9, .2, .9, .9)).__next__)
+    result = hb.sample_evolution(initial, model, .21, backend="native", precision="fp64", rng=rng)
+    assert_allclose(hb.scalar_value(hb.dag(expected) @ result), 1, atol=1e-9)
 
 
 def test_each_map_application_uses_its_own_support_and_matrix_remains_full():

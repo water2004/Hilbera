@@ -334,10 +334,42 @@ std::shared_ptr<NoJumpFlow> Kernel::waiting(double duration,bool mixed) {
     if(wait_ready_) return wait_;
     AccountAnalysis account{*this};
     if(auto prepared=provided_waiting_.lock())return prepared;
+    if(positions)return {};
+    const auto n=space.numeric_dim();
+    auto& rt=*context->runtime;
+    const auto remember=[&](std::shared_ptr<NoJumpFlow> flow){
+        wait_=std::move(flow);wait_ready_=true;observe_waiting();storage_changed();return wait_;
+    };
+    if(analysis->timed&&NoJumpFlow::fits(n,1)) {
+        // A small finite-mode drift can be assembled without proving sparse
+        // coordinates for every collapse mode or searching for tensor factors.
+        const auto resolve=[&](const Expr& e){return context->scalar(e);};
+        if(auto modes=analysis->modes(resolve)) {
+            std::size_t rhs_terms=(*modes)[0].size(),products=0;
+            for(std::size_t i=1;i<modes->size();++i){
+                rhs_terms+=2*(*modes)[i].size();products+=(*modes)[i].size()*(*modes)[i].size();
+            }
+            const auto steps=std::max(1.,duration*analysis->max_frequency(resolve)/(tau/8));
+            if(6*steps*(mixed?n:1)*std::max(std::size_t{1},rhs_terms)>=n*products){
+                if(auto drift=analysis->drift_operators(resolve);drift&&NoJumpFlow::fits(n,drift->size())){
+                    std::vector<std::pair<double,Array>> arrays;
+                    std::vector<algebra::Rational> frequencies;
+                    for(const auto& [frequency,expression]:*drift){
+                        auto values=context->dense(expression);
+                        if(rt.max_abs(values)==0)continue;
+                        arrays.emplace_back(frequency.real64(),std::move(values));
+                        frequencies.push_back(frequency);
+                    }
+                    if(!arrays.empty()){
+                        auto flow=std::make_shared<NoJumpFlow>(context->runtime,std::move(arrays),structure::fundamental_period(frequencies));
+                        if(flow->useful())return remember(std::move(flow));
+                    }
+                }
+            }
+        }
+    }
     auto drift=static_drift();
     if(drift && drift->diagonal_rates()) return {};
-    if(positions) return {};
-    auto& rt=*context->runtime;
     std::vector<NoJumpFlow::LocalFlow> flows;
     std::vector<std::shared_ptr<Kernel>> local_owners;
     for(const auto& factor:factor_modes()) {
@@ -356,9 +388,8 @@ std::shared_ptr<NoJumpFlow> Kernel::waiting(double duration,bool mixed) {
         const auto previous=waiting_kernels_.size(),previous_bytes=waiting_kernel_bytes_;
         try {for(const auto& owner:local_owners)retain_waiting_kernel(owner);}
         catch(...){waiting_kernels_.erase(waiting_kernels_.begin()+previous,waiting_kernels_.end());waiting_kernel_bytes_=previous_bytes;storage_changed();throw;}
-        wait_=std::move(candidate);wait_ready_=true;observe_waiting();storage_changed();return wait_;
+        return remember(std::move(candidate));
     }
-    const auto n=space.numeric_dim();
     if(!NoJumpFlow::fits(n,1)||(!analysis->timed&&rt.fp32)) return {};
     auto modes=analysis->sparse_modes([&](const Expr& e){return context->scalar(e);});
     if(!modes||modes->empty()||!NoJumpFlow::fits(n,(*modes)[0].size())) return {};
@@ -368,8 +399,7 @@ std::shared_ptr<NoJumpFlow> Kernel::waiting(double duration,bool mixed) {
         auto steps=std::max(1.,duration*analysis->max_frequency()/(tau/8));
         if(6*steps*(mixed?n:1)*std::max(std::size_t{1},rhs_terms)<n*products) return {};
     }
-    wait_=std::make_shared<NoJumpFlow>(context->runtime,upload_modes(*context.lock(),(*modes)[0],n),mode_period((*modes)[0]));
-    wait_ready_=true;observe_waiting();storage_changed();return wait_;
+    return remember(std::make_shared<NoJumpFlow>(context->runtime,upload_modes(*context.lock(),(*modes)[0],n),mode_period((*modes)[0])));
 }
 void Kernel::check_options(const Options& requested) const {
     if(context->runtime->fp32 && requested.rtol<8*runtime_ops::storage_epsilon(*context->runtime))
@@ -389,7 +419,7 @@ Array Kernel::sampled_state(const Array& state,const Options& requested,bool mix
     auto flow=waiting(requested.duration,mixed);
     if(flow)check_options(requested);
     auto opts=flow?requested:options(requested,true);
-    return core()->once(state,opts,mixed,std::move(uniform),flow.get(),std::move(observe));
+    return core(!flow||!flow->useful())->once(state,opts,mixed,std::move(uniform),flow.get(),std::move(observe));
 }
 PreparedModel::PreparedModel(std::shared_ptr<Context> context,const Space& space,const std::vector<Expr>& h,const std::vector<Expr>& l) {
     std::vector<Expr> coherent,channels;

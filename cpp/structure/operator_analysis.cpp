@@ -161,6 +161,7 @@ std::optional<ExactOperatorModes> LindbladAnalysis::exact_drift_terms() const {
         std::vector<TensorAction> local_actions;
         std::vector<RelationPtr> outputs;
         std::vector<bool> output_read;
+        const auto leaves=factors(space);
         auto action_id=[&](const Expr&e){
             for(Index i=0;i<actions.size();++i)if(same_expression(actions[i],e,&budget))return i;
             actions.push_back(e);local_actions.push_back(tensor_action(e));outputs.emplace_back();output_read.push_back(false);
@@ -169,11 +170,38 @@ std::optional<ExactOperatorModes> LindbladAnalysis::exact_drift_terms() const {
         auto orthogonal_outputs=[&](Index a,Index b){
             if(a==b)return false;
             const auto&left=local_actions[a];const auto&right=local_actions[b];
-            if(left.axes!=right.axes||left.expression->source!=right.expression->source||left.expression->target!=right.expression->target)return false;
+            const bool same_axes=left.axes==right.axes;
+            std::vector<Index> shared;
+            if(same_axes){
+                if(left.axes.empty()||left.expression->target!=right.expression->target)return false;
+            }else{
+                std::set_intersection(left.axes.begin(),left.axes.end(),right.axes.begin(),right.axes.end(),std::back_inserter(shared));
+                if(shared.empty())return false;
+            }
             for(auto index:{a,b})if(!output_read[index]){outputs[index]=expression_support(local_actions[index].expression,coordinate_capacity/4);output_read[index]=true;}
             const auto&p=outputs[a];const auto&q=outputs[b];
             if(!p->unknown&&p->entries.empty()||!q->unknown&&q->entries.empty())return true;
             if(p->unknown||q->unknown)return false;
+            if(!same_axes){
+                // Identity on an untouched axis cannot connect disjoint
+                // output coordinates on the axes both terms act on.
+                const auto project=[&](Index row,const TensorAction& action){
+                    Index key=0,stride=1;
+                    for(auto axis=action.axes.rbegin();axis!=action.axes.rend();++axis){
+                        budget.spend();
+                        const auto dim=leaves[*axis].numeric_dim();
+                        if(std::binary_search(shared.begin(),shared.end(),*axis)){
+                            key+=(row%dim)*stride;stride*=dim;
+                        }
+                        row/=dim;
+                    }
+                    return key;
+                };
+                std::set<Index> occupied;
+                for(const auto& row:p->entries)occupied.insert(project(row.first,left));
+                for(const auto& row:q->entries)if(occupied.count(project(row.first,right)))return false;
+                return true;
+            }
             Index i=0,j=0;
             while(i<p->entries.size()&&j<q->entries.size()){
                 budget.spend();

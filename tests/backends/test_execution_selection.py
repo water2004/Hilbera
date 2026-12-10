@@ -1,4 +1,4 @@
-from math import cos, exp, sin, sqrt
+from math import exp, sqrt
 
 import numpy as np
 import pytest
@@ -76,9 +76,12 @@ def test_cross_precision_revalidates_states_and_keeps_branch_weight():
 def test_resident_cuda_continuation_and_same_device_precision_cast(cuda):
     a, b, vac, photon = (hb.Ket() for _ in range(4))
     matter, field = hb.HilbertSpace(a, b), hb.HilbertSpace(vac, photon)
-    drive = hb.coherent(a @ hb.dag(b) + b @ hb.dag(a))
+    # A diagonal phase isolates state transport from Arnoldi's host-side
+    # projected exponential, which does not download the state itself.
+    phase = hb.coherent(b @ hb.dag(b))
+    initial = (a + b) / sqrt(2)
     probe = hb.Instrument({0: hb.dag(vac), 1: hb.dag(photon)})
-    cpu = hb.evolve(a, drive, .1, backend="native", precision="fp64")
+    cpu = hb.evolve(initial, phase, .1, backend="native", precision="fp64")
     double = execution("cuda", device=0, precision="fp64")
     downloads = (cuda.runtime.host_download_count, double.runtime.host_download_count)
     try:
@@ -87,21 +90,22 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda):
         hb.configure(cpu_threads=hb.cpu_threads())
         assert execution() is execution(device=0) is cuda
         hb.configure(backend="native", precision="fp64")
-        psi = hb.sample_evolution(cpu, drive, .2, device=0, precision="fp32")
+        psi = hb.sample_evolution(cpu, phase, .2, device=0, precision="fp32")
         assert storage_owners(psi._expression) == {cuda}
-        psi = hb.sample_evolution(psi, drive, .2)
+        psi = hb.sample_evolution(psi, phase, .2)
         joint = psi & vac
         outcome, psi = hb.measure(joint, probe, precision="fp64")
         assert outcome == 0 and psi.space is matter
         assert storage_owners(psi._expression) == {double}
         reduced = hb.partial_trace(joint, over=field)
         assert storage_owners(reduced._expression) == {cuda}
-        assert hb.expectation(psi, b @ hb.dag(b)).real == pytest.approx(sin(.5)**2, abs=2e-7)
-        continued = hb.evolve(psi, drive, .2)
+        P = initial @ hb.dag(initial)
+        assert hb.expectation(psi, P).real == pytest.approx(abs((1 + np.exp(-.5j)) / 2)**2, abs=2e-7)
+        continued = hb.evolve(psi, phase, .2)
         assert (cuda.runtime.host_download_count, double.runtime.host_download_count) == downloads
-        cpu_again = hb.evolve(continued, drive, .1, backend="native")
+        cpu_again = hb.evolve(continued, phase, .1, backend="native")
         assert hb.matrix(cpu_again).dtype == np.complex128
-        assert_allclose(hb.matrix(cpu_again), [[cos(.8)], [-1j * sin(.8)]], atol=2e-7)
+        assert_allclose(hb.matrix(cpu_again), np.array([[1], [np.exp(-.8j)]]) / sqrt(2), atol=2e-7)
     finally:
         hb.configure(backend="native", precision="fp64")
 
