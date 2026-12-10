@@ -50,6 +50,11 @@ public:
     bool useful() const noexcept;
     bool checks_hamiltonian() const noexcept;
     double fastest() const noexcept;
+    // Retained flow arrays and indices, excluding a separately owned Generator.
+    std::size_t storage_bytes() const;
+    // The numerical owner supplies a weak callback under the Runtime
+    // transaction. Notify only retained growth/shrinkage, including exceptions.
+    void observe_storage(std::function<void(std::size_t)> observer);
     Array propagate(const Array& state, const Options& options) const;
 
     // The caller holds the runtime mutex and supplies one joint survival weight.
@@ -60,6 +65,13 @@ public:
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
+    std::function<void(std::size_t)> storage_observer_;
+    mutable std::size_t observed_bytes_=0;
+    void storage_updated() const noexcept;
+    struct StorageUpdate {
+        const NoJumpFlow& owner;
+        ~StorageUpdate(){owner.storage_updated();}
+    };
 };
 
 } // namespace hb

@@ -101,6 +101,26 @@ ScalarProgram LindbladKernel::make_program(const std::vector<Instruction>& code,
 
 bool LindbladKernel::materializes_groups() const { return materialize; }
 
+std::size_t LindbladKernel::storage_bytes() const noexcept {
+    const std::size_t item=runtime->fp32?8:16;
+    std::size_t bytes=sizeof(*this)+callbacks.capacity()*sizeof(ScalarCallback)
+        +groups.capacity()*sizeof(Group)+coherent_vm.storage_bytes()+full_vm.storage_bytes()
+        +check_tiles.capacity()*sizeof(Indices)+check_tile_bytes;
+    for(const auto* array:{&coherent_g,&full_g,&h_diagonal,&coherent_rates,&materialize_basis,
+                          &hermitian_work,&hermitian_delta,&check_basis,&check_forward,&check_dual,&check_delta,&check_ones})
+        bytes+=array->size()*item;
+    // A dense static action can be borrowed without making another matrix.
+    if(!static_drift||!static_drift->dense()||static_g.storage!=static_drift->dense()->storage)
+        bytes+=static_g.size()*item;
+    for(const auto& group:groups)
+        bytes+=group.terms.capacity()*sizeof(OperatorTerm)
+            +(group.dense_terms.capacity()+group.diagonal_terms.capacity())*sizeof(SeriesTerm)
+            +(group.matrix.size()+group.loss.size())*item;
+    for(const auto* scratch:{&matrix_scratch,&check_scratch})
+        bytes+=(scratch->raw.size()+scratch->scaled.size())*item+scratch->action.storage_bytes(item);
+    return bytes;
+}
+
 const OperatorAction* LindbladKernel::proven_drift(bool full) const {
     return static_drift && (full || !has_collapse) ? &*static_drift : nullptr;
 }
@@ -218,6 +238,7 @@ bool LindbladKernel::check_h(const ScalarProgram& vm, double time, double tolera
             for (std::size_t j = 0; j < std::min(width, dim - start); ++j)
                 diagonal.push_back(static_cast<Index>(start + j + j * dim));
             check_tiles.push_back(r.indices(diagonal));
+            check_tile_bytes+=diagonal.size()*sizeof(Index);
         }
     }
     double scale = 0, deviation = 0;

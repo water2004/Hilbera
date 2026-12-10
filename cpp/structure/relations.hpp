@@ -4,6 +4,7 @@
 #include "algebra/coordinates.hpp"
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@ RelationPtr finite_relation(std::vector<Coordinate> entries, Index limit = coord
 RelationPtr union_relation(const RelationPtr& a, const RelationPtr& b, Index limit = coordinate_capacity);
 RelationPtr intersect_relation(const RelationPtr& a, const RelationPtr& b);
 RelationPtr adjoint_relation(const RelationPtr& relation);
+RelationPtr hermitian_relation(const RelationPtr& relation);
 RelationPtr compose_relation(const RelationPtr& a, const RelationPtr& b,
                              Index rows, Index middle, Index columns,
                              Index limit = coordinate_capacity);
@@ -42,6 +44,13 @@ struct GeneratorRelations : std::enable_shared_from_this<GeneratorRelations> {
     std::map<Index, std::vector<Index>> members;
     std::vector<Adjacency> component_channels;
     bool components_known = false;
+    // Reachability depends on immutable support, never on state amplitudes.
+    // Its owner cache charges this bounded lazy preparation as it grows.
+    struct AmplitudeClosure { Index dimension;RelationPtr input,result;std::size_t bytes; };
+    mutable std::mutex closure_mutex;
+    mutable std::vector<AmplitudeClosure> amplitude_closures;
+    mutable std::size_t closure_bytes=0;
+    mutable std::function<void(std::size_t)> closure_storage_changed;
 };
 using GeneratorRelationsPtr = std::shared_ptr<const GeneratorRelations>;
 GeneratorRelationsPtr generator_relations(const std::vector<algebra::Expr>& coherent,

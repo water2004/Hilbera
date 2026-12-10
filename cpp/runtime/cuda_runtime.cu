@@ -552,6 +552,30 @@ public:
         });
     }
 
+    void conjugate_gather(Array& out,const Array& a,const Indices& ix) override {
+        Call call(*this);
+        check_array(out,state_kind());check_array(a,state_kind());
+        require(out.size()==ix.size,"CUDA gather size mismatch");
+        const auto* table=index_ptr(ix,a.size(),true);
+        reject_overlap(out,a);
+        if(!ix.size)return;
+        precision([&](auto z){
+            using Z=decltype(z);
+            gather_kernel<<<blocks(ix.size),block_size,0,stream()>>>(ptr<Z>(out),ptr<Z>(a),table,ix.size,false,true);
+            launch_check();
+        });
+    }
+
+    Complex indexed_sum(const Array& a,const Indices& ix) override {
+        Call call(*this);
+        const auto* table=index_ptr(ix,a.size(),true);
+        const auto result=precision([&](auto z){
+            using Z=decltype(z);
+            return reduce<cuDoubleComplex>(ix.size,ReadIndexed<Z>{ptr<Z>(a),table},ComplexSum{});
+        });
+        return {result.x,result.y};
+    }
+
     void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
                    std::size_t rows, const Indices& order) override {
         Call call(*this);

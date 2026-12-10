@@ -1,5 +1,8 @@
 """Independent references for exact products, coherent sums and map contracts."""
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -20,6 +23,76 @@ def space(n):
 def coupling(system, strength):
     a, b = system.basis[:2]
     return strength * (a @ hb.dag(b) + b @ hb.dag(a))
+
+
+def test_immutable_product_views_reuse_alignment_without_retaining_the_root():
+    A, B = space(12), space(13)
+    a, b = A.basis, B.basis
+    state = ((a[0] + .3j*a[1]) & (b[0] + .2*b[1]))
+    first = product_terms(state._expression)
+    aligned = product_terms(state._expression, (A, B))
+    assert product_terms(state._expression)._native is first._native
+    assert product_terms(state._expression, (A, B))._native is aligned._native
+    # Both views only refer to operands. Keeping them does not keep the root
+    # expression/Python mathematical wrapper alive.
+    root = weakref.ref(state._expression._native)
+    del state
+    gc.collect()
+    assert root() is None
+
+
+@pytest.mark.parametrize("precision,tolerance", [("fp64", 3e-11), ("fp32", 3e-5)])
+def test_product_validation_and_plans_do_not_reuse_another_states_values(precision, tolerance):
+    A, B = space(12), space(13)
+    a, b = A.basis, B.basis
+    H = coupling(A, .3) + coupling(B, .6)
+    model = hb.coherent(H)
+    left = (a[0] & b[1])
+    right = ((a[0] + 1j*a[1]) & (b[0] - b[1])) / 2
+    reference_left, reference_right = hb.matrix(left), hb.matrix(right)
+    ha = hb.matrix(coupling(A, .3)); hb_ = hb.matrix(coupling(B, .6))
+    for _ in range(3):
+        left = hb.evolve(left, model, .2, precision=precision)
+        right = hb.evolve(right, model, .2, precision=precision)
+    propagator = np.kron(expm(-.6j*ha), expm(-.6j*hb_))
+    assert_allclose(hb.matrix(left), propagator @ reference_left, atol=tolerance)
+    assert_allclose(hb.matrix(right), propagator @ reference_right, atol=tolerance)
+    with pytest.raises(ValueError, match="unit norm"):
+        hb.evolve(2*right, model, .2, precision=precision)
+
+
+def test_product_view_cache_does_not_hide_a_self_capturing_callback():
+    class Coefficient:
+        def __call__(self, time):
+            return 1.
+
+    A, B = space(8), space(9)
+    callback = Coefficient()
+    callback.root = hb.time_coefficient(callback) * (A.basis[0] & B.basis[0])
+    view = product_terms(callback.root._expression)
+    assert view is not None
+    reference = weakref.ref(callback)
+    del callback, view
+    gc.collect()
+    assert reference() is None
+
+
+def test_consecutive_product_normalizations_do_not_retain_the_stage_history():
+    A, B = space(16), space(17)
+    a, b = A.basis, B.basis
+    raw = (a[0] & (b[0]+.2j*b[1])) + (.3+.7j)*((a[0]+a[1]) & b[1])
+    initial = raw / np.linalg.norm(hb.matrix(raw))
+    model = hb.coherent(coupling(A,.3)+coupling(B,.5))
+    first = hb.evolve(initial,model,.01)
+    result = first
+    for _ in range(19):
+        result = hb.evolve(result,model,.01)
+    first_nodes = hb._core.state_storage_info(first._expression._native)["expression_nodes"]
+    final_nodes = hb._core.state_storage_info(result._expression._native)["expression_nodes"]
+    assert final_nodes <= first_nodes+4
+    propagator = np.kron(expm(-.2j*hb.matrix(coupling(A,.3))),expm(-.2j*hb.matrix(coupling(B,.5))))
+    assert_allclose(hb.matrix(result),propagator @ hb.matrix(initial),atol=3e-11)
+    assert len(product_terms(result._expression).terms) == 2
 
 
 @pytest.mark.parametrize("precision,atol", [("fp64", 2e-11), ("fp32", 2e-5)])

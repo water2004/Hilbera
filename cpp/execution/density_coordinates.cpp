@@ -17,46 +17,58 @@ DensityCoordinates::DensityCoordinates(algebra::Space system,CoordinatePtr posit
  :space(std::move(system)),selection(std::move(positions)),dimension(space.numeric_dim()),
   size(selection?selection->positions.size():checked_area(dimension,dimension)),
   hash(space.hash()^(selection?selection->hash:0x51d7e8a3u)){
-    auto area=checked_area(dimension,dimension);if(selection){auto copy=selection->positions;std::sort(copy.begin(),copy.end());if((!copy.empty()&&(copy.front()<0||std::size_t(copy.back())>=area))||std::adjacent_find(copy.begin(),copy.end())!=copy.end())throw std::invalid_argument("density coordinates must be distinct indices in End(H)");}
+    auto area=checked_area(dimension,dimension);
+    if(selection){
+        if(selection->canonical)canonical_=selection;
+        else{auto copy=selection->positions;std::sort(copy.begin(),copy.end());canonical_=coordinate_set(std::move(copy));}
+        canonical_->check(area);
+    }
 }
 std::vector<Index> DensityCoordinates::positions()const{return selection?selection->positions:all_indices(size);}
 algebra::CoordinateRelationPtr DensityCoordinates::support()const{
-    if(!selection)return structure::unknown_relation();std::lock_guard lock(mutex_);if(!support_){std::vector<algebra::Coordinate>entries;entries.reserve(size);for(auto p:selection->positions)entries.emplace_back(std::size_t(p)%dimension,std::size_t(p)/dimension);support_=structure::finite_relation(std::move(entries));}return support_;
+    return selection?selection->geometry(dimension,dimension)->support:structure::unknown_relation();
 }
-bool DensityCoordinates::operator==(const DensityCoordinates&other)const{return space==other.space&&bool(selection)==bool(other.selection)&&(!selection||selection->positions==other.selection->positions);}
+bool DensityCoordinates::operator==(const DensityCoordinates&other)const{return this==&other||(hash==other.hash&&space==other.space&&bool(selection)==bool(other.selection)&&(!selection||selection==other.selection||selection->positions==other.selection->positions));}
 std::optional<std::vector<std::vector<Index>>> DensityCoordinates::blocks()const{
-    std::lock_guard lock(mutex_);if(blocks_read_)return blocks_;blocks_read_=true;if(!selection){blocks_=std::vector<std::vector<Index>>{all_indices(dimension)};return blocks_;}
-    std::vector<std::vector<std::size_t>>edges;for(auto p:selection->positions)edges.push_back({std::size_t(p)%dimension,std::size_t(p)/dimension});auto groups=structure::support_components(edges);std::size_t count=0;std::vector<std::vector<Index>>result;for(auto&group:groups){count+=group.size()*group.size();result.emplace_back(group.begin(),group.end());}if(count==size)blocks_=std::move(result);return blocks_;
+    if(selection){
+        auto geometry=selection->density_blocks(dimension);
+        return geometry->complete?std::optional<std::vector<std::vector<Index>>>(geometry->rows):std::nullopt;
+    }
+    std::lock_guard lock(mutex_);
+    if(!blocks_read_){
+        blocks_read_=true;blocks_=std::vector<std::vector<Index>>{all_indices(dimension)};
+        blocks_bytes_=sizeof(std::vector<Index>)+dimension*sizeof(Index);
+    }
+    return blocks_;
 }
 std::vector<Index> repeat_indices(const std::vector<Index>&indices,std::size_t dimension,std::size_t columns){checked_area(dimension,columns);std::vector<Index>result;result.reserve(checked_area(indices.size(),columns));for(std::size_t col=0;col<columns;++col)for(auto index:indices)result.push_back(Index(col*dimension)+index);return result;}
 Indices DensityCoordinates::indices(const std::shared_ptr<Runtime>&runtime,std::size_t columns)const{
+    if(selection&&columns==1)return runtime->prepared_indices(selection->index_plan);
     std::lock_guard lock(mutex_);
-    indices_.erase(std::remove_if(indices_.begin(),indices_.end(),[](const IndexCache&entry){return entry.runtime.expired();}),indices_.end());
+    for(auto it=indices_.begin();it!=indices_.end();)if(it->runtime.expired()){index_bytes_-=index_bytes(it->values);it=indices_.erase(it);}else ++it;
     for(const auto&entry:indices_)if(entry.columns==columns&&entry.runtime.lock()==runtime)return entry.values;
     auto result=runtime->indices(repeat_indices(positions(),checked_area(dimension,dimension),columns));
     const auto cost=index_bytes(result);
     if(cost<=index_cache_bytes){
-        std::size_t retained=0;for(const auto&entry:indices_)retained+=index_bytes(entry.values);
-        while(!indices_.empty()&&(indices_.size()>=8||retained+cost>index_cache_bytes)){
-            retained-=index_bytes(indices_.front().values);indices_.erase(indices_.begin());
+        while(!indices_.empty()&&(indices_.size()>=8||index_bytes_+cost>index_cache_bytes)){
+            index_bytes_-=index_bytes(indices_.front().values);indices_.erase(indices_.begin());
         }
-        indices_.push_back({runtime,columns,result});
+        indices_.push_back({runtime,columns,result});index_bytes_+=cost;
     }
     return result;
 }
 std::size_t DensityCoordinates::storage_bytes()const{
     std::lock_guard lock(mutex_);
-    std::size_t bytes=sizeof(*this)+(selection?selection->positions.capacity()*sizeof(Index):0);
-    if(support_)bytes+=support_->entries.capacity()*sizeof(algebra::Coordinate);
-    if(blocks_)for(const auto&block:*blocks_)bytes+=sizeof(block)+block.capacity()*sizeof(Index);
-    for(const auto&entry:indices_)bytes+=sizeof(entry)+index_bytes(entry.values);
-    return bytes;
+    return sizeof(*this)+(selection?selection->storage_bytes():0)
+        +(canonical_&&canonical_!=selection?canonical_->storage_bytes():0)
+        +blocks_bytes_+index_bytes_+indices_.size()*sizeof(IndexCache);
 }
 Array DensityCoordinates::pack(Runtime&rt,const Resident&data,bool check)const{
     auto area=checked_area(dimension,dimension);if(data.rows*data.cols!=area)throw std::invalid_argument("density input shape mismatch");if(!selection)return materialize(rt,data).view(area,1);
     if(data.compact()){
-        if(check){auto sorted=selection->positions;std::sort(sorted.begin(),sorted.end());if(!std::includes(sorted.begin(),sorted.end(),data.coordinates->positions.begin(),data.coordinates->positions.end()))throw std::invalid_argument("coordinate storage extends outside the proved support");}
-        return gather(rt,data,selection->positions,size,1);
+        if(selection==data.coordinates)return data.values.view(size,1);
+        if(check&&!std::includes(canonical_->positions.begin(),canonical_->positions.end(),data.coordinates->positions.begin(),data.coordinates->positions.end()))throw std::invalid_argument("coordinate storage extends outside the proved support");
+        return gather(rt,data,selection,size,1);
     }
     auto values=data.values.view(area,1);auto ix=indices(rt.shared_from_this());auto result=runtime_ops::gather(rt,values,ix,size,1);
     if(check){auto restored=runtime_ops::placed(rt,{result},{ix},area,1);if(rt.max_abs(runtime_ops::combination(rt,{values,restored},{1.,-1.}))!=0)throw std::invalid_argument("operator has nonzero entries outside the proved support");}return result;
@@ -126,7 +138,7 @@ Array grouped_density(const std::shared_ptr<Runtime>&rt,const Array&value,const 
 Array ungrouped_density(const std::shared_ptr<Runtime>&rt,const Array&value,const algebra::Space&space,const std::vector<std::size_t>&axes,std::size_t columns){auto p=density_permutation(space,axes,columns);return runtime_ops::gather(*rt,value,rt->indices(p.restore),checked_area(space.numeric_dim(),space.numeric_dim()),columns);}
 std::vector<Index> grouped_projector_indices(const algebra::Space&space,const std::vector<std::size_t>&axes){auto geometry=tensor_geometry(space,active_space(space,axes));std::vector<Index>result;auto d=space.numeric_dim();result.reserve(checked_area(d,d));for(auto j:geometry.restore)for(auto i:geometry.restore)result.push_back(i+d*j);return result;}
 RestrictedDensityBatch::RestrictedDensityBatch(DensityCoordinatesPtr source,DensityCoordinatesPtr active,std::vector<Index>indices,std::size_t count)
- :layout(std::move(source)),local(std::move(active)),slots(std::move(indices)),columns(count),size(checked_area(local->size,columns)),complete(size==layout->size),identity(complete){for(std::size_t i=0;i<slots.size();++i)identity=identity&&slots[i]==Index(i);}
+ :layout(std::move(source)),local(std::move(active)),slots(std::move(indices)),columns(count),size(checked_area(local->size,columns)),complete(size==layout->size),identity(complete){for(std::size_t i=0;i<slots.size();++i)identity=identity&&slots[i]==Index(i);metadata_bytes_=sizeof(*this)+slots.capacity()*sizeof(Index);}
 std::shared_ptr<RestrictedDensityBatch> RestrictedDensityBatch::analyze(DensityCoordinatesPtr layout,const std::vector<std::size_t>&axes,const algebra::Space&active){
     if(!layout->restricted()||!layout->size||layout->size>structure::coordinate_capacity/4)return {};
     auto leaves=algebra::factors(layout->space);std::vector<std::size_t>dims,strides(leaves.size()),rest;std::size_t stride=1;for(const auto&leaf:leaves)dims.push_back(leaf.numeric_dim());for(std::size_t i=dims.size();i;--i){strides[i-1]=stride;stride*=dims[i-1];}std::size_t spectators=1;for(std::size_t i=0;i<dims.size();++i)if(std::find(axes.begin(),axes.end(),i)==axes.end()){rest.push_back(i);spectators*=dims[i];}
@@ -135,30 +147,26 @@ std::shared_ptr<RestrictedDensityBatch> RestrictedDensityBatch::analyze(DensityC
     for(auto position:layout->selection->positions){auto[i,x]=split(position%layout->dimension);auto[j,y]=split(position/layout->dimension);Index local=i+active.numeric_dim()*j,other=x+spectators*y;pairs.emplace_back(local,other);slices[other].insert(local);positions.insert(local);}
     auto local=density_coordinates(active,positions.size()==checked_area(active.numeric_dim(),active.numeric_dim())?CoordinatePtr{}:coordinate_set({positions.begin(),positions.end()}));
     std::map<Index,Index>index,columns;Index count=0;for(auto i:positions)index[i]=count++;count=0;for(const auto&[other,rows]:slices)columns[other]=count++;
-    std::vector<Index>slots;for(const auto&[i,j]:pairs)slots.push_back(index[i]+local->size*columns[j]);auto result=std::make_shared<RestrictedDensityBatch>(layout,local,std::move(slots),columns.size());std::set<std::vector<Index>>patterns;for(const auto&[other,rows]:slices)patterns.emplace(rows.begin(),rows.end());result->patterns.assign(patterns.begin(),patterns.end());return result;
+    std::vector<Index>slots;for(const auto&[i,j]:pairs)slots.push_back(index[i]+local->size*columns[j]);auto result=std::make_shared<RestrictedDensityBatch>(layout,local,std::move(slots),columns.size());std::set<std::vector<Index>>patterns;for(const auto&[other,rows]:slices)patterns.emplace(rows.begin(),rows.end());result->patterns.assign(patterns.begin(),patterns.end());for(const auto& pattern:result->patterns)result->metadata_bytes_+=sizeof(pattern)+pattern.capacity()*sizeof(Index);return result;
 }
 RestrictedDensityBatch::IndexCache RestrictedDensityBatch::indices(const std::shared_ptr<Runtime>&rt,std::size_t count)const{
     std::lock_guard lock(mutex_);
-    indices_.erase(std::remove_if(indices_.begin(),indices_.end(),[](const IndexCache&entry){return entry.runtime.expired();}),indices_.end());
+    for(auto it=indices_.begin();it!=indices_.end();)if(it->runtime.expired()){index_bytes_-=index_bytes(it->input)+index_bytes(it->output);it=indices_.erase(it);}else ++it;
     for(const auto&entry:indices_)if(entry.columns==count&&entry.runtime.lock()==rt)return entry;
     IndexCache result{rt,count,rt->indices(repeat_indices(slots,size,count)),{}};
     if(complete&&!identity)result.input=rt->indices(repeat_indices(inverse_indices(slots),size,count));
     const auto cost=index_bytes(result.input)+index_bytes(result.output);
     if(cost<=index_cache_bytes){
-        std::size_t retained=0;for(const auto&entry:indices_)retained+=index_bytes(entry.input)+index_bytes(entry.output);
-        while(!indices_.empty()&&(indices_.size()>=4||retained+cost>index_cache_bytes)){
-            retained-=index_bytes(indices_.front().input)+index_bytes(indices_.front().output);indices_.erase(indices_.begin());
+        while(!indices_.empty()&&(indices_.size()>=4||index_bytes_+cost>index_cache_bytes)){
+            index_bytes_-=index_bytes(indices_.front().input)+index_bytes(indices_.front().output);indices_.erase(indices_.begin());
         }
-        indices_.push_back(result);
+        indices_.push_back(result);index_bytes_+=cost;
     }
     return result;
 }
 std::size_t RestrictedDensityBatch::storage_bytes()const{
     std::lock_guard lock(mutex_);
-    std::size_t bytes=sizeof(*this)+slots.capacity()*sizeof(Index)+local->storage_bytes();
-    for(const auto&pattern:patterns)bytes+=sizeof(pattern)+pattern.capacity()*sizeof(Index);
-    for(const auto&entry:indices_)bytes+=sizeof(entry)+index_bytes(entry.input)+index_bytes(entry.output);
-    return bytes;
+    return metadata_bytes_+local->storage_bytes()+index_bytes_+indices_.size()*sizeof(IndexCache);
 }
 Array RestrictedDensityBatch::group(const std::shared_ptr<Runtime>&rt,const Array&values)const{if(identity)return values.view(local->size,columns*values.cols);auto ix=indices(rt,values.cols);return complete?runtime_ops::gather(*rt,values,ix.input,local->size,columns*values.cols):runtime_ops::placed(*rt,{values},{ix.output},local->size,columns*values.cols);}
 Array RestrictedDensityBatch::restore(const std::shared_ptr<Runtime>&rt,const Array&values,std::size_t count)const{if(identity)return values.view(layout->size,count);auto ix=indices(rt,count);return runtime_ops::gather(*rt,values,ix.output,layout->size,count);}

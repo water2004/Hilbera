@@ -167,6 +167,33 @@ def test_rank_growth_falls_back_inside_same_joint_sampling_loop():
     assert_allclose(np.abs(hb.matrix(result)), hb.matrix(a.basis[0] & b.basis[0]), atol=2e-11)
 
 
+def test_compact_continuation_reuses_the_proved_product_waiting_flow():
+    a, b, model, initial = _emitters(16)
+    prepared = hb._core.prepare_native(execution()._native, model._native, initial.space._native)
+    first_draws = (exp(-.2), .2, 1e-5)
+    first_stream = Draws(first_draws)
+    first = hb.sample_evolution(initial, model, .3, rng=first_stream)
+    assert first._expression.operation == "buffer"
+    assert first_stream.count == 3
+    # The representation change must keep the same already proved waiting
+    # action on canonical (g,g),(g,e),(e,g),(e,e) coordinates.
+    compact = prepared.full.restricted((0, 1, 16, 17))
+    assert compact is not None and compact.waiting(.2) is not None
+    l = np.array([[0, 1], [0, 0]], complex)
+    eye = np.eye(2)
+    h = np.diag([0, .15, .2, .35])
+    channels = ((np.kron(l, eye)+1j*np.kron(eye, l))/sqrt(2),
+                (np.kron(l, eye)-1j*np.kron(eye, l))/sqrt(2))
+    reference, _ = _reference(lambda t: h, lambda t: channels, [0, 0, 0, 1], 0, .3, Draws(first_draws))
+    next_draws = (exp(-.1), .2, 1e-5)
+    next_stream = Draws(next_draws)
+    result = hb.sample_evolution(first, model, .2, start=.3, rng=next_stream)
+    expected_stream = Draws(next_draws)
+    expected, _ = _reference(lambda t: h, lambda t: channels, reference, .3, .2, expected_stream)
+    assert next_stream.count == expected_stream.count == 3
+    assert_allclose(hb.matrix(result)[[0, 1, 16, 17], 0], expected, atol=3e-11)
+
+
 @pytest.mark.parametrize("imbalance", [1, .7])
 def test_timed_collective_difference_modes_match_independent_event_reference(imbalance):
     a, b, model, initial = _emitters(12, timed=True, imbalance=imbalance)
@@ -199,6 +226,33 @@ def test_timed_collective_difference_modes_match_independent_event_reference(imb
         actual = hb.sample_evolution(initial, model, .3, start=.17, rng=stream)
     assert stream.count == 3
     assert_allclose(hb.matrix(actual)[[0, 1, 12, 13], 0], reference, atol=4e-9)
+
+
+def test_timed_product_waiting_preserves_user_step_limits_and_joint_rng():
+    a, b, model, initial = _emitters(12, timed=True)
+    lower = np.array([[0, 1], [0, 0]], complex)
+    x, excited, identity = lower + lower.conj().T, np.diag([0, 1]), np.eye(2)
+
+    def h(time):
+        return (np.kron(.3*np.cos(3*time)*x + .2*excited, identity) +
+                np.kron(identity, .4*np.cos(5*time)*x + .15*excited))
+
+    def channels(time):
+        left = np.exp(7j*time)*np.kron(lower, identity)
+        right = np.exp(11j*time)*np.kron(identity, lower)
+        return ((left + right)/sqrt(2), (left - right)/sqrt(2))
+
+    samples = (.7, .25, 1e-5)
+    reference_stream = Draws(samples)
+    reference, _ = _reference(h, channels, [0, 0, 0, 1], .17, .3, reference_stream)
+    for max_step in (None, 1., .01):
+        # The first two use the proved local Fourier bounds; a tighter user
+        # bound must still reach every local flow and the same joint event.
+        stream = Draws(samples)
+        result = hb.sample_evolution(initial, model, .3, start=.17, max_step=max_step,
+                                     rtol=1e-9, atol=1e-11, rng=stream)
+        assert stream.count == reference_stream.count == 3
+        assert_allclose(hb.matrix(result)[[0, 1, 12, 13], 0], reference, atol=4e-9)
 
 
 def test_general_entangled_input_uses_timed_product_wait_without_factor_state_assumption():

@@ -61,6 +61,7 @@ HarmonicFlow::HarmonicFlow(Runtime& rt, const std::vector<std::pair<double, Arra
         const auto numbers = byte_limit / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
         cache_capacity = std::min(endpoint_limit, numbers / entries);
     }
+    account_prepared_storage();
 }
 
 HarmonicFlow::HarmonicFlow(Runtime& rt, Array drift, std::vector<std::tuple<double, double, Array>> feed,
@@ -91,6 +92,27 @@ HarmonicFlow::HarmonicFlow(Runtime& rt, Array drift, std::vector<std::tuple<doub
     const auto entries = dim * dim + source.size * target.size * feed_blocks.size();
     const auto numbers = byte_limit / (rt.fp32 ? sizeof(std::complex<float>) : sizeof(Complex));
     cache_capacity = entries <= numbers ? 1 : 0;
+    account_prepared_storage();
+}
+
+void HarmonicFlow::account_prepared_storage() {
+    std::size_t values=base.size()+diagonal.size();
+    for(const auto& mode:modes)values+=mode.size();
+    for(const auto& block:feed_blocks)values+=block.size();
+    prepared_bytes_=sizeof(*this)+values*(runtime.fp32?8:16)
+        +(source.size+target.size+transfer_index.size)*sizeof(Index)
+        +(frequencies.capacity()+carriers.capacity())*sizeof(double)
+        +(modes.capacity()+feed_blocks.capacity())*sizeof(Array);
+}
+std::size_t HarmonicFlow::endpoint_bytes(const Endpoint& endpoint) const {
+    std::size_t values=endpoint.base.size();
+    for(const auto& transfer:endpoint.transfer)values+=transfer.size();
+    return values*(runtime.fp32?8:16)+endpoint.transfer.capacity()*sizeof(Array);
+}
+std::size_t HarmonicFlow::storage_bytes() const {
+    return prepared_bytes_+cached_bytes_+cache.capacity()*sizeof(Endpoint)
+        +(amplitude_spectrum?amplitude_spectrum->storage_bytes():0)
+        +(cycle_pair?(cycle_pair->coarse.size()+cycle_pair->fine.size())*(runtime.fp32?8:16):0);
 }
 
 void HarmonicFlow::prepare_feed(const std::vector<Complex>& drift) {
@@ -235,11 +257,15 @@ HarmonicFlow::Endpoint HarmonicFlow::endpoint(double duration, bool retain, doub
     if (retain && cache_capacity) {
         // A stricter result also satisfies every request that used its
         // predecessor. Keep one phase-free matrix per duration.
-        if (existing != cache.end())
+        if (existing != cache.end()) {
+            cached_bytes_-=endpoint_bytes(*existing);
             cache.erase(existing);
-        else if (cache.size() == cache_capacity)
+        } else if (cache.size() == cache_capacity) {
+            cached_bytes_-=endpoint_bytes(cache.front());
             cache.erase(cache.begin());
+        }
         cache.push_back(result);
+        cached_bytes_+=endpoint_bytes(cache.back());
     }
     return result;
 }

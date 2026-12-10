@@ -212,6 +212,22 @@ struct NoJumpFlow::Impl {
     std::vector<Factor> factors;
     std::vector<PeriodMap> period_cache;
 
+    std::size_t storage_bytes() const {
+        const auto item=runtime->fp32?8:16;
+        std::size_t bytes=sizeof(*this)+(diagonal_ones.size()+compact_identity.size())*item
+            +diagonal_positions.size*sizeof(Index)+diagonal_frequencies.capacity()*sizeof(double)
+            +diagonal_rates.capacity()*sizeof(Array)+blocks.capacity()*sizeof(Block)
+            +factors.capacity()*sizeof(Factor)+period_cache.capacity()*sizeof(PeriodMap);
+        for(const auto& rates:diagonal_rates)bytes+=rates.size()*item;
+        for(const auto& block:blocks)bytes+=block.flow->storage_bytes()+block.positions.size*sizeof(Index)+block.id.size()*item;
+        for(const auto& factor:factors)bytes+=factor.flow->storage_bytes()+(factor.gather.size+factor.restore.size)*sizeof(Index);
+        for(const auto& period:period_cache){
+            bytes+=period.blocks.capacity()*sizeof(std::pair<Array,Array>);
+            for(const auto& block:period.blocks)bytes+=(block.first.size()+block.second.size())*item;
+        }
+        return bytes;
+    }
+
     Impl(std::shared_ptr<Runtime> rt, std::size_t dimension, std::shared_ptr<Generator> value)
         : runtime(std::move(rt)), generator(std::move(value)), dim(dimension),
           period(std::numeric_limits<double>::infinity()), useful(true) {
@@ -768,6 +784,17 @@ NoJumpFlow::NoJumpFlow(std::shared_ptr<Runtime> runtime, std::size_t dimension,
     : impl_(std::make_shared<Impl>(std::move(runtime), dimension, std::move(generator))) {}
 
 NoJumpFlow::~NoJumpFlow() = default;
+std::size_t NoJumpFlow::storage_bytes() const { return sizeof(*this)+impl_->storage_bytes(); }
+void NoJumpFlow::observe_storage(std::function<void(std::size_t)> observer) {
+    storage_observer_=std::move(observer);observed_bytes_=0;storage_updated();
+}
+void NoJumpFlow::storage_updated() const noexcept {
+    if(!storage_observer_)return;
+    const auto bytes=storage_bytes();
+    // Store before calling the owner: an eviction may synchronously update
+    // another budget which reads this shared flow again.
+    if(bytes!=observed_bytes_){observed_bytes_=bytes;storage_observer_(bytes);}
+}
 
 bool NoJumpFlow::fits(std::size_t dimension, std::size_t modes) noexcept {
     // Host proof uses complex doubles for every mode, including on FP32
@@ -792,6 +819,7 @@ double NoJumpFlow::fastest() const noexcept { return impl_->fastest; }
 Array NoJumpFlow::propagate(const Array& state, const Options& options) const {
     auto& rt = *impl_->runtime;
     std::lock_guard lock(rt.mutex);
+    StorageUpdate storage{*this};
     if (!state.storage || state.rows != impl_->dim)
         throw std::invalid_argument("no-jump state and flow dimensions disagree");
     Clock clock(options, rt);
@@ -802,6 +830,7 @@ Array NoJumpFlow::propagate(const Array& state, const Options& options) const {
 Integrator::Result NoJumpFlow::wait(const Array& state, bool mixed, double elapsed, Clock clock,
                                    double initial_weight, double threshold,
                                    const SurvivalWeight& weight) const {
+    StorageUpdate storage{*this};
     return impl_->wait(state, mixed, elapsed, clock, initial_weight, threshold, weight);
 }
 

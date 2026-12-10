@@ -33,10 +33,15 @@ public:
     double norm_bound() const noexcept;
     // Multiply-adds per output row for a CSR action; a dense bound otherwise.
     double row_work() const noexcept;
+    // Immutable owned numerical payload; shared child actions are counted once.
+    std::size_t storage_bytes(bool fp32) const;
 
     struct Scratch {
         Array input, output;
         std::unique_ptr<Scratch> child;
+        std::size_t storage_bytes(std::size_t item) const noexcept {
+            return (input.size()+output.size())*item+(child?sizeof(Scratch)+child->storage_bytes(item):0);
+        }
     };
 
     // The caller holds the runtime lock. Input and output must not overlap.

@@ -34,16 +34,33 @@ std::vector<Index> positions(const algebra::CoordinateRelationPtr& proof,std::si
     for(const auto& p:proof->entries) result.push_back(p.first+rows*p.second);
     std::sort(result.begin(),result.end()); return result;
 }
-Resident coordinate_action(Runtime& rt,const Resident& data,const SparseEntries& entries,
+std::shared_ptr<CoordinateAction> prepare_coordinate_action(Runtime& rt,const Resident& data,const SparseEntries& entries,
                            std::vector<Index> output,std::size_t rows,std::size_t cols) {
+    auto result=std::make_shared<CoordinateAction>();
+    result->available=true;result->rows=rows;result->cols=cols;
     std::unordered_map<Index,std::size_t> lookup;
     for(std::size_t i=0;i<output.size();++i) lookup.emplace(output[i],i);
     SparseEntries mapped;
     for(const auto& entry:entries) mapped[{lookup.at(entry.first.first),entry.first.second}]+=entry.second;
     auto csr=structure::csr_entries(output.size(),mapped);
-    auto matrix=rt.sparse(output.size(),data.size(),csr.offsets,csr.columns,csr.values);
-    auto values=runtime_ops::spmm(rt,matrix,data.values);
-    return retained(rt,std::move(values),std::move(output),rows,cols);
+    if(!entries.empty())result->matrix=rt.sparse(output.size(),data.size(),csr.offsets,csr.columns,csr.values);
+    result->bytes=entries.size()*((rt.fp32?8:16)+sizeof(Index))+(output.size()+1)*sizeof(Index);
+    result->output=coordinate_set(std::move(output));
+    result->output->geometry(rows,cols);
+    return result;
+}
+bool coordinate_cacheable(const std::vector<Expr>& expressions){
+    for(const auto& expr:expressions)if(expr->has_callback||expr->timed||expr->has_resident)return false;
+    return true;
+}
+std::size_t coordinate_action_hash(unsigned kind,const Resident& input,const std::vector<Expr>& expressions,
+                                 const std::vector<Space>& spaces){
+    std::size_t h=input.coordinates->hash;
+    auto mix=[&](std::size_t value){h^=value+0x9e3779b9u+(h<<6)+(h>>2);};
+    mix(kind);mix(input.rows);mix(input.cols);
+    for(const auto& expr:expressions)mix(expr->id);
+    for(const auto& space:spaces)mix(space.hash());
+    return h;
 }
 std::vector<Index> matrix_permutation(const Expr& expr,std::size_t rows,std::size_t cols) {
     auto a=combination_indices(expr->children[0]->target,expr->children[1]->target,expr->operation!="tensor");
@@ -56,6 +73,45 @@ std::vector<Index> matrix_permutation(const Expr& expr,std::size_t rows,std::siz
     return indices;
 }
 } // namespace
+
+Resident CoordinateAction::apply(Runtime& rt,const Resident& input) const {
+    auto values=matrix.storage?runtime_ops::spmm(rt,matrix,input.values):runtime_ops::full(rt,output->positions.size(),1,0.);
+    return retained(rt,std::move(values),output,rows,cols);
+}
+
+std::shared_ptr<CoordinateAction> Context::coordinate_action(unsigned kind,const Resident& input,
+    const std::vector<Expr>& expressions,const std::vector<Space>& spaces) {
+    if(!coordinate_cacheable(expressions))return {};
+    auto hash=coordinate_action_hash(kind,input,expressions,spaces);
+    for(auto it=coordinate_actions_.begin();it!=coordinate_actions_.end();){
+        bool expired=false;for(const auto& owner:it->owners)expired|=owner.expired();
+        if(expired){bytes_-=it->bytes;auto id=it->id;it=coordinate_actions_.erase(it);order_.remove({2,id});continue;}
+        if(it->hash==hash&&it->kind==kind&&it->rows==input.rows&&it->cols==input.cols&&it->spaces==spaces&&it->expressions.size()==expressions.size()){
+            bool same=true;for(std::size_t k=0;k<expressions.size();++k)same&=it->expressions[k]==expressions[k]->id;
+            if(same&&(it->input==input.coordinates||(it->input->hash==input.coordinates->hash&&it->input->positions==input.coordinates->positions))){
+                auto result=it->plan;
+                const auto cost=it->storage_bytes();
+                if(cost!=it->bytes){bytes_-=it->bytes;it->bytes=cost;bytes_+=cost;trim();}
+                return result;
+            }
+        }
+        ++it;
+    }
+    return {};
+}
+void Context::remember_coordinate_action(unsigned kind,const Resident& input,const std::vector<Expr>& expressions,
+    const std::vector<Space>& spaces,const std::shared_ptr<CoordinateAction>& plan){
+    if(!coordinate_cacheable(expressions))return;
+    std::vector<std::uint64_t> ids;std::vector<std::weak_ptr<const algebra::Expression>> owners;
+    for(const auto& expr:expressions){ids.push_back(expr->id);owners.emplace_back(expr);}
+    auto id=++coordinate_serial_;
+    CoordinateEntry entry{id,coordinate_action_hash(kind,input,expressions,spaces),0,input.rows,input.cols,
+        kind,input.coordinates,std::move(ids),std::move(owners),spaces,plan};
+    const auto bytes=entry.storage_bytes();
+    if(bytes>16u*1024*1024)return;
+    entry.bytes=bytes;coordinate_actions_.push_back(std::move(entry));
+    bytes_+=bytes;order_.emplace_back(2,id);trim();
+}
 
 ResidentLeaf::ResidentLeaf(std::shared_ptr<Context> context,Resident data,bool normalized,
                            bool positive,bool single_history,algebra::CoordinateRelationPtr proof)
@@ -104,6 +160,8 @@ Geometry tensor_geometry(const Space& ambient,const Space& active) {
 }
 StorageInfo storage_info(const Expr& expression) {
     if(!expression || !expression->has_resident)return {};
+    if(auto leaf=std::dynamic_pointer_cast<const ResidentLeaf>(expression->leaf))
+        return {{leaf->context},leaf->single_history};
     return storage_info(std::vector<Expr>{expression});
 }
 StorageInfo storage_info(const std::vector<Expr>& expressions) {
@@ -130,6 +188,10 @@ std::vector<std::shared_ptr<Runtime>> ContextTransaction::owners(const Context& 
 }
 std::vector<std::shared_ptr<Runtime>> ContextTransaction::owners(const Context& context,const Expr& expression) {
     if(!expression || !expression->has_resident)return {};
+    if(auto leaf=std::dynamic_pointer_cast<const ResidentLeaf>(expression->leaf)) {
+        if(leaf->context->runtime==context.runtime)return {};
+        return {leaf->context->runtime};
+    }
     return owners(context,std::vector<Expr>{expression});
 }
 std::vector<std::shared_ptr<Runtime>> ContextTransaction::owners(const Context& context,
@@ -156,7 +218,10 @@ ContextTransaction::ContextTransaction(const Context& context,const std::vector<
 void Context::trim() {
     while(!order_.empty() && (bytes_>16*1024*1024 || order_.size()>512)) {
         auto item=order_.front(); order_.pop_front();
-        if(item.first) {
+        if(item.first==2){
+            auto found=std::find_if(coordinate_actions_.begin(),coordinate_actions_.end(),[&](const auto& entry){return entry.id==item.second;});
+            if(found!=coordinate_actions_.end()){bytes_-=found->bytes;coordinate_actions_.erase(found);}
+        } else if(item.first==1) {
             auto found=actions_.find(item.second);
             if(found!=actions_.end()) { bytes_-=found->second.bytes; actions_.erase(found); }
         } else {
@@ -165,8 +230,8 @@ void Context::trim() {
         }
     }
 }
-void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();materializations_.clear();operator_materializations_.clear(); }
-std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_; }
+void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();coordinate_actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();materializations_.clear();operator_materializations_.clear();runtime->clear_prepared_indices(); }
+std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_+runtime->prepared_index_bytes(); }
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::materializations()const {std::lock_guard lock(runtime->mutex);return materializations_;}
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::operator_materializations()const {std::lock_guard lock(runtime->mutex);return operator_materializations_;}
 Expr Context::buffer(const Resident& data,const Space& source,const Space& target,bool normalized,
@@ -192,7 +257,7 @@ Resident Context::resident(const Expr& input) {
         if(materializations_.size()<64||materializations_.count(shape))++materializations_[shape];
     }
     auto bytes=result.size()*((runtime->fp32?8:16)+(result.compact()?8:0));
-    if(!expr->has_callback && !expr->timed && bytes<=1024*1024 && storage_info(expr).owners.empty()) {
+    if(!expr->has_callback && !expr->timed && bytes<=1024*1024 && !expr->has_resident) {
         residents_.emplace(expr->id,ResidentEntry{expr,result,bytes});
         bytes_+=bytes;order_.emplace_back(false,expr->id);trim();
     }
@@ -308,7 +373,7 @@ OperatorAction Context::action(const Expr& input,std::size_t columns) {
     auto out=prepare_action(expr,columns);
     auto area=checked_area(expr->target.numeric_dim(),expr->source.numeric_dim());
     auto cost=std::min(area,structure::coordinate_capacity)*(runtime->fp32?8:16);
-    if(!expr->has_callback && !expr->timed && cost<=1024*1024 && storage_info(expr).owners.empty()) {
+    if(!expr->has_callback && !expr->timed && cost<=1024*1024 && !expr->has_resident) {
         actions_.emplace(expr->id,ActionEntry{expr,out,cost});bytes_+=cost;order_.emplace_back(true,expr->id);trim();
     }
     return out;
@@ -421,51 +486,64 @@ Resident Context::apply_left(const Expr& expression,const Resident& value) {
     auto& rt=*runtime;ContextTransaction lock(*this,expression);
     if(expression->operation=="identity") return value;
     if(value.compact()) {
-        auto proof=structure::compose_relation(structure::expression_support(expression),value.support(),
-                     expression->target.numeric_dim(),expression->source.numeric_dim(),value.cols);
-        if(proof&&!proof->unknown) {
-            auto coordinates=structure::sparse_coordinates(expression,[&](const Expr& x){return scalar(x);});
-            if(coordinates) {
+        const std::vector<Expr> expressions{expression};
+        auto plan=coordinate_action(0,value,expressions);
+        if(!plan){
+            auto prepare=[&]() -> std::shared_ptr<CoordinateAction> {
+                auto proof=structure::compose_relation(structure::expression_support(expression),value.support(),
+                             expression->target.numeric_dim(),expression->source.numeric_dim(),value.cols);
+                if(!proof||proof->unknown)return {};
+                auto coordinates=structure::sparse_coordinates(expression,[&](const Expr& x){return scalar(x);});
+                if(!coordinates)return {};
                 std::map<std::size_t,std::vector<std::pair<std::size_t,Complex>>> columns;
-                for(const auto& e:*coordinates) columns[e.first.second].emplace_back(e.first.first,e.second);
+                for(const auto& e:*coordinates)columns[e.first.second].emplace_back(e.first.first,e.second);
                 SparseEntries entries;auto out_rows=expression->target.numeric_dim();
-                for(std::size_t k=0;k<value.size();++k) {
+                for(std::size_t k=0;k<value.size();++k){
                     auto p=value.coordinates->positions[k];
-                    for(const auto& e:columns[p%value.rows]) entries[{e.first+out_rows*(p/value.rows),k}]=e.second;
+                    for(const auto& e:columns[p%value.rows])entries[{e.first+out_rows*(p/value.rows),k}]=e.second;
+                    if(entries.size()>4*structure::coordinate_capacity)return {};
                 }
-                if(entries.size()<=4*structure::coordinate_capacity)
-                    return coordinate_action(rt,value,entries,positions(proof,out_rows),out_rows,value.cols);
-            }
+                return prepare_coordinate_action(rt,value,entries,positions(proof,out_rows),out_rows,value.cols);
+            };
+            plan=prepare();if(!plan)plan=std::make_shared<CoordinateAction>();
+            remember_coordinate_action(0,value,expressions,{},plan);
         }
+        if(plan->available)return plan->apply(rt,value);
     }
     return Resident(act(rt,action(expression,value.cols),materialize(rt,value)));
 }
 Resident Context::kraus(const std::vector<Expr>& expressions,const Resident& value) {
-    if(expressions.empty()) throw std::invalid_argument("empty Kraus group");
+    if(expressions.empty())throw std::invalid_argument("empty Kraus group");
     ContextTransaction lock(*this,expressions);auto& rt=*runtime;
     const auto target=expressions.front()->target.numeric_dim();
-    if(value.compact()) {
-        auto proof=structure::kraus_relation(expressions,value.support());
-        if(proof&&!proof->unknown) {
-            SparseEntries entries;bool known=true;
-            for(const auto& expr:expressions) {
-                auto coords=structure::sparse_coordinates(expr,[&](const Expr& x){return scalar(x);});
-                if(!coords) {known=false;break;}
-                std::map<std::size_t,std::vector<std::pair<std::size_t,Complex>>> columns;
-                for(const auto& e:*coords) columns[e.first.second].emplace_back(e.first.first,e.second);
-                for(std::size_t k=0;k<value.size()&&known;++k) {
-                    auto p=value.coordinates->positions[k];auto& left=columns[p%value.rows];auto& right=columns[p/value.rows];
-                    if(left.size()*right.size()+entries.size()>4*structure::coordinate_capacity) {known=false;break;}
-                    for(const auto& a:left) for(const auto& b:right) entries[{a.first+target*b.first,k}]+=a.second*std::conj(b.second);
+    if(value.compact()){
+        auto plan=coordinate_action(1,value,expressions);
+        if(!plan){
+            auto prepare=[&]() -> std::shared_ptr<CoordinateAction> {
+                auto proof=structure::kraus_relation(expressions,value.support());
+                if(!proof||proof->unknown)return {};
+                SparseEntries entries;
+                for(const auto& expr:expressions){
+                    auto coords=structure::sparse_coordinates(expr,[&](const Expr& x){return scalar(x);});
+                    if(!coords)return {};
+                    std::map<std::size_t,std::vector<std::pair<std::size_t,Complex>>> columns;
+                    for(const auto& e:*coords)columns[e.first.second].emplace_back(e.first.first,e.second);
+                    for(std::size_t k=0;k<value.size();++k){
+                        auto p=value.coordinates->positions[k];auto& left=columns[p%value.rows];auto& right=columns[p/value.rows];
+                        if(left.size()*right.size()+entries.size()>4*structure::coordinate_capacity)return {};
+                        for(const auto& a:left)for(const auto& b:right)entries[{a.first+target*b.first,k}]+=a.second*std::conj(b.second);
+                    }
                 }
-                if(!known) break;
-            }
-            if(known) return coordinate_action(rt,value,entries,positions(proof,target),target,target);
+                return prepare_coordinate_action(rt,value,entries,positions(proof,target),target,target);
+            };
+            plan=prepare();if(!plan)plan=std::make_shared<CoordinateAction>();
+            remember_coordinate_action(1,value,expressions,{},plan);
         }
+        if(plan->available)return plan->apply(rt,value);
     }
     std::vector<Resident> contributions;
     auto full=materialize(rt,value);
-    for(const auto& expr:expressions) {
+    for(const auto& expr:expressions){
         auto a=act(rt,action(expr,full.cols),full);
         auto b=runtime_ops::transform(rt,a,true,true);
         auto c=act(rt,action(expr,b.cols),b);
@@ -537,12 +615,16 @@ Resident Context::partial_trace(const Resident& input,const Space& space,const S
         cache.emplace(index,pair);return pair;
     };
     if(data.compact()) {
+        const std::vector<Space> spaces{space,kept,discarded};
+        if(auto plan=coordinate_action(2,data,{},spaces))return plan->apply(rt,data);
         SparseEntries entries;std::set<Index> selected;
         for(std::size_t k=0;k<data.size();++k) {
             auto p=data.coordinates->positions[k];auto a=split(p%dimension),b=split(p/dimension);
             if(a.second==b.second) {auto q=a.first+out*b.first;entries[{q,k}]=1.;selected.insert(q);}
         }
-        return coordinate_action(rt,data,entries,std::vector<Index>(selected.begin(),selected.end()),out,out);
+        auto plan=prepare_coordinate_action(rt,data,entries,std::vector<Index>(selected.begin(),selected.end()),out,out);
+        remember_coordinate_action(2,data,{},spaces,plan);
+        return plan->apply(rt,data);
     }
     const auto plan=trace_indices(space,kept,discarded,false);
     return Resident(runtime_ops::partial_sum(rt,data.values,plan.values,out,out,discarded.numeric_dim()));
@@ -580,8 +662,12 @@ StateStorageInfo state_storage_info(const Expr& expression) {
             if(arrays.insert(leaf->data.values.storage.get()).second) {
                 info.resident_elements+=leaf->data.size();info.resident_bytes+=leaf->data.size()*(leaf->context->runtime->fp32?8:16);
             }
-            if(leaf->data.coordinates&&coordinates.insert(leaf->data.coordinates.get()).second)
-                info.coordinate_bytes+=sizeof(Coordinates)+leaf->data.coordinates->positions.capacity()*sizeof(Index);
+            if(leaf->data.coordinates) {
+                if(coordinates.insert(leaf->data.coordinates.get()).second)
+                    info.coordinate_bytes+=leaf->data.coordinates->storage_bytes();
+                // Its prepared shape geometry already owns this relation.
+                proofs.insert(leaf->data.support().get());
+            }
             if(leaf->proof&&proofs.insert(leaf->proof.get()).second)
                 info.coordinate_bytes+=sizeof(algebra::CoordinateRelation)+leaf->proof->entries.capacity()*sizeof(algebra::Coordinate);
         } else if(auto leaf=std::dynamic_pointer_cast<const algebra::DenseLeaf>(expr->leaf))

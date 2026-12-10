@@ -28,8 +28,9 @@ public:
     Array columns(const Array& value,std::shared_ptr<Context> owner);
     Array matrix(bool retain=true);
     algebra::Expr solve(const algebra::Expr& rhs);
-    std::string key()const;
+    const std::string& key()const;
 private:
+    mutable std::string cache_key_;
     Array materialize();
 };
 std::shared_ptr<MapPlan> prepare_map(const algebra::MapPtr& bound,const Contexts& owners,

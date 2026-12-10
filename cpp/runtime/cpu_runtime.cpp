@@ -421,6 +421,26 @@ public:
         });
     }
 
+    void conjugate_gather(Array& out,const Array& a,const Indices& ix) override {
+        require(out.size()==ix.size,"gather index count mismatch");
+        write(out,is_complex(a),overlaps(out,a),[&](auto* dest){
+            using T=std::remove_pointer_t<decltype(dest)>;
+            const auto src=input(a);
+            const auto& items=index_data(ix);
+            for(std::size_t i=0;i<out.size();++i){
+                const auto index=items[i];
+                dest[i]=index<0?T{}:conj(src.template get<T>(checked_index(index,a.size())));
+            }
+        });
+    }
+
+    Complex indexed_sum(const Array& a,const Indices& ix) override {
+        const auto src=input(a);
+        Complex result{};
+        for(auto i:index_data(ix))if(i>=0)result+=src.template get<Complex>(checked_index(i,a.size()));
+        return result;
+    }
+
     void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
                    std::size_t rows, const Indices& order) override {
         require(in.cols == out.cols && src <= in.rows && rows <= in.rows - src &&

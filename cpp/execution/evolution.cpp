@@ -12,6 +12,11 @@ namespace hb::execution {
 using algebra::Expr;
 using algebra::Space;
 namespace {
+struct AccountTrajectorySelection {
+    std::shared_ptr<ProductTrajectory> owner;
+    std::shared_ptr<Kernel> kernel;
+    ~AccountTrajectorySelection(){if(owner)owner->account_kernel(kernel.get());}
+};
 std::vector<std::pair<double,double>> intervals(const EvolutionOptions& options) {
     if(!options.segments.empty()) return options.segments;
     return options.duration?std::vector<std::pair<double,double>>{{options.start,options.duration}}:
@@ -31,11 +36,14 @@ std::vector<Index> amplitude_positions(const algebra::CoordinateRelationPtr& rel
         if(ij.second) throw std::invalid_argument("ket support has more than one column");
         positions.push_back(ij.first);
     }
-    std::sort(positions.begin(),positions.end());return positions;
+    // CoordinateRelation entries are already unique and lexicographically
+    // ordered; a ket has only column zero, so their row order is canonical.
+    return positions;
 }
-std::size_t compact_budget(const PreparedModel& model) {
+std::size_t compact_budget(PreparedModel& model) {
+    if(model.compact_storage_budget)return *model.compact_storage_budget;
     const auto item=model.full->context->runtime->fp32?8u:16u;
-    if(model.components.empty()) return std::numeric_limits<std::size_t>::max();
+    if(model.components.empty())return *(model.compact_storage_budget=std::numeric_limits<std::size_t>::max());
     long double bytes=model.full->space.numeric_dim()*item;
     for(const auto& component:model.components) {
         for(const auto& group:component.kernel->analysis->groups) for(const auto& term:group) {
@@ -46,7 +54,8 @@ std::size_t compact_budget(const PreparedModel& model) {
         }
         bytes+=16.L*model.full->space.numeric_dim();
     }
-    return bytes>=std::numeric_limits<std::size_t>::max()?std::numeric_limits<std::size_t>::max():std::size_t(bytes);
+    model.compact_storage_budget=bytes>=std::numeric_limits<std::size_t>::max()?std::numeric_limits<std::size_t>::max():std::size_t(bytes);
+    return *model.compact_storage_budget;
 }
 }
 Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool positive,const Space& space,
@@ -55,7 +64,7 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
     ContextTransaction transaction(*context,h,l,state);
     auto model=prepare_model(context,space,h,l);
     const auto& bound_h=model->full->coherent;const auto& bound_l=model->full->channels;
-    if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe)) return result;
+    if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe,true,model)) return result;
     auto stages=intervals(options);auto proof=structure::expression_support(state);
     const bool single=storage_info(state).single_history;
     validate_expression(*context,state,pure,positive);
@@ -76,6 +85,10 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
         auto positions=amplitude_positions(proof);
         auto compact=(!sample||!rt.fp32)&&!positions.empty()&&positions.size()<space.numeric_dim()
             ?model->full->restricted(positions,compact_budget(*model)):std::shared_ptr<Kernel>{};
+        // The transaction and Runtime lock outlive this guard, including an
+        // exception. A reused local waiting flow can grow its retained
+        // endpoints even when the current state is no longer a product sum.
+        AccountTrajectorySelection account{model->full->product_trajectory,compact?compact:model->full};
         if(compact) {
             auto values=gather(rt,data,positions,positions.size());
             for(const auto& stage:stages) {
@@ -95,13 +108,14 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
         for(const auto& stage:stages) data=normalize(Resident(model->sample(materialize(rt,data),solver(options,stage.first,stage.second),true,uniform,observe)));
         proof={};
     } else {
-        proof=structure::union_relation(proof,structure::adjoint_relation(proof));
+        proof=structure::hermitian_relation(proof);
         auto coordinates=effective_density_coordinates(space,bound_h,bound_l,proof);
         auto plan=prepare_density(model,coordinates);
         for(const auto& stage:stages) {
             auto values=coordinates->pack(rt,data,false);
             auto result=plan->apply(values,solver(options,stage.first,stage.second));
-            data=normalize(retained(rt,result,coordinates->selection,space.numeric_dim(),space.numeric_dim()));
+            data=normalize(retained(rt,result,coordinates->selection,space.numeric_dim(),space.numeric_dim(),
+                                    !plan->retains_coordinates()));
         }
         proof=coordinates->support();
     }
@@ -113,14 +127,15 @@ Expr evolve_linear(std::shared_ptr<Context> context,const Expr& state,const Spac
     if(stages.empty()) return context->transfer(state);
     ContextTransaction transaction(*context,h,l,state);
     auto model=prepare_model(context,space,h,l);
-    if(auto result=try_product_evolution(context,state,false,false,space,model->full->coherent,model->full->channels,options,false,silent,{},{},false)) return result;
+    if(auto result=try_product_evolution(context,state,false,false,space,model->full->coherent,model->full->channels,options,false,silent,{},{},false,model)) return result;
     auto proof=structure::expression_support(state);
     auto coordinates=effective_density_coordinates(space,model->full->coherent,model->full->channels,proof,silent);
     auto plan=prepare_density(model,coordinates,silent);
     auto data=context->resident(state);auto& rt=*context->runtime;std::lock_guard lock(rt.mutex);
     auto values=coordinates->pack(rt,data,false);
     for(const auto& stage:stages) values=plan->apply(values,solver(options,stage.first,stage.second));
-    data=retained(rt,values,coordinates->selection,space.numeric_dim(),space.numeric_dim());
+    data=retained(rt,values,coordinates->selection,space.numeric_dim(),space.numeric_dim(),
+                  !plan->retains_coordinates());
     return context->buffer(data,space,space,false,false,storage_info(state).single_history,coordinates->support());
 }
 } // namespace hb::execution

@@ -149,7 +149,7 @@ std::vector<IndependentTerms> independent_terms(const Space&space,const std::vec
 // shortcut. It never combines different output channels as amplitudes.
 std::optional<ExactOperatorModes> LindbladAnalysis::exact_drift_terms() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);if(drift_read_)return drift_;drift_read_=true;
-    AnalysisTimer timer{mutex_,counters_,"exact_local_proof_ns"};
+    AnalysisTimer timer{mutex_,counters_,"exact_local_proof_ns",&retained_bytes_};
     try {
         ProofBudget budget;budget.entries=coordinate_capacity/4;
         ExactOperatorModes result;
@@ -200,7 +200,7 @@ std::optional<ExactOperatorModes> LindbladAnalysis::exact_drift_terms() const {
         }
         for(const auto&[key,z]:loss){const auto&[w,right,left]=key;auto action=binary_expression("compose",adjoint_expression(actions[right]),actions[left]);result[w].push_back({z,action});}
         for(auto it=result.begin();it!=result.end();)if(it->second.empty())it=result.erase(it);else ++it;
-        drift_=std::move(result);return drift_;
+        drift_=std::move(result);account_drift_storage();return drift_;
     }catch(const Unproved&){return {};}catch(const UnsupportedScalar&){return {};}
 }
 } // namespace hb::structure

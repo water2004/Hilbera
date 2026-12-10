@@ -137,6 +137,36 @@ def test_local_loss_proof_owns_shared_nodes_and_is_safe_to_prepare_concurrently(
     assert diagnostics.get("exact_coordinate_proof_ns_calls", 0) == 0
 
 
+def test_retained_analysis_metadata_accounts_for_lazy_proofs_once():
+    a, b = _space(16), _space(17)
+    model = hb.coherent(hb.zero(a & b))
+    model += hb.dissipator(hb.operator(np.diag(np.arange(16)), source=a))
+    model += hb.dissipator(hb.operator(np.diag(np.arange(17)), source=b))
+    bound = model._on(a & b)
+    analysis = hb._core.LindbladAnalysis(
+        bound.space._native, [e._native for e in bound._coherent_terms],
+        [e._native for e in bound._collapse_terms])
+    key = "analysis_metadata_bytes_estimate"
+    initial = analysis.diagnostics[key]
+    assert initial > 0
+    assert analysis.exact_drift_terms() is not None
+    with_drift = analysis.diagnostics[key]
+    assert with_drift > initial
+    factors = analysis.factor_modes()
+    assert len(factors) == 2
+    for axes, modes in factors:
+        assert axes in ([0], [1])
+        dimension = (16, 17)[axes[0]]
+        assert modes == {0: {(i, i): -.5*i*i for i in range(1, dimension)}}
+    complete = analysis.diagnostics[key]
+    # The retained factor tables alone contain 31 coordinate pairs and
+    # complex doubles. Map links, frequencies and vector capacities add more.
+    assert complete - with_drift >= 31 * (2*8 + 16)
+    assert analysis.factor_modes() == factors
+    assert analysis.exact_drift_terms() is not None
+    assert analysis.diagnostics[key] == complete
+
+
 def test_large_required_coordinate_indices_are_not_retained_in_the_cache():
     from hilbera.numerics.coordinates import export_array, upload_array
 

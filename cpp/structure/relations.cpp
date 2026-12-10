@@ -11,11 +11,13 @@
 #include <unordered_set>
 
 namespace hb::algebra {
-CoordinateRelation::CoordinateRelation(std::vector<Coordinate> values):entries(std::move(values)) {
-    std::sort(entries.begin(),entries.end());
-    entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+namespace {
+std::vector<Coordinate> canonical_relation(std::vector<Coordinate> values) {
+    if(!std::is_sorted(values.begin(),values.end()))std::sort(values.begin(),values.end());
+    values.erase(std::unique(values.begin(),values.end()),values.end());
+    return values;
 }
-std::size_t CoordinateRelation::hash() const noexcept {
+std::size_t relation_hash(bool unknown,const std::vector<Coordinate>& entries) {
     std::size_t result=unknown?0x6f3de269u:0x8d12a67bu;
     for(const auto& [i,j]:entries) {
         result^=i+0x9e3779b9u+(result<<6)+(result>>2);
@@ -23,7 +25,13 @@ std::size_t CoordinateRelation::hash() const noexcept {
     }
     return result;
 }
-bool CoordinateRelation::operator==(const CoordinateRelation& other) const { return unknown==other.unknown && entries==other.entries; }
+}
+CoordinateRelation::CoordinateRelation(bool full):unknown(full),hash_(relation_hash(full,entries)) {}
+CoordinateRelation::CoordinateRelation(std::vector<Coordinate> values)
+    :unknown(false),entries(canonical_relation(std::move(values))),hash_(relation_hash(false,entries)) {}
+bool CoordinateRelation::operator==(const CoordinateRelation& other) const {
+    return this==&other || (hash_==other.hash_ && unknown==other.unknown && entries==other.entries);
+}
 }
 
 namespace hb::structure {
@@ -227,8 +235,31 @@ RelationPtr unknown_relation(){static const auto result=std::make_shared<const R
 RelationPtr empty_relation(){static const auto result=std::make_shared<const Relation>(false);return result;}
 RelationPtr finite_relation(std::vector<Coordinate> entries,Index limit){if(entries.empty())return empty_relation();if(entries.size()>limit)return unknown_relation();return std::make_shared<const Relation>(std::move(entries));}
 RelationPtr union_relation(const RelationPtr&a,const RelationPtr&b,Index limit){if(full(a)||full(b))return unknown_relation();std::vector<Coordinate> out;out.reserve(std::min(limit,a->entries.size()+b->entries.size()));std::set_union(a->entries.begin(),a->entries.end(),b->entries.begin(),b->entries.end(),std::back_inserter(out));return finite_relation(std::move(out),limit);}
-RelationPtr intersect_relation(const RelationPtr&a,const RelationPtr&b){if(full(a))return b;if(full(b))return a;std::vector<Coordinate> out;std::set_intersection(a->entries.begin(),a->entries.end(),b->entries.begin(),b->entries.end(),std::back_inserter(out));return finite_relation(std::move(out));}
+RelationPtr intersect_relation(const RelationPtr&a,const RelationPtr&b){if(full(a))return b;if(full(b)||a==b||*a==*b)return a;std::vector<Coordinate> out;std::set_intersection(a->entries.begin(),a->entries.end(),b->entries.begin(),b->entries.end(),std::back_inserter(out));if(out.size()==a->entries.size())return a;if(out.size()==b->entries.size())return b;return finite_relation(std::move(out));}
 RelationPtr adjoint_relation(const RelationPtr&p){if(full(p))return unknown_relation();std::vector<Coordinate> out;out.reserve(p->entries.size());for(const auto&[i,j]:p->entries)out.emplace_back(j,i);return finite_relation(std::move(out));}
+RelationPtr hermitian_relation(const RelationPtr& input) {
+    if(full(input))return unknown_relation();
+    struct Entry { RelationPtr input,result;std::size_t bytes; };
+    static std::mutex mutex;
+    static std::deque<Entry> cache;
+    static std::size_t retained=0;
+    {
+        std::lock_guard lock(mutex);
+        for(const auto& entry:cache)if(entry.input==input||*entry.input==*input)return entry.result;
+    }
+    auto dual=adjoint_relation(input);
+    auto result=*dual==*input?input:union_relation(input,dual);
+    const auto bytes=sizeof(Entry)+2*sizeof(Relation)+(input->entries.capacity()+result->entries.capacity())*sizeof(Coordinate);
+    constexpr std::size_t budget=16u<<20;
+    if(bytes<=budget){
+        std::lock_guard lock(mutex);
+        while(!cache.empty()&&(cache.size()>=128||retained+bytes>budget)){
+            retained-=cache.front().bytes;cache.pop_front();
+        }
+        cache.push_back({input,result,bytes});retained+=bytes;
+    }
+    return result;
+}
 RelationPtr compose_relation(const RelationPtr&a,const RelationPtr&b,Index rows,Index,Index columns,Index limit){
     if(empty(a)||empty(b))return empty_relation();if(full(a)&&full(b))return unknown_relation();
     if(full(a)){std::set<Index> cols;for(const auto&[i,j]:b->entries)cols.insert(j);if(cols.size()==columns||product_exceeds(rows,cols.size(),limit))return unknown_relation();return rectangle(range(rows),{cols.begin(),cols.end()},limit);}
@@ -261,22 +292,39 @@ static GeneratorRelationsPtr compute_generator_relations(const std::vector<Expr>
     for(const auto&channel:result->channels){std::map<Index,std::set<Index>> coarse;for(const auto&[i,targets]:channel){Index source=result->component_of.count(i)?result->component_of.at(i):i;for(auto j:targets)coarse[source].insert(result->component_of.count(j)?result->component_of.at(j):j);}result->component_channels.push_back(adjacency(coarse));}
     result->components_known=true;return result;
 }
-GeneratorRelationsPtr generator_relations(const std::vector<Expr>& coherent,const std::vector<Expr>& channels) {
+namespace {
+struct GeneratorRelationCache : std::enable_shared_from_this<GeneratorRelationCache> {
     struct Entry {
         std::vector<std::uint64_t> coherent,channels;
         std::vector<std::weak_ptr<const Expression>> owners;
         GeneratorRelationsPtr value;
-        std::size_t bytes;
+        std::size_t base_bytes,bytes;
     };
-    static std::mutex mutex;
-    static std::deque<Entry> cache;
-    static std::size_t retained=0;
+    std::mutex mutex;
+    std::deque<Entry> cache;
+    std::size_t retained=0;
+    void trim(){
+        while(!cache.empty()&&(cache.size()>64||retained>16u*1024*1024)){
+            retained-=cache.front().bytes;cache.pop_front();
+        }
+    }
+    void changed(const GeneratorRelations* value,std::size_t additional){
+        std::lock_guard lock(mutex);
+        for(auto& entry:cache)if(entry.value.get()==value){
+            retained-=entry.bytes;entry.bytes=entry.base_bytes+additional;retained+=entry.bytes;trim();return;
+        }
+    }
+};
+}
+GeneratorRelationsPtr generator_relations(const std::vector<Expr>& coherent,const std::vector<Expr>& channels) {
+    static const auto pool=std::make_shared<GeneratorRelationCache>();
+    auto& cache=pool->cache;auto& retained=pool->retained;
     std::vector<std::uint64_t> h,l;
     std::vector<std::weak_ptr<const Expression>> owners;
     for(const auto& e:coherent){h.push_back(e->id);owners.emplace_back(e);}
     for(const auto& e:channels){l.push_back(e->id);owners.emplace_back(e);}
     {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(pool->mutex);
         for(auto it=cache.begin();it!=cache.end();) {
             bool expired=false;for(const auto& owner:it->owners) expired=expired||owner.expired();
             if(expired){retained-=it->bytes;it=cache.erase(it);continue;}
@@ -287,9 +335,13 @@ GeneratorRelationsPtr generator_relations(const std::vector<Expr>& coherent,cons
     auto value=compute_generator_relations(coherent,channels);
     std::size_t bytes=128+(h.size()+l.size())*32+(value?value->entries*64:0);
     if(bytes<=16u*1024*1024) {
-        std::lock_guard lock(mutex);
-        while(!cache.empty()&&(cache.size()>=64||retained+bytes>16u*1024*1024)){retained-=cache.front().bytes;cache.pop_front();}
-        cache.push_back({std::move(h),std::move(l),std::move(owners),value,bytes});retained+=bytes;
+        std::lock_guard lock(pool->mutex);
+        if(value){
+            std::weak_ptr<GeneratorRelationCache> owner=pool;
+            const auto* pointer=value.get();
+            value->closure_storage_changed=[owner,pointer](std::size_t size){if(auto pool=owner.lock())pool->changed(pointer,size);};
+        }
+        cache.push_back({std::move(h),std::move(l),std::move(owners),value,bytes,bytes});retained+=bytes;pool->trim();
     }
     return value;
 }
@@ -305,11 +357,44 @@ RelationPtr density_closure(const GeneratorRelationsPtr&r,const RelationPtr&init
     while(!pending.empty()){auto[i,j]=pending.back();pending.pop_back();for(Index channel=0;channel<r->component_channels.size();++channel){if(std::find(silent.begin(),silent.end(),channel)!=silent.end())continue;const auto&a=destinations(r->component_channels[channel],i),&b=destinations(r->component_channels[channel],j);if(product_exceeds(a.size(),b.size(),4*coordinate_capacity-work))return unknown_relation();work+=1+a.size()*b.size();if(work>4*coordinate_capacity)return unknown_relation();for(auto k:a)for(auto l:b)if(reached.emplace(k,l).second){if(product_exceeds(size(k),size(l),coordinate_capacity-retained))return unknown_relation();retained+=size(k)*size(l);if(retained>=full_size)return unknown_relation();pending.emplace_back(k,l);}}}
     std::vector<Coordinate> result;result.reserve(retained);for(const auto&[i,j]:reached){auto a=r->members.find(i),b=r->members.find(j);const std::vector<Index> singleton_a{i},singleton_b{j};const auto&aa=a==r->members.end()?singleton_a:a->second;const auto&bb=b==r->members.end()?singleton_b:b->second;for(auto k:aa)for(auto l:bb)result.emplace_back(k,l);}return finite_relation(std::move(result));
 }
-RelationPtr amplitude_closure(Index dimension,const RelationPtr&initial,const std::vector<Adjacency>&relations){
+namespace {
+template<class RelationAt>
+RelationPtr amplitude_reachability(Index dimension,const RelationPtr&initial,std::size_t count,RelationAt relation){
     if(full(initial)||initial->entries.size()>=dimension)return unknown_relation();std::set<Index> reached;for(const auto&[i,j]:initial->entries)reached.insert(i);std::vector<Index> pending(reached.begin(),reached.end());Index work=0;
-    while(!pending.empty()){Index i=pending.back();pending.pop_back();for(const auto&r:relations){const auto&targets=destinations(r,i);work+=1+targets.size();if(work>4*coordinate_capacity)return unknown_relation();for(auto j:targets)if(reached.insert(j).second)pending.push_back(j);if(reached.size()>=dimension)return unknown_relation();}}
+    while(!pending.empty()){Index i=pending.back();pending.pop_back();for(std::size_t k=0;k<count;++k){const auto&targets=destinations(relation(k),i);work+=1+targets.size();if(work>4*coordinate_capacity)return unknown_relation();for(auto j:targets)if(reached.insert(j).second)pending.push_back(j);if(reached.size()>=dimension)return unknown_relation();}}
     std::vector<Coordinate> result;result.reserve(reached.size());for(auto i:reached)result.emplace_back(i,0);return finite_relation(std::move(result));
 }
-RelationPtr amplitude_closure(const GeneratorRelationsPtr&r,Index dimension,const RelationPtr&initial){if(!r)return unknown_relation();auto all=r->channels;all.insert(all.begin(),r->drift);return amplitude_closure(dimension,initial,all);}
+}
+RelationPtr amplitude_closure(Index dimension,const RelationPtr&initial,const std::vector<Adjacency>&relations){
+    return amplitude_reachability(dimension,initial,relations.size(),[&](std::size_t k)->const Adjacency&{return relations[k];});
+}
+RelationPtr amplitude_closure(const GeneratorRelationsPtr&r,Index dimension,const RelationPtr&initial){
+    if(!r||full(initial)||initial->entries.size()>=dimension)return unknown_relation();
+    {
+        std::lock_guard lock(r->closure_mutex);
+        for(const auto& entry:r->amplitude_closures)
+            if(entry.dimension==dimension&&(entry.input==initial||*entry.input==*initial))return entry.result;
+    }
+    auto result=amplitude_reachability(dimension,initial,r->channels.size()+1,
+        [&](std::size_t k)->const Adjacency&{return k?r->channels[k-1]:r->drift;});
+    const auto cost=sizeof(GeneratorRelations::AmplitudeClosure)
+        +(initial->entries.capacity()+result->entries.capacity())*sizeof(Coordinate);
+    constexpr std::size_t limit=1u<<20;
+    if(cost<=limit){
+        std::lock_guard lock(r->closure_mutex);
+        for(const auto& entry:r->amplitude_closures)
+            if(entry.dimension==dimension&&(entry.input==initial||*entry.input==*initial))return entry.result;
+        while(!r->amplitude_closures.empty()&&(r->amplitude_closures.size()>=32||r->closure_bytes+cost>limit)){
+            r->closure_bytes-=r->amplitude_closures.front().bytes;r->amplitude_closures.erase(r->amplitude_closures.begin());
+        }
+        r->amplitude_closures.push_back({dimension,initial,result,cost});r->closure_bytes+=cost;
+        auto retained=[&]{return r->closure_bytes+(r->amplitude_closures.capacity()-r->amplitude_closures.size())*sizeof(GeneratorRelations::AmplitudeClosure);};
+        while(!r->amplitude_closures.empty()&&retained()>limit){
+            r->closure_bytes-=r->amplitude_closures.front().bytes;r->amplitude_closures.erase(r->amplitude_closures.begin());
+        }
+        if(r->closure_storage_changed)r->closure_storage_changed(retained());
+    }
+    return result;
+}
 std::vector<std::vector<Index>> support_components(const std::vector<std::vector<Index>>&supports){UnionFind uf;for(const auto&axes:supports)if(!axes.empty()){uf.root(axes[0]);for(auto i:axes)uf.join(axes[0],i);}std::map<Index,std::vector<Index>> groups;for(const auto&[i,p]:uf.parent)groups[uf.root(i)].push_back(i);std::vector<std::vector<Index>> result;for(auto&[i,rows]:groups)result.push_back(std::move(rows));std::sort(result.begin(),result.end());return result;}
 } // namespace hb::structure

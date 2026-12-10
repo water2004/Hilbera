@@ -243,15 +243,26 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
             plans.append((prepared, coordinates, plan))
         assert generator is _core.prepare_native(exe._native, model._native, space._native)
         assert generator.full.space == op_map.source._native == op_map.target._native
+        plan_bytes = sum(plan.storage_bytes for _, _, plan in plans)
     else:
         assert len(built) == 1 and built[0][0] is generator
         prepared_count = len(built)
     evolve(initial, model, 0.4, backend=backend)
     op_map @ density(initial)
     if backend == "native":
-        assert _core.density_cache_info(exe._native) == cache_info
+        retained = _core.density_cache_info(exe._native)
+        growth = sum(plan.storage_bytes for _, _, plan in plans) - plan_bytes
+        # These tiny dense flows retain their endpoints only after a repeated
+        # duration. The former byte assertion omitted that legitimate lazy
+        # payload; it must be charged without creating any additional plan.
+        assert all(plan.diagnostics["dense"] for _, _, plan in plans)
+        assert growth > 0
+        assert retained == (cache_info[0], cache_info[1] + growth)
         for prepared, coordinates, plan in plans:
             assert _core.prepare_density(prepared, coordinates, ()) is plan
+        evolve(initial, model, 0.4, backend=backend)
+        op_map @ density(initial)
+        assert _core.density_cache_info(exe._native) == retained
     else:
         assert len(built) == prepared_count
     assert isinstance(sample_evolution(initial, model, 0.4, rng=np.random.default_rng(0), backend=backend), Ket)

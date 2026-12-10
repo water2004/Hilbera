@@ -23,6 +23,11 @@ public:
     bool uses_callbacks() const noexcept { return !callbacks_.empty(); }
     const Array& registers() const noexcept { return registers_; }
     void evaluate(Runtime& rt, double time, const std::vector<ScalarCallback>& callbacks);
+    // Registers keep the scalar program's double precision on both runtimes.
+    std::size_t storage_bytes() const noexcept {
+        return instructions_.capacity()*sizeof(Instruction)+callbacks_.capacity()*sizeof(callbacks_[0])
+             +program_.size*sizeof(Instruction)+registers_.size()*sizeof(Complex);
+    }
 
 private:
     std::vector<Instruction> instructions_;

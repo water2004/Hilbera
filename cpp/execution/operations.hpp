@@ -10,6 +10,10 @@ namespace hb::execution {
 // Runtime transaction. Mathematical preparation never crosses into Python.
 double operation_tolerance(const Context&, const algebra::Space&, bool single_history = false);
 bool validated_buffer(const Context&, const algebra::Expr&);
+// Reuse the same immutable-state validation contract for array and product
+// execution. Entries are weak and scoped to the selected Runtime Context.
+bool known_valid_state(Context&, const algebra::Expr&, bool pure);
+void remember_valid_state(Context&, const algebra::Expr&, bool pure);
 void validate_expression(Context&, const algebra::Expr&, bool pure, bool positive = false);
 Resident state_resident(Context&, const algebra::Expr&, bool pure, bool positive = false);
 

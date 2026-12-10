@@ -36,6 +36,10 @@ public:
     Array coherent(const Array& state, const Options& options) const;
     Array amplitude(const Array& state, const Options& options) const;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
+    // Caller holds the Runtime transaction. Immutable borrowed actions are
+    // excluded; this reports the programs, workspace and endpoint retention.
+    std::size_t storage_bytes() const noexcept;
+    void observe_storage(std::function<void(std::size_t)> observer);
     // Column-major vectorizations of d-by-d matrices, one per column.
     // Silent channels contribute loss but no recycling. No normalization.
     Array density(const Array& state, const Options& options,
@@ -66,6 +70,13 @@ public:
 
 private:
     std::unique_ptr<LindbladEvolution> evolution_;
+    std::function<void(std::size_t)> storage_observer_;
+    mutable std::size_t observed_bytes_=0;
+    void storage_updated() const noexcept;
+    struct StorageUpdate {
+        const Generator& owner;
+        ~StorageUpdate(){owner.storage_updated();}
+    };
 };
 
 } // namespace hb

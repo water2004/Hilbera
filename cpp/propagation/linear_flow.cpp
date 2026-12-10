@@ -31,6 +31,7 @@ LinearFlow::LinearFlow(std::shared_ptr<Runtime> runtime, Array base,
 }
 
 LinearFlow::~LinearFlow() = default;
+std::size_t LinearFlow::storage_bytes() const { return sizeof(*this)+flow_->storage_bytes(); }
 
 std::optional<Array> LinearFlow::matrix(const Options& options) const {
     if (!flow_->has_exact_action())
@@ -336,6 +337,13 @@ std::optional<SparseArray> SparseFlow::constant_mode() const {
 }
 
 SparseFlow::~SparseFlow() = default;
+std::size_t SparseFlow::storage_bytes() const {
+    const auto& impl=*impl_;const auto item=impl.runtime->fp32?8:16;
+    return sizeof(*this)+sizeof(Impl)+impl.modes.capacity()*sizeof(decltype(impl.modes)::value_type)
+        +impl.frequencies.capacity()*sizeof(double)+std::size_t(impl.entries)*(item+sizeof(Index))
+        +(impl.dim+1)*impl.modes.size()*sizeof(Index)+impl.component_phases.size()*item
+        +(impl.cycle_pair?(impl.cycle_pair->coarse.size()+impl.cycle_pair->fine.size())*item:0);
+}
 
 double SparseFlow::action_work(const Options& options) const {
     const auto& impl = *impl_;

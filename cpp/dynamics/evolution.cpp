@@ -25,6 +25,13 @@ std::vector<bool> recycle_mask(std::size_t count, const std::vector<Index>& sile
 
 } // namespace
 
+std::size_t LindbladEvolution::storage_bytes() const noexcept {
+    std::size_t bytes=sizeof(*this)-sizeof(kernel)+kernel.storage_bytes()
+        +endpoints.capacity()*sizeof(Endpoint)+retained_bytes;
+    for(const auto& endpoint:endpoints)bytes+=(endpoint.recycle.capacity()+7)/8;
+    return bytes;
+}
+
 bool LindbladEvolution::wants_propagator(const Action& action, std::size_t columns, const Clock& clock) {
     const auto d = kernel.dimension();
     if (!d)
@@ -164,6 +171,16 @@ Generator::Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> 
 
 Generator::~Generator() = default;
 
+std::size_t Generator::storage_bytes() const noexcept {return sizeof(*this)+evolution_->storage_bytes();}
+void Generator::observe_storage(std::function<void(std::size_t)> observer){
+    storage_observer_=std::move(observer);observed_bytes_=0;storage_updated();
+}
+void Generator::storage_updated() const noexcept {
+    if(!storage_observer_)return;
+    const auto bytes=storage_bytes();
+    if(bytes!=observed_bytes_){observed_bytes_=bytes;storage_observer_(bytes);}
+}
+
 Array Generator::coherent(const Array& state, const Options& options) const {
     auto& impl = *evolution_;
     auto& kernel = impl.kernel;
@@ -171,6 +188,7 @@ Array Generator::coherent(const Array& state, const Options& options) const {
     if (!state.rows || (kernel.dimension() && state.rows != kernel.dimension()))
         throw std::invalid_argument("coherent propagation requires d-by-columns input");
     std::lock_guard lock(kernel.rt().mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     check_finite(kernel.rt(), state);
     return impl.deterministic(state, clock, GeneratorMode::coherent, {});
@@ -183,6 +201,7 @@ Array Generator::amplitude(const Array& state, const Options& options) const {
     if (!state.rows || (kernel.dimension() && state.rows != kernel.dimension()))
         throw std::invalid_argument("amplitude propagation requires d-by-columns input");
     std::lock_guard lock(kernel.rt().mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     check_finite(kernel.rt(), state);
     return impl.deterministic(state, clock, GeneratorMode::no_jump, {});
@@ -202,6 +221,7 @@ Array Generator::density(const Array& state, const Options& options, const std::
         throw std::invalid_argument("density propagation requires d*d-by-columns input");
     const auto recycle = recycle_mask(kernel.channel_count(), silent);
     std::lock_guard lock(kernel.rt().mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     check_finite(kernel.rt(), state);
     return impl.deterministic(state, clock, GeneratorMode::density, recycle);
@@ -213,6 +233,7 @@ std::optional<Array> Generator::density_matrix(const Options& options, const std
     const Clock clock(options, rt);
     const auto recycle = recycle_mask(kernel.channel_count(), silent);
     std::lock_guard lock(rt.mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     LindbladKernel::Action action(kernel, GeneratorMode::density, true, recycle);
     if (!kernel.dimension() || !action.constant())
@@ -263,6 +284,7 @@ Array Generator::density_projected(const Array& state, const Options& options,
         throw std::invalid_argument("active indices must be distinct full density coordinates");
 
     std::lock_guard lock(rt.mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     check_finite(rt, state);
     if (!state.cols || clock.duration == 0 || !kernel.dimension())

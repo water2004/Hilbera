@@ -25,6 +25,7 @@ public:
     bool has_exact_action() const noexcept { return modes.empty() || has_feed(); }
     double bandwidth() const noexcept { return fastest; }
     const std::vector<double>& angular_frequencies() const noexcept { return frequencies; }
+    std::size_t storage_bytes() const;
 
     // Only a caller with a proof of contractivity requests the amplitude spectrum.
     void allow_contractive_spectrum();
@@ -69,7 +70,10 @@ private:
     RecentDurations constant_durations;
     bool allow_spectrum = false, evaluated_duration = false;
     std::optional<SpectralAmplitude> amplitude_spectrum;
+    std::size_t prepared_bytes_=0,cached_bytes_=0;
 
+    void account_prepared_storage();
+    std::size_t endpoint_bytes(const Endpoint&) const;
     void prepare_feed(const std::vector<Complex>& drift);
     void set_feed_indices(const std::vector<Index>& inputs, const std::vector<Index>& outputs);
     Endpoint endpoint(double duration, bool retain, double spectral_budget);

@@ -11,29 +11,34 @@
 
 namespace hb::execution {
 namespace {
-std::size_t coordinate_hash(const std::vector<Index>& indices) {
-    std::size_t h = indices.size();
-    for (auto i : indices) h ^= std::hash<Index>{}(i) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    return h;
-}
-void check_indices(const std::vector<Index>& indices, std::size_t area) {
-    if ((!indices.empty() && (indices.front() < 0 || std::size_t(indices.back()) >= area)) ||
-        std::adjacent_find(indices.begin(), indices.end(), std::greater_equal<Index>()) != indices.end())
-        throw std::invalid_argument("invalid exact coordinate storage");
-}
-std::vector<Index> selection(const Resident& data, const std::vector<Index>& requested) {
-    if (!data.compact()) return requested;
-    const auto& stored = data.coordinates->positions;
-    std::vector<Index> result;
-    result.reserve(requested.size());
-    for (auto i : requested) {
-        auto found = std::lower_bound(stored.begin(), stored.end(), i);
-        result.push_back(found == stored.end() || *found != i ? -1 : found - stored.begin());
-    }
-    return result;
-}
+constexpr std::size_t geometry_budget=16u<<20;
 bool same_coordinates(const CoordinatePtr& a, const CoordinatePtr& b) {
     return a == b || (a && b && a->hash == b->hash && a->positions == b->positions);
+}
+std::vector<std::vector<Index>> connected_rows(const Coordinates& coordinates,std::size_t dimension) {
+    coordinates.check(checked_area(dimension,dimension),false);
+    std::map<Index,Index> parents;
+    auto root=[&](Index i) {
+        auto found=parents.emplace(i,i).first;
+        while(found->second!=i) {
+            auto next=parents.find(found->second);
+            found->second=next->second;i=found->second;found=parents.find(i);
+        }
+        return i;
+    };
+    for(auto p:coordinates.positions)parents[root(p%dimension)]=root(p/dimension);
+    std::map<Index,std::vector<Index>> groups;
+    for(const auto& pair:parents)groups[root(pair.first)].push_back(pair.first);
+    std::vector<std::vector<Index>> result;
+    result.reserve(groups.size());
+    for(auto& pair:groups)result.push_back(std::move(pair.second));
+    std::sort(result.begin(),result.end());
+    return result;
+}
+std::size_t block_entries(const std::vector<std::vector<Index>>& rows) {
+    std::size_t size=0;
+    for(const auto& block:rows)size+=checked_area(block.size(),block.size());
+    return size;
 }
 } // namespace
 
@@ -46,9 +51,142 @@ std::size_t checked_area(std::size_t rows, std::size_t cols) {
     return area;
 }
 Coordinates::Coordinates(std::vector<Index> positions)
-    : positions(std::move(positions)), hash(coordinate_hash(this->positions)) {}
+    :Coordinates(std::move(positions),{},0,0) {}
+Coordinates::Coordinates(std::vector<Index> positions,std::weak_ptr<const Coordinates> transpose_origin,
+                         std::size_t rows,std::size_t cols)
+    : index_plan(std::make_shared<const IndexPlan>(std::move(positions))),
+      positions(index_plan->positions),hash(index_plan->hash),
+      canonical(std::adjacent_find(this->positions.begin(),this->positions.end(),std::greater_equal<Index>())==this->positions.end()),
+      minimum(this->positions.empty()?0:*std::min_element(this->positions.begin(),this->positions.end())),
+      maximum(this->positions.empty()?-1:*std::max_element(this->positions.begin(),this->positions.end())),
+      bytes_(sizeof(*this)+sizeof(IndexPlan)+this->positions.capacity()*sizeof(Index)),
+      transpose_origin_(std::move(transpose_origin)),transpose_rows_(rows),transpose_cols_(cols) {}
+void Coordinates::check(std::size_t area,bool require_canonical) const {
+    if((require_canonical&&!canonical)||minimum<0||(maximum>=0&&std::size_t(maximum)>=area))
+        throw std::invalid_argument("invalid exact coordinate storage");
+}
 CoordinatePtr coordinate_set(std::vector<Index> positions) {
     return std::make_shared<const Coordinates>(std::move(positions));
+}
+CoordinateGeometry::CoordinateGeometry(const Coordinates& coordinates,std::size_t rows,std::size_t cols)
+    :rows(rows),cols(cols) {
+    coordinates.check(checked_area(rows,cols),false);
+    std::vector<algebra::Coordinate> pairs;
+    std::vector<Index> transposed,order(coordinates.positions.size()),diagonal_slots;
+    pairs.reserve(order.size());transposed.reserve(order.size());
+    for(std::size_t k=0;k<order.size();++k){
+        auto p=coordinates.positions[k];
+        pairs.emplace_back(std::size_t(p)%rows,std::size_t(p)/rows);
+        transposed.push_back(p/rows+cols*(p%rows));
+        if(rows==cols&&p%(rows+1)==0)diagonal_slots.push_back(k);
+    }
+    support=std::make_shared<const algebra::CoordinateRelation>(std::move(pairs));
+    std::iota(order.begin(),order.end(),Index(0));
+    std::sort(order.begin(),order.end(),[&](Index a,Index b){return transposed[a]<transposed[b];});
+    std::vector<Index> canonical;canonical.reserve(order.size());
+    for(auto i:order)canonical.push_back(transposed[i]);
+    if(canonical!=coordinates.positions)adjoint_selection=std::make_shared<const Coordinates>(
+        std::move(canonical),coordinates.weak_from_this(),cols,rows);
+    adjoint_order=std::make_shared<const IndexPlan>(std::move(order));
+    diagonal=std::make_shared<const IndexPlan>(std::move(diagonal_slots));
+    bytes=sizeof(*this)+sizeof(algebra::CoordinateRelation)+support->entries.capacity()*sizeof(algebra::Coordinate)
+        +2*sizeof(IndexPlan)+(adjoint_order->positions.capacity()+diagonal->positions.capacity())*sizeof(Index)
+        +(adjoint_selection?adjoint_selection->storage_bytes():0);
+}
+std::shared_ptr<const CoordinateGeometry> Coordinates::geometry(std::size_t rows,std::size_t cols) const {
+    std::lock_guard lock(mutex_);
+    return geometry_locked(rows,cols);
+}
+void Coordinates::update_bytes() const {
+    bytes_.store(sizeof(*this)+sizeof(IndexPlan)+positions.capacity()*sizeof(Index)+geometry_bytes_+selection_bytes_,std::memory_order_relaxed);
+}
+std::shared_ptr<const CoordinateGeometry> Coordinates::geometry_locked(std::size_t rows,std::size_t cols) const {
+    for(const auto& entry:geometries_)if(entry->rows==rows&&entry->cols==cols)return entry;
+    auto result=std::make_shared<const CoordinateGeometry>(*this,rows,cols);
+    if(result->bytes<=geometry_budget){
+        while(!geometries_.empty()&&(geometries_.size()>=4||geometry_bytes_+result->bytes>geometry_budget)){
+            geometry_bytes_-=geometries_.front()->bytes;geometries_.erase(geometries_.begin());
+        }
+        geometries_.push_back(result);geometry_bytes_+=result->bytes;
+        update_bytes();
+    }
+    return result;
+}
+bool Coordinates::retain_geometry_growth(const std::shared_ptr<const CoordinateGeometry>& geometry,
+                                         std::size_t bytes) const {
+    if(bytes>geometry_budget || geometry->bytes>geometry_budget-bytes ||
+       std::find(geometries_.begin(),geometries_.end(),geometry)==geometries_.end())return false;
+    while(geometry_bytes_+bytes>geometry_budget){
+        auto discard=std::find_if(geometries_.begin(),geometries_.end(),[&](const auto& entry){return entry!=geometry;});
+        if(discard==geometries_.end())return false;
+        geometry_bytes_-=(*discard)->bytes;geometries_.erase(discard);
+    }
+    geometry->bytes+=bytes;geometry_bytes_+=bytes;update_bytes();return true;
+}
+CoordinateBlocks::CoordinateBlocks(const Coordinates& coordinates,std::size_t dimension)
+    :dimension(dimension),rows(connected_rows(coordinates,dimension)),complete(block_entries(rows)==coordinates.positions.size()),
+     source_(coordinates.index_plan),indices_(rows.size()),
+     bytes_(sizeof(*this)+rows.capacity()*sizeof(std::vector<Index>)+indices_.capacity()*sizeof(IndexPlanPtr)) {
+    for(const auto& block:rows)bytes_+=block.capacity()*sizeof(Index);
+}
+std::shared_ptr<const CoordinateBlocks> Coordinates::density_blocks(std::size_t dimension) const {
+    std::lock_guard lock(mutex_);
+    auto plan=geometry_locked(dimension,dimension);
+    if(plan->blocks_)return plan->blocks_;
+    auto result=std::make_shared<const CoordinateBlocks>(*this,dimension);
+    if(retain_geometry_growth(plan,result->bytes_))plan->blocks_=result;
+    return result;
+}
+IndexPlanPtr Coordinates::density_block_indices(const std::shared_ptr<const CoordinateBlocks>& blocks,
+                                                std::size_t block) const {
+    std::lock_guard lock(mutex_);
+    if(blocks->source_!=index_plan || block>=blocks->rows.size() || !canonical)
+        throw std::invalid_argument("density block does not belong to canonical coordinates");
+    if(blocks->indices_[block])return blocks->indices_[block];
+    auto found=std::find_if(geometries_.begin(),geometries_.end(),[&](const auto& entry){return entry->blocks_==blocks;});
+    const auto dimension=blocks->dimension;
+    const auto& rows=blocks->rows[block];
+    std::vector<Index> slots;slots.reserve(checked_area(rows.size(),rows.size()));
+    for(auto j:rows)for(auto i:rows){
+        const auto position=i+dimension*j;
+        auto at=std::lower_bound(positions.begin(),positions.end(),position);
+        slots.push_back(at==positions.end()||*at!=position?-1:at-positions.begin());
+    }
+    auto result=std::make_shared<const IndexPlan>(std::move(slots));
+    const auto cost=sizeof(IndexPlan)+result->positions.capacity()*sizeof(Index);
+    if(found!=geometries_.end()){
+        auto plan=*found;
+        if(retain_geometry_growth(plan,cost)){
+            blocks->indices_[block]=result;blocks->bytes_+=cost;
+        }
+    }
+    return result;
+}
+CoordinatePtr Coordinates::transposed(const CoordinateGeometry& plan) const {
+    if(plan.rows==transpose_rows_&&plan.cols==transpose_cols_)
+        if(auto origin=transpose_origin_.lock())return origin;
+    return plan.adjoint_selection?plan.adjoint_selection:shared_from_this();
+}
+IndexPlanPtr Coordinates::selection(const CoordinatePtr& requested) const {
+    std::lock_guard lock(mutex_);
+    for(const auto& entry:selections_)
+        if(entry.requested==requested->index_plan || (entry.requested->hash==requested->hash&&entry.requested->positions==requested->positions))return entry.slots;
+    std::vector<Index> slots;slots.reserve(requested->positions.size());
+    for(auto i:requested->positions){
+        auto found=std::lower_bound(positions.begin(),positions.end(),i);
+        slots.push_back(found==positions.end()||*found!=i?-1:found-positions.begin());
+    }
+    auto result=std::make_shared<const IndexPlan>(std::move(slots));
+    auto cost=sizeof(Selection)+2*sizeof(IndexPlan)+(requested->positions.capacity()+result->positions.capacity())*sizeof(Index);
+    constexpr std::size_t budget=16u<<20;
+    if(cost<=budget){
+        while(!selections_.empty()&&(selections_.size()>=8||selection_bytes_+cost>budget)){
+            selection_bytes_-=selections_.front().bytes;selections_.erase(selections_.begin());
+        }
+        selections_.push_back({requested->index_plan,result,cost});selection_bytes_+=cost;
+        update_bytes();
+    }
+    return result;
 }
 Resident::Resident(Array array) : values(std::move(array)), rows(values.rows), cols(values.cols) {
     checked_area(rows, cols);
@@ -59,7 +197,7 @@ Resident::Resident(Array array, CoordinatePtr selected, std::size_t rows, std::s
     if (coordinates) {
         if (values.size() != coordinates->positions.size() || values.cols != 1)
             throw std::invalid_argument("invalid exact coordinate storage");
-        check_indices(coordinates->positions, area);
+        coordinates->check(area);
     } else if (values.size() != area)
         throw std::invalid_argument("numerical storage does not match the mathematical shape");
 }
@@ -72,12 +210,7 @@ Resident Resident::view(std::size_t r, std::size_t c) const {
 }
 algebra::CoordinateRelationPtr Resident::support() const {
     if (!coordinates) return {};
-    auto proof = std::make_shared<algebra::CoordinateRelation>();
-    proof->unknown = false;
-    proof->entries.reserve(size());
-    for (auto i : coordinates->positions) proof->entries.emplace_back(std::size_t(i) % rows, std::size_t(i) / rows);
-    std::sort(proof->entries.begin(), proof->entries.end());
-    return proof;
+    return coordinates->geometry(rows,cols)->support;
 }
 Resident retained(Runtime& rt, Array values, CoordinatePtr positions,
                   std::size_t rows, std::size_t cols, bool select_storage) {
@@ -88,8 +221,8 @@ Resident retained(Runtime& rt, Array values, CoordinatePtr positions,
     }
     if (positions->positions.size() != values.size()) throw std::invalid_argument("coordinate count differs from values");
     const auto& source = positions->positions;
-    std::vector<Index> sorted = source;
-    if (!std::is_sorted(sorted.begin(), sorted.end())) {
+    if (!positions->canonical) {
+        std::vector<Index> sorted(source.size());
         std::vector<Index> order(source.size());
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](Index a, Index b) { return source[a] < source[b]; });
@@ -97,7 +230,7 @@ Resident retained(Runtime& rt, Array values, CoordinatePtr positions,
         values = runtime_ops::gather(rt, values, rt.indices(order), order.size(), 1);
         positions = coordinate_set(std::move(sorted));
     }
-    check_indices(positions->positions, area);
+    positions->check(area);
     if (values.size() == area) return Resident(values.view(rows, cols));
     Resident value(values.view(values.size(), 1), positions, rows, cols);
     const auto item_bytes = rt.fp32 ? 8 : 16;
@@ -112,18 +245,23 @@ Resident retained(Runtime& rt, Array values, std::vector<Index> positions,
 }
 Array materialize(Runtime& rt, const Resident& value) {
     if (!value.compact()) return value.values.view(value.rows,value.cols);
-    auto result = runtime_ops::placed(rt, {value.values}, {rt.indices(value.coordinates->positions)}, value.rows, value.cols);
+    auto result = runtime_ops::placed(rt, {value.values}, {rt.prepared_indices(value.coordinates->index_plan)}, value.rows, value.cols);
     rt.coordinate_expansion_count.fetch_add(1, std::memory_order_relaxed);
     rt.coordinate_expanded_values.fetch_add(result.size(), std::memory_order_relaxed);
     return result;
 }
 Array gather(Runtime& rt, const Resident& value, const std::vector<Index>& positions,
              std::size_t rows, std::size_t cols) {
-    if (checked_area(rows,cols) != positions.size()) throw std::invalid_argument("gather shape does not match indices");
-    if (value.coordinates && value.coordinates->positions == positions) return value.values.view(rows,cols);
+    if(checked_area(rows,cols)!=positions.size())throw std::invalid_argument("gather shape does not match indices");
+    if(value.coordinates&&value.coordinates->positions==positions)return value.values.view(rows,cols);
+    return gather(rt,value,coordinate_set(positions),rows,cols);
+}
+Array gather(Runtime& rt,const Resident& value,const CoordinatePtr& positions,std::size_t rows,std::size_t cols) {
+    if (checked_area(rows,cols) != positions->positions.size()) throw std::invalid_argument("gather shape does not match indices");
+    if (same_coordinates(value.coordinates,positions)) return value.values.view(rows,cols);
     const auto area = checked_area(value.rows,value.cols);
-    for (auto i : positions) if (i < 0 || std::size_t(i) >= area) throw std::out_of_range("gather exceeds mathematical shape");
-    return runtime_ops::gather(rt,value.values,rt.indices(selection(value,positions)),rows,cols);
+    positions->check(area,false);
+    return runtime_ops::gather(rt,value.values,rt.prepared_indices(value.coordinates?value.coordinates->selection(positions):positions->index_plan),rows,cols);
 }
 Resident scaled(Runtime& rt, const Resident& value, Complex coefficient) {
     auto values = runtime_ops::combination(rt,{value.values},{coefficient});
@@ -156,11 +294,10 @@ Resident linear(Runtime& rt, const std::vector<Resident>& values, const std::vec
 }
 Resident adjoint(Runtime& rt, const Resident& value) {
     if(!value.compact()) return Resident(runtime_ops::transform(rt,value.values,true,true));
-    std::vector<Index> indices;
-    indices.reserve(value.size());
-    for(auto i:value.coordinates->positions) indices.push_back(i/value.rows+value.cols*(i%value.rows));
-    auto numbers=runtime_ops::transform(rt,value.values,false,true);
-    return retained(rt,std::move(numbers),std::move(indices),value.cols,value.rows);
+    auto plan=value.coordinates->geometry(value.rows,value.cols);
+    auto numbers=rt.empty(value.size(),1);
+    rt.conjugate_gather(numbers,value.values,rt.prepared_indices(plan->adjoint_order));
+    return Resident(std::move(numbers),value.coordinates->transposed(*plan),value.cols,value.rows);
 }
 Complex inner(Runtime& rt, const Resident& left, const Resident& right) {
     if(left.rows!=right.rows || left.cols!=right.cols) throw std::invalid_argument("inner product requires matching shapes");
@@ -172,11 +309,9 @@ Complex inner(Runtime& rt, const Resident& left, const Resident& right) {
 Complex trace(Runtime& rt, const Resident& value) {
     if(value.rows!=value.cols) throw std::invalid_argument("trace requires a square matrix");
     if(!value.compact()) return runtime_ops::trace(rt,value.values);
-    std::vector<Index> entries;
-    for(std::size_t i=0;i<value.size();++i) if(value.coordinates->positions[i]%(value.rows+1)==0) entries.push_back(i);
-    if(entries.empty()) return 0.;
-    auto selected=runtime_ops::gather(rt,value.values,rt.indices(entries),entries.size(),1);
-    return rt.dot(runtime_ops::full(rt,entries.size(),1,1),selected);
+    auto plan=value.coordinates->geometry(value.rows,value.cols);
+    if(plan->diagonal->positions.empty()) return 0.;
+    return rt.indexed_sum(value.values,rt.prepared_indices(plan->diagonal));
 }
 Resident projector(Runtime& rt,const Resident& value) {
     if(value.cols!=1) throw std::invalid_argument("projector requires a column");
@@ -198,6 +333,12 @@ Resident normalized(Runtime& rt,const Resident& value,bool pure,double budget) {
     if(!std::isfinite(std::abs(weight)) || weight.real()<=0 || std::abs(weight-Complex{1})>budget) throw std::runtime_error(error);
     auto dual=adjoint(rt,value), defect=linear(rt,{value,dual},{1,-1});
     if(rt.max_abs(defect.values)>budget) throw std::runtime_error(error);
+    // The defect is temporary. Reuse it for the corrected values once its
+    // existing Hermiticity check has passed, preserving all validation.
+    if(same_coordinates(value.coordinates,dual.coordinates)){
+        rt.linear(defect.values,{value.values,dual.values},{.5/weight.real(),.5/weight.real()});
+        return defect;
+    }
     return linear(rt,{value,dual},{.5/weight.real(),.5/weight.real()});
 }
 void validate(Runtime& rt,const Resident& value,bool pure,bool positivity,double tolerance) {
@@ -214,23 +355,12 @@ void validate(Runtime& rt,const Resident& value,bool pure,bool positivity,double
 void validate_conditioned(Runtime& rt,const Resident& value,double tolerance) {
     validate(rt,value,false,false,tolerance);
     if(!value.compact()) { validate_state(rt,value.values,false,true,tolerance); return; }
-    std::map<Index,Index> parents;
-    auto root=[&](Index i) {
-        auto found=parents.emplace(i,i).first;
-        while(found->second!=i) { i=found->second; found=parents.find(i); }
-        return i;
-    };
-    for(auto p:value.coordinates->positions) {
-        auto a=root(p%value.rows),b=root(p/value.rows);
-        parents[a]=b;
-    }
-    std::map<Index,std::vector<Index>> blocks;
-    for(const auto& p:parents) blocks[root(p.first)].push_back(p.first);
-    for(const auto& pair:blocks) {
-        const auto& block=pair.second;
-        std::vector<Index> positions;
-        for(auto j:block) for(auto i:block) positions.push_back(i+value.rows*j);
-        auto matrix=gather(rt,value,positions,block.size(),block.size());
+    auto blocks=value.coordinates->density_blocks(value.rows);
+    for(std::size_t k=0;k<blocks->rows.size();++k) {
+        const auto& block=blocks->rows[k];
+        auto matrix=blocks->complete&&blocks->rows.size()==1?value.values.view(block.size(),block.size()):
+            runtime_ops::gather(rt,value.values,
+                rt.prepared_indices(value.coordinates->density_block_indices(blocks,k)),block.size(),block.size());
         double minimum;
         if(block.size()==1) minimum=rt.trace(matrix).real();
         else {

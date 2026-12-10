@@ -9,6 +9,22 @@
 namespace hb::structure {
 using namespace algebra;
 namespace {
+template<class Map> constexpr std::size_t map_node_bytes()noexcept{
+    return sizeof(typename Map::value_type)+4*sizeof(void*);
+}
+template<class Map> std::size_t map_storage(const Map& values)noexcept{
+    // Include a head-node allowance for standard libraries that allocate it
+    // separately. Per-node links are an estimate, never an omitted data array.
+    return (values.size()+1)*map_node_bytes<Map>();
+}
+std::size_t integer_storage(const ExactInteger& value)noexcept{
+    const auto capacity=value.backend().capacity();
+    return capacity>ExactInteger::backend_type::internal_limb_count
+        ?capacity*sizeof(boost::multiprecision::limb_type):0;
+}
+std::size_t rational_storage(const Rational& value)noexcept{
+    return integer_storage(value.numerator())+integer_storage(value.denominator());
+}
 using OperatorModes=std::map<Rational,std::vector<std::pair<std::complex<double>,Expr>>>;
 std::optional<OperatorModes> numerical_modes(const OperatorTerms&terms,const ScalarValueResolver&resolve){
     OperatorModes result;
@@ -44,7 +60,7 @@ std::optional<std::map<Rational,Expr>> operator_fourier(const Expr&expression,co
     }catch(const Unproved&){return {};}
 }
 LindbladAnalysis::LindbladAnalysis(Space system,std::vector<Expr>h,std::vector<Expr>l):space(std::move(system)),coherent(std::move(h)),channels(std::move(l)){
-    AnalysisTimer timer{mutex_,counters_,"expression_analysis_ns"};
+    AnalysisTimer timer{mutex_,counters_,"expression_analysis_ns",&retained_bytes_};
     bool split=factors(space).size()>1;groups.emplace_back();
     auto read=[&](const Expr&e){
         try{return operator_terms(e,split);}
@@ -58,6 +74,30 @@ LindbladAnalysis::LindbladAnalysis(Space system,std::vector<Expr>h,std::vector<E
     for(const auto&e:coherent){auto terms=read(e);groups[0].insert(groups[0].end(),terms.begin(),terms.end());}
     for(const auto&e:channels)groups.push_back(read(e));
     for(const auto&g:groups)for(const auto&t:g)timed=timed||t.coefficient->timed;
+    std::size_t bytes=sizeof(*this)+(coherent.capacity()+channels.capacity())*sizeof(Expr)
+        +groups.capacity()*sizeof(OperatorTerms)+map_storage(counters_);
+    for(const auto&group:groups)bytes+=group.capacity()*sizeof(OperatorTerm);
+    retained_bytes_.store(bytes,std::memory_order_relaxed);
+}
+void LindbladAnalysis::account_drift_storage()const noexcept{
+    if(!drift_)return;
+    std::size_t bytes=map_storage(*drift_);
+    for(const auto&[frequency,terms]:*drift_){
+        bytes+=rational_storage(frequency)+terms.capacity()*sizeof(WeightedExpression);
+        for(const auto&[coefficient,expression]:terms)
+            bytes+=rational_storage(coefficient.real)+rational_storage(coefficient.imag);
+    }
+    retained_bytes_.fetch_add(bytes,std::memory_order_relaxed);
+}
+void LindbladAnalysis::account_factor_storage()const noexcept{
+    if(!factors_)return;
+    std::size_t bytes=factors_->capacity()*sizeof(FactorModes);
+    for(const auto&factor:*factors_){
+        bytes+=factor.axes.capacity()*sizeof(Index)+map_storage(factor.modes);
+        for(const auto&[frequency,entries]:factor.modes)
+            bytes+=rational_storage(frequency)+map_storage(entries);
+    }
+    retained_bytes_.fetch_add(bytes,std::memory_order_relaxed);
 }
 std::optional<std::vector<OperatorModes>> LindbladAnalysis::modes(const ScalarValueResolver&resolve)const{
     std::vector<OperatorModes> result;for(const auto&group:groups){auto m=numerical_modes(group,resolve);if(!m)return {};result.push_back(std::move(*m));}return result;
@@ -101,13 +141,13 @@ std::optional<SparseEntries> LindbladAnalysis::constant_sparse_drift(const Scala
     return found==(*values)[0].end()?SparseEntries{}:found->second;
 }
 std::optional<ExactSparseModes> LindbladAnalysis::exact_drift_modes()const{
-    AnalysisTimer timer{mutex_,counters_,"exact_coordinate_proof_ns"};
+    AnalysisTimer timer{mutex_,counters_,"exact_coordinate_proof_ns",&retained_bytes_};
     auto terms=exact_drift_terms();if(!terms)return {};ProofBudget budget;budget.entries=coordinate_capacity/4;ExactSparseModes result;Index stored=0;
     try{for(const auto&[w,group]:*terms){auto&entries=result[w];for(const auto&[z,e]:group){auto source=exact_coordinates(e,budget);if(!source)return {};exact_accumulate(entries,*source,z,budget);}stored+=entries.size();budget.storage(stored);}for(auto it=result.begin();it!=result.end();)if(it->second.empty())it=result.erase(it);else ++it;return result;}catch(const Unproved&){return {};}
 }
 std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
     std::lock_guard<std::recursive_mutex> lock(mutex_);if(factors_read_)return factors_;factors_read_=true;
-    AnalysisTimer timer{mutex_,counters_,"factor_proof_ns"};
+    AnalysisTimer timer{mutex_,counters_,"factor_proof_ns",&retained_bytes_};
     auto leaves=factors(space);if(leaves.size()<2)return {};
     auto terms=exact_drift_terms();if(!terms)return {};
     try{
@@ -147,7 +187,7 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
                 }
                 result[i].modes=numerical(exact[i]);nonzero.push_back(std::move(result[i]));
             }
-            factors_=std::move(nonzero);return factors_;
+            factors_=std::move(nonzero);account_factor_storage();return factors_;
         }
         // Conditional selectors and other nonlocal symbolic products may still
         // have a separable exact sum. Only this bounded fallback expands them.
@@ -186,14 +226,14 @@ std::optional<std::vector<FactorModes>> LindbladAnalysis::factor_modes()const{
                     for(const auto&[w,z]:*coefficients){SparseEntries numbers;for(const auto&[ij,a]:*entries){auto value=ExactComplex(std::complex<double>(0,-1))*z*a;local_budget.coefficient(value.bit_size());numbers.emplace(ij,value.numeric());}sparse_accumulate(part.modes[w],numbers,1.,local_budget);}
                     std::size_t retained=0;for(const auto&factor:*separated)for(const auto&[w,values]:factor.modes){local_budget.spend();retained+=values.size();}local_budget.storage(retained);
                 }
-                if(valid){std::sort(separated->begin(),separated->end(),[](const FactorModes&a,const FactorModes&b){return a.axes<b.axes;});factors_=std::move(separated);return factors_;}
+                if(valid){std::sort(separated->begin(),separated->end(),[](const FactorModes&a,const FactorModes&b){return a.axes<b.axes;});factors_=std::move(separated);account_factor_storage();return factors_;}
             }
         }
-        auto full=exact_drift_modes();if(!full)return {};factors_=factorized_modes(space,*full,local_h);return factors_;
+        auto full=exact_drift_modes();if(!full)return {};factors_=factorized_modes(space,*full,local_h);account_factor_storage();return factors_;
     }catch(const Unproved&){return {};}
 }
 std::optional<std::vector<SparseModes>> LindbladAnalysis::sparse_modes(const ScalarValueResolver&resolve)const{
-    AnalysisTimer timer{mutex_,counters_,"numeric_sparse_preparation_ns"};
+    AnalysisTimer timer{mutex_,counters_,"numeric_sparse_preparation_ns",&retained_bytes_};
     auto coefficients=modes(resolve);if(!coefficients)return {};std::vector<SparseModes> amplitudes;Index stored=0;ProofBudget budget;
     try{for(const auto&group:*coefficients){auto values=lower_modes(group,resolve,&budget);if(!values)return {};for(const auto&[w,e]:*values)stored+=e.size();budget.storage(stored);amplitudes.push_back(std::move(*values));}
         SparseModes drift;for(const auto&[w,e]:amplitudes[0])sparse_accumulate(drift[w],e,{0,-1},budget);
@@ -251,6 +291,7 @@ std::map<std::string,std::uint64_t> LindbladAnalysis::diagnostics()const{
     if(factors_)for(const auto&factor:*factors_)for(const auto&[w,values]:factor.modes){entries+=values.size();proof_bytes+=values.size()*(sizeof(Coordinate)+sizeof(std::complex<double>)+40);}
     result["exact_drift_terms"]=terms;result["exact_coefficient_bits"]=bits;result["factor_sparse_entries"]=entries;result["proof_metadata_bytes_estimate"]=proof_bytes;
     result["exact_drift_cached"]=drift_read_;result["factor_proof_cached"]=factors_read_;
+    result["analysis_metadata_bytes_estimate"]=storage_bytes();
     return result;
 }
 

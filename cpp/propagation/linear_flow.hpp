@@ -30,6 +30,7 @@ public:
     // One or more state columns. This acquires runtime.mutex.
     Array apply(const Array& state, const Options& options) const;
     std::optional<Array> matrix(const Options& options) const;
+    std::size_t storage_bytes() const;
 
 private:
     std::shared_ptr<Runtime> runtime_;
@@ -49,6 +50,7 @@ public:
     ~SparseFlow();
     double action_work(const Options& options) const;
     std::pair<double, double> matrix_work(const Options& options) const;
+    std::size_t storage_bytes() const;
 
     SparseFlow(const SparseFlow&) = delete;
     SparseFlow& operator=(const SparseFlow&) = delete;

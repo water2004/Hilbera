@@ -21,6 +21,7 @@ public:
     bool wants_propagator(const Action& action, std::size_t columns, const Clock& clock);
     Array propagator(Action& action, double duration, bool remember);
     void apply_exponential(Array& out, const Array& in, Action& action, double duration, bool remember);
+    std::size_t storage_bytes() const noexcept;
 
 private:
     struct Endpoint {

@@ -3,6 +3,7 @@
 #include "structure/lindblad.hpp"
 #include "dynamics/generator.hpp"
 #include <functional>
+#include <mutex>
 #include <variant>
 
 namespace hb::execution {
@@ -14,10 +15,15 @@ struct ProductView : std::enable_shared_from_this<ProductView> {
     std::vector<ProductTerm> terms;
     ProductView(algebra::Space source,algebra::Space target,ProductPartition groups,std::vector<ProductTerm> terms)
         :source(std::move(source)),target(std::move(target)),groups(std::move(groups)),terms(std::move(terms)){}
+    ProductView(const ProductView& other)
+        :source(other.source),target(other.target),groups(other.groups),terms(other.terms){}
     algebra::BigInt elements() const;
     algebra::BigInt full_elements() const;
     algebra::BigInt gram_work() const;
     bool profitable(bool gram = true,bool dispatch = false) const;
+private:
+    mutable std::mutex costs_mutex_;
+    mutable std::optional<algebra::BigInt> elements_,gram_work_;
 };
 using ProductPtr = std::shared_ptr<const ProductView>;
 ProductPtr product_terms(const algebra::Expr&,const ProductPartition& partition = {});
@@ -43,12 +49,20 @@ bool validate_products(Context&,const ProductView&,const algebra::Expr& original
 
 struct EvolutionOptions;
 class Kernel;
-class ProductTrajectory {
+class PreparedModel;
+class ProductTrajectory : public std::enable_shared_from_this<ProductTrajectory> {
 public:
     explicit ProductTrajectory(const std::shared_ptr<Kernel>&);
     ~ProductTrajectory();
     algebra::Expr apply(const algebra::Expr& state, const EvolutionOptions&,
                         UniformCallback uniform = {}, JumpObserver observe = {});
+    // A compact continuation can use a selected waiting flow without taking
+    // the product-state entry. Refresh only that selection after its work.
+    void account_kernel(const Kernel* kernel) noexcept;
+    // Retained preparation only: never follow the weak original model back
+    // into its trajectory. Budget callbacks hold their owner weakly.
+    std::size_t storage_bytes() const noexcept;
+    void observe_storage(std::function<void(std::size_t)> observer);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -59,5 +73,6 @@ algebra::Expr try_product_evolution(std::shared_ptr<Context> context,
     const std::vector<algebra::Expr>& channels, const EvolutionOptions& options,
     bool sampled = false, const std::vector<Index>& silent = {},
     UniformCallback uniform = {},
-    JumpObserver observe = {}, bool normalize = true);
+    JumpObserver observe = {}, bool normalize = true,
+    std::shared_ptr<PreparedModel> prepared = {});
 }

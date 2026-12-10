@@ -57,7 +57,7 @@ void bind_density(nb::module_&m){
       .def_prop_ro("strategy",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.strategy();},nogil())
       .def_prop_ro("propagation_dimensions",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.propagation_dimensions();},nogil())
       .def_prop_ro("storage_bytes",[](const DensityPlan&plan){auto owner=plan.context.lock();std::lock_guard lock(owner->runtime->mutex);return plan.storage_bytes();},nogil());
-    m.def("density_cache_info",&density_cache_info,nogil());
+    m.def("density_cache_info",&density_cache_info,"context"_a,"refresh"_a=true,nogil());
     m.def("prepare_density",[](std::shared_ptr<Kernel>kernel,DensityCoordinatesPtr coordinates,const std::vector<Index>&silent){
         std::shared_ptr<DensityPlan> value;
         {nb::gil_scoped_release release;value=prepare_density(kernel,std::move(coordinates),silent);}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structure/sparse.hpp"
+#include <atomic>
 #include <mutex>
 #include <chrono>
 
@@ -43,12 +44,20 @@ struct AnalysisTimer {
     std::recursive_mutex& mutex;
     std::map<std::string,std::uint64_t>& counters;
     const char* name;
+    std::atomic<std::size_t>* retained_bytes = nullptr;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
     ~AnalysisTimer(){
         auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
         std::lock_guard<std::recursive_mutex> lock(mutex);
-        counters[name]+=std::uint64_t(elapsed);
-        ++counters[std::string(name)+"_calls"];
+        auto record=[&](std::string key,std::uint64_t value){
+            auto [entry,inserted]=counters.try_emplace(std::move(key),0);
+            entry->second+=value;
+            if(inserted&&retained_bytes)
+                retained_bytes->fetch_add(sizeof(*entry)+4*sizeof(void*)+entry->first.capacity()+1,
+                                          std::memory_order_relaxed);
+        };
+        record(name,std::uint64_t(elapsed));
+        record(std::string(name)+"_calls",1);
     }
 };
 
@@ -73,12 +82,18 @@ public:
     // dynamically. A proved non-Hermitian H throws invalid_argument.
     bool verified_hamiltonian(double epsilon, const ScalarValueResolver& resolve = {}) const;
     std::map<std::string,std::uint64_t> diagnostics()const;
+    // Owned proof containers only; shared Expression/Space graphs are not
+    // charged again. Growth is accounted when preparation stores a result.
+    std::size_t storage_bytes()const noexcept { return retained_bytes_.load(std::memory_order_relaxed); }
 private:
     mutable std::recursive_mutex mutex_;
     mutable std::map<std::string,std::uint64_t> counters_;
     mutable bool drift_read_ = false, factors_read_ = false;
     mutable std::optional<ExactOperatorModes> drift_;
     mutable std::optional<std::vector<FactorModes>> factors_;
+    mutable std::atomic<std::size_t> retained_bytes_{0};
+    void account_drift_storage()const noexcept;
+    void account_factor_storage()const noexcept;
 };
 
 std::optional<std::vector<FactorModes>> factorized_modes(const algebra::Space& space,

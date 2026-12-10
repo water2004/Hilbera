@@ -12,6 +12,10 @@ public:
     SpectralAmplitude(Runtime& runtime, const Array& generator);
     double error_bound(double duration) const;
     Array matrix(Runtime& runtime, double duration) const;
+    std::size_t storage_bytes() const {
+        return (values_.size()+vectors_.size()+inverse_.size())*sizeof(Complex)
+             + modes_.capacity()*sizeof(Mode);
+    }
 
 private:
     struct Mode {

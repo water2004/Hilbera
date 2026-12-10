@@ -130,10 +130,10 @@ __global__ void kron_kernel(Z* out, const Z* a, const Z* b, std::size_t n,
 }
 
 template<class Z>
-__global__ void gather_kernel(Z* out, const Z* a, const Index* ix, std::size_t n, bool add) {
+__global__ void gather_kernel(Z* out, const Z* a, const Index* ix, std::size_t n, bool add, bool conjugate=false) {
     for (auto i = thread_index(); i < n; i += grid_stride()) {
         const auto j = ix[i];
-        if (j >= 0) out[i] = add ? plus(out[i], a[j]) : a[j];
+        if (j >= 0) { auto value=a[j];if(conjugate)value.y=-value.y;out[i] = add ? plus(out[i], value) : value; }
         else if (!add) out[i] = {};
     }
 }
@@ -237,6 +237,16 @@ template<class Z> struct ReadTrace {
     __device__ cuDoubleComplex operator()(std::size_t i) const {
         const auto z = a[i * stride];
         return {z.x, z.y};
+    }
+};
+
+template<class Z> struct ReadIndexed {
+    const Z* a;
+    const Index* indices;
+    __device__ cuDoubleComplex operator()(std::size_t i) const {
+        if(indices[i]<0)return {};
+        const auto z=a[indices[i]];
+        return {static_cast<double>(z.x),static_cast<double>(z.y)};
     }
 };
 

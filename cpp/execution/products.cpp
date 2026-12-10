@@ -1,4 +1,5 @@
 #include "execution/products.hpp"
+#include "execution/operations.hpp"
 #include "algebra/placement.hpp"
 #include "structure/relations.hpp"
 #include "runtime/runtime_ops.hpp"
@@ -12,6 +13,7 @@
 #include <numeric>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace hb::execution {
 using namespace algebra;
@@ -221,15 +223,108 @@ double unit_weight(Complex weight,double tolerance,bool pure){
     if(weight.real()<=0||std::abs(weight.real()-1)>tolerance)throw std::invalid_argument(pure ? "ket must have unit norm" : "density must have unit trace");
     return weight.real();
 }
+
+// A view contains only immutable mathematical operands. Keep it independent
+// of Runtime, but bound both metadata and the arrays retained through those
+// operands. Callback-bearing roots are excluded so this cache cannot hide a
+// Python GC edge. Weak roots and the containment check prevent a view from
+// keeping its own lookup key alive, including an opaque joint operand.
+class ProductCache {
+    struct Entry {
+        std::weak_ptr<const Expression> root;
+        bool natural_known=false;
+        ProductPtr natural;
+        std::vector<std::pair<ProductPartition,ProductPtr>> aligned;
+        std::size_t bytes=0;
+        std::uint64_t used=0;
+    };
+    static constexpr std::size_t byte_limit=16u*1024*1024,entry_limit=256;
+    std::unordered_map<std::uint64_t,Entry> entries_;
+    std::size_t bytes_=0;
+    std::uint64_t clock_=0;
+    static bool cacheable(const Expr& root,const ProductPtr& view) {
+        if(root->owns_callback)return false;
+        if(!view)return true;
+        auto pending=dependencies(*view);std::unordered_set<std::uint64_t> seen;
+        while(!pending.empty()) {
+            auto node=std::move(pending.back());pending.pop_back();
+            if(node==root)return false;
+            if(!seen.insert(node->id).second)continue;
+            pending.insert(pending.end(),node->children.begin(),node->children.end());
+        }
+        return true;
+    }
+    static std::size_t cost(const Expr& root,const Entry& entry) {
+        std::size_t references=0;
+        auto count=[&](const ProductPtr& view) {if(view)for(const auto& row:view->terms)references+=1+row.parts.size();};
+        count(entry.natural);for(const auto& item:entry.aligned)count(item.second);
+        const auto storage=state_storage_info(root);
+        return sizeof(Entry)+256*references+storage.metadata_bytes+storage.resident_bytes+storage.host_bytes+storage.coordinate_bytes;
+    }
+    void erase(std::unordered_map<std::uint64_t,Entry>::iterator found) {
+        bytes_-=found->second.bytes;entries_.erase(found);
+    }
+public:
+    std::pair<bool,ProductPtr> find(const Expr& root,const ProductPartition& partition) {
+        auto found=entries_.find(root->id);
+        if(found==entries_.end())return {false,{}};
+        if(found->second.root.lock()!=root){erase(found);return {false,{}};}
+        auto& entry=found->second;entry.used=++clock_;
+        if(partition.empty())return {entry.natural_known,entry.natural};
+        if(entry.natural&&entry.natural->groups==partition)return {true,entry.natural};
+        for(const auto& item:entry.aligned)if(item.first==partition)return {true,item.second};
+        return {false,{}};
+    }
+    void put(const Expr& root,const ProductPartition& partition,const ProductPtr& view) {
+        if(!cacheable(root,view))return;
+        auto& entry=entries_[root->id];bytes_-=entry.bytes;entry.root=root;entry.used=++clock_;
+        if(partition.empty()){entry.natural_known=true;entry.natural=view;}
+        else {
+            auto found=std::find_if(entry.aligned.begin(),entry.aligned.end(),[&](const auto& item){return item.first==partition;});
+            if(found!=entry.aligned.end())found->second=view;
+            else {if(entry.aligned.size()>=4)entry.aligned.erase(entry.aligned.begin());entry.aligned.emplace_back(partition,view);}
+        }
+        entry.bytes=cost(root,entry);bytes_+=entry.bytes;
+        // Reclamation is charged to insertion/growth, never a cache hit.
+        for(auto it=entries_.begin();it!=entries_.end();) {
+            if(it->second.root.expired()){auto stale=it++;erase(stale);}else ++it;
+        }
+        while(entries_.size()>entry_limit||bytes_>byte_limit) {
+            auto oldest=std::min_element(entries_.begin(),entries_.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;});
+            erase(oldest);
+        }
+    }
+};
+ProductCache& product_cache(){thread_local ProductCache cache;return cache;}
 }
 Expr product_coefficient(const Expr& a,const Expr& b){
     if(a==one()||(a->operation=="scalar"&&a->value==Complex(1)))return b;
     if(b==one()||(b->operation=="scalar"&&b->value==Complex(1)))return a;
+    if(a->operation=="numeric_scalar"&&b->operation=="numeric_scalar") {
+        const auto value=a->value*b->value;
+        if(finite(value)&&(value!=Complex{}||a->value==Complex{}||b->value==Complex{}))return numeric_scalar(value);
+    }
+    // Repeated normalization must not retain the history of numerical scale
+    // nodes. Consolidate only computed positive-real prefixes; the original
+    // exact coefficient DAG remains intact and rounded zero stays unproved.
+    auto positive_scale=[](const Expr& value){return value->operation=="numeric_scalar"&&
+        value->value.real()>0&&value->value.imag()==0&&!std::signbit(value->value.imag());};
+    if(positive_scale(a)&&b->operation=="mul"&&positive_scale(b->children[0])) {
+        const double scale=a->value.real()*b->children[0]->value.real();
+        if(std::isfinite(scale)&&scale>0)
+            return make_expression("mul",{numeric_scalar(scale),b->children[1]},Space::unit(),Space::unit());
+    }
     return make_expression("mul",{a,b},Space::unit(),Space::unit());
 }
-BigInt ProductView::elements()const{std::set<std::uint64_t> seen;BigInt count=0;for(const auto& row:terms)for(const auto& part:row.parts)if(seen.insert(part->id).second)count+=stored_elements(part);return count;}
+BigInt ProductView::elements()const{
+    std::lock_guard lock(costs_mutex_);
+    if(!elements_){std::set<std::uint64_t> seen;BigInt count=0;for(const auto& row:terms)for(const auto& part:row.parts)if(seen.insert(part->id).second)count+=stored_elements(part);elements_=std::move(count);}
+    return *elements_;
+}
 BigInt ProductView::full_elements()const{return source.dim()*target.dim();}
 BigInt ProductView::gram_work()const{
+    std::lock_guard lock(costs_mutex_);
+    if(gram_work_)return *gram_work_;
     BigInt work=0;
     for(std::size_t axis=0;axis<groups.size();++axis){
         BigInt maximum=0;
@@ -240,7 +335,7 @@ BigInt ProductView::gram_work()const{
         }
         work+=maximum;
     }
-    return BigInt(terms.size())*terms.size()*work;
+    gram_work_=BigInt(terms.size())*terms.size()*work;return *gram_work_;
 }
 bool ProductView::profitable(bool gram,bool dispatch)const{
     const BigInt visits=dispatch ? BigInt(1)+terms.size()*groups.size() : BigInt(1);
@@ -250,15 +345,20 @@ ProductPtr product_terms(const Expr& input,const ProductPartition& partition){
     const auto expr=resolve_ambient(input);
     const auto& op=expr->operation;
     if(op=="array"||op=="buffer"||op=="csr"||op=="basis"||op=="indices"||op=="include"||op=="zero")return {};
+    if(auto [known,view]=product_cache().find(expr,partition);known)return view;
     if(partition.empty()&&factors(expr->source).size()<2&&factors(expr->target).size()<2)return {};
-    try{ProductReader reader(expr,partition);return aligned(expr->source,expr->target,reader.read(expr),partition);}
-    catch(const Unfactored&){return {};}
+    ProductPtr result;
+    try{ProductReader reader(expr,partition);result=aligned(expr->source,expr->target,reader.read(expr),partition);}
+    catch(const Unfactored&){}
+    product_cache().put(expr,partition,result);return result;
 }
 ProductPtr align_products(const ProductView& view,const ProductPartition& partition){try{return aligned(view.source,view.target,view.terms,partition);}catch(const Unfactored&){return {};}}
 Expr product_expression(const ProductView& view){
     Expr result;
     for(const auto& row:view.terms){auto term=product(row.parts);if(row.coefficient!=one())term=make_expression("scale",{row.coefficient,term},term->source,term->target);result=result ? make_expression("add",{result,term},view.source,view.target) : term;}
-    return with_scope(result ? result : make_expression("zero",{},view.source,view.target));
+    auto output=with_scope(result ? result : make_expression("zero",{},view.source,view.target));
+    product_cache().put(output,{},std::make_shared<ProductView>(view));
+    return output;
 }
 Expr resident_products(Context& context,const ProductView& view){
     ContextTransaction transaction(context,dependencies(view));
@@ -277,8 +377,12 @@ Complex inner_products(Context& context,const ProductView& initial_a,const Produ
     auto roots=dependencies(initial_a);auto right_roots=dependencies(initial_b);
     roots.insert(roots.end(),right_roots.begin(),right_roots.end());
     ContextTransaction transaction(context,roots);
-    auto [a,b]=common(initial_a,initial_b);
-    auto va=values(context,*a),vb=same ? va : values(context,*b);
+    ProductPtr aligned_a,aligned_b;
+    const auto* a=&initial_a;const auto* b=&initial_b;
+    if(a->groups!=b->groups){std::tie(aligned_a,aligned_b)=common(initial_a,initial_b);a=aligned_a.get();b=aligned_b.get();}
+    const auto va=values(context,*a);
+    const auto distinct=same ? Values{} : values(context,*b);
+    const auto& vb=same ? va : distinct;
     std::map<std::pair<std::uint64_t,std::uint64_t>,Complex> overlaps;
     std::vector<Complex> terms;
     for(std::size_t i=0;i<a->terms.size();++i)for(std::size_t j=0;j<b->terms.size();++j){
@@ -297,7 +401,13 @@ Complex inner_products(Context& context,const ProductView& initial_a,const Produ
 Complex trace_products(Context& context,const ProductView& view){
     if(view.source!=view.target)throw std::invalid_argument("factor trace requires an endomorphism");
     ContextTransaction transaction(context,dependencies(view));const auto data=values(context,view);std::vector<Complex> terms;
-    for(std::size_t i=0;i<data.terms.size();++i){auto weight=data.coefficients[i];for(const auto& part:data.terms[i])weight*=trace(*context.runtime,part);terms.push_back(weight);}return compensated_sum(terms);
+    std::unordered_map<std::uint64_t,Complex> traces;
+    for(std::size_t i=0;i<data.terms.size();++i){
+        auto weight=data.coefficients[i];
+        for(std::size_t k=0;k<data.terms[i].size();++k){const auto id=view.terms[i].parts[k]->id;auto found=traces.find(id);if(found==traces.end())found=traces.emplace(id,trace(*context.runtime,data.terms[i][k])).first;weight*=found->second;}
+        terms.push_back(weight);
+    }
+    return compensated_sum(terms);
 }
 std::optional<Complex> factor_inner(Context& context,const Expr& left,const Expr& right){auto a=product_terms(left),b=left==right ? a : product_terms(right);if(!a||!b||!a->profitable()||!b->profitable())return {};return inner_products(context,*a,*b,left==right);}
 std::optional<Complex> factor_trace(Context& context,const Expr& expr){auto view=product_terms(expr);if(!view||!view->profitable(false))return {};return trace_products(context,*view);}
@@ -417,11 +527,12 @@ ProductValue combine_products(Context& context,const std::vector<ProductValue>& 
 }
 bool validate_products(Context& context,const ProductView& view,const Expr& original,bool pure,bool positive){
     auto roots=dependencies(view);roots.push_back(original);ContextTransaction transaction(context,roots);
+    if(known_valid_state(context,original,pure))return true;
     const bool single=context.runtime->fp32||storage_info(original).single_history;
     const double tolerance=state_tolerance(view.target,single);
-    if(pure){unit_weight(inner_products(context,view,view,true),tolerance,true);return true;}
+    if(pure){unit_weight(inner_products(context,view,view,true),tolerance,true);remember_valid_state(context,original,pure);return true;}
     unit_weight(trace_products(context,view),tolerance,false);
-    if(positive&&!precision_changed(context,original))return true;
+    if(positive&&!precision_changed(context,original)){remember_valid_state(context,original,pure);return true;}
     if(view.terms.size()!=1)return false;
     const auto data=values(context,view);
     std::lock_guard lock(context.runtime->mutex);
@@ -431,7 +542,7 @@ bool validate_products(Context& context,const ProductView& view,const Expr& orig
         try{validate(*context.runtime,scaled(*context.runtime,part,Complex(1)/weight),false,true,state_tolerance(view.terms[0].parts[i]->target,single));}
         catch(const std::invalid_argument&){return false;}
     }
-    return true;
+    remember_valid_state(context,original,pure);return true;
 }
 } // namespace hb::execution
 
@@ -440,16 +551,15 @@ bool validate_products(Context& context,const ProductView& view,const Expr& orig
 namespace hb::execution {
 namespace {
 struct LocalModel{Space space;std::vector<Expr> coherent,channels;std::vector<std::size_t> ids;};
-std::vector<LocalModel> independent_models(const Space& space,const std::vector<Expr>& coherent,const std::vector<Expr>& channels){
+std::vector<LocalModel> independent_models(const PreparedModel& prepared){
+    const auto& space=prepared.full->space;
+    const auto& coherent=prepared.full->coherent;const auto& channels=prepared.full->channels;
     std::vector<LocalModel> result;
     if(coherent.empty()&&channels.empty()){for(const auto& part:factors(space))result.push_back({part,{},{},{}});return result;}
-    auto groups=structure::independent_terms(space,coherent,channels);
-    if(groups.empty()){
-        const auto local=structure::local_terms(space,coherent,channels);
-        if(!local)return {};
-        std::vector<std::size_t> ids(local->channels.size());std::iota(ids.begin(),ids.end(),0);
-        result.push_back({local->space,local->coherent,local->channels,std::move(ids)});
-    }else for(const auto& group:groups)result.push_back({group.space,group.coherent,group.channels,group.channel_ids});
+    // PreparedModel already resolved the same local/independent decomposition.
+    // Reuse its operands, so repeated inputs also retain the local model keys.
+    if(prepared.components.empty())return {};
+    for(const auto& group:prepared.components)result.push_back({group.kernel->space,group.kernel->coherent,group.kernel->channels,group.channel_ids});
     Identities ids;for(const auto& group:result)ids=combined(std::move(ids),group.space.identities());
     for(const auto& part:factors(space))if(disjoint(part.identities(),ids))result.push_back({part,{},{},{}});
     return result;
@@ -503,6 +613,9 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
 struct ProductTrajectory::Impl {
     std::weak_ptr<Kernel> original;
     std::weak_ptr<Context> context;
+    std::weak_ptr<ProductTrajectory> owner;
+    std::function<void(std::size_t)> storage_observer;
+    std::size_t static_bytes=0,callback_bytes=0,observed_bytes=0;
     std::vector<Space> leaves,partition;
     std::vector<std::vector<std::size_t>> axes;
     std::map<std::vector<std::size_t>,structure::SparseModes> modes;
@@ -519,20 +632,174 @@ struct ProductTrajectory::Impl {
         std::shared_ptr<Kernel> reduced;
         std::shared_ptr<Generator> core;
         std::vector<std::shared_ptr<NoJumpFlow>> flows;
+        // A callback flow borrows its Generator's immutable actions. Keep the
+        // preparing Kernel alive and charged even after its parent's pool
+        // evicts a restricted local model.
+        std::vector<std::shared_ptr<Kernel>> local_kernels;
+        std::vector<StorageSubscription> subscriptions;
         std::shared_ptr<NoJumpFlow> waiting;
         Indices restore;
         std::vector<std::vector<Generator::ProductOperator>> channels;
-        std::vector<std::vector<Index>> positions;
-        std::vector<Index> joint;
+        std::vector<CoordinatePtr> positions;
+        CoordinatePtr joint;
+        std::size_t action_bytes=0,metadata_bytes=0;
+        std::size_t storage_bytes()const {
+            std::size_t bytes=sizeof(*this)+action_bytes+metadata_bytes+restore.size*sizeof(Index)
+                +positions.capacity()*sizeof(CoordinatePtr)+flows.capacity()*sizeof(std::shared_ptr<NoJumpFlow>)
+                +local_kernels.capacity()*sizeof(std::shared_ptr<Kernel>)
+                +subscriptions.capacity()*sizeof(StorageSubscription)
+                +subscriptions.size()*(sizeof(std::function<void(std::size_t)>)+2*sizeof(void*));
+            // Selection owns the fallback even if the parent restricted pool
+            // evicts it. Charge its actual retained preparation here as well.
+            if(reduced)bytes+=reduced->storage_bytes();
+            else if(core)bytes+=core->storage_bytes();
+            for(const auto& local:local_kernels)if(local!=reduced)bytes+=local->storage_bytes();
+            if(waiting)bytes+=waiting->storage_bytes(); // includes the shared local flows
+            for(const auto& flow:flows)if(flow)bytes+=sizeof(NoJumpFlow);
+            if(joint)bytes+=joint->storage_bytes();
+            for(const auto& part:positions)if(part!=joint)bytes+=part->storage_bytes();
+            return bytes;
+        }
     };
-    std::map<std::vector<std::vector<Index>>,std::shared_ptr<Selection>> selections;
+    struct CoordinatesLess {
+        bool operator()(const std::vector<CoordinatePtr>& left,const std::vector<CoordinatePtr>& right)const {
+            for(std::size_t i=0;i<std::min(left.size(),right.size());++i) {
+                if(left[i]==right[i])continue;
+                if(left[i]->hash!=right[i]->hash)return left[i]->hash<right[i]->hash;
+                if(left[i]->positions!=right[i]->positions)return left[i]->positions<right[i]->positions;
+            }
+            return left.size()<right.size();
+        }
+    };
+    struct SavedSelection {std::shared_ptr<Selection> plan;std::size_t bytes=0;std::uint64_t used=0;};
+    std::map<std::vector<CoordinatePtr>,SavedSelection,CoordinatesLess> selections;
+    std::size_t selection_bytes=0;
+    std::uint64_t selection_clock=0;
+    std::size_t selection_cost(const std::vector<CoordinatePtr>& key,const std::shared_ptr<Selection>& plan)const noexcept {
+        std::size_t bytes=sizeof(SavedSelection)+sizeof(key)+4*sizeof(void*)+key.capacity()*sizeof(CoordinatePtr);
+        // Key geometry can differ from a full-coordinate fallback's positions.
+        // Count each retaining cache independently, including that geometry.
+        for(const auto& part:key)bytes+=part->storage_bytes();
+        return bytes+(plan?plan->storage_bytes():0);
+    }
+    void trim_selections() noexcept {
+        constexpr std::size_t limit=64u*1024*1024;
+        while(selections.size()>8||selection_bytes>limit) {
+            auto oldest=std::min_element(selections.begin(),selections.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;});
+            selection_bytes-=oldest->second.bytes;selections.erase(oldest);
+        }
+    }
+    void refresh_selection(const std::shared_ptr<Selection>& plan) noexcept {
+        // Only this plan could grow during the current call (endpoint, period
+        // or spectral preparation). Do not rescan every retained numerical plan.
+        for(auto& item:selections)if(item.second.plan==plan) {
+            selection_bytes-=item.second.bytes;item.second.bytes=selection_cost(item.first,plan);
+            selection_bytes+=item.second.bytes;item.second.used=++selection_clock;break;
+        }
+        trim_selections();
+        storage_updated();
+    }
     struct InputSelection {
         std::vector<CoordinateRelationPtr> supports;
         std::weak_ptr<Selection> selection;
-        std::size_t entries;
+        std::size_t entries,bytes;
     };
     std::deque<InputSelection> input_selections;
-    std::size_t support_entries=0;
+    std::size_t support_entries=0,support_bytes=0;
+    struct CallbackCost {
+        const Kernel* kernel;
+        std::size_t bytes;
+        StorageSubscription subscription;
+    };
+    std::vector<CallbackCost> callback_costs;
+    std::size_t storage_bytes() const noexcept {
+        return static_bytes+callback_bytes+selection_bytes+support_bytes;
+    }
+    void storage_updated() noexcept {
+        if(!storage_observer)return;
+        const auto bytes=storage_bytes();
+        if(bytes!=observed_bytes){observed_bytes=bytes;storage_observer(bytes);}
+    }
+    void account_callback(const Kernel* kernel,std::size_t bytes) noexcept {
+        for(auto& cost:callback_costs)if(cost.kernel==kernel){
+            callback_bytes-=cost.bytes;cost.bytes=bytes;callback_bytes+=bytes;
+            storage_updated();return;
+        }
+    }
+    void prepare_storage() {
+        // Model-only copied metadata is measured once. No coordinate scan or
+        // expression traversal is added to the numerical hot path.
+        const auto integer_bytes=[](const ExactInteger& value)noexcept {
+            const auto capacity=value.backend().capacity();
+            return capacity>ExactInteger::backend_type::internal_limb_count
+                ?capacity*sizeof(boost::multiprecision::limb_type):std::size_t{0};
+        };
+        static_bytes=sizeof(ProductTrajectory)+sizeof(*this)
+            +(leaves.capacity()+partition.capacity())*sizeof(Space)
+            +axes.capacity()*sizeof(std::vector<std::size_t>)
+            +jumps.capacity()*sizeof(std::vector<ProductTerm>)
+            +jump_weights.capacity()*sizeof(std::vector<std::pair<Complex,Index>>)
+            +local_relations.capacity()*sizeof(std::vector<structure::Adjacency>)
+            +(known_relations.capacity()+7)/8
+            +scalars.instructions.capacity()*sizeof(Instruction)+scalars.roots.capacity()*sizeof(Index)
+            +scalars.callbacks.capacity()*sizeof(ScalarCallback);
+        for(const auto& group:axes)static_bytes+=group.capacity()*sizeof(std::size_t);
+        for(const auto& entry:modes){
+            static_bytes+=sizeof(entry)+4*sizeof(void*)+entry.first.capacity()*sizeof(std::size_t);
+            for(const auto& mode:entry.second){
+                static_bytes+=sizeof(mode)+4*sizeof(void*)
+                    +integer_bytes(mode.first.numerator())+integer_bytes(mode.first.denominator())
+                    +mode.second.size()*(sizeof(structure::SparseEntries::value_type)+4*sizeof(void*));
+            }
+        }
+        for(const auto& channel:jumps){
+            static_bytes+=channel.capacity()*sizeof(ProductTerm);
+            for(const auto& row:channel)static_bytes+=row.parts.capacity()*sizeof(Expr);
+        }
+        for(const auto& weights:jump_weights)static_bytes+=weights.capacity()*sizeof(std::pair<Complex,Index>);
+        for(const auto& relations:local_relations){
+            static_bytes+=relations.capacity()*sizeof(structure::Adjacency);
+            for(const auto& relation:relations)for(const auto& row:relation)
+                static_bytes+=sizeof(row)+4*sizeof(void*)+row.second.capacity()*sizeof(structure::Index);
+        }
+        callback_costs.reserve(callback_factors.size());
+        for(const auto& entry:callback_factors){
+            static_bytes+=sizeof(entry)+4*sizeof(void*)+entry.first.capacity()*sizeof(std::size_t);
+            const auto bytes=entry.second->storage_bytes();callback_bytes+=bytes;
+            callback_costs.push_back({entry.second.get(),bytes,{}});
+        }
+        static_bytes+=callback_costs.capacity()*sizeof(CallbackCost)
+            +callback_costs.size()*(sizeof(std::function<void(std::size_t)>)+2*sizeof(void*));
+    }
+    void observe_callback_factors() {
+        const auto weak=owner;
+        for(const auto& entry:callback_factors){
+            auto found=std::find_if(callback_costs.begin(),callback_costs.end(),[&](const auto& item){return item.kernel==entry.second.get();});
+            if(found==callback_costs.end()||found->subscription)continue;
+            const auto kernel=entry.second.get();
+            found->subscription=entry.second->observe_storage([weak,kernel](std::size_t bytes) noexcept {
+                if(auto trajectory=weak.lock())trajectory->impl_->account_callback(kernel,bytes);
+            });
+        }
+    }
+    void observe_selection(const std::shared_ptr<Selection>& plan) {
+        if(!plan)return;
+        struct Refresh {Impl& owner;const std::shared_ptr<Selection>& value;~Refresh(){owner.refresh_selection(value);}} refresh{*this,plan};
+        // Selection owns tokens; Kernel owns weak tokens. Neither subscription
+        // retains this trajectory, its original model, or the Selection.
+        const auto weak=owner;const auto selected=std::weak_ptr<Selection>(plan);
+        auto changed=[weak,selected](std::size_t) noexcept {
+            if(auto trajectory=weak.lock())if(auto value=selected.lock())trajectory->impl_->refresh_selection(value);
+        };
+        plan->subscriptions.reserve(plan->local_kernels.size()+(plan->reduced?1:0));
+        if(plan->reduced)plan->subscriptions.push_back(plan->reduced->observe_storage(changed));
+        for(const auto& local:plan->local_kernels)if(local!=plan->reduced)
+            plan->subscriptions.push_back(local->observe_storage(changed));
+        // Local wrappers are reached inside ProductTrajectory::apply, whose
+        // exit guard refreshes them together. A compact continuation calls the
+        // lifted waiting flow directly, so that wrapper reports its own growth.
+        if(plan->waiting)plan->waiting->observe_storage(std::move(changed));
+    }
     explicit Impl(const std::shared_ptr<Kernel>& kernel):original(kernel),context(std::shared_ptr<Context>(kernel->context)){
         if(context.lock()->runtime->fp32)return;
         leaves=factors(kernel->space);
@@ -596,46 +863,49 @@ struct ProductTrajectory::Impl {
         }
         return output;
     }
-    std::vector<std::vector<Index>> coordinates(const std::vector<CoordinateRelationPtr>& initial){
-        std::vector<std::vector<Index>> output;
+    std::vector<CoordinatePtr> coordinates(const std::vector<CoordinateRelationPtr>& initial){
+        std::vector<CoordinatePtr> output;
         for(std::size_t k=0;k<partition.size();++k){
             const auto reached=known_relations[k]?structure::amplitude_closure(partition[k].numeric_dim(),initial[k],local_relations[k]):structure::unknown_relation();
             std::vector<Index> selected;
             if(reached&&!reached->unknown){for(const auto& [i,j]:reached->entries)selected.push_back(i);std::sort(selected.begin(),selected.end());selected.erase(std::unique(selected.begin(),selected.end()),selected.end());}
             else{selected.resize(partition[k].numeric_dim());std::iota(selected.begin(),selected.end(),0);}
-            output.push_back(std::move(selected));
+            output.push_back(coordinate_set(std::move(selected)));
         }
         return output;
     }
-    std::shared_ptr<Selection> prepare(const std::vector<std::vector<Index>>& positions){
+    std::shared_ptr<Selection> prepare(const std::vector<CoordinatePtr>& coordinates){
         auto kernel=original.lock();if(!kernel)return {};
         std::vector<std::size_t> dims;std::size_t dimension=1;
-        for(const auto& selected:positions){dims.push_back(selected.size());if(selected.empty()||dimension>structure::coordinate_capacity/selected.size())return {};dimension*=selected.size();}
-        auto result=std::make_shared<Selection>();result->positions=positions;
+        for(const auto& selected:coordinates){dims.push_back(selected->positions.size());if(selected->positions.empty()||dimension>structure::coordinate_capacity/selected->positions.size())return {};dimension*=selected->positions.size();}
+        auto result=std::make_shared<Selection>();result->positions=coordinates;
         std::vector<std::size_t> full_dims,strides(leaves.size());for(const auto& leaf:leaves)full_dims.push_back(leaf.numeric_dim());
         std::size_t stride=1;for(std::size_t i=leaves.size();i-->0;){strides[i]=stride;stride*=full_dims[i];}
         std::vector<Index> raw{0};
-        for(std::size_t k=0;k<axes.size();++k){std::vector<Index> offsets;for(auto value:positions[k]){Index offset=0;for(std::size_t a=axes[k].size();a-->0;){const auto axis=axes[k][a];offset+=(value%full_dims[axis])*strides[axis];value/=full_dims[axis];}offsets.push_back(offset);}std::vector<Index> expanded;for(auto a:raw)for(auto b:offsets)expanded.push_back(a+b);raw=std::move(expanded);}
+        for(std::size_t k=0;k<axes.size();++k){std::vector<Index> offsets;for(auto value:coordinates[k]->positions){Index offset=0;for(std::size_t a=axes[k].size();a-->0;){const auto axis=axes[k][a];offset+=(value%full_dims[axis])*strides[axis];value/=full_dims[axis];}offsets.push_back(offset);}std::vector<Index> expanded;for(auto a:raw)for(auto b:offsets)expanded.push_back(a+b);raw=std::move(expanded);}
         std::vector<Index> canonical_to_raw(dimension);std::iota(canonical_to_raw.begin(),canonical_to_raw.end(),0);
         std::sort(canonical_to_raw.begin(),canonical_to_raw.end(),[&](auto a,auto b){return raw[a]<raw[b];});
-        for(auto i:canonical_to_raw)result->joint.push_back(raw[i]);
+        std::vector<Index> joint;for(auto i:canonical_to_raw)joint.push_back(raw[i]);
+        result->joint=coordinate_set(std::move(joint));
         const auto raw_to_canonical=inverse_indices(canonical_to_raw);
-        auto selected=dimension==kernel->space.numeric_dim() ? kernel : kernel->restricted(result->joint);
+        auto selected=dimension==kernel->space.numeric_dim() ? kernel : kernel->restricted(result->joint->positions);
         if(!selected)return {};
         if(selected!=kernel)result->reduced=selected;
         std::vector<NoJumpFlow::LocalFlow> lifted;
         std::lock_guard lock(context.lock()->runtime->mutex);auto& runtime=*context.lock()->runtime;
         for(std::size_t k=0;k<axes.size();++k){
+            const auto& positions=coordinates[k]->positions;
             std::shared_ptr<NoJumpFlow> flow;
             const auto count=dims[k];const auto found=modes.find(axes[k]);
             if(found!=modes.end()){
                 if(!NoJumpFlow::fits(count,found->second.size()))return {};
                 std::vector<std::pair<double,Array>> arrays;std::vector<Rational> frequencies;
-                for(const auto& [frequency,entries]:found->second){std::vector<Complex> values(count*count);for(std::size_t j=0;j<count;++j)for(std::size_t i=0;i<count;++i){const auto item=entries.find({positions[k][i],positions[k][j]});if(item!=entries.end())values[i+count*j]=item->second;}arrays.emplace_back(frequency.real64(),runtime.upload(count,count,values.data()));frequencies.push_back(frequency);}
+                for(const auto& [frequency,entries]:found->second){std::vector<Complex> values(count*count);for(std::size_t j=0;j<count;++j)for(std::size_t i=0;i<count;++i){const auto item=entries.find({positions[i],positions[j]});if(item!=entries.end())values[i+count*j]=item->second;}arrays.emplace_back(frequency.real64(),runtime.upload(count,count,values.data()));frequencies.push_back(frequency);}
                 flow=std::make_shared<NoJumpFlow>(context.lock()->runtime,std::move(arrays),structure::fundamental_period(frequencies));
             }else if(auto callback=callback_factors.find(axes[k]);callback!=callback_factors.end()){
-                auto local=callback->second;if(count!=local->space.numeric_dim()){local=local->restricted(positions[k]);if(!local)return {};}
+                auto local=callback->second;if(count!=local->space.numeric_dim()){local=local->restricted(positions);if(!local)return {};}
                 flow=std::make_shared<NoJumpFlow>(context.lock()->runtime,count,local->core());
+                result->local_kernels.push_back(std::move(local));
             }
             result->flows.push_back(flow);
             if(flow){
@@ -655,12 +925,24 @@ struct ProductTrajectory::Impl {
         for(std::size_t channel=0;channel<jumps.size();++channel){std::vector<Generator::ProductOperator> terms;
             for(std::size_t row=0;row<jumps[channel].size();++row){std::vector<std::optional<OperatorAction>> actions;
                 for(std::size_t k=0;k<partition.size();++k){const auto& part=jumps[channel][row].parts[k];
+                    const auto& positions=coordinates[k]->positions;
                     if(part->operation=="identity"){actions.emplace_back();continue;}
-                    if(positions[k].size()==partition[k].numeric_dim()){actions.emplace_back(context.lock()->action(part));continue;}
+                    if(positions.size()==partition[k].numeric_dim()){
+                        auto action=context.lock()->action(part);
+                        // These actions may also be shared by Context. Charge a
+                        // conservative payload estimate rather than assuming the
+                        // other cache will retain them for this selection.
+                        const auto item=runtime.fp32?8u:16u;
+                        const auto entries=std::size_t(std::ceil(action.row_work()*action.rows()));
+                        result->action_bytes+=action.dense()?action.dense()->size()*item:
+                            2*entries*(item+sizeof(Index))+2*(action.rows()+1)*sizeof(Index);
+                        actions.emplace_back(std::move(action));continue;
+                    }
                     auto entries=structure::sparse_coordinates(part,[&](const Expr& scalar){return context.lock()->scalar(scalar);});if(!entries)return {};
-                    std::unordered_map<std::size_t,std::size_t> lookup;for(std::size_t i=0;i<positions[k].size();++i)lookup.emplace(positions[k][i],i);
+                    std::unordered_map<std::size_t,std::size_t> lookup;for(std::size_t i=0;i<positions.size();++i)lookup.emplace(positions[i],i);
                     structure::SparseEntries reduced;for(const auto& [ij,value]:*entries){const auto a=lookup.find(ij.first),b=lookup.find(ij.second);if(a!=lookup.end()&&b!=lookup.end())reduced.emplace(std::make_pair(a->second,b->second),value);}
-                    actions.emplace_back(sparse_action(runtime,positions[k].size(),positions[k].size(),reduced));
+                    result->action_bytes+=2*reduced.size()*((runtime.fp32?8u:16u)+sizeof(Index))+2*(positions.size()+1)*sizeof(Index);
+                    actions.emplace_back(sparse_action(runtime,positions.size(),positions.size(),reduced));
                 }
                 const auto [coefficient,root]=jump_weights[channel][row];terms.emplace_back(coefficient,root,std::move(actions));
             }
@@ -669,13 +951,19 @@ struct ProductTrajectory::Impl {
         // Prepare only this selected numerical generator. A factored model does
         // not build the unused full joint generator before its local flows.
         result->core=selected->core(false);
+        selected->retain_waiting(result->waiting);
+        result->metadata_bytes=result->channels.capacity()*sizeof(std::vector<Generator::ProductOperator>);
+        for(const auto& channel:result->channels){
+            result->metadata_bytes+=channel.capacity()*sizeof(Generator::ProductOperator);
+            for(const auto& term:channel)result->metadata_bytes+=std::get<2>(term).capacity()*sizeof(std::optional<OperatorAction>);
+        }
         return result;
     }
     std::shared_ptr<Selection> selection(const ProductView& view){
         auto supports=input_supports(view);
         for(auto it=input_selections.begin();it!=input_selections.end();){
             auto plan=it->selection.lock();
-            if(!plan){support_entries-=it->entries;it=input_selections.erase(it);continue;}
+            if(!plan){support_entries-=it->entries;support_bytes-=it->bytes;it=input_selections.erase(it);continue;}
             bool same=it->supports.size()==supports.size();
             if(same)for(std::size_t i=0;i<supports.size();++i)
                 same=same&&(supports[i]==it->supports[i]||*supports[i]==*it->supports[i]);
@@ -684,33 +972,59 @@ struct ProductTrajectory::Impl {
         }
         const auto selected=coordinates(supports);
         auto found=selections.find(selected);
-        auto result=found==selections.end()?prepare(selected):found->second;
+        auto result=found==selections.end()?prepare(selected):found->second.plan;
+        if(found!=selections.end())found->second.used=++selection_clock;
         if(found!=selections.end()&&!result)return {};
-        if(!result){std::vector<std::vector<Index>> full;for(const auto& space:partition){std::vector<Index> indices(space.numeric_dim());std::iota(indices.begin(),indices.end(),0);full.push_back(std::move(indices));}if(full!=selected)result=prepare(full);}
+        if(!result){std::vector<CoordinatePtr> full;for(const auto& space:partition){std::vector<Index> indices(space.numeric_dim());std::iota(indices.begin(),indices.end(),0);full.push_back(coordinate_set(std::move(indices)));}if(CoordinatesLess{}(full,selected)||CoordinatesLess{}(selected,full))result=prepare(full);}
         if(found==selections.end()){
-            if(selections.size()>=8)selections.erase(selections.begin());
-            selections.emplace(selected,result);
+            auto saved=selections.emplace(selected,SavedSelection{result,0,++selection_clock}).first;
+            saved->second.bytes=selection_cost(saved->first,result);selection_bytes+=saved->second.bytes;
+            trim_selections();
+            if(result)observe_selection(result);
         }
         // Retain coordinate metadata only, never an input expression or state
         // array. A weak plan reference cannot extend an evicted numerical plan.
-        std::size_t entries=0;for(const auto& support:supports)entries+=support->entries.size();
+        std::size_t entries=0,bytes=sizeof(InputSelection)+supports.capacity()*sizeof(CoordinateRelationPtr);
+        for(const auto& support:supports){
+            entries+=support->entries.size();
+            bytes+=sizeof(CoordinateRelation)+support->entries.capacity()*sizeof(Coordinate);
+        }
         constexpr std::size_t limit=65536;
         if(result&&entries<=limit){
             while(!input_selections.empty()&&(input_selections.size()>=8||support_entries+entries>limit)){
-                support_entries-=input_selections.front().entries;input_selections.pop_front();
+                support_entries-=input_selections.front().entries;support_bytes-=input_selections.front().bytes;input_selections.pop_front();
             }
-            input_selections.push_back({std::move(supports),result,entries});support_entries+=entries;
+            input_selections.push_back({std::move(supports),result,entries,bytes});support_entries+=entries;support_bytes+=bytes;
         }
         return result;
     }
 };
-ProductTrajectory::ProductTrajectory(const std::shared_ptr<Kernel>& kernel):impl_(std::make_unique<Impl>(kernel)){}
+ProductTrajectory::ProductTrajectory(const std::shared_ptr<Kernel>& kernel):impl_(std::make_unique<Impl>(kernel)){impl_->prepare_storage();}
 ProductTrajectory::~ProductTrajectory()=default;
+std::size_t ProductTrajectory::storage_bytes()const noexcept {return impl_->storage_bytes();}
+void ProductTrajectory::observe_storage(std::function<void(std::size_t)> observer){
+    impl_->owner=weak_from_this();impl_->storage_observer=std::move(observer);impl_->observed_bytes=0;
+    impl_->observe_callback_factors();impl_->storage_updated();
+}
+void ProductTrajectory::account_kernel(const Kernel* kernel) noexcept {
+    auto original=impl_->original.lock();
+    for(const auto& item:impl_->selections){
+        auto selected=item.second.plan;
+        if(selected&&(selected->reduced?selected->reduced.get():original.get())==kernel){
+            impl_->refresh_selection(selected);return;
+        }
+    }
+}
 Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,UniformCallback uniform,JumpObserver observe){
     auto& plan=*impl_;if(!plan.usable)return {};
+    struct StorageUpdate {Impl& owner;~StorageUpdate(){owner.storage_updated();}} storage{plan};
     ProductPartition partition;for(const auto& space:plan.partition)partition.emplace_back(Space::unit(),space);
     const auto view=product_terms(state,partition);if(!view||!view->profitable()||!validate_products(*plan.context.lock(),*view,state,true))return {};
     const auto selection=plan.selection(*view);if(!selection)return {};
+    struct AccountSelection {
+        Impl& owner;const std::shared_ptr<Impl::Selection>& value;
+        ~AccountSelection(){owner.refresh_selection(value);}
+    } account{plan,selection};
     auto kernel=plan.original.lock();if(!kernel)return {};
     auto selected=selection->reduced ? selection->reduced : kernel;
     auto context_owner=plan.context.lock();if(!context_owner)return {};
@@ -719,13 +1033,18 @@ Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,
     std::map<std::pair<std::uint64_t,std::size_t>,Array> prepared;
     {std::lock_guard lock(runtime.mutex);
         for(const auto& row:view->terms){coefficients.push_back(context.scalar(row.coefficient));std::vector<Array> local;
-            for(std::size_t k=0;k<row.parts.size();++k){const auto key=std::make_pair(row.parts[k]->id,k);auto it=prepared.find(key);if(it==prepared.end()){auto data=context.resident(row.parts[k]);auto value=gather(runtime,data,selection->positions[k],selection->positions[k].size());it=prepared.emplace(key,value).first;}local.push_back(it->second);}
+            for(std::size_t k=0;k<row.parts.size();++k){const auto key=std::make_pair(row.parts[k]->id,k);auto it=prepared.find(key);if(it==prepared.end()){auto data=context.resident(row.parts[k]);auto value=gather(runtime,data,selection->positions[k],selection->positions[k]->positions.size());it=prepared.emplace(key,value).first;}local.push_back(it->second);}
             terms.push_back(std::move(local));
         }
     }
     std::optional<Array> dense;
     for(const auto& [start,duration]:intervals(options)){
-        const auto requested=selected->options(solver_options(options,start,duration),true);
+        // Each proved local waiting flow guards its own Fourier phase step.
+        // A joint frequency clamp would also constrain slower independent
+        // factors, changing their adaptive work and survival-root probes.
+        // Preserve the caller's max_step and all ordinary validity checks.
+        const auto requested=solver_options(options,start,duration);
+        selected->check_options(requested);
         if(dense)dense=selection->core->once(*dense,requested,false,uniform,selection->waiting.get(),observe);
         else std::tie(coefficients,terms,dense)=selection->core->once_factored(std::move(coefficients),std::move(terms),requested,
             selection->flows,selection->restore,plan.scalars.instructions,selection->channels,plan.scalars.callbacks,uniform,selection->waiting.get(),observe);
@@ -736,23 +1055,33 @@ Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,
         for(std::size_t k=0;k<terms[i].size();++k){std::lock_guard lock(runtime.mutex);auto data=retained(runtime,terms[i][k],selection->positions[k],plan.partition[k].numeric_dim(),1);local.push_back(context.buffer(data,Space::unit(),plan.partition[k],false,false,storage_info(state).single_history,data.support()));}
         rows.push_back({numeric_scalar(coefficients[i]),std::move(local)});
     }
-    return product_expression({Space::unit(),state->target,partition,std::move(rows)});
+    auto output=product_expression({Space::unit(),state->target,partition,std::move(rows)});
+    remember_valid_state(context,output,true);
+    return output;
 }
 Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bool pure,bool positive,
     const Space& space,const std::vector<Expr>& coherent,const std::vector<Expr>& channels,const EvolutionOptions& options,
-    bool sampled,const std::vector<Index>& silent,UniformCallback uniform,JumpObserver observe,bool normalize){
+    bool sampled,const std::vector<Index>& silent,UniformCallback uniform,JumpObserver observe,bool normalize,
+    std::shared_ptr<PreparedModel> prepared){
     if(context->backend!="native"&&context->backend!="cuda")return {};
     auto roots=coherent;roots.insert(roots.end(),channels.begin(),channels.end());roots.push_back(state);
     ContextTransaction transaction(*context,roots);
     if(sampled){
         if(!pure)return {};
         const auto initial=product_terms(state);if(!initial||!initial->profitable())return {};
-        auto kernel=prepare_kernel(context,space,coherent,channels);
+        auto kernel=prepared ? prepared->full : prepare_kernel(context,space,coherent,channels);
         std::lock_guard lock(context->runtime->mutex);
-        if(!kernel->product_trajectory)kernel->product_trajectory=std::make_shared<ProductTrajectory>(kernel);
+        if(!kernel->product_trajectory){
+            kernel->product_trajectory=std::make_shared<ProductTrajectory>(kernel);
+            const auto weak=std::weak_ptr<Kernel>(kernel);
+            kernel->product_trajectory->observe_storage([weak](std::size_t) noexcept {
+                if(auto owner=weak.lock())owner->storage_changed();
+            });
+        }
         return kernel->product_trajectory->apply(state,options,std::move(uniform),std::move(observe));
     }
-    auto models=independent_models(space,coherent,channels);if(models.size()<2)return {};
+    if(!prepared)prepared=prepare_model(context,space,coherent,channels);
+    auto models=independent_models(*prepared);if(models.size()<2)return {};
     auto view=product_terms(state,state_partition(models,pure));
     if(!view){const auto natural=product_terms(state);if(!natural)return {};models=coarsened_models(models,natural->groups);if(models.size()<2)return {};view=product_terms(state,state_partition(models,pure));}
     if(!view||!view->profitable(normalize,normalize))return {};
@@ -777,7 +1106,9 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         const double size=std::sqrt(result.full_elements().convert_to<double>());
         const double tolerance=std::min(.05,std::max(state_budget,32*(options.rtol+size*options.atol)));
         const auto weight=unit_weight(density_output ? trace_products(*context,result) : inner_products(*context,result,result,true),tolerance,!density_output);
-        return product_expression(*scaled_products(result,density_output ? 1/weight : 1/std::sqrt(weight)));
+        auto output=product_expression(*scaled_products(result,density_output ? 1/weight : 1/std::sqrt(weight)));
+        remember_valid_state(*context,output,!density_output);
+        return output;
     }
     return product_expression(result);
 }

@@ -39,6 +39,11 @@ void bind_plans(nb::module_& module) {
         })
         .def_prop_ro("verified_hamiltonian",&Kernel::verified_hamiltonian,nogil())
         .def("restricted",&Kernel::restricted,"positions"_a,"byte_budget"_a=std::numeric_limits<std::size_t>::max(),nogil())
+        .def_prop_ro("restricted_cache_info",&Kernel::restricted_cache_info,nogil())
+        .def_prop_ro("storage_bytes",[](Kernel& kernel){
+            ContextTransaction transaction(*kernel.context.lock(),kernel.coherent,kernel.channels);
+            return kernel.storage_bytes();
+        },nogil())
         .def_prop_ro("factor_modes",[](Kernel& kernel) {
             nb::list out;std::vector<structure::FactorModes> modes;
             {nb::gil_scoped_release release;modes=kernel.factor_modes();}
@@ -61,6 +66,10 @@ void bind_plans(nb::module_& module) {
              "uniform"_a.none()=nb::none(),"observe"_a.none()=nb::none(),nogil());
     nb::class_<PreparedModel>(module,"NativePreparedModel",nb::dynamic_attr())
         .def_ro("full",&PreparedModel::full)
+        .def_prop_ro("storage_bytes",[](PreparedModel& model){
+            ContextTransaction transaction(*model.full->context.lock(),model.full->coherent,model.full->channels);
+            return model.storage_bytes();
+        },nogil())
         .def_prop_ro("components",[](const PreparedModel& model) {
             nb::list out;
             for(const auto& part:model.components) out.append(nb::make_tuple(part.axes,part.kernel,part.channel_ids));
@@ -69,6 +78,7 @@ void bind_plans(nb::module_& module) {
         .def("coherent",&PreparedModel::coherent,nogil())
         .def("once",&PreparedModel::sample,"state"_a,"options"_a,"mixed"_a=false,
              "uniform"_a.none()=nb::none(),"observe"_a.none()=nb::none(),nogil());
+    module.def("model_cache_info",&model_cache_info,nogil());
     module.def("prepare_native",[](std::shared_ptr<Context> context,const algebra::DynamicsPtr& model,const algebra::Space& requested) {
         auto space=requested.is_empty()?model->space:requested;
         if(space.is_empty()) throw std::invalid_argument("native preparation requires a physical system space");

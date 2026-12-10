@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 
 namespace hb {
 using runtime_ops::scratch_view;
@@ -281,6 +282,29 @@ OperatorAction OperatorAction::dual() const {
 std::size_t OperatorAction::rows() const noexcept { return data_ ? data_->rows : 0; }
 std::size_t OperatorAction::cols() const noexcept { return data_ ? data_->cols : 0; }
 std::size_t OperatorAction::dimension() const noexcept { return rows() == cols() ? rows() : 0; }
+
+std::size_t OperatorAction::storage_bytes(bool fp32) const {
+    const std::size_t item=fp32?8:16;
+    std::unordered_set<const Data*> seen;
+    std::unordered_set<const void*> buffers;
+    std::vector<const Data*> pending;if(data_)pending.push_back(data_.get());
+    std::size_t bytes=0;
+    while(!pending.empty()){
+        const auto* data=pending.back();pending.pop_back();
+        if(!seen.insert(data).second)continue;
+        bytes+=sizeof(Data);
+        for(const auto* array:{&data->matrix,&data->rates})
+            if(array->storage&&buffers.insert(array->storage.get()).second)bytes+=array->size()*item;
+        for(const auto* array:{&data->forward,&data->adjoint})
+            if(array->storage&&buffers.insert(array->storage.get()).second)
+                bytes+=array->entries*(item+sizeof(Index))+(array->rows+1)*sizeof(Index);
+        for(const auto* indices:{&data->gather,&data->restore})
+            if(indices->storage&&buffers.insert(indices->storage.get()).second)bytes+=indices->size*sizeof(Index);
+        if(data->first)pending.push_back(data->first.get());
+        if(data->second)pending.push_back(data->second.get());
+    }
+    return bytes;
+}
 
 const Array* OperatorAction::dense() const noexcept {
     return data_ && data_->kind == Data::Kind::dense ? &data_->matrix : nullptr;

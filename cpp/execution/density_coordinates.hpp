@@ -23,9 +23,10 @@ public:
     Array unpack(Runtime& runtime,const Array& data) const;
 private:
     mutable std::mutex mutex_;
-    mutable algebra::CoordinateRelationPtr support_;
+    CoordinatePtr canonical_;
     mutable bool blocks_read_=false;
     mutable std::optional<std::vector<std::vector<Index>>> blocks_;
+    mutable std::size_t blocks_bytes_=0,index_bytes_=0;
     struct IndexCache{std::weak_ptr<Runtime> runtime;std::size_t columns;Indices values;};
     mutable std::vector<IndexCache> indices_;
 };
@@ -67,6 +68,8 @@ private:
     struct IndexCache{std::weak_ptr<Runtime> runtime;std::size_t columns;Indices output,input;};
     mutable std::vector<IndexCache> indices_;
     mutable std::mutex mutex_;
+    std::size_t metadata_bytes_=0;
+    mutable std::size_t index_bytes_=0;
     IndexCache indices(const std::shared_ptr<Runtime>&runtime,std::size_t columns)const;
 };
 

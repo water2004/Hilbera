@@ -23,6 +23,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
     if (!d || !state.cols || (kernel.dimension() && d != kernel.dimension()) || (mixed && state.cols != d))
         throw std::invalid_argument("trajectory propagation requires ket columns or a square density matrix");
     std::lock_guard lock(rt.mutex);
+    StorageUpdate storage{*this};
     kernel.begin_operation();
     check_finite(rt, state);
     if (clock.duration == 0)
@@ -299,6 +300,7 @@ Generator::ProductResult Generator::once_factored(
     auto& kernel = evolution_->kernel;
     auto& rt = kernel.rt();
     std::lock_guard lock(rt.mutex);
+    StorageUpdate storage{*this};
     Clock clock(options, rt);
     if (rt.fp32)
         throw std::invalid_argument("factored trajectory survival currently requires fp64");

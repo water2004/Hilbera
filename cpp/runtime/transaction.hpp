@@ -37,22 +37,31 @@ public:
     bool owned_by_current_thread() noexcept { return found()!=held_.end(); }
 
     void lock() {
-        const bool recursive=found()!=held_.end();
+        // Inner kernels share the outer transaction. Keep logical recursion
+        // in the thread-local owner record instead of entering the platform
+        // recursive mutex again for every numerical primitive.
+        auto entry=found();
+        if(entry!=held_.end()){++entry->count;return;}
         const bool ordered=std::all_of(held_.begin(),held_.end(),[&](const Held& item) {
             return std::less<const RuntimeMutex*>{}(item.mutex,this);
         });
-        if(recursive || ordered)mutex_.lock();
+        if(ordered)mutex_.lock();
         else if(!mutex_.try_lock())
             throw std::runtime_error("cross-Runtime callback lock conflict; finish the other Runtime operation before reentering it");
         record();
     }
     bool try_lock() {
+        auto entry=found();
+        if(entry!=held_.end()){++entry->count;return true;}
         if(!mutex_.try_lock())return false;
         record();return true;
     }
     void unlock() noexcept {
         auto entry=found();
-        if(entry!=held_.end() && !--entry->count)held_.erase(entry);
+        if(entry!=held_.end()){
+            if(--entry->count)return;
+            held_.erase(entry);
+        }
         mutex_.unlock();
     }
 };

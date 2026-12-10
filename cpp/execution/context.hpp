@@ -30,6 +30,13 @@ struct PlanCache;
 struct OperationCache;
 struct MapStorage;
 struct DensityPlanCache;
+struct CoordinateAction {
+    CoordinatePtr output;
+    SparseArray matrix{};
+    std::size_t rows=0,cols=0,bytes=0;
+    bool available=false;
+    Resident apply(Runtime& runtime,const Resident& input) const;
+};
 struct ResidentLeaf final : algebra::LeafData {
     std::shared_ptr<Context> context;
     Resident data;
@@ -92,12 +99,36 @@ private:
     struct ActionEntry { std::weak_ptr<const algebra::Expression> owner; OperatorAction action; std::size_t bytes; };
     std::unordered_map<std::uint64_t, ResidentEntry> residents_;
     std::unordered_map<std::uint64_t, ActionEntry> actions_;
-    std::list<std::pair<bool,std::uint64_t>> order_;
+    struct CoordinateEntry {
+        std::uint64_t id;
+        std::size_t hash,bytes,rows,cols;
+        unsigned kind;
+        CoordinatePtr input;
+        std::vector<std::uint64_t> expressions;
+        std::vector<std::weak_ptr<const algebra::Expression>> owners;
+        std::vector<algebra::Space> spaces;
+        std::shared_ptr<CoordinateAction> plan;
+        std::size_t storage_bytes() const {
+            return sizeof(*this)+sizeof(CoordinateAction)+plan->bytes+input->storage_bytes()
+                +(plan->output&&plan->output!=input?plan->output->storage_bytes():0)
+                +expressions.capacity()*sizeof(std::uint64_t)
+                +owners.capacity()*sizeof(std::weak_ptr<const algebra::Expression>)
+                +spaces.capacity()*sizeof(algebra::Space);
+        }
+    };
+    std::list<CoordinateEntry> coordinate_actions_;
+    std::uint64_t coordinate_serial_=0;
+    // 0: resident, 1: Hilbert action, 2: compact linear action. One byte pool.
+    std::list<std::pair<unsigned,std::uint64_t>> order_;
     std::size_t bytes_ = 0;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations_;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> operator_materializations_;
     Resident evaluate(const algebra::Expr& expression);
     OperatorAction prepare_action(const algebra::Expr& expression, std::size_t columns);
+    std::shared_ptr<CoordinateAction> coordinate_action(unsigned kind,const Resident& input,
+        const std::vector<algebra::Expr>& expressions,const std::vector<algebra::Space>& spaces={});
+    void remember_coordinate_action(unsigned kind,const Resident& input,const std::vector<algebra::Expr>& expressions,
+        const std::vector<algebra::Space>& spaces,const std::shared_ptr<CoordinateAction>& plan);
     void trim();
 };
 

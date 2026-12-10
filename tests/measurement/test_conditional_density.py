@@ -1,5 +1,6 @@
 from math import sqrt
 
+import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
@@ -73,3 +74,40 @@ def test_very_rare_mixed_outcome_preserves_spectator_coherences(precision):
         assert result._positive_by_construction
         # This matrix is PSD but not diagonally dominant.
         assert_allclose(hb.matrix(result), [[0.82, 0.36], [0.36, 0.18]], atol=2e-6, rtol=0)
+
+
+def test_reused_conditional_block_geometry_checks_each_new_density(precision):
+    from hilbera.numerics.coordinates import upload_array
+    from hilbera.numerics.execution import execution
+    from hilbera.numerics.resident import CoordinateData, linear, validate_conditioned
+
+    exe = execution()
+    dimension = 12
+    # One connected three-row block has absent corners; a disconnected scalar
+    # block completes the trace. Missing entries remain exact zeros in its
+    # eigenproblem, even though the connected component itself is not dense.
+    matrix = np.zeros((dimension, dimension), complex)
+    matrix[(0, 3, 7, 11), (0, 3, 7, 11)] = (.2, .3, .2, .3)
+    matrix[0, 3] = matrix[3, 7] = .04 + .03j
+    matrix[3, 0] = matrix[7, 3] = .04 - .03j
+    positions = tuple(map(int, np.flatnonzero(matrix.ravel(order="F"))))
+
+    def compact(values):
+        selected = values.ravel(order="F")[list(positions)]
+        return CoordinateData(upload_array(exe, selected[:, None]), positions, dimension, dimension)
+
+    good = compact(matrix)
+    tolerance = 2e-6 if precision == "fp32" else 2e-12
+    before = exe.runtime.coordinate_expansion_count
+    validate_conditioned(good, tolerance, exe)
+    perturbation = np.zeros_like(matrix)
+    perturbation[0, 3], perturbation[3, 0] = .4 + .1j, .4 - .1j
+    # The numerical result is new, while linear preserves the first input's
+    # coordinate object. Positive diagonals and unit trace must not hide its
+    # now-negative eigenvalue behind a previous validation of the same shape.
+    bad = linear((good, compact(perturbation)), (1, 1), exe)
+    for value in (bad, bad):
+        with pytest.raises(ValueError, match="conditional density must be positive semidefinite"):
+            validate_conditioned(value, tolerance, exe)
+    validate_conditioned(good, tolerance, exe)
+    assert exe.runtime.coordinate_expansion_count == before

@@ -8,6 +8,8 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace hb {
@@ -32,6 +34,22 @@ struct Indices {
     std::shared_ptr<void> storage;
     std::size_t size = 0;
 };
+
+// Host descriptions of numerical gathers are immutable and device independent.
+// A Runtime owns their uploaded buffers; the description never owns a Runtime.
+struct IndexPlan {
+    const std::vector<Index> positions;
+    const std::size_t hash;
+    explicit IndexPlan(std::vector<Index> values)
+        : positions(std::move(values)), hash(compute_hash(positions)) {}
+private:
+    static std::size_t compute_hash(const std::vector<Index>& values) {
+        std::size_t result=values.size();
+        for(auto i:values)result^=std::hash<Index>{}(i)+0x9e3779b9u+(result<<6)+(result>>2);
+        return result;
+    }
+};
+using IndexPlanPtr=std::shared_ptr<const IndexPlan>;
 
 enum class Op : std::int32_t {
     constant, time, callback, add, multiply, divide, negate, power, conjugate,
@@ -94,6 +112,26 @@ public:
         return upload(a.rows, a.cols, host.data());
     }
     virtual Indices indices(const std::vector<Index>& host) = 0;
+    // Caller holds this Runtime's transaction. Retaining the immutable key
+    // prevents address reuse; identity hits need no repeated long-vector hash.
+    Indices prepared_indices(const IndexPlanPtr& plan) {
+        auto found=index_cache_.find(plan.get());
+        if(found!=index_cache_.end())return found->second.values;
+        auto result=indices(plan->positions);
+        const auto bytes=sizeof(IndexEntry)+plan->positions.capacity()*sizeof(Index)+result.size*sizeof(Index);
+        constexpr std::size_t budget=16u<<20;
+        if(bytes<=budget){
+            while(!index_order_.empty()&&(index_cache_.size()>=256||index_bytes_+bytes>budget)){
+                auto entry=index_cache_.find(index_order_.front());
+                index_bytes_-=entry->second.bytes;index_cache_.erase(entry);index_order_.pop_front();
+            }
+            index_cache_.emplace(plan.get(),IndexEntry{plan,result,bytes});
+            index_order_.push_back(plan.get());index_bytes_+=bytes;
+        }
+        return result;
+    }
+    std::size_t prepared_index_bytes() const noexcept { return index_bytes_; }
+    void clear_prepared_indices() { index_cache_.clear();index_order_.clear();index_bytes_=0; }
     virtual void fill(Array& out, Complex value) = 0;
     // out = sum_j weights[j] * arrays[j], allowing an alias at the same offset.
     virtual void linear(Array& out, const std::vector<Array>& arrays,
@@ -116,6 +154,15 @@ public:
     // A negative gather index contributes zero; scatter indices are unique.
     // partial_sum groups indices in order [output0 terms, output1 terms, ...].
     virtual void gather(Array& out, const Array& a, const Indices& ix, bool add) = 0;
+    virtual void conjugate_gather(Array& out,const Array& a,const Indices& ix) {
+        auto gathered=empty(out.rows,out.cols);
+        gather(gathered,a,ix,false);transform(out,gathered,false,true);
+    }
+    // Widen before summing in both precisions. Negative slots contribute zero.
+    virtual Complex indexed_sum(const Array& a,const Indices& ix) {
+        auto selected=empty(ix.size,1),ones=empty(ix.size,1);
+        gather(selected,a,ix,false);fill(ones,1.);return dot(ones,selected);
+    }
     // Copy a row slab across every column of disjoint arrays. Optional indices
     // permute the rows within the source slab and are shared by all columns.
     virtual void copy_rows(Array& out, std::size_t dst, const Array& in, std::size_t src,
@@ -182,6 +229,11 @@ public:
         fill(out, 0);
         return out;
     }
+private:
+    struct IndexEntry { IndexPlanPtr plan;Indices values;std::size_t bytes; };
+    std::unordered_map<const IndexPlan*,IndexEntry> index_cache_;
+    std::deque<const IndexPlan*> index_order_;
+    std::size_t index_bytes_=0;
 };
 
 std::shared_ptr<Runtime> cpu_runtime(bool fp32, std::uint64_t seed);

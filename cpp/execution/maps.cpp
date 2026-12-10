@@ -133,7 +133,11 @@ void map_cache_limits(Context& context,std::size_t bytes,std::size_t entries) {
     pool.entries.clear();pool.bytes=0;pool.byte_limit=bytes;pool.entry_limit=entries;
     pool.materializations.clear();pool.factorizations=0;
 }
-std::string MapPlan::key()const {std::ostringstream out;env_keys(*this,out);return out.str();}
+const std::string& MapPlan::key()const {
+    std::lock_guard lock(output->runtime->mutex);
+    if(cache_key_.empty()){std::ostringstream out;env_keys(*this,out);cache_key_=out.str();}
+    return cache_key_;
+}
 std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,const EnvironmentResolver& resolve,const ExternalEvolution& external) {
     if(!map->bound)throw std::invalid_argument("map execution requires resolved mathematical endpoints");
     auto plan=std::make_shared<MapPlan>();plan->map=map;
@@ -230,8 +234,7 @@ Array MapPlan::columns(const Array& input,std::shared_ptr<Context> owner) {
     }
     ContextTransaction lock(*output,map->amplitudes);
     if(kind=="coordinates") {
-        auto rows=checked_area(map->target.numeric_dim(),map->target.numeric_dim());auto cols=checked_area(map->source.numeric_dim(),map->source.numeric_dim());
-        auto matrix=rt.upload(rows,cols,map->coordinates->values.data());return runtime_ops::product(rt,matrix,values,false,false);
+        auto prepared=matrix();return runtime_ops::product(rt,prepared,values,false,false);
     }
     if(kind=="kraus") {
         std::vector<OperatorAction> actions;for(const auto& expr:map->amplitudes)actions.push_back(output->action(expr,map->source.numeric_dim()*values.cols));
@@ -267,7 +270,7 @@ Array MapPlan::materialize() {
     std::lock_guard lock(rt.mutex);return runtime_ops::join_columns(rt,to,results);
 }
 Array MapPlan::matrix(bool retain) {
-    MatrixRequestScope scope(*this);const auto identity=key();
+    MatrixRequestScope scope(*this);const auto& identity=key();
     if(!has_callback) {
         if(auto found=matrix_request->values.find(identity);found!=matrix_request->values.end()) {
             auto value=found->second;matrix_request->used(identity,value);return value;

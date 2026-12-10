@@ -46,6 +46,9 @@ public:
     bool supports_prepared_wait() const;
     void check_waiting_hamiltonian(double time);
     void begin_operation();
+    // Retained workspaces and programs; immutable OperatorActions are owned
+    // and charged by their preparing execution Kernel.
+    std::size_t storage_bytes() const noexcept;
     void require_h(double time);
     const Array* stationary_rates(bool full, double time);
 
@@ -96,6 +99,7 @@ private:
     Array check_basis, check_forward, check_dual, check_delta, check_ones;
     TermScratch matrix_scratch, check_scratch;
     std::vector<Indices> check_tiles;
+    std::size_t check_tile_bytes=0;
     double coherent_time = std::numeric_limits<double>::quiet_NaN();
     double full_time = std::numeric_limits<double>::quiet_NaN();
     double coherent_register_time = std::numeric_limits<double>::quiet_NaN();

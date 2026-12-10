@@ -215,3 +215,67 @@ def test_compact_trace_reuses_geometry_without_caching_the_old_operator():
             full[index % 15, index // 15] = value
         expected = np.trace(full.reshape(5, 3, 5, 3), axis1=1, axis2=3)
         assert_allclose(export_array(exe, reduced.materialize(exe)), expected, atol=2e-15)
+
+
+@pytest.mark.parametrize("precision,tolerance", [("fp64", 2e-14), ("fp32", 3e-6)])
+def test_shared_coordinate_geometry_respects_shape_values_and_normalization(precision, tolerance):
+    from hilbera.numerics.coordinates import export_array, upload_array
+    from hilbera.numerics.execution import execution
+    from hilbera.numerics.resident import adjoint, normalized, trace_data
+
+    exe = execution("native", precision=precision)
+    positions = (0, 1, 6, 7)
+    data = CoordinateData(upload_array(exe, np.array([.4, .1j, -.1j, .6])[:, None]), positions, 6, 6)
+    # A numerical view shares the immutable selection, but its transpose and
+    # support have a different mathematical shape.
+    for rows, cols in ((6, 6), (4, 9), (6, 6)):
+        shaped = data.view(rows, cols)
+        expected = np.zeros(rows * cols, complex)
+        expected[list(positions)] = [.4, .1j, -.1j, .6]
+        expected = expected.reshape(rows, cols, order="F")
+        dual = adjoint(shaped, exe)
+        assert_allclose(export_array(exe, dual.materialize(exe)), expected.conj().T, atol=tolerance)
+        restored = adjoint(dual, exe)
+        assert_allclose(export_array(exe, restored.materialize(exe)), expected, atol=tolerance)
+
+    for weight in (1., 1.000001):
+        shifted = CoordinateData(upload_array(exe, weight * np.array([.4, .1j, -.1j, .6])[:, None]), positions, 6, 6)
+        corrected = normalized(shifted, False, 1e-4, exe)
+        assert trace_data(corrected, exe) == pytest.approx(1., abs=tolerance)
+    bad = CoordinateData(upload_array(exe, np.array([.4, .1j, .2j, .6])[:, None]), positions, 6, 6)
+    with pytest.raises(RuntimeError, match="Hermiticity"):
+        normalized(bad, False, 1e-4, exe)
+
+
+def test_compact_trace_widens_fp32_entries_before_accumulation():
+    from hilbera.numerics.coordinates import upload_array
+    from hilbera.numerics.execution import execution
+    from hilbera.numerics.resident import trace_data
+
+    exe = execution("native", precision="fp32")
+    # Every input is representable in FP32. Accumulation in FP32 would lose
+    # the middle entry; a general complex operator need not have positive trace.
+    data = CoordinateData(upload_array(exe, np.array([2.**25, 1., -2.**25])[:, None]), (0, 9, 18), 8, 8)
+    assert trace_data(data, exe) == 1.
+
+
+@pytest.mark.parametrize("precision,tolerance", [("fp64", 3e-12), ("fp32", 4e-6)])
+def test_near_complete_density_keeps_geometry_already_owned_by_its_plan(precision, tolerance):
+    # This 9x9 block occupies81 of100 entries: charging its coordinate table
+    # anew for each state used to force a full scatter followed by extraction.
+    active, isolated = _space(9), _space(1)
+    space = active | isolated
+    h = .2*(np.eye(9, k=1)+np.eye(9, k=-1))
+    model = hb.coherent(hb.operator(h, source=active)+.3*hb.identity(isolated))
+    initial = hb.density(space.inclusion(active) @ active.basis[0])
+    first = hb.evolve(initial, model, .2, precision=precision)
+    assert isinstance(first._expression.args[1], CoordinateData)
+    assert first._expression.args[1].size == 81
+    runtime = execution_for(first._expression).runtime
+    before = runtime.coordinate_expansion_count
+    second = hb.evolve(first, model, .2)
+    assert isinstance(second._expression.args[1], CoordinateData)
+    assert runtime.coordinate_expansion_count == before
+    vector = np.zeros(10, complex)
+    vector[:9] = expm(-.4j*h)[:, 0]
+    assert_allclose(hb.matrix(second), np.outer(vector, vector.conj()), atol=tolerance)

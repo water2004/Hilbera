@@ -256,6 +256,14 @@ bool validated_buffer(const Context& context,const Expr& expression) {
     const auto leaf=std::dynamic_pointer_cast<const ResidentLeaf>(expression->leaf);
     return leaf && leaf->normalized && leaf->context->runtime->fp32==context.runtime->fp32;
 }
+bool known_valid_state(Context& context,const Expr& expression,bool pure) {
+    std::lock_guard lock(context.runtime->mutex);
+    return validated_buffer(context,expression) || remembered_validation(context,expression,pure);
+}
+void remember_valid_state(Context& context,const Expr& expression,bool pure) {
+    std::lock_guard lock(context.runtime->mutex);
+    remember_validation(context,expression,pure);
+}
 void validate_expression(Context& context,const Expr& original,bool pure,bool positive) {
     const auto expression=resolve_ambient(original);
     if(pure ? !expression->source.is_unit() : expression->source!=expression->target)
