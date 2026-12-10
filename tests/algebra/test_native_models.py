@@ -14,6 +14,26 @@ def space():
     return hb.HilbertSpace(hb.Ket(), hb.Ket())
 
 
+def test_native_evolution_options_keep_default_and_batched_construction():
+    import numpy as np
+    from numpy.testing import assert_allclose
+    from hilbera import _core
+    from hilbera.algebra.expression import wrap_expression
+    from hilbera.algebra.linear import from_node
+    from hilbera.numerics.execution import execution
+
+    ground, excited = space().basis
+    model = hb.coherent(.5 * (ground @ hb.dag(excited) + excited @ hb.dag(ground)))
+    original = _core.EvolutionOptions()
+    original.duration = .3
+    batched = _core.EvolutionOptions(0., .3, 1e-9, 1e-11, float("inf"), ((0., .3),))
+    expected = [np.cos(.15), -1j * np.sin(.15)]
+    for options in (original, batched):
+        native = _core.evolve_native(execution()._native, ground._expression._native,
+                                     model._native, options, True)
+        assert_allclose(hb.matrix(from_node(wrap_expression(native))).ravel(), expected, atol=2e-12)
+
+
 def test_interval_retains_native_model_without_retaining_its_python_wrapper():
     system = space()
     model = hb.coherent(hb.identity(system))

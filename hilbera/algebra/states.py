@@ -37,9 +37,9 @@ class DensityOperator(Operator):
 
 def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator | Scalar:
     """Wrap an endomorphism node with its trusted construction-time positivity."""
-    if expr.source is OPEN or expr.source != expr.target:
+    if not expr._native.endomorphism:
         raise SpaceError("a density requires an endomorphism on one declared space")
-    if expr.source is UNIT:
+    if expr._native.linear_kind == 3:
         from .linear import from_node
 
         return from_node(expr)

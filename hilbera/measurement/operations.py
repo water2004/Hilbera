@@ -32,16 +32,18 @@ def _execution_for(state, instrument, backend, device, precision):
         raise TypeError("expected an Instrument")
     if not isinstance(state, (Ket, DensityOperator, Scalar)):
         raise TypeError("expected a Ket, DensityOperator or unit scalar state")
-    owners, _ = _core.instrument_storage_info(instrument._native)
+    owners = storage_owners(state._expression)
+    if instrument._native.has_resident:
+        owners = owners | frozenset(_core.instrument_storage_info(instrument._native)[0])
     return execution(backend, device=device, precision=precision,
-                     owners=frozenset(owners) | storage_owners(state._expression))
+                     owners=owners)
 
 
 def _value(value):
     if value.expression is None:
         return None
     expression = wrap_expression(value.expression)
-    if value.positive and expression.source is not UNIT:
+    if value.positive and expression._native.linear_kind != 3:
         return density_expression(expression, positive_by_construction=True)
     return from_node(expression)
 

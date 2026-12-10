@@ -28,14 +28,15 @@ _SCHEMA_VERSION = 1
 
 
 class Expression:
-    __slots__ = ("_native", "__weakref__")
+    __slots__ = ("_native", "_id", "__weakref__")
 
     def __init__(self, operation, args, source, target, scoped=False, *, _operand=None):
         node = _core.make_expression(operation, args, _endpoint(source), _endpoint(target), scoped)
         if _operand is not None:
             node = node.with_operand(_operand)
         object.__setattr__(self, "_native", node)
-        _views[node.id] = self
+        object.__setattr__(self, "_id", node.id)
+        _views[self._id] = self
 
     def __setattr__(self, name, value):
         raise AttributeError("mathematical expressions are immutable")
@@ -70,13 +71,13 @@ class Expression:
         return self._native.operand
 
     def with_scope(self):
-        return wrap_expression(self._native.with_scope())
+        return self if self._native.scoped else wrap_expression(self._native.with_scope())
 
     def with_operand(self, operand):
         return wrap_expression(self._native.with_operand(operand))
 
     def __hash__(self):
-        return self._native.id
+        return self._id
 
     def __eq__(self, other):
         return self is other or isinstance(other, Expression) and self._native == other._native
@@ -96,12 +97,14 @@ def _endpoint(space):
 
 
 def wrap_expression(native):
-    known = _views.get(native.id)
+    identity = native.id
+    known = _views.get(identity)
     if known is not None:
         return known
     value = object.__new__(Expression)
     object.__setattr__(value, "_native", native)
-    _views[native.id] = value
+    object.__setattr__(value, "_id", identity)
+    _views[identity] = value
     return value
 
 
@@ -114,7 +117,7 @@ def _restore_expression(schema, version, operation, args, source, target, scoped
 
 
 def is_endomorphism(expr):
-    return expr.source is not OPEN and expr.source == expr.target
+    return expr._native.endomorphism
 
 
 def expression_timed(expr, *, memo=None):
@@ -126,7 +129,7 @@ def expression_has_callback(expr):
 
 
 def number(value):
-    if not isinstance(value, Number) or isinstance(value, bool):
+    if type(value) not in (int, float, complex) and (not isinstance(value, Number) or isinstance(value, bool)):
         raise TypeError("a scalar coefficient must be numeric")
     value = complex(value)
     if not (isfinite(value.real) and isfinite(value.imag)):

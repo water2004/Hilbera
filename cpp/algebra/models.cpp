@@ -168,6 +168,8 @@ DynamicsPtr make_dynamics(Space space,std::vector<Expr> coherent,std::vector<Exp
     }
     auto result=std::make_shared<Dynamics>();
     result->space=std::move(space);result->coherent=std::move(coherent);result->collapse=std::move(collapse);result->id=next_model_id();
+    for(const auto& expr:result->coherent)result->has_resident=result->has_resident||expr->has_resident;
+    for(const auto& expr:result->collapse)result->has_resident=result->has_resident||expr->has_resident;
     return result;
 }
 DynamicsPtr bind_dynamics(const DynamicsPtr& model,const Space& space) {
@@ -244,7 +246,10 @@ Space kraus_source(const std::vector<Expr>& expressions) {
 InstrumentPtr make_instrument(std::vector<std::vector<Expr>> groups) {
     if(groups.empty())throw std::invalid_argument("an instrument needs at least one outcome");
     auto value=std::make_shared<Instrument>();value->groups=std::move(groups);value->id=next_model_id();
-    for(const auto& group:value->groups)if(group.empty())throw std::invalid_argument("a Kraus group needs at least one operator");
+    for(const auto& group:value->groups) {
+        if(group.empty())throw std::invalid_argument("a Kraus group needs at least one operator");
+        for(const auto& expr:group)value->has_resident=value->has_resident||expr->has_resident;
+    }
     const auto endpoints=kraus_endpoints(instrument_terms(value));value->source=endpoints.first;value->target=endpoints.second;
     return value;
 }

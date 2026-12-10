@@ -32,7 +32,12 @@ Identities decision_support(const Identity& v, const Config& l, const Config& h)
 }
 Identities product_support(const std::vector<Config>& parts) {
     Identities out;
-    for (const auto& p : parts) out = merged(std::move(out), p->support);
+    std::size_t count=0;
+    for(const auto& p:parts)count+=p->support.size();
+    out.reserve(count);
+    for(const auto& p:parts)out.insert(out.end(),p->support.begin(),p->support.end());
+    std::sort(out.begin(),out.end());
+    out.erase(std::unique(out.begin(),out.end()),out.end());
     return out;
 }
 std::size_t product_hash(const std::vector<Config>& parts) {

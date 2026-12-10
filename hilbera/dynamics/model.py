@@ -97,7 +97,7 @@ def _operator_term(op):
     if not isinstance(op, Operator):
         raise SpaceError("an evolution term must be an operator")
     expr = op._expression
-    space = expr.source if expr.source is not OPEN and expr.source == expr.target else None
+    space = expr.source if expr._native.endomorphism else None
     return space, expr
 
 

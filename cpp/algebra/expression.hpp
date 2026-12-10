@@ -75,6 +75,9 @@ struct Expression : std::enable_shared_from_this<Expression> {
     bool open() const noexcept;
     bool scalar() const noexcept;
     bool endomorphism() const;
+    // The language view only needs these two endpoint facts to choose its
+    // public type. It need not export and rewrap both physical spaces.
+    unsigned linear_kind() const noexcept;
 };
 
 Expr make_expression(std::string operation, std::vector<Expr> children,
@@ -87,6 +90,9 @@ Expr with_scope(const Expr& expr);
 Expr with_operand(const Expr& expr, std::shared_ptr<const Operand> operand);
 Expr as_placement(const Expr& expr, const Expr& original, std::vector<Space> occurrence);
 Expr literal(ScalarValue value);
+Expr scale_expression(const Expr& expression, const Expr& coefficient, bool divide = false);
+Expr dagger_expression(const Expr& expression);
+std::vector<Expr> basis_expressions(const Space& space);
 // A computed scalar has a floating value but no exact coefficient certificate.
 // In particular a rounded zero cannot remove mathematical support.
 Expr numeric_scalar(ScalarValue value);

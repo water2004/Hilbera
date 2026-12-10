@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from math import isfinite, sqrt
+from math import inf, isfinite, sqrt
 from numbers import Integral
 
+from .. import _core
+from ..algebra.expression import wrap_expression
 from ..algebra.space_base import UNIT
-from ..algebra.linear import Ket, Operator, real
+from ..algebra.linear import Ket, Operator, from_node, real
 from ..algebra.spaces import Space
-from ..algebra.states import DensityOperator
+from ..algebra.states import DensityOperator, density_expression
 from ..maps import EvolutionInterval, OperatorMap
-from ..numerics.execution import execution, validate_selection
+from ..numerics.execution import execution, uniform, validate_selection
 from ..numerics.lowering import numeric_value, storage_info
 from ..numerics.density_coordinates import DensityCoordinates
 from ..numerics.states import State, state_data
@@ -33,17 +35,21 @@ def _time_options(duration, start, breakpoints, max_step, rtol, atol):
         atol = real(atol, "atol")
     if max_step is not None:
         max_step = real(max_step, "max_step")
-    if any(value is not None and value <= 0 for value in (rtol, atol, max_step)):
+    if (rtol is not None and rtol <= 0 or atol is not None and atol <= 0
+            or max_step is not None and max_step <= 0):
         raise ValueError("solver tolerances and max_step must be positive")
-    if isinstance(breakpoints, (str, bytes)):
-        raise TypeError("breakpoints must be an iterable of absolute times")
-    try:
-        points = iter(breakpoints)
-    except TypeError as error:
-        raise TypeError("breakpoints must be an iterable of absolute times") from error
-    breaks = tuple(sorted({real(t, "breakpoint") for t in points}))
-    if any(not 0 < t - start < duration for t in breaks):
-        raise ValueError("breakpoints must be absolute times strictly inside the interval")
+    if type(breakpoints) is tuple and not breakpoints:
+        breaks = ()
+    else:
+        if isinstance(breakpoints, (str, bytes)):
+            raise TypeError("breakpoints must be an iterable of absolute times")
+        try:
+            points = iter(breakpoints)
+        except TypeError as error:
+            raise TypeError("breakpoints must be an iterable of absolute times") from error
+        breaks = tuple(sorted({real(t, "breakpoint") for t in points}))
+        if any(not 0 < t - start < duration for t in breaks):
+            raise ValueError("breakpoints must be absolute times strictly inside the interval")
 
     if breaks:
         starts = (start, *breaks)
@@ -95,36 +101,28 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     start, duration, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
     adapter, backend = adapter_and_backend(backend)
-    owners, single = storage_info(state._expression)
+    state_expression = state._expression
+    owners, single = storage_info(state_expression)
     exe = execution(backend, device=device, precision=precision, owners=owners | dynamics_owners(model))
     defaults = exe.tolerances
     rtol = defaults[0] if options["rtol"] is None else options["rtol"]
     atol = defaults[1] if options["atol"] is None else options["atol"]
-    options.update(rtol=rtol, atol=atol)
     pure = isinstance(state, Ket)
     if adapter is None and exe.backend in ("native", "cuda"):
-        from .. import _core
-        from ..algebra.expression import wrap_expression
-        from ..algebra.linear import from_node
-        from ..algebra.states import density_expression
-        from ..numerics.execution import uniform
-
-        native_options = _core.EvolutionOptions()
-        native_options.start, native_options.duration = start, duration
-        native_options.segments = segments
-        native_options.rtol, native_options.atol = rtol, atol
-        native_options.max_step = float("inf") if max_step is None else max_step
+        native_options = _core.EvolutionOptions(start, duration, rtol, atol,
+            inf if max_step is None else max_step, segments)
         draw = None if rng is None else lambda: uniform(rng)
-        native = _core.evolve_native(exe._native, state._expression._native, model._native,
+        native = _core.evolve_native(exe._native, state_expression._native, model._native,
             native_options, pure, getattr(state, "_positive_by_construction", False), sample, draw)
         expression = wrap_expression(native)
-        if pure and native.source.is_unit():
+        if pure and native.linear_kind in (1, 3):
             return from_node(expression)
         return density_expression(expression, positive_by_construction=True)
 
     # External Python backends receive complete canonical arrays. Their own
     # callbacks and solver methods are the language boundary, not a duplicate
     # Hilbera mathematical representation or native planning engine.
+    options.update(rtol=rtol, atol=atol)
     space = state.space
     prepared = prepare_dynamics(model, space, exe, adapter)
     values = state_data(state, exe)

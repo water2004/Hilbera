@@ -14,7 +14,7 @@ from weakref import WeakValueDictionary
 from .. import _core
 from .space_base import Space, UNIT
 from . import configurations as configs
-from .linear import Ket, SpaceError, bind_basis_vector, from_expression, is_unbound
+from .linear import Ket, SpaceError, bind_basis_vectors, from_expression, is_unbound
 
 _SCHEMA = "hilbera.physical-space"
 _SCHEMA_VERSION = 3
@@ -22,7 +22,9 @@ _views = WeakValueDictionary()
 
 
 class HilbertSpace(Space):
-    __slots__ = ("basis", "_native")
+    # _dim is the immutable Python integer view of the Native dimension. All
+    # space algebra and restored metadata continue to be checked in Native.
+    __slots__ = ("basis", "_native", "_dim")
 
     def __init__(self, *vectors: Ket):
         if not vectors or any(not isinstance(v, Ket) for v in vectors):
@@ -32,10 +34,10 @@ class HilbertSpace(Space):
         if any(not is_unbound(v) for v in vectors):
             raise SpaceError("ket already belongs to a space; use Basis(*vectors) to choose coordinates")
         object.__setattr__(self, "_native", _core.MathSpace.primitive(len(vectors)))
+        object.__setattr__(self, "_dim", self._native.dim)
         object.__setattr__(self, "basis", vectors)
         _views[self._native] = self
-        for i, vector in enumerate(vectors):
-            bind_basis_vector(vector, self, i)
+        bind_basis_vectors(vectors, self)
 
     def __setattr__(self, name, value):
         raise AttributeError("Hilbert spaces are immutable")
@@ -50,7 +52,7 @@ class HilbertSpace(Space):
 
     @property
     def dim(self):
-        return self._native.dim
+        return self._dim
 
     def __eq__(self, other):
         return self is other or isinstance(other, Space) and self._native == other._native
@@ -82,13 +84,14 @@ def _restore_primitive(schema, version, identity, dimension):
     _check_schema((schema, version, identity, dimension), 4)
     value = object.__new__(HilbertSpace)
     object.__setattr__(value, "_native", _core.MathSpace.restore_primitive(identity, dimension))
+    object.__setattr__(value, "_dim", value._native.dim)
     object.__setattr__(value, "basis", ())
     _views[value._native] = value
     return value
 
 
 class _CompositeSpace(Space):
-    __slots__ = ("_native",)
+    __slots__ = ("_native", "_dim")
 
     def __init__(self, *spaces):
         pass
@@ -106,7 +109,7 @@ class _CompositeSpace(Space):
 
     @property
     def dim(self):
-        return self._native.dim
+        return self._dim
 
     def __eq__(self, other):
         return self is other or isinstance(other, Space) and self._native == other._native
@@ -127,6 +130,7 @@ class _CompositeSpace(Space):
         if native.kind != expected:
             raise ValueError("serialized Hilbert-space schema has a noncanonical execution view")
         object.__setattr__(self, "_native", native)
+        object.__setattr__(self, "_dim", native.dim)
         _views[native] = self
 
 
@@ -161,25 +165,26 @@ def _restore_composite(schema, version, archive):
 
 def wrap_space(native):
     """Wrap an existing native handle without rebuilding its mathematical DAG."""
-    if native.is_empty():
+    kind = native.kind
+    if kind == _core.SpaceKind.empty:
         return None
-    if native.is_unit():
+    if kind == _core.SpaceKind.unit:
         return UNIT
     current = _views.get(native)
     if current is not None:
         return current
-    kind = native.kind
     if kind == _core.SpaceKind.primitive:
         value = object.__new__(HilbertSpace)
         object.__setattr__(value, "_native", native)
+        object.__setattr__(value, "_dim", native.dim)
         vectors = tuple(Ket() for _ in range(native.numeric_dim()))
         object.__setattr__(value, "basis", vectors)
         _views[native] = value
-        for i, vector in enumerate(vectors):
-            bind_basis_vector(vector, value, i)
+        bind_basis_vectors(vectors, value)
         return value
     value = object.__new__(TensorSpace if kind == _core.SpaceKind.tensor else SumSpace)
     object.__setattr__(value, "_native", native)
+    object.__setattr__(value, "_dim", native.dim)
     _views[native] = value
     return value
 

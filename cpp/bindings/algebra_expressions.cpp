@@ -1,4 +1,5 @@
 #include "bindings/algebra_expressions.hpp"
+#include "bindings/algebra_integer.hpp"
 #include "bindings/execution_leaf.hpp"
 #include "algebra/placement.hpp"
 
@@ -18,10 +19,10 @@ namespace hb::bindings {
 using namespace algebra;
 namespace {
 BigInt integer_from(nb::handle value) {
-    return BigInt(nb::cast<std::string>(nb::str(value)));
+    return nb::cast<BigInt>(value);
 }
 nb::object integer_to(const BigInt& value) {
-    return nb::module_::import_("builtins").attr("int")(value.convert_to<std::string>());
+    return nb::cast(value);
 }
 nb::tuple tuple_of(const std::vector<Expr>& values) {
     nb::list result;
@@ -53,6 +54,9 @@ ScalarResolver scalar_resolver(nb::object resolver) {
         if(PyCallable_Check(value.ptr()))return callback_expression(value);
         return literal(nb::cast<ScalarValue>(value));
     };
+}
+Expr scalar_argument(nb::handle value) {
+    return nb::isinstance<Expression>(value) ? nb::cast<Expr>(value) : literal(nb::cast<ScalarValue>(value));
 }
 Rational rational_from(nb::handle value) {
     if(nb::hasattr(value,"numerator") && nb::hasattr(value,"denominator"))
@@ -171,6 +175,9 @@ void bind_algebra_expressions(nb::module_& module) {
         .def_ro("owns_callback",&Expression::owns_callback)
         .def_ro("has_resident",&Expression::has_resident)
         .def_ro("operand",&Expression::operand)
+        .def_prop_ro("linear_kind",&Expression::linear_kind)
+        .def_prop_ro("open",&Expression::open)
+        .def_prop_ro("endomorphism",&Expression::endomorphism)
         .def_prop_ro("args",&expression_args)
         .def("with_scope",&with_scope,nogil())
         .def("with_operand",&with_operand,nogil())
@@ -181,6 +188,22 @@ void bind_algebra_expressions(nb::module_& module) {
         return with_operand(expr,std::make_shared<Operand>(Operand{std::make_shared<OperandSymbol>(OperandSymbol{symbol}),std::move(occurrence)}));
     },nogil());
     module.def("expression_binary",&binary_expression,nogil());
+    module.def("expression_scale",[](const Expr& expression,nb::handle coefficient,bool divide) {
+        auto factor=scalar_argument(coefficient);
+        nb::gil_scoped_release release;
+        return scale_expression(expression,factor,divide);
+    },"expression"_a,"coefficient"_a,"divide"_a=false);
+    module.def("expression_dagger",&dagger_expression,nogil());
+    module.def("expression_basis",&basis_expressions,nogil());
+    module.def("expression_scalar",[](const std::string& operation,nb::handle left,nb::object right) {
+        auto first=scalar_argument(left);
+        auto second=right.is_none() ? Expr{} : scalar_argument(right);
+        nb::gil_scoped_release release;
+        if(!first->scalar() || (second && !second->scalar()))throw AlgebraError("scalar arithmetic requires scalar expressions");
+        std::vector<Expr> children{std::move(first)};
+        if(second)children.push_back(std::move(second));
+        return make_expression(operation,std::move(children),Space::unit(),Space::unit());
+    },"operation"_a,"left"_a,"right"_a.none()=nb::none());
     module.def("expression_tensor",&tensor_expression,nogil());
     module.def("expression_adjoint",&adjoint_expression,nogil());
     module.def("expression_power",[](const Expr& expr,nb::handle exponent){auto n=integer_from(exponent);nb::gil_scoped_release release;return power_expression(expr,n);});

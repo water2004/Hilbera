@@ -31,6 +31,19 @@ def test_symbolic_dimensions_survive_native_addressability_limits():
     assert restored == space and restored.dim == 2**128
 
 
+def test_dimension_language_views_follow_native_values_after_restore():
+    from hilbera.algebra.spaces import wrap_space
+
+    a, b = primitive(3), primitive(2)
+    for original in (a, a & b, a | b):
+        restored = pickle.loads(pickle.dumps(original))
+        recreated = wrap_space(restored._native)
+        assert original.dim == restored.dim == recreated.dim == original._native.dim
+        assert restored == original
+        with pytest.raises(AttributeError):
+            restored.dim = 10
+
+
 def test_native_space_handles_outlive_python_views_without_a_registry():
     original = primitive(3)
     native = original._native

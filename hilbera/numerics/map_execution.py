@@ -37,6 +37,12 @@ def _language_selection(backend, device, precision):
             selected_backend = stage_backend
             selected_device = None if stage_backend != "cuda" else (device if stage_device is None else stage_device)
         selected_precision = stage_precision or selected_precision
+        if selected_backend is selected_device is selected_precision is None and len(contexts) == 1:
+            # The unchanged resident Runtime is already the complete choice.
+            # Rewrapping it as a Python Execution and resolving it again cannot
+            # add information, while heterogeneous/explicit stages still use
+            # the ordinary resolver below.
+            return contexts[0]
         return execution(selected_backend, device=selected_device, precision=selected_precision,
             owners=tuple(_core.context_execution(context) for context in contexts), defaults=defaults)._native
 

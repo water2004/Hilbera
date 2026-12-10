@@ -108,6 +108,40 @@ def test_serialization_retains_shared_nodes_and_amplitude_declarations():
     assert_allclose(hb.matrix(repeated), 2 * hb.matrix(amplitude))
 
 
+def test_typed_views_preserve_aliases_without_owning_their_wrapper():
+    from hilbera.algebra.linear import from_node
+
+    g, e = hb.HilbertSpace(hb.Ket(), hb.Ket()).basis
+    expression = (g @ hb.dag(e))._expression
+    view = from_node(expression)
+    assert from_node(wrap_expression(expression._native)) is view
+    assert from_node(g._expression) is g
+    reference = weakref.ref(view)
+    del view
+    gc.collect()
+    assert reference() is None
+    assert isinstance(from_node(expression), hb.Operator)
+    assert_allclose(hb.matrix(from_node(expression)), [[0, 1], [0, 0]])
+
+
+def test_direct_coefficient_and_dagger_bindings_keep_exact_declared_amplitudes():
+    from hilbera.numerics.support import support
+
+    g, e = hb.HilbertSpace(hb.Ket(), hb.Ket()).basis
+    transition = g @ hb.dag(e)
+    for coefficient in (2, 2.5, 1 + 2j, np.float64(.75), np.complex128(2 - 1j)):
+        scaled = coefficient * transition
+        assert_allclose(hb.matrix(scaled), complex(coefficient) * hb.matrix(transition))
+        assert_allclose(hb.matrix(transition / coefficient), hb.matrix(transition) / complex(coefficient))
+    cancelled = (1e16 + hb.t + 1 - 1e16) * transition
+    assert support(hb.at_time(cancelled, 0)._expression) == frozenset({(0, 1)})
+    repeated = hb.dag(hb.dag(transition))
+    assert_allclose(hb.matrix(repeated), hb.matrix(transition))
+    assert repeated._expression.operand != transition._expression.operand
+    with pytest.raises(TypeError):
+        True * transition
+
+
 def test_old_python_expression_serialization_is_explicitly_rejected():
     expression = hb.sin(hb.t)._expression
     with pytest.raises(ValueError, match="serialized expression schema"):

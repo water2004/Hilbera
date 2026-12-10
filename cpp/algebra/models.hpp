@@ -14,6 +14,7 @@ struct Dynamics : std::enable_shared_from_this<Dynamics> {
     Space space;
     std::vector<Expr> coherent, collapse;
     std::uint64_t id;
+    bool has_resident = false;
     mutable std::mutex mutex;
     mutable std::vector<std::pair<Space,DynamicsPtr>> bindings;
 };
@@ -33,6 +34,7 @@ struct Instrument : std::enable_shared_from_this<Instrument> {
     std::vector<std::vector<Expr>> groups;
     Space source, target;
     std::uint64_t id;
+    bool has_resident = false;
     struct Binding { Space source, target; InstrumentPtr value; };
     mutable std::mutex mutex;
     mutable std::vector<Binding> bindings;

@@ -86,6 +86,7 @@ void bind_algebra_models(nb::module_& module) {
         .def_prop_ro("coherent",[](const Dynamics& m){return m.coherent;})
         .def_prop_ro("collapse",[](const Dynamics& m){return m.collapse;})
         .def_prop_ro("id",[](const Dynamics& m){return m.id;})
+        .def_ro("has_resident",&Dynamics::has_resident)
         .def("on",&bind_dynamics,nogil())
         .def("add",&add_dynamics,nogil())
         .def("hamiltonian",&hamiltonian,nogil())
@@ -101,6 +102,7 @@ void bind_algebra_models(nb::module_& module) {
         .def_prop_ro("target",[](const Instrument& i){return i.target;})
         .def_prop_ro("groups",[](const Instrument& i){return i.groups;})
         .def_prop_ro("id",[](const Instrument& i){return i.id;})
+        .def_ro("has_resident",&Instrument::has_resident)
         .def("on",&bind_instrument,"source"_a,"target"_a=Space{},nogil());
     module.def("make_instrument",&make_instrument,nogil());
     module.def("kraus_endpoints",&kraus_endpoints,nogil());

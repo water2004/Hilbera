@@ -73,6 +73,7 @@ void verify_shared_atoms(const Space& left,const Space& right) {
 }
 std::vector<Primitive> select_atoms(const Config& family, const std::vector<Primitive>& atoms) {
     std::vector<Primitive> result;
+    result.reserve(std::min(family->support.size(),atoms.size()));
     for (const auto& p : atoms)
         if (std::binary_search(family->support.begin(), family->support.end(), p.identity)) result.push_back(p);
     return result;
@@ -186,15 +187,23 @@ Space from_family(Config root, const std::vector<Primitive>& declarations) {
     return view(root);
 }
 Space tensor_product(const std::vector<Space>& spaces) {
-    Config root = unit_family();
     const auto atoms = merge_atoms(spaces);
+    std::size_t declared=0;
+    std::vector<Config> roots;
+    roots.reserve(spaces.size());
     for (const auto& s : spaces) {
-        for (const auto& id : s.identities())
-            if (std::binary_search(root->support.begin(), root->support.end(), id))
-                throw AlgebraError("a tensor product cannot repeat a physical degree of freedom; declare an independent space");
-        root = family_product(root, s.family());
+        if(s.identities().size()>atoms.size()-declared)
+            throw AlgebraError("a tensor product cannot repeat a physical degree of freedom; declare an independent space");
+        declared+=s.identities().size();
+        roots.push_back(s.family());
     }
-    return from_family(root, atoms);
+    // merge_atoms verifies declaration metadata and retains each identity
+    // once. Equality of these counts proves pairwise disjoint support, so the
+    // complete canonical product can be constructed in one pass. Building all
+    // prefixes repeatedly sorted and copied their growing identity vectors.
+    if(declared!=atoms.size())
+        throw AlgebraError("a tensor product cannot repeat a physical degree of freedom; declare an independent space");
+    return from_family(multiply(roots), atoms);
 }
 Space direct_sum(const std::vector<Space>& spaces) {
     Config root = zero_family();

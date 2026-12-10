@@ -9,6 +9,8 @@ from ..algebra.states import DensityOperator, density_expression
 from .execution import execution
 from .resident import _native, _plain
 
+_EMPTY_OWNERS = frozenset()
+
 
 def numeric_value(values, exe, source, target, *, normalized=False, positive=False, single_history=False,
                   support=None):
@@ -19,11 +21,15 @@ def numeric_value(values, exe, source, target, *, normalized=False, positive=Fal
 
 
 def storage_info(expr):
+    if not expr._native.has_resident:
+        return _EMPTY_OWNERS, False
     owners, single = _core.storage_info(expr._native)
     return frozenset(owners), single
 
 
 def storage_owners(*expressions):
+    if len(expressions) == 1:
+        return storage_info(expressions[0])[0]
     return frozenset(owner for expr in expressions for owner in storage_info(expr)[0])
 
 

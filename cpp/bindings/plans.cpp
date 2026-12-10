@@ -9,6 +9,7 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
+#include <new>
 
 namespace nb=nanobind;
 using namespace nb::literals;
@@ -17,7 +18,12 @@ using namespace execution;
 void bind_plans(nb::module_& module) {
     using nogil=nb::call_guard<nb::gil_scoped_release>;
     nb::class_<EvolutionOptions>(module,"EvolutionOptions")
-        .def(nb::init<>()).def_rw("start",&EvolutionOptions::start).def_rw("duration",&EvolutionOptions::duration)
+        .def(nb::init<>())
+        .def("__init__",[](EvolutionOptions* self,double start,double duration,double rtol,double atol,double max_step,
+                          std::vector<std::pair<double,double>> segments) {
+            new(self) EvolutionOptions{start,duration,rtol,atol,max_step,std::move(segments)};
+        },"start"_a,"duration"_a,"rtol"_a,"atol"_a,"max_step"_a,"segments"_a)
+        .def_rw("start",&EvolutionOptions::start).def_rw("duration",&EvolutionOptions::duration)
         .def_rw("rtol",&EvolutionOptions::rtol).def_rw("atol",&EvolutionOptions::atol)
         .def_rw("max_step",&EvolutionOptions::max_step).def_rw("segments",&EvolutionOptions::segments);
     nb::class_<Kernel>(module,"NativeKernel",nb::dynamic_attr())
@@ -66,13 +72,15 @@ void bind_plans(nb::module_& module) {
     module.def("prepare_native",[](std::shared_ptr<Context> context,const algebra::DynamicsPtr& model,const algebra::Space& requested) {
         auto space=requested.is_empty()?model->space:requested;
         if(space.is_empty()) throw std::invalid_argument("native preparation requires a physical system space");
-        return prepare_model(context,space,model->coherent,model->collapse);
+        const auto bound=algebra::bind_dynamics(model,space);
+        return prepare_model(context,space,bound->coherent,bound->collapse);
     },"context"_a,"model"_a,"space"_a=algebra::Space{},nogil());
     module.def("evolve_native",[](std::shared_ptr<Context> context,const algebra::Expr& state,
            const algebra::DynamicsPtr& model,const EvolutionOptions& options,bool pure,bool positive,bool sampled,
            UniformCallback uniform,JumpObserver observe) {
         auto space=state->target;
-        return evolve(context,state,pure,positive,space,model->coherent,model->collapse,options,sampled,std::move(uniform),std::move(observe));
+        const auto bound=algebra::bind_dynamics(model,space);
+        return evolve(context,state,pure,positive,space,bound->coherent,bound->collapse,options,sampled,std::move(uniform),std::move(observe));
     },"context"_a,"state"_a,"model"_a,"options"_a,"pure"_a,"positive"_a=false,"sampled"_a=false,
        "uniform"_a.none()=nb::none(),"observe"_a.none()=nb::none(),nogil());
 }

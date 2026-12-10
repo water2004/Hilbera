@@ -8,6 +8,8 @@ from ..backends import BUILTINS
 from .backend import Backend, Prepared
 from .model import Dynamics
 
+_EMPTY_OWNERS = frozenset()
+
 
 def dynamics_space(model):
     from ..algebra.spaces import wrap_space
@@ -26,6 +28,8 @@ def require_dynamics(model):
 
 
 def dynamics_owners(model):
+    if not model._native.has_resident:
+        return _EMPTY_OWNERS
     return frozenset(_core.model_storage_info(model._native)[0])
 
 

@@ -73,11 +73,14 @@ ScalarValue apply_scalar(const std::string& op, ScalarValue a, ScalarValue b = {
 }
 
 bool Operand::operator==(const Operand& other) const {
-    return symbol->identity == other.symbol->identity && occurrence == other.occurrence;
+    return (symbol == other.symbol || symbol->identity == other.symbol->identity) && occurrence == other.occurrence;
 }
 bool Expression::open() const noexcept { return source.is_empty(); }
 bool Expression::scalar() const noexcept { return source.is_unit() && target.is_unit(); }
 bool Expression::endomorphism() const { return !open() && source == target; }
+unsigned Expression::linear_kind() const noexcept {
+    return unsigned(source.is_unit()) | (unsigned(target.is_unit()) << 1);
+}
 
 Expr make_expression(std::string operation, std::vector<Expr> children,
                      Space source, Space target, bool scoped, ScalarValue value,
@@ -136,6 +139,26 @@ Expr literal(ScalarValue value) {
     if (!finite(value)) throw std::invalid_argument("scalar coefficient must be finite");
     return make_expression("scalar", {}, Space::unit(), Space::unit(), false, value);
 }
+Expr scale_expression(const Expr& expression, const Expr& coefficient, bool divide) {
+    if (!coefficient->scalar()) throw AlgebraError("a scalar coefficient must be a scalar expression");
+    auto factor = divide ? make_expression("reciprocal", {coefficient}, Space::unit(), Space::unit()) : coefficient;
+    return make_expression("scale", {std::move(factor), expression}, expression->source, expression->target, expression->scoped);
+}
+Expr dagger_expression(const Expr& expression) {
+    // Public dagger retains its declared amplitude identity. The resolver's
+    // adjoint helper may simplify double daggers while binding open endpoints.
+    return expression->open() ? adjoint_expression(expression) :
+        make_expression("dag", {expression}, expression->target, expression->source, expression->scoped);
+}
+std::vector<Expr> basis_expressions(const Space& space) {
+    if (space.is_empty()) throw AlgebraError("basis vectors require a declared Hilbert space");
+    const auto dimension = space.numeric_dim();
+    std::vector<Expr> result;
+    result.reserve(dimension);
+    for (std::size_t i = 0; i < dimension; ++i)
+        result.push_back(make_expression("basis", {}, Space::unit(), space, false, {}, BigInt(i)));
+    return result;
+}
 Expr numeric_scalar(ScalarValue value) {
     if (!finite(value)) throw std::invalid_argument("computed scalar must be finite");
     return make_expression("numeric_scalar", {}, Space::unit(), Space::unit(), false, value);
@@ -181,7 +204,8 @@ Expr binary_expression(const std::string& operation, const Expr& left, const Exp
         if (left->operation == right->operation && (left->operation == "lift" || left->operation == "sum"))
             result = bound_binary(operation, left, right);
         else
-            result = make_expression(operation, {left, right}, operation == "add" ? left->source : right->source, left->target);
+            return make_expression(operation, {left, right}, operation == "add" ? left->source : right->source,
+                                   left->target, left->scoped || right->scoped);
     } else result = contextual_binary(operation, left, right);
     return !result->open() && (left->scoped || right->scoped) ? with_scope(result) : result;
 }

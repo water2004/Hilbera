@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral, Number, Real
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
+from weakref import ref
 
 from .. import _core
-from .expression import OPEN, Expression, is_endomorphism, number, wrap_expression
+from .expression import OPEN, Expression, _endpoint, is_endomorphism, number, wrap_expression
 from .space_base import UNIT
 
 if TYPE_CHECKING:
@@ -18,13 +18,12 @@ if TYPE_CHECKING:
 
 
 SpaceError = _core.SpaceError
-_typed_views = WeakValueDictionary()
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, init=False, repr=False)
 class _Linear:
     __array_ufunc__ = None
-    _node: Expression | None
+    _node: _core.NativeExpression | Expression | None
 
     @property
     def source(self) -> Space:
@@ -36,21 +35,44 @@ class _Linear:
 
     @property
     def _expression(self) -> Expression:
-        if self._node is None:
+        node = self._node
+        if node is None:
             raise SpaceError("declare this basis ket in a HilbertSpace before using it in an expression")
-        return self._node
+        if isinstance(node, Expression):
+            return node
+        # Mathematics already exists in Native. Create its language inspection
+        # view only if an adapter requests it, then retain that same view.
+        expression = wrap_expression(node)
+        object.__setattr__(self, "_node", expression)
+        return expression
+
+    @property
+    def _native_expression(self):
+        node = self._node
+        if node is None:
+            raise SpaceError("declare this basis ket in a HilbertSpace before using it in an expression")
+        return node._native if isinstance(node, Expression) else node
+
+    def __getstate__(self):
+        return [None if self._node is None else self._expression]
+
+    def __setstate__(self, state):
+        node = state["_node"] if isinstance(state, dict) else state[0]
+        object.__setattr__(self, "_node", node)
+        if node is not None and type(self) in _LINEAR_KINDS:
+            self._native_expression._linear_view = ref(self)
 
     def __repr__(self) -> str:
         if self._node is None:
             return "Ket()"
-        if self._node.source is OPEN:
+        if self._native_expression.open:
             return "Operator(joint space required)"
         return f"{type(self).__name__}({self.source!r} -> {self.target!r})"
 
     def __add__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
-        return _binary("add", self._expression, other._expression)
+        return _binary("add", self._native_expression, other._native_expression)
 
     def __sub__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
@@ -61,29 +83,23 @@ class _Linear:
         return -1 * self
 
     def __mul__(self, coefficient: Number | Scalar) -> _Linear:
-        scalar = _scalar(coefficient)
+        scalar = _coefficient(coefficient)
         if scalar is NotImplemented:
             return NotImplemented
-        expr = self._expression
-        return from_expression(expr.source, expr.target, "scale", (scalar._expression, expr), scoped=expr.scoped)
+        return from_native(_core.expression_scale(self._native_expression, scalar))
 
     __rmul__ = __mul__
 
     def __truediv__(self, divisor: Number | Scalar) -> _Linear:
-        scalar = _scalar(divisor)
+        scalar = _coefficient(divisor)
         if scalar is NotImplemented:
             return NotImplemented
-        return self * from_expression(UNIT, UNIT, "reciprocal", (scalar._expression,))
+        return from_native(_core.expression_scale(self._native_expression, scalar, True))
 
     def __matmul__(self, other: _Linear) -> _Linear:
         if not isinstance(other, _Linear):
             return NotImplemented
-        return _binary("compose", self._expression, other._expression)
-
-
-def _tensor(left: Expression, right: Expression) -> Expression:
-    """Tensor existing native maps and retain their canonical endpoints."""
-    return wrap_expression(_core.expression_tensor(left._native, right._native))
+        return _binary("compose", self._native_expression, other._native_expression)
 
 
 class _Vector(_Linear):
@@ -92,7 +108,7 @@ class _Vector(_Linear):
     def __and__(self, other):
         if type(self) is not type(other):
             return NotImplemented
-        return from_node(_tensor(self._expression, other._expression).with_scope())
+        return from_native(_core.expression_tensor(self._native_expression, other._native_expression).with_scope())
 
     def __or__(self, other):
         if type(self) is not type(other):
@@ -129,11 +145,13 @@ class Operator(_Linear):
     __slots__ = ()
 
     def __getstate__(self):
-        return object.__getstate__(self)[1]
+        state = {"_node": self._expression}
+        if hasattr(self, "_positive_by_construction"):
+            state["_positive_by_construction"] = self._positive_by_construction
+        return state
 
     def __setstate__(self, state):
-        slots = state if isinstance(state, dict) else {"_node": state[0]}
-        object.__setattr__(self, "_node", slots["_node"])
+        _Linear.__setstate__(self, state)
 
     def __init__(self):
         raise TypeError("construct an Operator with Dirac algebra or operator(entries, source=...)")
@@ -141,7 +159,7 @@ class Operator(_Linear):
     def __pow__(self, exponent: int) -> Operator:
         if not isinstance(exponent, Integral) or isinstance(exponent, bool) or exponent < 0:
             raise ValueError("operator powers require a nonnegative integer")
-        return from_node(wrap_expression(_core.expression_power(self._expression._native, int(exponent))))
+        return from_native(_core.expression_power(self._native_expression, int(exponent)))
 
 
 
@@ -154,10 +172,7 @@ class Scalar(_Linear):
     def __add__(self, other: Number | Scalar) -> Scalar:
         if isinstance(other, _Linear):
             return super().__add__(other)
-        other = _scalar(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return super().__add__(other)
+        return _scalar_binary("add", self, other)
 
     __radd__ = __add__
 
@@ -201,27 +216,35 @@ class Scalar(_Linear):
         return _scalar_unary("conj", self)
 
 
+_LINEAR_KINDS = (Operator, Ket, Bra, Scalar)
+
+
 def from_expression(source, target, operation: str, args: tuple, *, scoped=False):
-    return from_node(Expression(operation, args, source, target, scoped))
+    return from_native(_core.make_expression(operation, args, _endpoint(source), _endpoint(target), scoped))
 
 
 def from_node(expr: Expression):
-    if expr.source is UNIT:
-        cls = Scalar if expr.target is UNIT else Ket
-    else:
-        cls = Bra if expr.target is UNIT else Operator
-    key = cls, expr._native.id
-    known = _typed_views.get(key)
+    value = from_native(expr._native)
+    object.__setattr__(value, "_node", expr)
+    return value
+
+
+def from_native(native):
+    reference = getattr(native, "_linear_view", None)
+    known = reference() if reference is not None else None
     if known is not None:
         return known
+    cls = _LINEAR_KINDS[native.linear_kind]
     value = object.__new__(cls)
-    object.__setattr__(value, "_node", expr)
-    _typed_views[key] = value
+    object.__setattr__(value, "_node", native)
+    # This weak language alias cannot retain the public wrapper or its model.
+    # Nanobind reuses a live Native wrapper for the same shared native root.
+    native._linear_view = ref(value)
     return value
 
 
 def _resolve(expr):
-    if expr.source is OPEN:
+    if expr._native.open:
         from .placement import resolve_ambient
 
         return resolve_ambient(expr)
@@ -229,22 +252,23 @@ def _resolve(expr):
 
 
 def _binary(operation, left, right):
-    return from_node(wrap_expression(_core.expression_binary(operation, left._native, right._native)))
+    return from_native(_core.expression_binary(operation, left, right))
 
 
 def is_unbound(vector: Ket) -> bool:
     return vector._node is None
 
 
-def bind_basis_vector(vector: Ket, space: Space, index: int) -> None:
-    if not is_unbound(vector):
+def bind_basis_vectors(vectors, space: Space) -> None:
+    if any(not is_unbound(vector) for vector in vectors):
         raise SpaceError("ket already belongs to a space; choose an explicit coordinate basis")
-    object.__setattr__(vector, "_node", Expression("basis", (space.dim, index), UNIT, space))
-    _typed_views[Ket, vector._node._native.id] = vector
+    for vector, native in zip(vectors, _core.expression_basis(space._native), strict=True):
+        object.__setattr__(vector, "_node", native)
+        native._linear_view = ref(vector)
 
 
 def real(value, what: str) -> float:
-    if not isinstance(value, Real) or isinstance(value, bool):
+    if type(value) not in (int, float) and (not isinstance(value, Real) or isinstance(value, bool)):
         raise TypeError(f"{what} must be real")
     value = float(value)
     if not isfinite(value):
@@ -260,18 +284,27 @@ def _scalar(x):
     return from_expression(UNIT, UNIT, "scalar", (number(x),))
 
 
+def _coefficient(value):
+    """Convert a coefficient without creating a temporary public Scalar view."""
+    if isinstance(value, Scalar):
+        return value._native_expression
+    if type(value) in (int, float, complex) or isinstance(value, Number) and not isinstance(value, bool):
+        return number(value)
+    return NotImplemented
+
+
 def _scalar_binary(operation, left, right):
-    left, right = _scalar(left), _scalar(right)
+    left, right = _coefficient(left), _coefficient(right)
     if left is NotImplemented or right is NotImplemented:
         return NotImplemented
-    return from_expression(UNIT, UNIT, operation, (left._expression, right._expression))
+    return from_native(_core.expression_scalar(operation, left, right))
 
 
 def _scalar_unary(operation, value):
-    scalar = _scalar(value)
+    scalar = _coefficient(value)
     if scalar is NotImplemented:
         raise TypeError(f"{operation} requires a number or a scalar expression")
-    return from_expression(UNIT, UNIT, operation, (scalar._expression,))
+    return from_native(_core.expression_scalar(operation, scalar))
 
 
 # Absolute solver time in microseconds.
@@ -319,7 +352,4 @@ def harmonic(omega: Real) -> Scalar:
 def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")
-    expr = value._expression
-    if expr.source is OPEN:
-        return from_node(wrap_expression(_core.expression_adjoint(expr._native)))
-    return from_expression(expr.target, expr.source, "dag", (expr,), scoped=expr.scoped)
+    return from_native(_core.expression_dagger(value._native_expression))
