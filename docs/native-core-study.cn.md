@@ -1,5 +1,7 @@
 # 完整 Native 核心架构研究
 
+> 后续审查及当前结果见 [Native 核心性能审查与执行复用](native-performance-audit.cn.md)。本文保留原迁移阶段的实现、测量和测试记录；不能用不同轮次的绝对耗时直接计算加速比。
+
 ## 1. 范围、基线与结果口径
 
 本轮继续在 `refactor/automatic-structure` 开发，实际起点为 `16372ac8047b4ff1049c25e51ea632c327e62c71`。前一轮的热路径、首次准备和精确结构化状态结果保留在[结构化执行研究](structured-execution-study.cn.md)；本文只比较本轮的实际起点与最终 Native 核心。

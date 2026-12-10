@@ -78,10 +78,23 @@ QuTiP/custom Backend preparation cache holds language-defined adapter objects
 only. Runtime selection and Python callback dispatch remain language concerns.
 
 Native nodes use shared ownership; exposed roots use `enable_shared_from_this`
-to preserve the Native control block across nanobind conversions. Weak Python
-view dictionaries preserve public aliases without owning their mathematical
-children. Weak/bounded internal caches do not constitute a permanent identity
-registry. Hashes select candidates; exact structural equality decides identity.
+to preserve the Native control block across nanobind conversions. Weak alias
+records preserve live Python views; each live view owns its Native root, whose
+children remain solely Native-owned.
+Typed linear objects can directly hold the existing Native expression handle;
+the Python `Expression` inspection view is created only when an adapter requests
+it. This does not defer mathematical construction. Simple endpoint-known sums,
+Dirac composition, scale and dagger use the existing immutable endpoints.
+Primitive basis expressions are created in one binding call. A cached public
+dimension is only an immutable language view of the Native integer.
+Weak/bounded internal caches do not constitute a permanent identity registry.
+Hashes select candidates in configuration/space interning and relation caches;
+exact structure and physical metadata decide equality. This does not intern all
+expressions by formula or merge separately declared amplitude identities.
+
+The [Native performance audit](native-performance-audit.cn.md) documents the
+measured reuse boundaries, cache ownership, numerical-work attribution and
+remaining platform/cost limitations of this implementation.
 
 ## Physical spaces and local maps
 
@@ -211,6 +224,28 @@ is an ordinary Kraus map, for example sum_i P_i X P_i with P_i = J_i J_i†.
 Old maps defined only on restricted operator subspaces are not automatically
 extended; the current general map import requires its complete matrix on End(H).
 
+An immutable `Coordinates` object owns one ordered selection, its canonicality
+and range checks, and a stable hash. Shape geometry is attached to that object:
+support relations, transpose permutation, diagonal slots and coordinate
+selections are reused across different numerical states. A Resident, its
+ResidentLeaf proof and a compatible DensityCoordinates plan share this geometry.
+Shape is part of preparation: viewing the same flattened selection with a
+different number of rows cannot reuse the wrong transpose or trace plan.
+CoordinateRelation entries are immutable and their hashes are computed once;
+identity is an acceleration, with exact equality still required for other nodes.
+
+Generic immutable `IndexPlan` descriptions contain host indices only. Each
+Runtime retains its own uploaded indices in a bounded 16 MiB / 256-entry pool.
+The host description never owns a Runtime or device allocation. Compact
+transpose uses one conjugating gather; compact trace widens entries before
+the indexed reduction in both precisions. Hermiticity and normalization
+checks remain, and a symmetric compact normalization reuses its temporary
+defect array only after the existing check has passed.
+Connected Hilbert components and conditional-PSD gather slots are prepared
+lazily in the same shape geometry, under the same geometry budget. Density
+planning and conditional validation share that graph, while each new numerical
+state still undergoes its required trace, Hermiticity and PSD checks.
+
 `partial_trace(X, over=F)` first proves that the input Hilbert space equals
 `R & F`. It contracts local product factors or the resident coordinate selection
 when available, and otherwise uses the existing full-array contraction. Every
@@ -325,7 +360,8 @@ a separate contiguous-row dot kernel. Each output is accumulated in row
 order on the caller. These operations add no worker pool or thread setting.
 
 Ordinary calls bind and prepare automatically. A Native Context retains up to
-32 prepared symbolic models and a byte-limited pool of density plans keyed by
+32 prepared symbolic models within a 256 MiB estimated preparation pool, and a
+separate byte-limited pool of density plans keyed by
 exact input coordinates, ordered silent channels and model expressions.
 Callback-bearing or resident-model graphs are excluded from Context-owned
 model/flow caches to avoid reference cycles. Kernel actions and optional drift
@@ -443,6 +479,14 @@ PSD validation, an unsupported linear action and explicit `matrix` export may
 materialize complete coordinates. These are fallbacks in the same execution
 system, not separate algebra or solver implementations.
 
+Compact left actions, Kraus actions and partial traces retain their prepared
+CSR action in the same Context pool as ordinary lowering. Keys contain the
+ordered immutable coordinates, full mathematical shape, physical endpoints and
+live mathematical operands; they never contain input numerical values.
+Callbacks, time-dependent operands and resident operands are excluded from
+this strong numerical preparation cache. Unsupported compact preparation is
+remembered under the same budget and uses the existing general fallback.
+
 Density normalization includes transpose partners before the Hermitian
 correction. Compact normalization can then check and correct stored entries
 without creating the full matrix. A precision transfer moves only stored
@@ -451,6 +495,14 @@ index from its proof. A full opaque backend result receives no narrower
 certificate inferred solely from its ideal generator. Its small numerical
 residuals remain present at the next stage. Native selected propagation can
 certify zeros because those coordinates do not exist in its output storage.
+
+A retained restricted density plan has already paid for its selection and
+shape metadata. Its new result retains the restricted numerical array,
+including near-complete selections, instead of charging that coordinate table
+again and immediately scattering to a full array. If the plan is not retained,
+or its growth evicts it, the ordinary standalone storage cost comparison still
+applies. This uses actual present ownership, without assuming future calls.
+Full-coordinate plans still return full arrays.
 
 `evolution_map` keeps its full endpoints while each input obtains its own
 coordinate selection. Consecutive evolution leaves consume compact values
@@ -504,6 +556,15 @@ Gram work and the number of local dispatches. An expensive sum becomes ordinary
 joint coordinates once, so later calls do not repeatedly factor and expand it.
 Exact symbolic duplicates can merge; no nonzero Schmidt coefficient is dropped.
 
+Product views reuse the prepared model's independent components and the
+Context's existing validation registry. A bounded weak-root view cache retains
+only views that cannot keep their own root alive; callback-owning roots are
+excluded. Returned product expressions record their known partition instead of
+parsing it again on the next stage. Adjacent computed normalization scalars may
+be consolidated without replacing their original exact symbolic coefficient;
+overflowing or underflowing combinations are left uncollapsed. This prevents
+the number of expression nodes from growing solely with the number of stages.
+
 Compact ket preparation uses the same amplitude closure as density support
 analysis. It restricts the complete G, including the full L†L losses, and all
 original jumps on a safe closure for the interval. It does not replace an
@@ -516,6 +577,9 @@ ordered complete jump amplitudes and RNG draws. Local factors can carry local
 effective coordinates. A jump may grow the number of products; the same loop
 then switches to ordinary joint coordinates, restricted to its proved safe
 closure when available. This changes the state action, not the sampled process.
+The restricted Kernel can weakly reuse the already proved local waiting flow
+on those same canonical coordinates. The selected trajectory plan owns that
+flow, so evicting the selection also releases its retained numerical preparation.
 FP32 stochastic product/reduced-ket execution remains protected: small survival
 errors can shift an event enough to violate fast conditional-phase accuracy.
 FP32 coherent and density reductions remain supported.
@@ -680,12 +744,13 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 | Owner | Retention and workspace |
 | --- | --- |
 | Mathematical objects | Shared Native nodes own children, identities and declared host arrays. Python wrappers are weakly canonicalized views. Arbitrary integer symbolic counts are independent of allocatable numeric dimensions. |
-| Model preparation | A Context retains at most 32 prepared models. Resident or Python-callback-bearing models are not strongly retained by this pool. Cached Kernel/flow backreferences to Context are weak. |
+| Model preparation | A Context retains at most 32 prepared models within 256 MiB of estimated retained preparation. Full and component Kernels, prepared actions, proofs, waiting flows and lazy propagators are charged through weak growth subscriptions. Resident or Python-callback-bearing models are not strongly retained by this pool. Cached Kernel/flow backreferences to Context are weak. |
 | Relations and exact proofs | Weak expression keys and explicit byte/work limits. Exact coefficient arithmetic limits integer bit width, aggregate intermediate memory and work; an exhausted proof safely returns unknown. |
 | Compact state | Native Resident owns values and immutable exact coordinates, with unchanged full mathematical shape. No state values are retained by support or product-selection caches. Explicit export pays full materialization. |
-| Product states | The original expression DAG owns local values. Temporary ProductView objects and bounded support/selection metadata reuse local analysis. Exact expansion is used when structure grows beyond its execution budget. |
-| Numerical lowering | Context arrays/actions share a 16 MiB/512-entry estimated pool. Only small, callback-free host mathematical expressions are admitted; resident input state graphs are not cached. |
-| Density plans | A Context retains at most 32 plans under a 256 MiB estimated pool. Coordinate/permutation index caches are independently bounded. Native propagation endpoint and spectral workspace limits still apply. |
+| Product states | The original expression DAG owns local values. Weak-root ProductViews share a 16 MiB/256-root estimated pool, with at most four requested alignments per root. Trajectory selections have an 8-entry/64 MiB estimated pool. Exact expansion is used when structure grows beyond its execution budget. |
+| Numerical lowering | Context arrays, ordinary actions and compact CSR actions share a 16 MiB/512-entry estimated pool. Only small, callback-free host mathematical expressions are admitted; resident input state graphs are not cached. |
+| Density plans | A Context retains at most 32 plans under a 256 MiB estimated pool. Shared Kernels are counted once within this pool; unique centered-amplitude Kernels remain charged to their owning plan. Selected-plan growth and weak Kernel subscriptions update the running charge. Ordinary lookup does not rescan every plan. Lazy harmonic, spectral and endpoint payloads are charged. Coordinate/permutation index caches are independently bounded. |
+| Coordinate geometry and Runtime indices | Each immutable coordinate object retains at most four shapes within 16 MiB and eight selection mappings within another 16 MiB. Connected PSD blocks share the shape budget. Each Runtime independently retains uploaded IndexPlans within 16 MiB/256 entries. Oversized requests remain valid temporary operations. |
 | Operator maps | One Context pool jointly budgets explicit matrices and LU estimates at 256 MiB/64 entries. Keys weakly track maps and execution contexts. A solve-only request retains LU without materializing a persistent matrix. Evaluation-local shared operands are released after their last use. |
 | Propagation | Integration stages, Krylov/Arnoldi work, polynomial terms and matrix batches remain temporary. Existing sparse, harmonic, spectral and contracting-amplitude checks are retained on CPU/CUDA. |
 | Python callbacks | A Native foreign holder owns one Python reference. GC-visible Native roots anchor the unique holder view, so self-capturing callbacks and adapter metadata can be collected even with shared DAGs. |
@@ -694,6 +759,22 @@ Metadata byte counts are estimates of retained payloads, not allocator totals.
 RSS also includes the interpreter, loaded libraries, declared model arrays,
 allocator reserves and Runtime workspace. The FP64 general eigensolver's
 existing 2,048-coordinate capability bound and all FP32 accuracy guards remain.
+
+An independently owning cache must account for the payload it keeps alive even
+if another pool evicts the same preparation. Charges may therefore conservatively
+overlap across pools; a pool deduplicates its shared Kernel owners. Reverse
+growth notifications retain only weak subscriptions and run within the existing
+Runtime transaction. Mathematical proof storage maintains an atomic byte count
+without acquiring Runtime locks from inside proof locks. Temporary action scratch
+is excluded from long-lived cache charges. Eviction releases cache ownership,
+while a caller's live execution handle remains valid.
+
+Raw Dynamics, its bound language view, direct evolution and evolution-map
+preparation use the same bounded Native binding. They therefore reuse the same
+resolved expression identities and compatible model plans. The prepared model
+also retains its immutable component permutations and successful restricted
+Kernels within their existing numerical budgets. No public prepare object or
+fast-mode parameter is required.
 
 ### Runtime and ABI
 
@@ -742,6 +823,10 @@ an already executing prepared propagator retains its existing rejection rule.
 An arbitrary callback can discover another Runtime not known at entry; if an
 inverse-order acquisition is contended, it raises a recoverable cross-Runtime
 conflict instead of deadlocking. No new worker pool or scheduling API is added.
+An already held transaction is recognized per thread. Logical recursion keeps
+the outer platform mutex held throughout, while inner kernels avoid reacquiring
+it. Distinct Runtime objects still have independent locks; callback-discovered
+inverse acquisitions retain the same nonblocking conflict rule.
 
 When a trajectory is split at a breakpoint, the next numerical segment starts
 from the sampled conditional state. Reinitializing the survival threshold at

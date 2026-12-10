@@ -1,8 +1,79 @@
 # Native performance
 
-## Complete Native core: 16372ac to dd7053a
+## Native performance audit: 16372ac / a208272 / 99b6fbf
 
-The [complete Native-core study](native-core-study.cn.md) documents the current
+The [Native performance audit](native-performance-audit.cn.md) records the
+current implementation, exact-work attribution, bounded ownership, ordinary
+public timings, adjacent cold lifecycles, memory costs and remaining limits.
+C++ remains the only mathematical and primary numerical core. This audit
+repairs repeated coordinate work, missing local/endpoint preparation reuse,
+product-state metadata, public wrapping and actual trajectory regressions.
+
+The three revisions were rebuilt with the same Linux AMD EPYC 9V74, GCC 14.2
+Release, LP64 OpenBLAS/LAPACK 0.3.31, FP64, one pinned CPU/BLAS thread and
+`rtol=1e-9`, `atol=1e-11`. Warm/chain results use three new processes per model
+and revision; a separate three-process cohort measures adjacent construction,
+first ordinary call and immediate export, with no prepare or reference work in
+between. No instrumented binary contributes to these times. The full-coherence
+cold result includes three additional alternating entry/final pairs because the
+initial observations were noisy; the report retains all observations.
+
+| Ordinary task | First call: before / entry / final ms | Warm call: before / entry / final ms |
+| --- | ---: | ---: |
+| 72-dimensional ordinary transition, 1800 coordinates | 31.9931 / 11.6107 / 11.0554 | 1.0367 / 1.0934 / 0.8783 |
+| 72-dimensional coherent jump, 2016 coordinates | 32.6724 / 14.1151 / 12.1207 | 0.9247 / 1.0032 / 0.8242 |
+| 72-dimensional coherent drive, 3096 coordinates | 49.9733 / 16.9354 / 16.0709 | 1.5682 / 1.8255 / 1.3874 |
+| 72-dimensional full coherence, 5184 coordinates | 55.2013 / 18.3928 / 18.9481 | 2.1164 / 2.1465 / 2.0447 |
+| 144-dimensional Fourier collective trajectory | 10.5336 / 1.3296 / 1.2129 | 0.3573 / 0.4135 / 0.2948 |
+| Independent mixed factors, 16×17 | 6.4031 / 1.2739 / 1.1559 | 0.1517 / 0.1747 / 0.0752 |
+| 4096-dimensional collective jump | 1204.1632 / 4.9576 / 4.9808 | 0.2242 / 0.1952 / 0.1451 |
+| Independent pure product, 64×64 | 5.8793 / 1.1700 / 0.9400 | 0.0835 / 0.0680 / 0.0305 |
+| Local tensor and effective coordinates, 8×9 | 4.9766 / 0.6238 / 0.5296 | 0.0987 / 0.1902 / 0.0208 |
+| General dense 48-dimensional Hamiltonian | 5.2986 / 2.4366 / 2.1484 | 0.0203 / 0.1650 / 0.0068 |
+| Two-level short evolution | 2.6247 / 0.3604 / 0.2658 | 0.0191 / 0.0234 / 0.0056 |
+
+All 15 selected final warm medians are below the pre-Native medians; the small
+full-coherence difference should be treated as near baseline, not a proven
+3.4% speedup. The collective first-call gain is preserved. Its actual five-stage
+conditional chain changes from 1328.5742 / 72.4041 / 9.3237 ms, and its adjacent
+build/first/export lifecycle from 1206.1753 / 8.3409 / 6.7720 ms. Its output still
+stores 64 complex values initially and 256 after the five-stage chain.
+
+![Three-revision public execution comparison](figures/native-performance-audit.svg)
+
+The five 72-dimensional canonical CSRs and prepared numerical work are identical
+across all three revisions. The 3096-coordinate action still performs exactly
+32 Taylor SpMM operations; repeated host geometry and normalization allocations
+were removed. The dense48 action still performs one GEMM; the entry regression
+came from copying full relation adjacency before checking full input support.
+The local 8×9 case instead had a real endpoint-cache regression: 21 GEMMs plus a
+12-degree Taylor prepare return to three GEMMs. Fourier also had real excess
+work: correctly rounded exact coefficients and removal of a duplicate global
+step clamp restore the original local waiting policy. Full channel amplitudes,
+joint survival, event tolerance, phase and RNG consumption are preserved.
+
+In the separate prepared two-level boundary study, ordinary evolve changes from
+16.966 / 21.594 / 5.118 µs; the directly prepared Native entry is 2.788 / 2.681 µs
+for entry/final. Constructing 128 Dirac operators and a weighted Hamiltonian is
+1.2966 / 5.5404 / 1.1475 ms. The report also retains cold construction and first
+geometry costs that did not uniformly improve, the noisy primitive-space
+comparison, and the nonzero cost of explicit full output.
+
+Final full local validation: **599 passed, 119 skipped**. The public and cold
+cohorts plus six targeted paired observations pass independent complex-valued
+references. Runtime/cache growth, both precisions, callbacks, GC and concurrency
+contracts are covered by the local suite. Windows/CUDA have source/private-ABI
+review only; no wheel, CUDA build, CI, tag or release was made.
+
+## Historical complete Native core: 16372ac to dd7053a
+
+The following measurements and validation count describe the previous migration,
+not the audited implementation above. Do not combine absolute times across the
+studies or substitute the historical temporary fixtures for the explicitly
+specified current ones.
+
+
+The [complete Native-core study](native-core-study.cn.md) documents the migration-era
 production ownership, exact proof budgets, state/plan caches, GIL and lifetime
 contracts, paired public lifecycle measurements, and platform limits. Python
 owns language adaptation; C++ owns the mathematical DAG and execution.
