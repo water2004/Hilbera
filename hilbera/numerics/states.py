@@ -21,7 +21,7 @@ def state_data(state, exe, *, preserve=False):
         raise TypeError("expected a Ket or DensityOperator; use density(...) for a density")
     from .resident import _plain
 
-    values = _core.state_resident(exe._native, state._expression._native, isinstance(state, Ket),
+    values = _core.state_resident(exe._native, state._native_expression, isinstance(state, Ket),
                                   getattr(state, "_positive_by_construction", False))
     return _plain(values) if preserve else values.materialize(exe)
 
@@ -31,8 +31,9 @@ def density_diagnostics(state: DensityOperator, *, backend=None, device=None,
     """Inspect a density including the minimum eigenvalue of its Hermitian part."""
     if not isinstance(state, DensityOperator):
         raise TypeError("density_diagnostics requires a DensityOperator")
-    exe = execution_for(state._expression, backend=backend, device=device, precision=precision)
-    return _core.density_diagnostics(exe._native, state._expression._native)
+    native = state._native_expression
+    exe = execution_for(native, backend=backend, device=device, precision=precision)
+    return _core.density_diagnostics(exe._native, native)
 
 
 def trace(op: Operator | Scalar, *, space: Space | None = None, backend=None, device=None,
@@ -41,8 +42,9 @@ def trace(op: Operator | Scalar, *, space: Space | None = None, backend=None, de
         raise SpaceError("trace requires an endomorphism")
     if space is not None and not isinstance(space, Space):
         raise SpaceError("trace space must be a declared physical space")
-    exe = execution_for(op._expression, backend=backend, device=device, precision=precision)
-    return _core.trace_expression(exe._native, op._expression._native,
+    native = op._native_expression
+    exe = execution_for(native, backend=backend, device=device, precision=precision)
+    return _core.trace_expression(exe._native, native,
                                   _core.MathSpace() if space is None else space._native)
 
 
@@ -52,8 +54,9 @@ def expectation(state: State, op: Operator | Scalar, *, backend=None, device=Non
         raise SpaceError("observable must be an endomorphism")
     if not isinstance(state, (Ket, DensityOperator)):
         raise TypeError("expected a Ket or DensityOperator")
-    exe = execution_for(state._expression, op._expression, backend=backend, device=device,
+    state_native, op_native = state._native_expression, op._native_expression
+    exe = execution_for(state_native, op_native, backend=backend, device=device,
                         precision=precision)
-    return _core.expectation_expression(exe._native, state._expression._native,
-                                        op._expression._native, isinstance(state, Ket),
+    return _core.expectation_expression(exe._native, state_native,
+                                        op_native, isinstance(state, Ket),
                                         getattr(state, "_positive_by_construction", False))

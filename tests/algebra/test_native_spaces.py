@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import pickle
+from threading import Barrier
 import weakref
 
 import pytest
@@ -42,6 +43,34 @@ def test_dimension_language_views_follow_native_values_after_restore():
         assert restored == original
         with pytest.raises(AttributeError):
             restored.dim = 10
+
+
+def test_competing_basis_declarations_do_not_overwrite_physical_identity(monkeypatch):
+    original = _core.expression_primitive_basis
+    ready = Barrier(2)
+    g, e = hb.Ket(), hb.Ket()
+
+    def prepare(dimension):
+        result = original(dimension)
+        # Both callers passed the initial Python check before Native returned.
+        ready.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(_core, "expression_primitive_basis", prepare)
+
+    def declare():
+        try:
+            return hb.HilbertSpace(g, e)
+        except hb.SpaceError as error:
+            return error
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(lambda _: declare(), range(2)))
+    spaces = [value for value in results if isinstance(value, hb.HilbertSpace)]
+    errors = [value for value in results if isinstance(value, hb.SpaceError)]
+    assert len(spaces) == len(errors) == 1
+    assert "already belongs" in str(errors[0])
+    assert g.space is e.space is spaces[0]
 
 
 def test_native_space_handles_outlive_python_views_without_a_registry():

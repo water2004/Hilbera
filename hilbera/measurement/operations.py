@@ -6,9 +6,7 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 
 from .. import _core
-from ..algebra.expression import wrap_expression
-from ..algebra.linear import Ket, Scalar, from_node
-from ..algebra.space_base import UNIT
+from ..algebra.linear import Ket, Scalar, from_native
 from ..algebra.states import DensityOperator, density_expression
 from ..numerics.execution import execution, uniform
 from ..numerics.lowering import storage_owners
@@ -32,7 +30,7 @@ def _execution_for(state, instrument, backend, device, precision):
         raise TypeError("expected an Instrument")
     if not isinstance(state, (Ket, DensityOperator, Scalar)):
         raise TypeError("expected a Ket, DensityOperator or unit scalar state")
-    owners = storage_owners(state._expression)
+    owners = storage_owners(state._native_expression)
     if instrument._native.has_resident:
         owners = owners | frozenset(_core.instrument_storage_info(instrument._native)[0])
     return execution(backend, device=device, precision=precision,
@@ -40,12 +38,12 @@ def _execution_for(state, instrument, backend, device, precision):
 
 
 def _value(value):
-    if value.expression is None:
+    native = value.expression
+    if native is None:
         return None
-    expression = wrap_expression(value.expression)
-    if value.positive and expression._native.linear_kind != 3:
-        return density_expression(expression, positive_by_construction=True)
-    return from_node(expression)
+    if value.positive and native.linear_kind != 3:
+        return density_expression(native, positive_by_construction=True)
+    return from_native(native)
 
 
 def measurement_outcomes(state: State | Scalar, instrument: Instrument, *, backend=None, device=None,
@@ -53,7 +51,7 @@ def measurement_outcomes(state: State | Scalar, instrument: Instrument, *, backe
     """Return probabilities and conditioned states; impossible outcomes have no state."""
     exe = _execution_for(state, instrument, backend, device, precision)
     outcomes = _core.measurement_outcomes_native(
-        exe._native, state._expression._native, instrument._native, isinstance(state, Ket),
+        exe._native, state._native_expression, instrument._native, isinstance(state, Ket),
         getattr(state, "_positive_by_construction", False))
     return tuple(MeasurementOutcome(label, outcome.probability, _value(outcome.value))
                  for label, outcome in zip(instrument._labels, outcomes, strict=True))
@@ -66,7 +64,7 @@ def measure(state: State | Scalar, instrument: Instrument, *, rng=None, backend=
         raise TypeError("rng must provide random()")
     exe = _execution_for(state, instrument, backend, device, precision)
     index, result = _core.measure_native(
-        exe._native, state._expression._native, instrument._native, isinstance(state, Ket),
+        exe._native, state._native_expression, instrument._native, isinstance(state, Ket),
         getattr(state, "_positive_by_construction", False),
         None if rng is None else lambda: uniform(rng))
     return instrument._labels[index], _value(result)

@@ -19,7 +19,7 @@
 namespace hb::algebra {
 namespace {
 std::atomic<std::uint64_t> next_node{1};
-std::string symbol_namespace() {
+const std::string& symbol_namespace() {
     static const std::string ns = [] {
         std::random_device rd;
         std::ostringstream out;
@@ -31,7 +31,15 @@ std::string symbol_namespace() {
 #else
     const auto pid = getpid();
 #endif
-    return ns + ":" + std::to_string(pid) + ":";
+    // The namespace is immutable within one process. Keep the fork check, but
+    // do not rebuild the same prefix for every small expression node.
+    thread_local long owner = -1;
+    thread_local std::string prefix;
+    if (owner != pid) {
+        prefix = ns + ":" + std::to_string(pid) + ":";
+        owner = pid;
+    }
+    return prefix;
 }
 bool finite(ScalarValue value) {
     return std::isfinite(value.real()) && std::isfinite(value.imag());

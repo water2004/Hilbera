@@ -1,6 +1,7 @@
 """Native proof ownership, exact arithmetic and bounded preparation storage."""
 
 import gc
+import math
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from weakref import ref
@@ -17,6 +18,38 @@ from hilbera.numerics.execution import execution
 
 def _space(n):
     return hb.HilbertSpace(*(hb.Ket() for _ in range(n)))
+
+
+def test_exact_rational_binary64_rounds_once_including_ties_and_subnormals():
+    from hilbera import _core
+
+    # The reciprocal-square coefficient is the actual collective Fourier
+    # drift that exposed separate numerator/denominator double rounding.
+    examples = [
+        -1 / Fraction(math.sqrt(2))**2,
+        Fraction((1 << 53) + 1, 1 << 53),
+        Fraction((1 << 53) + 3, 1 << 53),
+        Fraction(1, 3),
+        Fraction(10**300, 3),
+        Fraction((1 << 13000) + 17, (1 << 12999) + 3),
+        Fraction(1, 1 << 1075),
+        Fraction(3, 1 << 1075),
+        Fraction(5, 1 << 1075),
+        Fraction((1 << 100) + 1, 1 << 1175),
+        Fraction((1 << 100) - 1, 1 << 1175),
+        Fraction((1 << 53) - 1, 1 << 1075),
+        Fraction((1 << 53) - 1) * (1 << 971),
+        Fraction(((1 << 54) - 1) * (1 << 970) - 1),
+        Fraction(1, 1 << 13000),
+    ]
+    for value in examples:
+        for signed in (value, -value):
+            assert float(_core.ExactRational(signed)).hex() == float(signed).hex()
+
+    # The existing native contract returns signed infinities for overflow.
+    overflow_tie = Fraction((1 << 54) - 1) * (1 << 970)
+    assert float(_core.ExactRational(overflow_tie)) == math.inf
+    assert float(_core.ExactRational(-overflow_tie)) == -math.inf
 
 
 def test_native_rational_complex_matches_independent_wide_fraction_arithmetic():

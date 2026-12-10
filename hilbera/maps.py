@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 
 from . import _core
 from .algebra.expression import OPEN, number, wrap_expression
-from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, from_node
+from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, from_native, from_node
 from .algebra.placement import ContextRequired, place_square, resolve_ambient
 from .algebra.spaces import Space, require_space, wrap_space
 from .dynamics.backend import Backend
@@ -283,8 +283,9 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
                 raise TypeError("an operator-map input scalar must be a finite number, not a boolean")
         else:
             raise SpaceError("operator map requires an endomorphism, including a scalar on the tensor unit")
-    native = execute_map(mapping._native, other._expression._native, backend, device, precision)
-    return other if native is other._expression._native else from_node(wrap_expression(native))
+    expression = other._native_expression
+    native = execute_map(mapping._native, expression, backend, device, precision)
+    return other if native is expression else from_native(native)
 
 
 def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None,
@@ -301,9 +302,9 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
             raise SpaceError("rhs must be an endomorphism on the map's target space")
     if space is not None:
         require_space(space)
-    native = execute_map(mapping._native, rhs._expression._native, backend, device, precision,
+    native = execute_map(mapping._native, rhs._native_expression, backend, device, precision,
                          solve=True, space=None if space is None else space._native)
-    return from_node(wrap_expression(native))
+    return from_native(native)
 
 
 def _layout(endpoint: Space) -> DensityCoordinates:

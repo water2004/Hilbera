@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .space_base import UNIT
-from .expression import OPEN
-from .linear import Ket, Operator, Scalar, SpaceError, dag
+from .. import _core
+from .expression import Expression
+from .linear import Ket, Operator, Scalar, SpaceError, dag, from_native
 from .placement import resolve_ambient
 
 if TYPE_CHECKING:
-    from .expression import Expression
     from .spaces import Space
 
 
@@ -35,16 +34,15 @@ class DensityOperator(Operator):
         return self.target
 
 
-def density_expression(expr: Expression, *, positive_by_construction: bool = False) -> DensityOperator | Scalar:
+def density_expression(expr: Expression | _core.NativeExpression, *, positive_by_construction: bool = False) -> DensityOperator | Scalar:
     """Wrap an endomorphism node with its trusted construction-time positivity."""
-    if not expr._native.endomorphism:
+    native = expr._native if isinstance(expr, Expression) else expr
+    if not native.endomorphism:
         raise SpaceError("a density requires an endomorphism on one declared space")
-    if expr._native.linear_kind == 3:
-        from .linear import from_node
-
-        return from_node(expr)
+    if native.linear_kind == 3:
+        return from_native(native)
     result = object.__new__(DensityOperator)
-    object.__setattr__(result, "_node", expr.with_scope())
+    object.__setattr__(result, "_node", expr if native.scoped else expr.with_scope())
     object.__setattr__(result, "_positive_by_construction", positive_by_construction)
     return result
 
@@ -54,7 +52,7 @@ def density(state: Ket | Operator | Scalar) -> DensityOperator | Scalar:
     if isinstance(state, (DensityOperator, Scalar)):
         return state
     if isinstance(state, Ket):
-        return density_expression((state @ dag(state))._expression, positive_by_construction=True)
+        return density_expression((state @ dag(state))._native_expression, positive_by_construction=True)
     if not isinstance(state, Operator):
         raise SpaceError("a density requires an endomorphism on one declared space")
     return density_expression(resolve_ambient(state._expression))

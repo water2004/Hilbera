@@ -1,6 +1,7 @@
 """Ownership and language-boundary contracts for the shared native DAG."""
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import gc
 import pickle
 import weakref
@@ -116,6 +117,9 @@ def test_typed_views_preserve_aliases_without_owning_their_wrapper():
     view = from_node(expression)
     assert from_node(wrap_expression(expression._native)) is view
     assert from_node(g._expression) is g
+    copied = copy.copy(view)
+    assert copied is not view and from_node(expression) is view
+    del copied
     reference = weakref.ref(view)
     del view
     gc.collect()

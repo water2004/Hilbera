@@ -195,6 +195,10 @@ void bind_algebra_expressions(nb::module_& module) {
     },"expression"_a,"coefficient"_a,"divide"_a=false);
     module.def("expression_dagger",&dagger_expression,nogil());
     module.def("expression_basis",&basis_expressions,nogil());
+    module.def("expression_primitive_basis",[](std::size_t dimension) {
+        auto space=Space::primitive(dimension);
+        return std::make_pair(space,basis_expressions(space));
+    },nogil());
     module.def("expression_scalar",[](const std::string& operation,nb::handle left,nb::object right) {
         auto first=scalar_argument(left);
         auto second=right.is_none() ? Expr{} : scalar_argument(right);

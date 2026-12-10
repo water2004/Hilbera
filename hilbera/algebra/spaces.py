@@ -33,11 +33,12 @@ class HilbertSpace(Space):
             raise ValueError("a basis cannot contain the same ket twice")
         if any(not is_unbound(v) for v in vectors):
             raise SpaceError("ket already belongs to a space; use Basis(*vectors) to choose coordinates")
-        object.__setattr__(self, "_native", _core.MathSpace.primitive(len(vectors)))
+        native, basis = _core.expression_primitive_basis(len(vectors))
+        object.__setattr__(self, "_native", native)
         object.__setattr__(self, "_dim", self._native.dim)
         object.__setattr__(self, "basis", vectors)
         _views[self._native] = self
-        bind_basis_vectors(vectors, self)
+        bind_basis_vectors(vectors, self, basis)
 
     def __setattr__(self, name, value):
         raise AttributeError("Hilbert spaces are immutable")

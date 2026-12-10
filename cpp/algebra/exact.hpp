@@ -3,6 +3,7 @@
 // Exact arithmetic belongs to the host mathematical core. It is deliberately
 // independent of Python, Runtime precision and device storage.
 #include <boost/multiprecision/cpp_int.hpp>
+#include <boost/multiprecision/integer.hpp>
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -113,18 +114,38 @@ public:
     explicit operator bool() const { return n_ != 0; }
     bool integer() const { return d_ == 1; }
     double real64() const {
-        // Scaling avoids inf/inf for otherwise finite rational coefficients.
         if (n_ == 0) return 0;
         const auto a = integer_bits(n_), b = integer_bits(d_);
-        const std::size_t sa = a > 64 ? a - 64 : 0, sb = b > 64 ? b - 64 : 0;
-        const ExactInteger magnitude = n_ < 0 ? -n_ : n_;
-        const double x = (magnitude >> sa).convert_to<double>();
-        const double y = (d_ >> sb).convert_to<double>();
-        const long shift = static_cast<long>(sa) - static_cast<long>(sb);
-        if (shift > 2048) return std::copysign(std::numeric_limits<double>::infinity(), n_ < 0 ? -1.0 : 1.0);
-        if (shift < -2048) return std::copysign(0.0, n_ < 0 ? -1.0 : 1.0);
-        const double result = std::ldexp(x / y, static_cast<int>(shift));
-        return n_ < 0 ? -result : result;
+        // These integer inputs are exactly representable, so ordinary IEEE
+        // division already performs the one required rounding.
+        if (a <= 53 && b <= 53) return n_.convert_to<double>() / d_.convert_to<double>();
+
+        const bool negative = n_ < 0;
+        const double sign = negative ? -1.0 : 1.0;
+        int exponent = static_cast<int>(a) - static_cast<int>(b);
+        if (exponent > 1024) return std::copysign(std::numeric_limits<double>::infinity(), sign);
+        if (exponent < -1075) return std::copysign(0.0, sign);
+        ExactInteger numerator = negative ? -n_ : n_;
+        if (exponent >= 0 ? numerator < (d_ << exponent) : (numerator << -exponent) < d_)
+            --exponent;
+        if (exponent > 1023) return std::copysign(std::numeric_limits<double>::infinity(), sign);
+        if (exponent < -1075) return std::copysign(0.0, sign);
+
+        // Round the exact ratio once, to a 53-bit significand for normals or
+        // the fixed 2^-1074 grid for subnormals. Separately rounding/truncating
+        // numerator and denominator before division can lose one ULP, which
+        // also changes waiting-probability root-search work.
+        const int shift = std::max(exponent - 52, -1074);
+        ExactInteger denominator = d_;
+        if (shift < 0) numerator <<= -shift;
+        else denominator <<= shift;
+        ExactInteger mantissa, remainder;
+        boost::multiprecision::divide_qr(numerator, denominator, mantissa, remainder);
+        remainder <<= 1;
+        if (remainder > denominator || (remainder == denominator && (mantissa & 1) != 0))
+            ++mantissa;
+        const double result = std::ldexp(mantissa.convert_to<double>(), shift);
+        return std::copysign(result, sign);
     }
     std::string str() const { return n_.convert_to<std::string>() + "/" + d_.convert_to<std::string>(); }
     friend bool operator==(const Rational &a, const Rational &b) { return a.n_ == b.n_ && a.d_ == b.d_; }

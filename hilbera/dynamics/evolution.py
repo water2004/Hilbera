@@ -7,9 +7,8 @@ from math import inf, isfinite, sqrt
 from numbers import Integral
 
 from .. import _core
-from ..algebra.expression import wrap_expression
 from ..algebra.space_base import UNIT
-from ..algebra.linear import Ket, Operator, from_node, real
+from ..algebra.linear import Ket, Operator, from_native, real
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator, density_expression
 from ..maps import EvolutionInterval, OperatorMap
@@ -101,7 +100,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     start, duration, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
     adapter, backend = adapter_and_backend(backend)
-    state_expression = state._expression
+    state_expression = state._native_expression
     owners, single = storage_info(state_expression)
     exe = execution(backend, device=device, precision=precision, owners=owners | dynamics_owners(model))
     defaults = exe.tolerances
@@ -112,12 +111,11 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
         native_options = _core.EvolutionOptions(start, duration, rtol, atol,
             inf if max_step is None else max_step, segments)
         draw = None if rng is None else lambda: uniform(rng)
-        native = _core.evolve_native(exe._native, state_expression._native, model._native,
+        native = _core.evolve_native(exe._native, state_expression, model._native,
             native_options, pure, getattr(state, "_positive_by_construction", False), sample, draw)
-        expression = wrap_expression(native)
         if pure and native.linear_kind in (1, 3):
-            return from_node(expression)
-        return density_expression(expression, positive_by_construction=True)
+            return from_native(native)
+        return density_expression(native, positive_by_construction=True)
 
     # External Python backends receive complete canonical arrays. Their own
     # callbacks and solver methods are the language boundary, not a duplicate

@@ -3,8 +3,8 @@
 from functools import cache
 
 from .. import _core
-from ..algebra.expression import wrap_expression
-from ..algebra.linear import _Linear, from_node
+from ..algebra.expression import Expression
+from ..algebra.linear import _Linear, from_native
 from ..algebra.states import DensityOperator, density_expression
 from .execution import execution
 from .resident import _native, _plain
@@ -16,14 +16,14 @@ def numeric_value(values, exe, source, target, *, normalized=False, positive=Fal
                   support=None):
     native = exe._native.buffer(_native(values), source._native, target._native, normalized,
                                 positive, single_history or exe.fp32, _core.as_relation(support))
-    expr = wrap_expression(native)
-    return (density_expression(expr, positive_by_construction=True) if positive else from_node(expr))
+    return (density_expression(native, positive_by_construction=True) if positive else from_native(native))
 
 
 def storage_info(expr):
-    if not expr._native.has_resident:
+    native = expr._native if isinstance(expr, Expression) else expr
+    if not native.has_resident:
         return _EMPTY_OWNERS, False
-    owners, single = _core.storage_info(expr._native)
+    owners, single = _core.storage_info(native)
     return frozenset(owners), single
 
 
@@ -49,20 +49,19 @@ def transfer(value, *, backend=None, device=None, precision=None):
     if not isinstance(value, _Linear):
         raise TypeError("transfer requires a ket, bra, operator, or scalar expression")
     exe = (execution() if backend is device is precision is None else
-           execution_for(value._expression, backend=backend, device=device, precision=precision))
+           execution_for(value._native_expression, backend=backend, device=device, precision=precision))
     return move_value(value, exe)
 
 
 def move_value(value, exe):
-    old = value._expression
-    node = exe._native.transfer(old._native)
-    if node == old._native:
+    old = value._native_expression
+    node = exe._native.transfer(old)
+    if node == old:
         return value
-    expr = wrap_expression(node)
     if isinstance(value, DensityOperator):
-        return density_expression(expr, positive_by_construction=(
+        return density_expression(node, positive_by_construction=(
             value._positive_by_construction and not changed_precision(old, exe)))
-    return from_node(expr)
+    return from_native(node)
 
 
 @cache

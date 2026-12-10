@@ -60,7 +60,10 @@ class _Linear:
         node = state["_node"] if isinstance(state, dict) else state[0]
         object.__setattr__(self, "_node", node)
         if node is not None and type(self) in _LINEAR_KINDS:
-            self._native_expression._linear_view = ref(self)
+            native = self._native_expression
+            previous = getattr(native, "_linear_view", None)
+            if previous is None or previous() is None:
+                native._linear_view = ref(self)
 
     def __repr__(self) -> str:
         if self._node is None:
@@ -145,9 +148,8 @@ class Operator(_Linear):
     __slots__ = ()
 
     def __getstate__(self):
-        state = {"_node": self._expression}
-        if hasattr(self, "_positive_by_construction"):
-            state["_positive_by_construction"] = self._positive_by_construction
+        state = object.__getstate__(self)[1]
+        state["_node"] = self._expression
         return state
 
     def __setstate__(self, state):
@@ -259,10 +261,14 @@ def is_unbound(vector: Ket) -> bool:
     return vector._node is None
 
 
-def bind_basis_vectors(vectors, space: Space) -> None:
+def bind_basis_vectors(vectors, space: Space, nodes=None) -> None:
+    if nodes is None:
+        nodes = _core.expression_basis(space._native)
+    # Native preparation releases the GIL. A competing declaration may have
+    # bound a supplied Ket meanwhile; do not overwrite that physical identity.
     if any(not is_unbound(vector) for vector in vectors):
         raise SpaceError("ket already belongs to a space; choose an explicit coordinate basis")
-    for vector, native in zip(vectors, _core.expression_basis(space._native), strict=True):
+    for vector, native in zip(vectors, nodes, strict=True):
         object.__setattr__(vector, "_node", native)
         native._linear_view = ref(vector)
 
