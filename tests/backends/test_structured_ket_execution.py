@@ -403,7 +403,9 @@ def test_independent_nonfourier_nojump_keeps_absolute_time_and_native_event(opaq
         result=try_factor_trajectory(initial,prepared,((.17,.6),),
                                      dict(rtol=1e-10,atol=1e-12,max_step=.05),Draws(values),
                                      observe=lambda *event:actual_events.append(event))
-        assert result._expression.args[1].size == 4
+        view = product_terms(result._expression)
+        assert view is not None and len(view.groups) == 2
+        assert hb._core.state_storage_info(result._native_expression)["resident_elements"] == 4
         assert_allclose(actual_events[0][0],events[0][0],atol=2e-9)
         assert_allclose(actual_events[0][1],events[0][1],atol=2e-9)
         assert_allclose(hb.matrix(result)[[0,1,10,11],0],expected,atol=2e-9)

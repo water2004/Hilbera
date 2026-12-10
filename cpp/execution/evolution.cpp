@@ -70,9 +70,10 @@ Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool po
         &&model->components[0].channel_ids.size()==bound_l.size()
         &&model->components[0].kernel->analysis->timed
         &&NoJumpFlow::fits(model->components[0].kernel->space.numeric_dim(),1);
-    if(!local_timed){
-        if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe,true,model)) return result;
-    }
+    // A local waiting algorithm does not require a joint state buffer. Give
+    // the exact state representation the same local Kernel first; the guard
+    // below still protects that algorithm for genuinely joint inputs.
+    if(auto result=try_product_evolution(context,state,pure,positive,space,bound_h,bound_l,options,sampled,{},uniform,observe,true,model)) return result;
     auto stages=intervals(options);auto proof=structure::expression_support(state);
     const bool single=storage_info(state).single_history;
     validate_expression(*context,state,pure,positive);

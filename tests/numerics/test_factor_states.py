@@ -289,14 +289,16 @@ def test_factor_partial_trace_migrates_kept_leaves_and_rechecks_positivity():
     assert_allclose(hb.matrix(moved), hb.matrix(same), atol=2e-7)
 
 
-def test_high_product_sum_cost_returns_to_full_execution_without_truncation():
+def test_high_gram_cost_does_not_erase_unchanged_local_product_sum():
     A, B = space(4), space(5)
     a, b = A.basis, B.basis
     psi = ((a[0] & b[0]) + 1j * (a[1] & b[1]) + (a[2] & b[2])) / np.sqrt(3)
     assert not product_terms(psi._expression).profitable()
     H = coupling(A, .3) + coupling(B, .4)
     out = hb.evolve(psi, hb.coherent(H), .2)
-    assert out._expression.operation == "buffer"
+    result = product_terms(out._expression)
+    assert result is not None and len(result.groups) == 2
+    assert len(result.terms) == 3
     U = np.kron(expm(-.2j * hb.matrix(coupling(A, .3))), expm(-.2j * hb.matrix(coupling(B, .4))))
     assert_allclose(hb.matrix(out), U @ hb.matrix(psi), atol=2e-11)
 

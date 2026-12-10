@@ -12,6 +12,7 @@ from hilbera import _core
 from hilbera.backends import BUILTINS, Backend
 from hilbera.dynamics.preparation import prepare_dynamics
 from hilbera.numerics.execution import execution
+from hilbera.numerics.factor_states import product_terms
 from hilbera.algebra.linear import from_node
 from hilbera.algebra.placement import place_amplitude
 
@@ -224,14 +225,14 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
     mapped = op_map @ density(initial)
     assert_allclose(matrix(evolved), matrix(mapped), atol=2e-9)
     if backend == "native":
-        # A normalized tiny state can choose joint effective coordinates,
-        # while the linear map keeps the already-declared product. Both use
-        # Native density plans on the two occupied populations. Looking up
-        # these plans after the public calls must not prepare unused copies.
+        # Both ordinary calls preserve A/B and reuse the same local density
+        # plan. Looking it up must not manufacture an unused joint plan.
         cache_info = _core.density_cache_info(exe._native)
         assert cache_info[0] > 0
+        for result in (evolved, mapped):
+            assert len(product_terms(result._expression).groups) == 2
         plans = []
-        for local_space, state in ((space, initial), (A, a1)):
+        for local_space, state in ((A, a1),):
             prepared = _core.prepare_native(exe._native, model._native, local_space._native)
             coordinates = _core.effective_density_coordinates(
                 local_space._native, prepared.full.coherent_terms, prepared.full.channels,
@@ -252,11 +253,10 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
     if backend == "native":
         retained = _core.density_cache_info(exe._native)
         growth = sum(plan.storage_bytes for _, _, plan in plans) - plan_bytes
-        # These tiny dense flows retain their endpoints only after a repeated
-        # duration. The former byte assertion omitted that legitimate lazy
-        # payload; it must be charged without creating any additional plan.
+        # Any lazy endpoint growth belongs to these actual local plans. Both
+        # entry points may already have prepared it before this snapshot.
         assert all(plan.diagnostics["dense"] for _, _, plan in plans)
-        assert growth > 0
+        assert growth >= 0
         assert retained == (cache_info[0], cache_info[1] + growth)
         for prepared, coordinates, plan in plans:
             assert _core.prepare_density(prepared, coordinates, ()) is plan
@@ -291,7 +291,7 @@ def test_automatic_space_preserves_cross_sector_coherence_and_new_connections():
     assert_allclose(matrix(expanded), matrix(expected), atol=1e-12)
 
 
-def test_native_full_density_uses_local_support_for_either_coherent_spelling(monkeypatch):
+def test_native_product_density_uses_local_support_for_either_coherent_spelling(monkeypatch):
     _, a0, a1 = _qubit()
     _, b0, b1 = _qubit()
     _, f0, f1 = _qubit()
@@ -314,13 +314,30 @@ def test_native_full_density_uses_local_support_for_either_coherent_spelling(mon
         prepared = _core.prepare_native(exe._native, model._native, psi.space._native)
         assert prepared.full.space == psi.space._native
         assert {kernel.space for _, kernel, _ in prepared.components} == active_spaces
-        assert_allclose(matrix(evolve(density(psi), model, .4, backend="native")), expected, atol=2e-9)
-        assert_allclose(matrix(evolution_map(model, .4, backend="native") @ density(psi)), expected, atol=2e-9)
+        evolved = evolve(density(psi), model, .4, backend="native")
+        mapped = evolution_map(model, .4, backend="native") @ density(psi)
+        for result in (evolved, mapped):
+            view = product_terms(result._expression)
+            assert view is not None and len(view.groups) == 3 and len(view.terms) == 4
+            assert_allclose(matrix(result), expected, atol=2e-9)
         before = _core.density_cache_info(exe._native)
-        plan = _core.prepare_density(prepared, _core.DensityCoordinates(psi.space._native), ())
-        assert _core.density_cache_info(exe._native) == before
-        assert plan.strategy == "tensor" and plan.propagation_dimensions == [4, 4]
-        assert _core.prepare_density(prepared, plan.coordinates, ()) is plan
+        plans = []
+        for _, kernel, _ in prepared.components:
+            local_model = _core.make_dynamics(kernel.space, kernel.coherent_terms, kernel.channels)
+            local = _core.prepare_native(exe._native, local_model, kernel.space)
+            plan = _core.prepare_density(local, _core.DensityCoordinates(kernel.space), ())
+            assert _core.density_cache_info(exe._native) == before
+            assert plan.propagation_dimensions == [4]
+            assert _core.prepare_density(local, plan.coordinates, ()) is plan
+            plans.append((local, plan))
+        old_bytes = sum(plan.storage_bytes for _, plan in plans)
+        evolve(density(psi), model, .4, backend="native")
+        evolution_map(model, .4, backend="native") @ density(psi)
+        growth = sum(plan.storage_bytes for _, plan in plans) - old_bytes
+        retained = _core.density_cache_info(exe._native)
+        assert growth >= 0 and retained == (before[0], before[1] + growth)
+        for local, plan in plans:
+            assert _core.prepare_density(local, plan.coordinates, ()) is plan
 
 
 def test_channel_physical_identities_survive_cache_eviction():

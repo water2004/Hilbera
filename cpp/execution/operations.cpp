@@ -185,7 +185,7 @@ Branches probabilities(Context& context,const Expr& state,const InstrumentPtr& i
 
 Expr normalized_branch(Context& context,const Expr& expression,double probability,
                        bool pure,bool normalized,bool single) {
-    if(auto view=product_terms(expression);view && view->profitable(false))
+    if(auto view=product_terms(expression);view && view->groups.size()>1)
         if(auto result=factor_normalized(context,expression,probability,pure))return result;
     auto values=context.resident(expression);
     const double denominator=pure ? std::sqrt(probability) : probability;
@@ -206,8 +206,9 @@ OperationValue condition(Context& context,const Branches& prepared,const Branch&
     const auto target=prepared.instrument->target;
     if(target.is_unit())return {literal(1.),false,true,true};
     std::vector<Expr> outputs;
-    for(const auto& output:branch.outputs)
-        outputs.push_back(normalized_branch(context,output,branch.probability,prepared.pure,
+    const auto factored=factor_normalized_branches(context,branch.outputs,branch.probability,prepared.pure);
+    for(std::size_t i=0;i<branch.outputs.size();++i)
+        outputs.push_back(factored[i] ? factored[i] : normalized_branch(context,branch.outputs[i],branch.probability,prepared.pure,
                                             !prepared.pure || branch.outputs.size()==1,prepared.single_history));
     if(prepared.pure && outputs.size()==1) {
         remember_validation(context,outputs[0],true);
@@ -219,7 +220,8 @@ OperationValue condition(Context& context,const Branches& prepared,const Branch&
             const auto term=make_expression("compose",{output,adjoint_expression(output)},target,target);
             projected=projected ? make_expression("add",{projected,term},target,target) : term;
         }
-        if(auto view=product_terms(projected);view && view->profitable(false))
+        if(auto view=product_terms(projected);view && view->groups.size()>1 &&
+                (view->terms.size()==1 || view->profitable(false)))
             projected=resident_products(context,*view);
         else projected=context.buffer(context.resident(projected),target,target,true,true,prepared.single_history,
                                       structure::expression_support(projected));
@@ -229,7 +231,7 @@ OperationValue condition(Context& context,const Branches& prepared,const Branch&
     auto result=outputs[0];
     const double tolerance=operation_tolerance(context,target,prepared.single_history);
     bool valid=false;
-    if(auto view=product_terms(result);view && view->profitable(false))
+    if(auto view=product_terms(result);view && (view->terms.size()==1 || view->profitable(false)))
         valid=validate_products(context,*view,result,false,false);
     if(!valid) {
         try {
@@ -270,7 +272,7 @@ void validate_expression(Context& context,const Expr& original,bool pure,bool po
         throw std::invalid_argument(pure ? "expected a ket state" : "expected a square density state");
     ContextTransaction lock(context,expression);
     if(validated_buffer(context,expression) || remembered_validation(context,expression,pure))return;
-    if(auto view=product_terms(expression);view && view->profitable(pure)) {
+    if(auto view=product_terms(expression);view && (view->terms.size()==1 || view->profitable(pure))) {
         if(validate_products(context,*view,expression,pure,positive)) {
             remember_validation(context,expression,pure);return;
         }

@@ -39,11 +39,17 @@ std::vector<Identities> components(const std::vector<Identities>& supports){
     std::sort(groups.begin(),groups.end());return groups;
 }
 Expr product(const std::vector<Expr>& terms){
+    if(!terms.empty()&&std::all_of(terms.begin(),terms.end(),[](const auto& term){return term->operation=="identity";})){
+        if(terms.size()==1)return terms.front();
+        std::vector<Space> spaces;for(const auto& term:terms)spaces.push_back(term->source);
+        return identity_expression(tensor_product(spaces));
+    }
     Expr result;
     for(const auto& term:terms)result=result ? tensor_expression(result,term) : term;
     return result ? result : one();
 }
-ProductTerm composed(const std::vector<Expr>& left,const std::vector<Expr>& right){
+ProductTerm composed(const std::vector<Expr>& left,const std::vector<Expr>& right,
+                     std::map<std::pair<std::uint64_t,std::uint64_t>,Expr>& memo){
     std::vector<Identities> supports;
     for(const auto& part:left)supports.push_back(active(part));
     for(const auto& part:right)supports.push_back(active(part));
@@ -54,7 +60,14 @@ ProductTerm composed(const std::vector<Expr>& left,const std::vector<Expr>& righ
         for(const auto& part:right)if(subset(active(part),group))b.push_back(part);
         const auto x=product(a),y=product(b);
         if(x->source!=y->target)throw Unfactored{};
-        auto value=x==one()||x->operation=="identity" ? y : y==one()||y->operation=="identity" ? x : make_expression("compose",{x,y},y->source,x->target);
+        Expr value;
+        if(x==one()||x->operation=="identity")value=y;
+        else if(y==one()||y->operation=="identity")value=x;
+        else{
+            const auto key=std::make_pair(x->id,y->id);auto found=memo.find(key);
+            if(found==memo.end())found=memo.emplace(key,make_expression("compose",{x,y},y->source,x->target)).first;
+            value=found->second;
+        }
         if(value->scalar())result.coefficient=product_coefficient(result.coefficient,value);
         else result.parts.push_back(value);
     }
@@ -64,6 +77,8 @@ class ProductReader{
     std::size_t limit_;
     std::vector<Identities> local_groups_;
     std::unordered_map<std::uint64_t,std::vector<ProductTerm>> memo_;
+    std::unordered_map<std::uint64_t,Expr> adjoints_;
+    std::map<std::pair<std::uint64_t,std::uint64_t>,Expr> compositions_;
     void bounded(const std::vector<ProductTerm>& rows){
         std::size_t count=0;for(const auto& row:rows)count+=1+row.parts.size();
         if(rows.size()>limit_||count>reference_budget)throw Unfactored{};
@@ -73,7 +88,7 @@ class ProductReader{
         std::vector<ProductTerm> result;result.reserve(a.size()*b.size());
         for(const auto& left:a)for(const auto& right:b){
             auto coefficient=product_coefficient(left.coefficient,right.coefficient);
-            if(compose){auto term=composed(left.parts,right.parts);term.coefficient=product_coefficient(coefficient,term.coefficient);result.push_back(std::move(term));}
+            if(compose){auto term=composed(left.parts,right.parts,compositions_);term.coefficient=product_coefficient(coefficient,term.coefficient);result.push_back(std::move(term));}
             else{auto parts=left.parts;parts.insert(parts.end(),right.parts.begin(),right.parts.end());result.push_back({coefficient,std::move(parts)});}
         }
         bounded(result);return result;
@@ -101,7 +116,12 @@ public:
         else if(op=="add"){
             result=read(args[0]);auto right=read(args[1]);result.insert(result.end(),right.begin(),right.end());bounded(result);
         }else if(op=="dag"){
-            result=read(args[0]);for(auto& row:result){row.coefficient=adjoint_expression(row.coefficient);for(auto& part:row.parts)part=adjoint_expression(part);}
+            result=read(args[0]);for(auto& row:result){row.coefficient=adjoint_expression(row.coefficient);for(auto& part:row.parts){
+                if(part->operation=="identity")continue;
+                auto found=adjoints_.find(part->id);
+                if(found==adjoints_.end())found=adjoints_.emplace(part->id,adjoint_expression(part)).first;
+                part=found->second;
+            }}
         }else if(op=="compose")result=cross(read(args[0]),read(args[1]),true);
         else if(op=="identity"&&factors(node->source).size()>1){
             ProductTerm term{one(),{}};for(const auto& part:factors(node->source))term.parts.push_back(identity_expression(part));result.push_back(std::move(term));
@@ -341,6 +361,9 @@ bool ProductView::profitable(bool gram,bool dispatch)const{
     const BigInt visits=dispatch ? BigInt(1)+terms.size()*groups.size() : BigInt(1);
     return groups.size()>1&&elements()<full_elements()&&(!gram||gram_work()*visits<full_elements());
 }
+bool ProductView::preserves(const ProductView& input)const{
+    return groups.size()>1&&terms.size()<=input.terms.size();
+}
 ProductPtr product_terms(const Expr& input,const ProductPartition& partition){
     const auto expr=resolve_ambient(input);
     const auto& op=expr->operation;
@@ -365,7 +388,10 @@ Expr resident_products(Context& context,const ProductView& view){
     std::unordered_map<std::uint64_t,Expr> prepared;std::vector<ProductTerm> rows;
     for(const auto& row:view.terms){std::vector<Expr> local;
         for(const auto& part:row.parts){auto it=prepared.find(part->id);if(it==prepared.end()){
-            auto data=context.resident(part);auto expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));
+            // Spectators and shared resident leaves remain the same immutable
+            // numerical fact. Only an actual local expression is evaluated.
+            auto expression=part->operation=="buffer" ? context.transfer(part) : Expr{};
+            if(!expression){auto data=context.resident(part);expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));}
             it=prepared.emplace(part->id,expression).first;
         }local.push_back(it->second);}
         rows.push_back({context.transfer(row.coefficient),std::move(local)});
@@ -409,14 +435,17 @@ Complex trace_products(Context& context,const ProductView& view){
     }
     return compensated_sum(terms);
 }
-std::optional<Complex> factor_inner(Context& context,const Expr& left,const Expr& right){auto a=product_terms(left),b=left==right ? a : product_terms(right);if(!a||!b||!a->profitable()||!b->profitable())return {};return inner_products(context,*a,*b,left==right);}
-std::optional<Complex> factor_trace(Context& context,const Expr& expr){auto view=product_terms(expr);if(!view||!view->profitable(false))return {};return trace_products(context,*view);}
+std::optional<Complex> factor_inner(Context& context,const Expr& left,const Expr& right){auto a=product_terms(left),b=left==right ? a : product_terms(right);if(!a||!b||(a->terms.size()!=1&&!a->profitable())||(b->terms.size()!=1&&!b->profitable()))return {};return inner_products(context,*a,*b,left==right);}
+std::optional<Complex> factor_trace(Context& context,const Expr& expr){auto view=product_terms(expr);if(!view||(view->terms.size()!=1&&!view->profitable(false)))return {};return trace_products(context,*view);}
 std::optional<Complex> factor_scalar(Context& context,const Expr& expr){if(expr->operation!="compose"||!expr->scalar()||!expr->children[0]->target.is_unit()||!expr->children[1]->source.is_unit())return {};return factor_inner(context,adjoint_expression(expr->children[0]),expr->children[1]);}
 Expr factor_action(Context& context,const Expr& operation,const Expr& state){
     if(operation->source!=state->target)return {};
     ContextTransaction transaction(context,std::vector<Expr>{operation,state});
     auto expr=make_expression("compose",{operation,state},state->source,operation->target);auto view=product_terms(expr);
-    return view&&view->profitable() ? resident_products(context,*view) : Expr{};
+    const auto input=product_terms(state);
+    const bool retained=view&&view->groups.size()>1&&
+        (view->terms.size()==1||(input&&view->preserves(*input))||view->profitable());
+    return retained ? resident_products(context,*view) : Expr{};
 }
 Expr factor_kraus(Context& context,const Expr& state,const std::vector<Expr>& amplitudes,bool keep_pure){
     if(amplitudes.empty())return {};
@@ -431,31 +460,59 @@ Expr factor_kraus(Context& context,const Expr& state,const std::vector<Expr>& am
         auto term=make_expression("compose",{left,adjoint_expression(op)},op->target,op->target);
         combined=combined ? make_expression("add",{combined,term},term->source,term->target) : term;
     }
-    auto view=product_terms(combined);return view&&view->profitable(false) ? resident_products(context,*view) : Expr{};
+    auto view=product_terms(combined),input=product_terms(projected);
+    const bool retained=view&&view->groups.size()>1&&
+        (view->terms.size()==1||(input&&view->preserves(*input))||view->profitable(false));
+    return retained ? resident_products(context,*view) : Expr{};
 }
-Expr factor_normalized(Context& context,const Expr& state,double weight,bool pure){
+namespace {
+using NormalizedLeaves=std::unordered_map<std::uint64_t,std::pair<double,Expr>>;
+Expr normalized_product(Context& context,const Expr& state,double weight,bool pure,NormalizedLeaves& prepared){
     auto view=product_terms(state);if(!view)return {};
     if(!std::isfinite(weight)||weight<=0)throw std::invalid_argument("cannot normalize a zero or nonfinite branch");
     ContextTransaction transaction(context,state);const auto data=values(context,*view);
     const double denominator=(pure ? .5 : 1)*std::log(weight),max_scale=context.runtime->fp32 ? std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
-    std::unordered_map<std::uint64_t,std::pair<double,Expr>> prepared;std::vector<ProductTerm> rows;
+    std::vector<ProductTerm> rows;
     for(std::size_t i=0;i<view->terms.size();++i){const auto coefficient=data.coefficients[i];double logarithm=coefficient==Complex{} ? 0 : std::log(std::abs(coefficient))-denominator;std::vector<Expr> local;
         for(std::size_t j=0;j<view->groups.size();++j){const auto part=view->terms[i].parts[j];auto it=prepared.find(part->id);if(it==prepared.end()){
-            auto value=data.terms[i][j];const double norm=std::sqrt(std::max(0.,inner(*context.runtime,value,value).real()));
+            auto value=data.terms[i][j];
+            // A previously validated resident spectator need not be rescaled
+            // to correct its last-bit norm. Keeping its values unchanged also
+            // keeps its original numerical norm in the full Gram probability.
+            const double norm=validated_buffer(context,part) ? 1. :
+                std::sqrt(std::max(0.,inner(*context.runtime,value,value).real()));
             if(norm&&norm!=1){if(norm<1/max_scale){double step=1/std::sqrt(norm);value=scaled(*context.runtime,scaled(*context.runtime,value,step),step);}else value=scaled(*context.runtime,value,1/norm);}
-            it=prepared.emplace(part->id,std::make_pair(norm,context.buffer(value,part->source,part->target,
-                false,false,storage_info(part).single_history,structure::expression_support(part)))).first;
+            auto leaf=norm==1&&part->operation=="buffer" ? context.transfer(part) :
+                context.buffer(value,part->source,part->target,false,false,
+                               storage_info(part).single_history,structure::expression_support(part));
+            it=prepared.emplace(part->id,std::make_pair(norm,std::move(leaf))).first;
         }local.push_back(it->second.second);if(it->second.first)logarithm+=std::log(it->second.first);}
         const Complex balanced=coefficient==Complex{} ? Complex{} : coefficient/std::abs(coefficient)*std::exp(logarithm);
         rows.push_back({numeric_scalar(balanced),std::move(local)});
     }
     return product_expression({view->source,view->target,view->groups,std::move(rows)});
 }
+}
+Expr factor_normalized(Context& context,const Expr& state,double weight,bool pure){
+    NormalizedLeaves prepared;
+    return normalized_product(context,state,weight,pure,prepared);
+}
+std::vector<Expr> factor_normalized_branches(Context& context,const std::vector<Expr>& states,double weight,bool pure){
+    // A coarse outcome retains distinct Kraus amplitudes. Rebalancing their
+    // common local leaves once preserves exact sharing without identifying
+    // different numerical arrays or treating the amplitudes as one channel.
+    NormalizedLeaves prepared;std::vector<Expr> result;
+    for(const auto& state:states){
+        const auto view=product_terms(state);
+        result.push_back(view&&view->groups.size()>1 ? normalized_product(context,state,weight,pure,prepared) : Expr{});
+    }
+    return result;
+}
 Expr factor_partial_trace(Context& context,const Expr& state,const Space& over,bool pure){
     ContextTransaction transaction(context,state);
-    auto initial=product_terms(state);if(!initial||!initial->profitable(false))return {};
+    auto initial=product_terms(state);if(!initial||initial->groups.size()<2)return {};
     auto projected=pure ? make_expression("compose",{state,adjoint_expression(state)},state->target,state->target) : state;
-    auto view=product_terms(projected);if(!view||!view->profitable(false))return {};
+    auto view=product_terms(projected);if(!view)return {};
     const auto discarded=over.identities();std::unordered_map<std::uint64_t,Expr> cache;std::vector<ProductTerm> output;
     for(const auto& row:view->terms){auto coefficient=row.coefficient;std::vector<Expr> kept;
         for(const auto& part:row.parts){const auto active_ids=part->source.identities();
@@ -550,7 +607,12 @@ bool validate_products(Context& context,const ProductView& view,const Expr& orig
 
 namespace hb::execution {
 namespace {
-struct LocalModel{Space space;std::vector<Expr> coherent,channels;std::vector<std::size_t> ids;};
+struct LocalModel{
+    Space space;
+    std::vector<Expr> coherent,channels;
+    std::vector<std::size_t> ids;
+    std::shared_ptr<Kernel> kernel;
+};
 std::vector<LocalModel> independent_models(const PreparedModel& prepared){
     const auto& space=prepared.full->space;
     const auto& coherent=prepared.full->coherent;const auto& channels=prepared.full->channels;
@@ -559,7 +621,7 @@ std::vector<LocalModel> independent_models(const PreparedModel& prepared){
     // PreparedModel already resolved the same local/independent decomposition.
     // Reuse its operands, so repeated inputs also retain the local model keys.
     if(prepared.components.empty())return {};
-    for(const auto& group:prepared.components)result.push_back({group.kernel->space,group.kernel->coherent,group.kernel->channels,group.channel_ids});
+    for(const auto& group:prepared.components)result.push_back({group.kernel->space,group.kernel->coherent,group.kernel->channels,group.channel_ids,group.kernel});
     Identities ids;for(const auto& group:result)ids=combined(std::move(ids),group.space.identities());
     for(const auto& part:factors(space))if(disjoint(part.identities(),ids))result.push_back({part,{},{},{}});
     return result;
@@ -591,9 +653,9 @@ std::vector<std::pair<double,double>> intervals(const EvolutionOptions& options)
 Options solver_options(const EvolutionOptions& options,double start,double duration){return {start,duration,options.rtol,options.atol,options.max_step};}
 Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const LocalModel& model,
                      const EvolutionOptions& options,bool pure,const std::vector<Index>& silent){
-    if(model.coherent.empty()&&model.channels.empty())return state;
+    if(model.coherent.empty()&&model.channels.empty())return context->transfer(state);
     if(!pure)return evolve_linear(context,state,model.space,model.coherent,model.channels,options,silent);
-    auto kernel=prepare_kernel(context,model.space,model.coherent,model.channels);
+    auto kernel=model.kernel ? model.kernel : prepare_kernel(context,model.space,model.coherent,model.channels);
     auto proof=structure::amplitude_closure(structure::generator_relations(model.coherent,model.channels),model.space.numeric_dim(),structure::expression_support(state));
     std::vector<Index> selected;
     if(proof&&!proof->unknown)for(const auto& [i,j]:proof->entries)selected.push_back(static_cast<Index>(i));
@@ -607,6 +669,114 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
     if(reduced){std::lock_guard lock(context->runtime->mutex);data=retained(*context->runtime,current,selected,model.space.numeric_dim(),1);}
     else {data=Resident(current);proof={};}
     return context->buffer(data,Space::unit(),model.space,false,false,storage_info(state).single_history,proof);
+}
+
+// A single active factor and exact spectators have precisely one stochastic
+// process. Normalize only the active factor, retain its compensating complex
+// coefficient, and call the ordinary local trajectory implementation. This is
+// also valid when that factor is an entangled block or a mixed density. A
+// coherent sum with different spectator states must use the joint Gram loop.
+Expr local_sample(std::shared_ptr<Context> context,const Expr& state,bool pure,bool positive,
+                  std::vector<LocalModel> models,std::size_t channel_count,const EvolutionOptions& options,
+                  UniformCallback uniform,JumpObserver observe) {
+    if(models.size()<2)return {};
+    auto view=product_terms(state,state_partition(models,pure));
+    if(!view){
+        const auto natural=product_terms(state);if(!natural)return {};
+        models=coarsened_models(models,natural->groups);
+        if(models.size()<2)return {};
+        view=product_terms(state,state_partition(models,pure));
+    }
+    if(!view||view->groups.size()<2||view->terms.size()!=1)return {};
+    std::optional<std::size_t> active;
+    for(std::size_t k=0;k<models.size();++k)if(!models[k].coherent.empty()||!models[k].channels.empty()){
+        if(active)return {};
+        active=k;
+    }
+    if(!active||!validate_products(*context,*view,state,pure,positive))return {};
+    const auto index=*active;
+    const auto& model=models[index];
+    if(model.ids.size()!=channel_count)return {};
+    for(std::size_t k=0;k<model.ids.size();++k)if(model.ids[k]!=k)return {};
+    const auto& input=view->terms.front();
+    const auto& factor=input.parts[index];
+    auto kernel=model.kernel ? model.kernel : prepare_kernel(context,model.space,model.coherent,model.channels);
+    auto& runtime=*context->runtime;
+    std::lock_guard lock(runtime.mutex);
+    const auto local_view=product_terms(factor);
+    std::optional<Resident> data;
+    const double maximum=runtime.fp32 ? std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
+    const auto divided=[&](const Resident& value,Complex divisor){
+        const auto magnitude=std::abs(divisor);
+        if(magnitude<1/maximum){
+            const auto step=1/std::sqrt(magnitude);
+            return scaled(runtime,scaled(runtime,value,(std::conj(divisor)/magnitude)*step),step);
+        }
+        return scaled(runtime,value,Complex(1)/divisor);
+    };
+    Complex weight;
+    if(local_view)weight=pure ? inner_products(*context,*local_view,*local_view,true) : trace_products(*context,*local_view);
+    else {data=context->resident(factor);weight=pure ? inner(runtime,*data,*data) : trace(runtime,*data);}
+    if(pure)weight=std::sqrt(std::max(0.,weight.real()));
+    bool balanced=false;
+    if(pure&&(!finite(weight)||weight==Complex{})){
+        // A valid whole product can balance a tiny/huge local factor with its
+        // coefficient. Squaring that leaf directly need not be representable.
+        // A local numerical scaling establishes its norm without interpreting
+        // a rounded zero as absent support or materializing its spectators.
+        if(!data)data=context->resident(factor);
+        const auto scale=runtime.max_abs(data->values);
+        if(scale>0&&std::isfinite(scale)){
+            auto bounded=divided(*data,scale);
+            const auto norm=std::sqrt(std::max(0.,inner(runtime,bounded,bounded).real()));
+            weight=scale*norm;
+            if(norm>0&&std::isfinite(norm)&&finite(weight)){
+                data=divided(bounded,norm);balanced=true;
+            }
+        }
+    }
+    if(!finite(weight)||weight==Complex{})throw std::invalid_argument("active trajectory factor has invalid normalization");
+    // Preserve a finer known decomposition inside the active block whenever
+    // it has a structured executor. The recursive mathematical space is
+    // strictly smaller, and no random value has been consumed at this point.
+    Expr result;
+    if(local_view&&!balanced&&std::abs(weight)>=1/maximum) {
+        auto symbolic=make_expression("scale",{numeric_scalar(Complex(1)/weight),factor},factor->source,factor->target);
+        result=try_product_evolution(context,symbolic,pure,positive,model.space,model.coherent,model.channels,
+                                     options,true,{},uniform,observe,true);
+    }
+    if(!result){
+        if(local_view&&!balanced)data=context->resident(factor);
+        if(!balanced&&weight!=Complex(1))data=divided(*data,weight);
+        CoordinateRelationPtr proof;
+        std::vector<Index> selected;
+        std::shared_ptr<Kernel> reduced;
+        // The existing single-precision stochastic guard and the small timed
+        // local waiting flow keep their full local coordinates. Otherwise an
+        // invariant restricted execution may own its compact result directly.
+        if(pure&&!runtime.fp32&&!(kernel->analysis->timed&&NoJumpFlow::fits(model.space.numeric_dim(),1))){
+            proof=structure::amplitude_closure(structure::generator_relations(model.coherent,model.channels),
+                        model.space.numeric_dim(),structure::expression_support(factor));
+            if(proof&&!proof->unknown)for(const auto& [row,column]:proof->entries)selected.push_back(row);
+            if(!selected.empty()&&selected.size()<model.space.numeric_dim())reduced=kernel->restricted(selected);
+        }
+        auto values=reduced ? gather(runtime,*data,selected,selected.size()) : materialize(runtime,*data);
+        for(const auto& [start,duration]:intervals(options))
+            values=(reduced?reduced:kernel)->sampled_state(values,solver_options(options,start,duration),!pure,uniform,observe);
+        if(reduced)data=retained(runtime,values,selected,model.space.numeric_dim(),1);
+        else{data=Resident(values);proof={};}
+        result=context->buffer(*data,factor->source,factor->target,true,!pure,storage_info(state).single_history,proof);
+    }
+    std::vector<Expr> parts;
+    for(std::size_t k=0;k<input.parts.size();++k)parts.push_back(k==index ? result : context->transfer(input.parts[k]));
+    auto coefficient=product_coefficient(context->transfer(input.coefficient),numeric_scalar(weight));
+    ProductView output{view->source,view->target,view->groups,{{coefficient,std::move(parts)}}};
+    const auto total=unit_weight(pure ? inner_products(*context,output,output,true) : trace_products(*context,output),
+        std::min(.05,std::max(state_tolerance(view->target,runtime.fp32||storage_info(state).single_history),
+            32*(options.rtol+std::sqrt(output.elements().convert_to<double>())*options.atol))),pure);
+    auto expression=product_expression(*scaled_products(output,pure ? 1/std::sqrt(total) : 1/total));
+    remember_valid_state(*context,expression,pure);
+    return expression;
 }
 }
 
@@ -627,7 +797,11 @@ struct ProductTrajectory::Impl {
     // them for every input before it could find an existing coordinate plan.
     std::vector<std::vector<structure::Adjacency>> local_relations;
     std::vector<bool> known_relations;
-    bool usable=false;
+    bool usable=false,coarse=false;
+    // A state may already contain an inseparable AB leaf while the model is
+    // independent on A/B/C. Keep a bounded family of common coarsenings of
+    // that same mathematical decomposition, with one shared trajectory loop.
+    std::vector<std::pair<ProductPartition,std::shared_ptr<ProductTrajectory>>> regrouped;
     struct Selection{
         std::shared_ptr<Kernel> reduced;
         std::shared_ptr<Generator> core;
@@ -713,7 +887,14 @@ struct ProductTrajectory::Impl {
     };
     std::vector<CallbackCost> callback_costs;
     std::size_t storage_bytes() const noexcept {
-        return static_bytes+callback_bytes+selection_bytes+support_bytes;
+        std::size_t bytes=static_bytes+callback_bytes+selection_bytes+support_bytes
+            +regrouped.capacity()*sizeof(decltype(regrouped)::value_type);
+        for(const auto& entry:regrouped)bytes+=entry.first.capacity()*sizeof(ProductPartition::value_type)
+            +entry.second->storage_bytes();
+        return bytes;
+    }
+    void trim_regrouped() noexcept {
+        while(regrouped.size()>4||(!regrouped.empty()&&storage_bytes()>(64u<<20)))regrouped.erase(regrouped.begin());
     }
     void storage_updated() noexcept {
         if(!storage_observer)return;
@@ -800,11 +981,37 @@ struct ProductTrajectory::Impl {
         // lifted waiting flow directly, so that wrapper reports its own growth.
         if(plan->waiting)plan->waiting->observe_storage(std::move(changed));
     }
-    explicit Impl(const std::shared_ptr<Kernel>& kernel):original(kernel),context(std::shared_ptr<Context>(kernel->context)){
+    explicit Impl(const std::shared_ptr<Kernel>& kernel,const ProductPartition& requested_partition)
+        :original(kernel),context(std::shared_ptr<Context>(kernel->context)),coarse(!requested_partition.empty()){
         if(context.lock()->runtime->fp32)return;
         leaves=factors(kernel->space);
-        for(const auto& factor:kernel->factor_modes()){axes.push_back(factor.axes);modes.emplace(factor.axes,factor.modes);}
-        if(axes.empty())for(const auto& [group,local]:kernel->callback_factors()){axes.push_back(group);callback_factors.emplace(group,local);}
+        if(coarse){
+            const auto model=prepare_model(context.lock(),kernel->space,kernel->coherent,kernel->channels);
+            const auto independent=independent_models(*model);if(independent.empty())return;
+            const auto models=coarsened_models(independent,requested_partition);if(models.size()<2)return;
+            for(const auto& part:models){
+                std::vector<std::size_t> group;
+                for(std::size_t k=0;k<leaves.size();++k)if(subset(leaves[k].identities(),part.space.identities()))group.push_back(k);
+                if(group.empty())return;
+                axes.push_back(group);
+                if(!part.coherent.empty()||!part.channels.empty())
+                    callback_factors.emplace(group,part.kernel ? part.kernel : prepare_kernel(context.lock(),part.space,part.coherent,part.channels));
+            }
+        }else{
+            for(const auto& factor:kernel->factor_modes()){axes.push_back(factor.axes);modes.emplace(factor.axes,factor.modes);}
+            if(axes.empty())for(const auto& [group,local]:kernel->callback_factors()){axes.push_back(group);callback_factors.emplace(group,local);}
+        }
+        if(axes.empty()){
+            // Locality itself proves the waiting split even when a Fourier
+            // coordinate proof is unavailable. Reuse the prepared independent
+            // components for constant and timed models alike. Coherent sums
+            // still use their complete Gram state in one joint process.
+            const auto model=prepare_model(context.lock(),kernel->space,kernel->coherent,kernel->channels);
+            for(const auto& component:model->components){
+                axes.push_back(component.axes);
+                callback_factors.emplace(component.axes,component.kernel);
+            }
+        }
         if(axes.empty())return;
         std::set<std::size_t> active;for(const auto& group:axes)active.insert(group.begin(),group.end());
         for(std::size_t i=0;i<leaves.size();++i)if(!active.count(i))axes.push_back({i});
@@ -874,7 +1081,7 @@ struct ProductTrajectory::Impl {
         }
         return output;
     }
-    std::shared_ptr<Selection> prepare(const std::vector<CoordinatePtr>& coordinates){
+    std::shared_ptr<Selection> prepare(const std::vector<CoordinatePtr>& coordinates,double duration){
         auto kernel=original.lock();if(!kernel)return {};
         std::vector<std::size_t> dims;std::size_t dimension=1;
         for(const auto& selected:coordinates){dims.push_back(selected->positions.size());if(selected->positions.empty()||dimension>structure::coordinate_capacity/selected->positions.size())return {};dimension*=selected->positions.size();}
@@ -904,7 +1111,8 @@ struct ProductTrajectory::Impl {
                 flow=std::make_shared<NoJumpFlow>(context.lock()->runtime,std::move(arrays),structure::fundamental_period(frequencies));
             }else if(auto callback=callback_factors.find(axes[k]);callback!=callback_factors.end()){
                 auto local=callback->second;if(count!=local->space.numeric_dim()){local=local->restricted(positions);if(!local)return {};}
-                flow=std::make_shared<NoJumpFlow>(context.lock()->runtime,count,local->core());
+                flow=local->waiting(duration);
+                if(!flow)flow=std::make_shared<NoJumpFlow>(context.lock()->runtime,count,local->core());
                 result->local_kernels.push_back(std::move(local));
             }
             result->flows.push_back(flow);
@@ -959,7 +1167,7 @@ struct ProductTrajectory::Impl {
         }
         return result;
     }
-    std::shared_ptr<Selection> selection(const ProductView& view){
+    std::shared_ptr<Selection> selection(const ProductView& view,double duration){
         auto supports=input_supports(view);
         for(auto it=input_selections.begin();it!=input_selections.end();){
             auto plan=it->selection.lock();
@@ -972,10 +1180,10 @@ struct ProductTrajectory::Impl {
         }
         const auto selected=coordinates(supports);
         auto found=selections.find(selected);
-        auto result=found==selections.end()?prepare(selected):found->second.plan;
+        auto result=found==selections.end()?prepare(selected,duration):found->second.plan;
         if(found!=selections.end())found->second.used=++selection_clock;
         if(found!=selections.end()&&!result)return {};
-        if(!result){std::vector<CoordinatePtr> full;for(const auto& space:partition){std::vector<Index> indices(space.numeric_dim());std::iota(indices.begin(),indices.end(),0);full.push_back(coordinate_set(std::move(indices)));}if(CoordinatesLess{}(full,selected)||CoordinatesLess{}(selected,full))result=prepare(full);}
+        if(!result){std::vector<CoordinatePtr> full;for(const auto& space:partition){std::vector<Index> indices(space.numeric_dim());std::iota(indices.begin(),indices.end(),0);full.push_back(coordinate_set(std::move(indices)));}if(CoordinatesLess{}(full,selected)||CoordinatesLess{}(selected,full))result=prepare(full,duration);}
         if(found==selections.end()){
             auto saved=selections.emplace(selected,SavedSelection{result,0,++selection_clock}).first;
             saved->second.bytes=selection_cost(saved->first,result);selection_bytes+=saved->second.bytes;
@@ -999,7 +1207,8 @@ struct ProductTrajectory::Impl {
         return result;
     }
 };
-ProductTrajectory::ProductTrajectory(const std::shared_ptr<Kernel>& kernel):impl_(std::make_unique<Impl>(kernel)){impl_->prepare_storage();}
+ProductTrajectory::ProductTrajectory(const std::shared_ptr<Kernel>& kernel,const ProductPartition& partition)
+    :impl_(std::make_unique<Impl>(kernel,partition)){impl_->prepare_storage();}
 ProductTrajectory::~ProductTrajectory()=default;
 std::size_t ProductTrajectory::storage_bytes()const noexcept {return impl_->storage_bytes();}
 void ProductTrajectory::observe_storage(std::function<void(std::size_t)> observer){
@@ -1017,10 +1226,38 @@ void ProductTrajectory::account_kernel(const Kernel* kernel) noexcept {
 }
 Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,UniformCallback uniform,JumpObserver observe){
     auto& plan=*impl_;if(!plan.usable)return {};
-    struct StorageUpdate {Impl& owner;~StorageUpdate(){owner.storage_updated();}} storage{plan};
+    struct StorageUpdate {Impl& owner;~StorageUpdate(){owner.trim_regrouped();owner.storage_updated();}} storage{plan};
     ProductPartition partition;for(const auto& space:plan.partition)partition.emplace_back(Space::unit(),space);
-    const auto view=product_terms(state,partition);if(!view||!view->profitable()||!validate_products(*plan.context.lock(),*view,state,true))return {};
-    const auto selection=plan.selection(*view);if(!selection)return {};
+    const auto view=product_terms(state,partition);
+    if(!view){
+        const auto natural=product_terms(state);if(!natural||natural->groups.size()<2)return {};
+        auto kernel=plan.original.lock();if(!kernel)return {};
+        const auto model=prepare_model(plan.context.lock(),kernel->space,kernel->coherent,kernel->channels);
+        const auto independent=independent_models(*model);if(independent.empty())return {};
+        const auto models=coarsened_models(independent,natural->groups);
+        const auto common=state_partition(models,true);
+        // Even an already coarse AB/C/D plan can need ABC/D for an AC leaf.
+        // Derive the common partition from the original complete components;
+        // an unchanged partition cannot improve alignment, so never recurse.
+        if(common.size()<2||std::is_permutation(common.begin(),common.end(),partition.begin(),partition.end()))return {};
+        std::shared_ptr<ProductTrajectory> grouped;
+        for(const auto& entry:plan.regrouped)if(entry.first==common){grouped=entry.second;break;}
+        if(!grouped){
+            grouped=std::make_shared<ProductTrajectory>(kernel,common);
+            const auto weak=plan.owner;
+            grouped->observe_storage([weak](std::size_t) noexcept {
+                if(auto owner=weak.lock())owner->impl_->storage_updated();
+            });
+            plan.regrouped.emplace_back(common,grouped);
+        }
+        auto output=grouped->apply(state,options,std::move(uniform),std::move(observe));
+        // Keep coarse variants inside the existing trajectory preparation
+        // budget. Erasing a cache entry does not affect a currently used plan.
+        plan.trim_regrouped();
+        return output;
+    }
+    if(view->groups.size()<2||!validate_products(*plan.context.lock(),*view,state,true))return {};
+    const auto selection=plan.selection(*view,options.duration);if(!selection)return {};
     struct AccountSelection {
         Impl& owner;const std::shared_ptr<Impl::Selection>& value;
         ~AccountSelection(){owner.refresh_selection(value);}
@@ -1066,13 +1303,28 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
     if(context->backend!="native"&&context->backend!="cuda")return {};
     auto roots=coherent;roots.insert(roots.end(),channels.begin(),channels.end());roots.push_back(state);
     ContextTransaction transaction(*context,roots);
-    if(sampled){
+    if(!prepared)prepared=prepare_model(context,space,coherent,channels);
+    // The entry-point name is not a stochasticity proof. An empty channel
+    // list is ordinary coherent propagation, including in single precision.
+    if(sampled&&!channels.empty()){
+        const auto initial=product_terms(state);if(!initial||initial->groups.size()<2)return {};
+        if(auto local=local_sample(context,state,pure,positive,independent_models(*prepared),channels.size(),options,uniform,observe))return local;
         if(!pure)return {};
-        const auto initial=product_terms(state);if(!initial||!initial->profitable())return {};
         auto kernel=prepared ? prepared->full : prepare_kernel(context,space,coherent,channels);
         std::lock_guard lock(context->runtime->mutex);
         if(!kernel->product_trajectory){
-            kernel->product_trajectory=std::make_shared<ProductTrajectory>(kernel);
+            ProductPartition groups;
+            if(prepared->components.size()>1&&std::any_of(prepared->components.begin(),prepared->components.end(),
+                [](const auto& component){return component.axes.size()>1;})){
+                // Complete collapse channels define independent activity
+                // blocks. Keep AB/C as the outer representation when a
+                // collective AB jump can grow its internal entanglement;
+                // its local Kernel still uses the finer waiting propagator.
+                // A wholly collective model (including shared records) has
+                // no such components and retains its original fine path.
+                groups=state_partition(independent_models(*prepared),true);
+            }
+            kernel->product_trajectory=std::make_shared<ProductTrajectory>(kernel,groups);
             const auto weak=std::weak_ptr<Kernel>(kernel);
             kernel->product_trajectory->observe_storage([weak](std::size_t) noexcept {
                 if(auto owner=weak.lock())owner->storage_changed();
@@ -1080,16 +1332,24 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         }
         return kernel->product_trajectory->apply(state,options,std::move(uniform),std::move(observe));
     }
-    if(!prepared)prepared=prepare_model(context,space,coherent,channels);
     auto models=independent_models(*prepared);if(models.size()<2)return {};
     auto view=product_terms(state,state_partition(models,pure));
     if(!view){const auto natural=product_terms(state);if(!natural)return {};models=coarsened_models(models,natural->groups);if(models.size()<2)return {};view=product_terms(state,state_partition(models,pure));}
-    if(!view||!view->profitable(normalize,normalize))return {};
-    try{for(const auto& model:models)if(!model.coherent.empty()||!model.channels.empty())prepare_kernel(context,model.space,model.coherent,model.channels)->verified_hamiltonian();}
+    // Local linear propagation cannot increase the number of product terms.
+    // Its immediate Gram/dispatch cost is not a reason to erase the known
+    // decomposition needed by a later operation.
+    if(!view||view->groups.size()<2)return {};
+    try{for(const auto& model:models)if(!model.coherent.empty()||!model.channels.empty())
+        (model.kernel ? model.kernel : prepare_kernel(context,model.space,model.coherent,model.channels))->verified_hamiltonian();}
     catch(const std::invalid_argument& error){if(std::string(error.what()).find("Hamiltonian must be Hermitian")==std::string::npos)throw;return {};}
     if(normalize&&!validate_products(*context,*view,state,pure,positive))return {};
     const bool density_output=!pure||!channels.empty();
-    if(pure&&density_output){const auto projected=make_expression("compose",{state,adjoint_expression(state)},space,space);view=product_terms(projected,partition_of(models));if(!view||!view->profitable(false))return {};}
+    if(pure&&density_output){
+        const auto original=view;
+        const auto projected=make_expression("compose",{state,adjoint_expression(state)},space,space);
+        view=product_terms(projected,partition_of(models));
+        if(!view||(!view->preserves(*original)&&!view->profitable(false)))return {};
+    }
     std::map<std::pair<std::uint64_t,std::size_t>,Expr> memo;std::vector<ProductTerm> rows;
     for(const auto& row:view->terms){std::vector<Expr> parts;
         for(std::size_t k=0;k<models.size();++k){const auto key=std::make_pair(row.parts[k]->id,k);auto it=memo.find(key);
@@ -1102,7 +1362,7 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
     ProductPartition actual;for(const auto& part:rows[0].parts)actual.emplace_back(part->source,part->target);
     ProductView result{density_output ? space : Space::unit(),space,std::move(actual),std::move(rows)};
     if(normalize){
-        const auto state_budget=state_tolerance(space,context->runtime->fp32);
+        const auto state_budget=state_tolerance(space,context->runtime->fp32||storage_info(state).single_history);
         const double size=std::sqrt(result.full_elements().convert_to<double>());
         const double tolerance=std::min(.05,std::max(state_budget,32*(options.rtol+size*options.atol)));
         const auto weight=unit_weight(density_output ? trace_products(*context,result) : inner_products(*context,result,result,true),tolerance,!density_output);

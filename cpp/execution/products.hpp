@@ -21,6 +21,10 @@ struct ProductView : std::enable_shared_from_this<ProductView> {
     algebra::BigInt full_elements() const;
     algebra::BigInt gram_work() const;
     bool profitable(bool gram = true,bool dispatch = false) const;
+    // Retaining an already proved decomposition is independent of the cost
+    // of using it for one reduction or solver dispatch. A local linear map
+    // can coarsen factors, but does not need to discard an unchanged sum.
+    bool preserves(const ProductView& input) const;
 private:
     mutable std::mutex costs_mutex_;
     mutable std::optional<algebra::BigInt> elements_,gram_work_;
@@ -39,6 +43,8 @@ std::optional<Complex> factor_scalar(Context&,const algebra::Expr&);
 algebra::Expr factor_action(Context&,const algebra::Expr& operation,const algebra::Expr& state);
 algebra::Expr factor_kraus(Context&,const algebra::Expr& state,const std::vector<algebra::Expr>& amplitudes,bool keep_pure = false);
 algebra::Expr factor_normalized(Context&,const algebra::Expr& state,double weight,bool pure);
+std::vector<algebra::Expr> factor_normalized_branches(Context&,
+    const std::vector<algebra::Expr>& states,double weight,bool pure);
 algebra::Expr factor_partial_trace(Context&,const algebra::Expr& state,const algebra::Space& over,bool pure);
 ProductPtr imported_products(Context&,const ProductView&);
 ProductPtr scaled_products(const ProductView&,Complex coefficient);
@@ -52,7 +58,7 @@ class Kernel;
 class PreparedModel;
 class ProductTrajectory : public std::enable_shared_from_this<ProductTrajectory> {
 public:
-    explicit ProductTrajectory(const std::shared_ptr<Kernel>&);
+    explicit ProductTrajectory(const std::shared_ptr<Kernel>&,const ProductPartition& partition = {});
     ~ProductTrajectory();
     algebra::Expr apply(const algebra::Expr& state, const EvolutionOptions&,
                         UniformCallback uniform = {}, JumpObserver observe = {});

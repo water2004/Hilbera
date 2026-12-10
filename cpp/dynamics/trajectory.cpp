@@ -184,7 +184,7 @@ struct ProductExecution {
         return state.dense;
     }
 
-    void coalesce(ProductState& state) const {
+    void coalesce(ProductState& state, std::size_t previous_rank) const {
         std::map<std::vector<ArrayKey>, std::size_t> positions;
         std::vector<Complex> coefficients;
         std::vector<std::vector<Array>> terms;
@@ -208,10 +208,48 @@ struct ProductExecution {
                 state.terms.push_back(std::move(terms[i]));
             }
         }
+        // Different summands of one local collapse amplitude share all of
+        // their spectators. Add that complete local amplitude before pricing
+        // rank growth; L1_A + L2_A cannot create A/spectator entanglement.
+        for (std::size_t axis = 0; axis < flows.size() && state.terms.size() > 1; ++axis) {
+            std::map<std::vector<ArrayKey>, std::vector<std::size_t>> shared;
+            for (std::size_t i = 0; i < state.terms.size(); ++i) {
+                std::vector<ArrayKey> key;
+                for (std::size_t k = 0; k < flows.size(); ++k)
+                    if (k != axis)
+                        key.push_back(array_key(state.terms[i][k]));
+                shared[std::move(key)].push_back(i);
+            }
+            std::vector<Complex> compact_coefficients;
+            std::vector<std::vector<Array>> compact_terms;
+            for (const auto& [key, indices] : shared) {
+                auto parts = state.terms[indices.front()];
+                auto coefficient = state.coefficients[indices.front()];
+                if (indices.size() > 1) {
+                    std::vector<Array> local;
+                    std::vector<Complex> weights;
+                    for (const auto i : indices) {
+                        local.push_back(state.terms[i][axis]);
+                        weights.push_back(state.coefficients[i]);
+                    }
+                    auto combined = rt.empty(parts[axis].rows, 1);
+                    rt.linear(combined, local, weights);
+                    parts[axis] = std::move(combined);
+                    coefficient = 1;
+                }
+                compact_coefficients.push_back(coefficient);
+                compact_terms.push_back(std::move(parts));
+            }
+            state.coefficients = std::move(compact_coefficients);
+            state.terms = std::move(compact_terms);
+        }
         const auto rank = state.terms.size();
-        // A Gram reduction visits every pair of terms. Compare that actual
-        // work with a full-state reduction, without a Hilbert-dimension cutoff.
-        if (rank && double(rank) * rank * factor_elements >= dimension) {
+        // Only actual rank growth changes the representation decision. An
+        // unchanged local action must not erase known factors just because a
+        // small Gram reduction costs more than this call's dense reduction.
+        // A growing coherent jump still compares its full Gram work, without
+        // a Hilbert-dimension cutoff or dropping nonzero terms.
+        if (rank > previous_rank && double(rank) * rank * factor_elements >= dimension) {
             materialize(state);
             state.coefficients.clear();
             state.terms.clear();
@@ -347,7 +385,7 @@ Generator::ProductResult Generator::once_factored(
     ProductState initial{std::move(coefficients), std::move(terms), {}};
     if (clock.duration == 0)
         return {std::move(initial.coefficients), std::move(initial.terms), std::nullopt};
-    execution.coalesce(initial);
+    execution.coalesce(initial, initial.terms.size());
     const auto weight = [&](const ProductState& value) { return execution.weight(value); };
     const auto normalize = [&](ProductState value, double probability) {
         return execution.normalize(std::move(value), probability);
@@ -424,7 +462,7 @@ Generator::ProductResult Generator::once_factored(
                 out.terms.push_back(std::move(term));
             }
         }
-        execution.coalesce(out);
+        execution.coalesce(out, state.terms.size());
         return out;
     };
     auto result = sample_trajectory(std::move(initial), clock, kernel.channel_count(),

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <sstream>
 
@@ -40,17 +41,57 @@ std::vector<std::pair<double,double>> segments(const EvolutionOptions& options) 
 bool native(const MapPlan& plan) {return !plan.map->interval->adapter&&(plan.output->backend=="native"||plan.output->backend=="cuda");}
 Expr local_products(MapPlan& plan,const Expr& state) {
     auto& child=*plan.children.front();const auto& map=*plan.map;
-    auto view=product_terms(state,{{child.map->source,child.map->source},{map.spectator,map.spectator}});
-    if(!view||!view->profitable(false)) return {};
+    auto natural=product_terms(state);
+    if(child.map->source.is_unit()&&!natural)
+        natural=std::make_shared<ProductView>(state->source,state->target,
+            ProductPartition{{state->source,state->target}},std::vector<ProductTerm>{{algebra::literal(1.),{state}}});
+    if(!natural||(!child.map->source.is_unit()&&natural->groups.size()<2))return {};
+    // A local map on A also acts locally on an opaque AB factor. Merge only
+    // factors touched by its mathematical domain, retaining every independent
+    // spectator; no factorization of the AB buffer is inferred.
+    const auto active=child.map->source.identities();
+    std::vector<Space> selected;
+    algebra::Identities overlap;
+    ProductPartition partition;
+    for(const auto& group:natural->groups){
+        overlap.clear();const auto ids=group.first.identities();
+        std::set_intersection(active.begin(),active.end(),ids.begin(),ids.end(),std::back_inserter(overlap));
+        if(!overlap.empty())selected.push_back(group.first);
+        else partition.push_back(group);
+    }
+    if((selected.empty()&&!child.map->source.is_unit())||partition.empty())return {};
+    const auto source=algebra::tensor_product(selected);
+    partition.insert(partition.begin(),{source,source});
+    auto view=align_products(*natural,partition);
+    if(!view)return {};
+    std::shared_ptr<MapPlan> expanded;
+    auto* local=&child;
+    if(source!=child.map->source){
+        const auto rebound=algebra::bind_map(child.map,source);
+        if(rebound->kind!="local"||rebound->children.size()!=1||rebound->children[0]!=child.map)return {};
+        expanded=std::make_shared<MapPlan>();expanded->map=rebound;
+        expanded->output=child.output;expanded->children={plan.children.front()};
+        expanded->homogeneous=child.homogeneous;expanded->has_callback=child.has_callback;
+        expanded->contains_evolution=child.contains_evolution;expanded->single_history=child.single_history;
+        expanded->requires_adapter=child.requires_adapter;
+        local=expanded.get();
+    }
     std::unordered_map<std::uint64_t,Expr> memo;std::vector<ProductTerm> rows;
     for(const auto& row:view->terms) {
         auto found=memo.find(row.parts[0]->id);
-        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,child.apply(row.parts[0])).first;
-        rows.push_back({row.coefficient,{found->second,row.parts[1]}});
+        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,local->apply(row.parts[0])).first;
+        auto parts=row.parts;auto coefficient=row.coefficient;
+        if(local->map->target.is_unit()){
+            coefficient=product_coefficient(coefficient,found->second);
+            parts.erase(parts.begin());
+        }else parts[0]=found->second;
+        rows.push_back({std::move(coefficient),std::move(parts)});
     }
-    ProductView result{map.target,map.target,{{child.map->target,child.map->target},{map.spectator,map.spectator}},std::move(rows)};
+    if(local->map->target.is_unit())partition.erase(partition.begin());
+    else partition[0]={local->map->target,local->map->target};
+    ProductView result{map.target,map.target,std::move(partition),std::move(rows)};
     auto expr=product_expression(result);
-    return result.profitable(false)?plan.output->transfer(expr):Expr{};
+    return plan.output->transfer(expr);
 }
 }
 struct MapStorage {
@@ -181,14 +222,18 @@ Expr MapPlan::apply(const Expr& input) {
         left=output->transfer(left);right=output->transfer(right);
         if(kind=="subtract")right=algebra::make_expression("scale",{algebra::literal(-1.),right},right->source,right->target);
         auto result=algebra::binary_expression("add",left,right);
-        if(auto view=product_terms(result);view&&view->profitable(false))return resident_products(*output,*view);
+        if(auto view=product_terms(result);view&&view->groups.size()>1){
+            const auto initial=product_terms(input);
+            if(view->terms.size()==1||(initial&&view->preserves(*initial))||view->profitable(false))
+                return resident_products(*output,*view);
+        }
         auto proof=structure::union_relation(structure::expression_support(left),structure::expression_support(right));
         return output->buffer(output->resident(result),map->target,map->target,false,false,single_history,proof);
     }
     if(kind=="scale") {
         auto result=children[0]->apply(input);
         auto expression=algebra::make_expression("scale",{algebra::literal(map->coefficient),result},result->source,result->target);
-        if(auto view=product_terms(expression);view&&view->profitable(false))return resident_products(*output,*view);
+        if(auto view=product_terms(expression);view&&view->groups.size()>1)return resident_products(*output,*view);
         return output->buffer(output->resident(expression),map->target,map->target,false,false,single_history,structure::expression_support(expression));
     }
     if(kind=="identity")return output->transfer(input);
