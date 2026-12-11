@@ -2,6 +2,7 @@
 #include "execution/products.hpp"
 #include "structure/properties.hpp"
 #include "runtime/runtime_ops.hpp"
+#include "runtime/orthogonalization.hpp"
 
 #include <cmath>
 #include <limits>
@@ -94,14 +95,123 @@ public:
         }
     }
 };
+
+std::shared_ptr<OuterContraction> orthogonal_contraction(Context& context,
+    const structure::OuterView& view) {
+    auto& rt=*context.runtime;
+    if(!rt.supports_qr()||view.terms.empty())return {};
+    const auto m=view.target.numeric_dim(),n=view.source.numeric_dim(),r=view.terms.size();
+    const std::size_t ku=std::min(m,r),kv=std::min(n,r),item=rt.fp32?8u:16u;
+    // Include packed inputs, economy factors, reconstruction diagnostics and
+    // the small core. This is an admission estimate, not a process RSS cap.
+    if((BigInt(4)*(m+n)*r+BigInt(4)*r*r+BigInt(ku)*kv)*item>8u*1024*1024)return {};
+    struct Vector {Array value;double logarithm,absolute_logarithms;};
+    std::unordered_map<std::uint64_t,Vector> vectors;
+    auto vector=[&](const Expr& expression)->const Vector* {
+        if(auto found=vectors.find(expression->id);found!=vectors.end())return &found->second;
+        auto input=context.resident(expression);
+        // Existing indexed contractions remain the selected representation
+        // for compact vectors; QR never expands a sparse support implicitly.
+        if(input.compact())return nullptr;
+        const double maximum=rt.max_abs(input.values);
+        if(!std::isfinite(maximum)||maximum==0)return nullptr;
+        const double limit=rt.fp32?std::numeric_limits<float>::max():std::numeric_limits<double>::max();
+        Array scaled;
+        if(maximum<1/limit){
+            const auto step=1/std::sqrt(maximum);
+            scaled=runtime_ops::combination(rt,{input.values},{step});
+            rt.linear(scaled,{scaled},{step});
+        }else scaled=runtime_ops::combination(rt,{input.values},{1/maximum});
+        const double length=std::sqrt(rt.dot(scaled,scaled).real());
+        if(!std::isfinite(length)||length==0)return nullptr;
+        rt.linear(scaled,{scaled},{1/length});
+        const double a=std::log(maximum),b=std::log(length);
+        return &vectors.emplace(expression->id,Vector{scaled,a+b,std::abs(a)+std::abs(b)}).first->second;
+    };
+    std::vector<Array> u,v;std::vector<double> scales;std::vector<Complex> phases;
+    double largest=-std::numeric_limits<double>::infinity(),logarithm_size=0;
+    for(const auto& term:view.terms){
+        const auto c=context.scalar(term.coefficient);
+        if(!finite(c)||c==Complex{})return {}; // A rounded zero is not a rank proof.
+        const auto a=vector(term.left);if(!a)return {};
+        const auto av=*a; // a later insertion may rehash the lookup.
+        const auto b=vector(term.right);if(!b)return {};
+        const double magnitude=std::max(std::abs(c.real()),std::abs(c.imag()));
+        const auto unit=c/magnitude;const double length=std::abs(unit);
+        const double scale=std::log(magnitude)+std::log(length)+av.logarithm+b->logarithm;
+        if(!std::isfinite(scale))return {};
+        largest=std::max(largest,scale);scales.push_back(scale);phases.push_back(unit/length);
+        logarithm_size=std::max(logarithm_size,std::abs(std::log(magnitude))+std::abs(std::log(length))+
+            av.absolute_logarithms+b->absolute_logarithms+std::abs(scale));
+        u.push_back(av.value);v.push_back(b->value);
+    }
+    for(std::size_t j=0;j<r;++j){
+        const double amplitude=std::exp((scales[j]-largest)/2);
+        if(!std::isfinite(amplitude)||amplitude==0)return {};
+        // Splitting the magnitude between the factors avoids squaring tiny
+        // weights before the small core is assembled. No column is deleted.
+        u[j]=runtime_ops::combination(rt,{u[j]},{amplitude*phases[j]});
+        v[j]=runtime_ops::combination(rt,{v[j]},{amplitude});
+        if(rt.max_abs(u[j])==0||rt.max_abs(v[j])==0)return {};
+    }
+    const auto packed_u=runtime_ops::join_columns(rt,m,u),packed_v=runtime_ops::join_columns(rt,n,v);
+    const auto qu=rt.qr(packed_u),qv=rt.qr(packed_v);
+    auto result=std::make_shared<OuterContraction>();result->item_bytes=item;
+    result->left_basis=qu.orthogonal;result->right_basis=qv.orthogonal;
+    result->core=runtime_ops::product(rt,qu.triangular,qv.triangular,false,true);
+    Array scratch;
+    const double norm=runtime_ops::balanced_norm(rt,result->core,scratch);
+    const double nu=runtime_ops::balanced_norm(rt,packed_u,scratch),nv=runtime_ops::balanced_norm(rt,packed_v,scratch);
+    const auto eps=runtime_ops::storage_epsilon(rt);
+    const double eu=qu.relative_residual+qu.rounding_allowance,
+                 ev=qv.relative_residual+qv.rounding_allowance;
+    // Backward errors of two large cancelling factors must be compared with
+    // the FINAL object, not with either factor alone. Include core GEMM and
+    // weighting roundoff as well as the measured loss of orthogonality.
+    // Logarithmic balancing itself is numerical. Large opposite exponents
+    // can cancel in their SUM even while the final coefficients are ordinary.
+    // Charge that preparation error before testing the final-object norm.
+    const double scale_error=64*std::numeric_limits<double>::epsilon()*(1+logarithm_size+std::abs(largest));
+    const double defect=(eu+ev+eu*ev+(16.+4.*r)*eps+scale_error)*nu*nv;
+    const double basis=qu.orthogonality_error+qv.orthogonality_error+
+        qu.orthogonality_error*qv.orthogonality_error;
+    const double error=defect+(basis+16*eps)*norm;
+    if(!std::isfinite(norm)||!std::isfinite(error)||norm<=error)return {};
+    // A stable factorization can still lose relative accuracy after severe
+    // cancellation. Keep the existing coordinate evaluation when it is small
+    // enough and the factor error would consume many digits. Large objects
+    // retain the explicitly bounded norm instead of being expanded merely for
+    // this check. This is a numerical route choice, never a rank decision.
+    if(error/norm>32*std::sqrt(eps) && BigInt(m)*n*item<=8u*1024*1024)return {};
+    result->log_scale=largest;
+    result->relative_norm_error=error/norm;
+    result->log_norm=largest+std::log(norm);
+    const double square=std::exp(2*(*result->log_norm));
+    const double square_error=square*(2*result->relative_norm_error+
+        result->relative_norm_error*result->relative_norm_error);
+    result->square={Complex{square},square_error,std::isfinite(square)&&square>square_error&&square>0};
+    return result;
+}
+
+void remember(Context& context,const Expr& expression,const ContractionResult& result) {
+    if(!result.reliable)return;
+    auto record=std::make_shared<OuterContraction>();record->square=result;
+    if(result.value.real()>0){
+        record->log_norm=.5*std::log(result.value.real());
+        const double fraction=result.error/result.value.real();
+        record->relative_norm_error=fraction<1?fraction/(1+std::sqrt(1-fraction)):1.;
+    }
+    context.remember_outer_contraction(expression,record,record->bytes());
+}
 }
 std::optional<ContractionResult> checked_outer_inner(Context& context,const Expr& left,const Expr& right,bool same) {
     if(left->source!=right->source||left->target!=right->target)
         throw std::invalid_argument("outer-product inner contraction requires equal physical endpoints");
+    ContextTransaction transaction(context,std::vector<Expr>{left,right});
+    if(same)if(auto saved=context.outer_contraction(left))return saved->square;
     auto a=structure::outer_products(left),b=same?a:structure::outer_products(right);
     if(a&&!a->profitable(true))a.reset();if(b&&!b->profitable(true))b.reset();
     if(!a&&!b)return {};
-    ContextTransaction transaction(context,std::vector<Expr>{left,right});
     if(!a){auto result=checked_outer_inner(context,right,left,false);if(result)result->value=std::conj(result->value);return result;}
     if(!b){
         Factors factors(context);Sum sum;
@@ -112,18 +222,36 @@ std::optional<ContractionResult> checked_outer_inner(Context& context,const Expr
         }
         return sum.result(false,std::numeric_limits<double>::epsilon());
     }
-    Factors factors(context);std::vector<Expr> au,av,bu,bv;
-    for(const auto& row:a->terms){au.push_back(row.left);av.push_back(row.right);}
-    for(const auto& row:b->terms){bu.push_back(row.left);bv.push_back(row.right);}
+    Factors factors(context);std::vector<Expr> au,av,bu,bv;std::vector<Complex> ca,cb;
+    for(const auto& row:a->terms){au.push_back(row.left);av.push_back(row.right);ca.push_back(context.scalar(row.coefficient));}
+    for(const auto& row:b->terms){bu.push_back(row.left);bv.push_back(row.right);if(!same)cb.push_back(context.scalar(row.coefficient));}
+    if(same)cb=ca;
     if(!au.empty()&&!bu.empty()){factors.gram(au,bu);factors.gram(bv,av);}
     Sum sum;
-    for(const auto& x:a->terms)for(const auto& y:b->terms) {
-        const auto coefficient=std::conj(context.scalar(x.coefficient))*context.scalar(y.coefficient);
+    for(std::size_t i=0;i<a->terms.size();++i)for(std::size_t j=0;j<b->terms.size();++j) {
+        const auto& x=a->terms[i];const auto& y=b->terms[j];
+        const auto coefficient=std::conj(ca[i])*cb[j];
         const auto first=factors.dot(x.left,y.left),second=factors.dot(y.right,x.right);
         sum.add(coefficient*first.value*second.value,std::abs(coefficient)*
             (first.error*(std::abs(second.value)+second.error)+second.error*std::abs(first.value)));
     }
-    return sum.result(same,std::numeric_limits<double>::epsilon());
+    auto result=sum.result(same,std::numeric_limits<double>::epsilon());
+    if(same){
+        if(!result.reliable||result.value==Complex{})if(auto stable=orthogonal_contraction(context,*a)){
+            context.remember_outer_contraction(left,stable,stable->bytes());return stable->square;
+        }
+        remember(context,left,result);
+    }
+    return result;
+}
+std::optional<double> checked_outer_log_norm(Context& context,const Expr& expression,NormBound bound) {
+    auto saved=context.outer_contraction(expression);
+    if(!saved){checked_outer_inner(context,expression,expression,true);saved=context.outer_contraction(expression);}
+    if(!saved||!saved->log_norm)return {};
+    const double fraction=saved->relative_norm_error;
+    if(bound==NormBound::upper)return *saved->log_norm+std::log1p(fraction);
+    if(bound==NormBound::lower)return fraction<1?*saved->log_norm+std::log1p(-fraction):-std::numeric_limits<double>::infinity();
+    return saved->log_norm;
 }
 std::optional<ContractionResult> checked_outer_trace(Context& context,const Expr& expression) {
     if(expression->source!=expression->target)return {};

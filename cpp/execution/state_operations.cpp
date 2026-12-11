@@ -13,7 +13,7 @@ using namespace algebra;
 namespace {
 using E=PropertyEvidence;
 struct Polar { double logarithm=0;Complex phase=1.;bool zero=false; };
-struct Balanced { Expr expression;double logarithm=0;bool zero=false;std::optional<Complex> weight; };
+struct Balanced { Expr expression;double logarithm=0;bool zero=false;std::optional<Complex> weight;double error=0; };
 bool finite(Complex value) {return std::isfinite(value.real())&&std::isfinite(value.imag());}
 
 // Only the positive magnitude is removed. In particular, a negative or complex
@@ -290,9 +290,9 @@ public:
         if(pure) {
             if(view) {
                 const auto checked=checked_inner_products(context_,*view,*view,true);
-                reliable=checked.reliable;result.weight=checked.value;
+                reliable=checked.reliable;result.weight=checked.value;result.error=checked.error;
             } else if(auto checked=checked_outer_inner(context_,result.expression,result.expression,true)) {
-                reliable=checked->reliable;result.weight=checked->value;
+                reliable=checked->reliable;result.weight=checked->value;result.error=checked->error;
             } else return result;
         }
         else {
@@ -386,17 +386,38 @@ double norm_expression(Context& context,const Expr& original) {
     if(result==0)throw std::overflow_error("nonzero state norm is below floating point range");
     return result;
 }
-double log_frobenius_norm(Context& context,const Expr& original,std::size_t fallback_bytes) {
+double log_frobenius_norm(Context& context,const Expr& original,std::size_t fallback_bytes,NormBound bound) {
     const auto expression=resolve_ambient(original);
     ContextTransaction transaction(context,expression);
+    // A single exact tensor term has a product norm. Its factors still use
+    // complete local contractions, including every outer cross term. Avoid
+    // rebuilding a balanced copy of a large immutable spectator DAG merely
+    // to multiply that same norm into a new local residual.
+    if(auto view=product_terms(expression);view&&view->groups.size()>1&&view->terms.size()==1){
+        const auto& row=view->terms.front();Polar coefficient;
+        try{coefficient=polar(structure::exact_constant(row.coefficient));}
+        catch(const Unproved&){coefficient=polar(context.scalar(row.coefficient));}
+        if(coefficient.zero)return -std::numeric_limits<double>::infinity();
+        double result=coefficient.logarithm;
+        for(const auto& factor:row.parts){
+            const auto local=log_frobenius_norm(context,factor,fallback_bytes,bound);
+            if(local==-std::numeric_limits<double>::infinity())return local;
+            result+=local;
+        }
+        return result;
+    }
+    if(auto result=checked_outer_log_norm(context,expression,bound))return *result;
     StateBalance balance(context);const auto balanced=balance.stable(expression,true,fallback_bytes);
     if(balanced.zero)return -std::numeric_limits<double>::infinity();
     const auto square=balanced.weight?*balanced.weight:weight(context,balanced.expression,true);
     const auto epsilon=std::ldexp(1.,context.runtime->fp32 ? -23 : -52);
     if(!finite(square) || square.real()<0 || std::abs(square.imag())>128*epsilon*std::abs(square.real()))
         throw std::runtime_error("structured Frobenius norm is nonfinite or numerically unresolved");
-    if(square.real()==0)return -std::numeric_limits<double>::infinity();
-    const auto result=balanced.logarithm+.5*std::log(square.real());
+    double magnitude=square.real();
+    if(bound==NormBound::upper)magnitude+=balanced.error;
+    if(bound==NormBound::lower)magnitude=std::max(0.,magnitude-balanced.error);
+    if(magnitude==0)return -std::numeric_limits<double>::infinity();
+    const auto result=balanced.logarithm+.5*std::log(magnitude);
     if(!std::isfinite(result))throw std::runtime_error("structured Frobenius norm scale is nonfinite");
     return result;
 }

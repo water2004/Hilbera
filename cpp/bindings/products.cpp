@@ -3,6 +3,8 @@
 #include "bindings/algebra_integer.hpp"
 #include "algebra/models.hpp"
 #include "execution/products.hpp"
+#include "execution/contractions.hpp"
+#include "execution/operations.hpp"
 #include "execution/model_plan.hpp"
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/function.h>
@@ -11,6 +13,7 @@
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/variant.h>
+#include <nanobind/stl/string.h>
 
 namespace nb=nanobind;
 using namespace nb::literals;
@@ -48,6 +51,22 @@ void bind_products(nb::module_& module){
     module.def("product_inner",&inner_products,"context"_a,"left"_a,"right"_a,"same"_a=false,nogil());
     module.def("product_trace",&trace_products,nogil());
     module.def("product_factor_inner",&factor_inner,nogil());
+    // Internal diagnostics inspect the same production preparation; they do
+    // not choose a representation or inject mathematical rank evidence.
+    module.def("outer_contraction_info",[](Context& context,const Expr& expression){
+        std::shared_ptr<const OuterContraction> prepared;
+        {nb::gil_scoped_release release;ContextTransaction transaction(context,expression);
+         checked_outer_inner(context,expression,expression,true);prepared=context.outer_contraction(expression);}
+        nb::dict out;out["prepared"]=bool(prepared);
+        if(prepared){out["qr"]=bool(prepared->core.storage);out["bytes"]=prepared->bytes();
+            out["relative_norm_error"]=prepared->relative_norm_error;out["log_norm"]=prepared->log_norm;}
+        return out;
+    });
+    module.def("frobenius_log_norm",[](Context& context,const Expr& expression,int direction){
+        if(direction< -1||direction>1)throw std::invalid_argument("norm allowance direction must be -1, 0 or 1");
+        return log_frobenius_norm(context,expression,8u<<20,direction<0?NormBound::lower:
+            direction>0?NormBound::upper:NormBound::estimate);
+    },"context"_a,"expression"_a,"direction"_a=0,nogil());
     module.def("product_factor_trace",&factor_trace,nogil());
     module.def("product_factor_scalar",&factor_scalar,nogil());
     module.def("product_factor_action",&factor_action,nogil());

@@ -12,6 +12,9 @@
 namespace hb::execution {
 
 class Context;
+// Direction for a numerical rounding allowance, not an interval-arithmetic
+// certificate. Residual acceptance uses an upper residual and lower RHS norm.
+enum class NormBound { estimate, lower, upper };
 // Cached plans cannot retain the Context whose bounded cache owns them.
 class ContextRef {
     std::weak_ptr<Context> owner_;
@@ -31,6 +34,7 @@ struct OperationCache;
 struct MapStorage;
 struct DensityPlanCache;
 struct SpectralCache;
+struct OuterContraction;
 struct CoordinateAction {
     CoordinatePtr output;
     SparseArray matrix{};
@@ -89,6 +93,11 @@ public:
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations()const;
     // Actual complete operator preparation, excluding state validation/export.
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> operator_materializations()const;
+    // Numerical contractions of immutable outer expressions share this
+    // Context's byte pool. Entries contain arrays/scalars, never a strong
+    // expression or Context owner and never new mathematical evidence.
+    std::shared_ptr<const OuterContraction> outer_contraction(const algebra::Expr&);
+    void remember_outer_contraction(const algebra::Expr&,std::shared_ptr<const OuterContraction>,std::size_t bytes);
 private:
     struct TraceIndices { Indices values; std::size_t count=0; bool identity=false; };
     struct TraceEntry {
@@ -103,6 +112,8 @@ private:
     struct ActionEntry { std::weak_ptr<const algebra::Expression> owner; OperatorAction action; std::size_t bytes; };
     std::unordered_map<std::uint64_t, ResidentEntry> residents_;
     std::unordered_map<std::uint64_t, ActionEntry> actions_;
+    struct OuterEntry {std::weak_ptr<const algebra::Expression> owner;std::shared_ptr<const OuterContraction> value;std::size_t bytes;};
+    std::unordered_map<std::uint64_t,OuterEntry> outer_contractions_;
     struct CoordinateEntry {
         std::uint64_t id;
         std::size_t hash,bytes,rows,cols;
@@ -122,7 +133,8 @@ private:
     };
     std::list<CoordinateEntry> coordinate_actions_;
     std::uint64_t coordinate_serial_=0;
-    // 0: resident, 1: Hilbert action, 2: compact linear action. One byte pool.
+    // 0: resident, 1: Hilbert action, 2: compact linear action,
+    // 3: numerical outer contraction. One byte pool.
     std::list<std::pair<unsigned,std::uint64_t>> order_;
     std::size_t bytes_ = 0;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations_;

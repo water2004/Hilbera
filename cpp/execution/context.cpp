@@ -220,7 +220,10 @@ ContextTransaction::ContextTransaction(const Context& context,const std::vector<
 void Context::trim() {
     while(!order_.empty() && (bytes_>16*1024*1024 || order_.size()>512)) {
         auto item=order_.front(); order_.pop_front();
-        if(item.first==2){
+        if(item.first==3){
+            auto found=outer_contractions_.find(item.second);
+            if(found!=outer_contractions_.end()){bytes_-=found->second.bytes;outer_contractions_.erase(found);}
+        } else if(item.first==2){
             auto found=std::find_if(coordinate_actions_.begin(),coordinate_actions_.end(),[&](const auto& entry){return entry.id==item.second;});
             if(found!=coordinate_actions_.end()){bytes_-=found->bytes;coordinate_actions_.erase(found);}
         } else if(item.first==1) {
@@ -232,7 +235,27 @@ void Context::trim() {
         }
     }
 }
-void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();coordinate_actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();spectral_cache.reset();materializations_.clear();operator_materializations_.clear();runtime->clear_prepared_indices(); }
+void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();coordinate_actions_.clear();outer_contractions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();spectral_cache.reset();materializations_.clear();operator_materializations_.clear();runtime->clear_prepared_indices(); }
+std::shared_ptr<const OuterContraction> Context::outer_contraction(const Expr& expression) {
+    auto found=outer_contractions_.find(expression->id);
+    if(found==outer_contractions_.end())return {};
+    if(found->second.owner.lock()==expression)return found->second.value;
+    bytes_-=found->second.bytes;outer_contractions_.erase(found);order_.remove({3,expression->id});return {};
+}
+void Context::remember_outer_contraction(const Expr& expression,std::shared_ptr<const OuterContraction> value,std::size_t bytes) {
+    if(expression->owns_callback||expression->timed||bytes>8u*1024*1024)return;
+    for(auto it=outer_contractions_.begin();it!=outer_contractions_.end();){
+        if(it->second.owner.expired()){
+            bytes_-=it->second.bytes;order_.remove({3,it->first});it=outer_contractions_.erase(it);
+        }else ++it;
+    }
+    if(auto old=outer_contractions_.find(expression->id);old!=outer_contractions_.end()){
+        bytes_-=old->second.bytes;outer_contractions_.erase(old);order_.remove({3,expression->id});
+    }
+    bytes+=sizeof(OuterEntry);
+    outer_contractions_.emplace(expression->id,OuterEntry{expression,std::move(value),bytes});
+    bytes_+=bytes;order_.emplace_back(3,expression->id);trim();
+}
 std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_+runtime->prepared_index_bytes()+spectral_cache_bytes(spectral_cache); }
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::materializations()const {std::lock_guard lock(runtime->mutex);return materializations_;}
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::operator_materializations()const {std::lock_guard lock(runtime->mutex);return operator_materializations_;}
