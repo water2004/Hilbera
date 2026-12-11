@@ -164,3 +164,35 @@ def test_channel_identity_across_rounding_is_not_exact_adjoint_equality():
     assert facts(cross)["positive"] == "unknown"
     coordinates = hb.matrix(cross, precision="fp64")
     assert np.max(np.abs(coordinates-coordinates.conj().T)) > 1e-9
+
+
+def test_precision_cast_reproves_algebra_without_restoring_old_numerical_validation():
+    A = space(2)
+    psi = hb.normalize(hb.ket([1, 2], space=A), precision="fp64")
+    rho = hb.density(psi)
+    changed = hb.transfer(rho, precision="fp32")
+    assert isinstance(changed, hb.DensityOperator)
+    assert facts(changed)["positive"] == "proved"
+    assert facts(changed)["normalized"] == "unknown"
+    assert facts(changed)["projection"] == "unknown"
+    assert hb.trace(hb.normalize(changed)) == pytest.approx(1, abs=2e-6)
+
+
+def test_property_proofs_bound_work_on_shared_composition_dags():
+    A = space(2)
+    expression = hb.operator([[.8, .2j], [.1, .5]], source=A)
+    for _ in range(30):
+        expression = expression @ expression
+    assert facts(expression)["positive"] == "unknown"
+    assert facts(expression @ hb.dag(expression))["positive"] == "proved"
+
+
+def test_map_evidence_visits_shared_composition_dags_once():
+    A = space(2)
+    branch = .5 * hb.identity_map(A)
+    for _ in range(30):
+        branch = branch @ branch
+    evidence = _core.map_properties(branch._native)
+    assert evidence == {"completely_positive": "proved", "trace_preserving": "unknown",
+                        "trace_nonincreasing": "proved"}
+    assert _core.map_properties((branch + branch)._native)["trace_nonincreasing"] == "unknown"

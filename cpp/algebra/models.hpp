@@ -81,6 +81,7 @@ struct Map : std::enable_shared_from_this<Map> {
     std::vector<std::size_t> silent;
     bool bound = false;
     std::uint64_t id = 0;
+    mutable PropertyCache property_proof;
     struct Binding { Space source, target; MapPtr value; };
     mutable std::mutex mutex;
     mutable std::vector<Binding> bindings;

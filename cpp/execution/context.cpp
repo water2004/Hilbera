@@ -658,7 +658,18 @@ Expr Context::transfer(const Expr& expression) {
         std::vector<Expr> children;for(const auto& child:expr->children) children.push_back(visit(child));
         auto out=children==expr->children?expr:algebra::make_expression(expr->operation,std::move(children),expr->source,expr->target,
                     expr->scoped,expr->value,expr->integer,expr->indices,expr->leaf,expr->frequency);
-        out=structure::evaluated_properties(out,expr);
+        if(out!=expr) {
+            bool cast=false;for(const auto& owner:storage_info(expr).owners)cast=cast||owner->runtime->fp32!=runtime->fp32;
+            if(cast) {
+                // Re-prove algebraic identities from the new children. Old
+                // numerical validation is tied to their original precision.
+                auto facts=expr->facts;
+                facts.normalized=facts.isometry=facts.unitary=facts.projection=facts.positive_definite=algebra::PropertyEvidence::unknown;
+                if(facts.positive!=algebra::PropertyEvidence::unknown)facts.positive=algebra::PropertyEvidence::declared;
+                if(facts.hermitian!=algebra::PropertyEvidence::unknown)facts.hermitian=algebra::PropertyEvidence::declared;
+                out=algebra::with_properties(out,facts);
+            } else out=structure::evaluated_properties(out,expr);
+        }
         out=algebra::with_operand(out,expr->operand);memo.emplace(expr->id,out);return out;
     };
     return visit(expression);

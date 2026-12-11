@@ -1,5 +1,6 @@
 #include "bindings/algebra_models.hpp"
 #include "bindings/algebra_expressions.hpp"
+#include "structure/properties.hpp"
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -137,5 +138,14 @@ void bind_algebra_models(nb::module_& module) {
         .def("scaled",&scale_map,nogil());
     module.def("make_operator_map",&map_new,"kind"_a,"children"_a,"source"_a,"target"_a,"amplitudes"_a,
                "instrument"_a.none(),"outcome"_a,"interval"_a.none(),"coordinates"_a.none(),"coefficient"_a,"selection"_a.none());
+    module.def("map_properties",[](const MapPtr& map) {
+        const auto p=structure::map_properties(map);
+        const char* names[]={"unknown","declared","validated","proved"};
+        nb::dict result;
+        result["completely_positive"]=names[unsigned(p.completely_positive)];
+        result["trace_preserving"]=names[unsigned(p.trace_preserving)];
+        result["trace_nonincreasing"]=names[unsigned(p.trace_nonincreasing)];
+        return result;
+    });
 }
 } // namespace hb::bindings

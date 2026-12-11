@@ -8,32 +8,50 @@ namespace hb::structure {
 using namespace algebra;
 namespace {
 using E=PropertyEvidence;
-bool same(const Expr& a,const Expr& b,std::size_t depth=0) {
+bool same(const Expr& a,const Expr& b,std::size_t& work,std::size_t depth=0) {
     if(a==b)return true;
     // Channel identity survives rounded transfers, so it cannot certify exact
     // adjoint equality. Shared leaves and identical DAG coefficients can.
-    if(depth>=256 || a->source!=b->source || a->target!=b->target ||
+    if(!work || depth>=256 || a->source!=b->source || a->target!=b->target ||
        a->operation!=b->operation || a->leaf!=b->leaf || a->value!=b->value ||
        a->integer!=b->integer || a->indices!=b->indices || a->frequency!=b->frequency ||
        a->children.size()!=b->children.size())return false;
-    for(std::size_t i=0;i<a->children.size();++i)if(!same(a->children[i],b->children[i],depth+1))return false;
+    --work;
+    for(std::size_t i=0;i<a->children.size();++i)if(!same(a->children[i],b->children[i],work,depth+1))return false;
     return true;
 }
-bool dual(const Expr& a,const Expr& b) {
-    if(a->operation=="dag")return same(a->children[0],b);
-    if(b->operation=="dag")return same(a,b->children[0]);
+bool dual(const Expr& a,const Expr& b,std::size_t& work) {
+    if(!work)return false;--work;
+    if(a->operation=="dag")return same(a->children[0],b,work);
+    if(b->operation=="dag")return same(a,b->children[0],work);
     if(a->operation=="compose" && b->operation=="compose")
-        return dual(a->children[0],b->children[1]) && dual(a->children[1],b->children[0]);
-    return same(a,b) && expression_properties(a).hermitian==E::proved;
+        return dual(a->children[0],b->children[1],work) && dual(a->children[1],b->children[0],work);
+    return same(a,b,work) && expression_properties(a).hermitian==E::proved;
 }
-void factors(const Expr& node,std::vector<Expr>& output,bool root=false) {
+bool dual(const Expr& a,const Expr& b){std::size_t work=4096;return dual(a,b,work);}
+bool factors(const Expr& node,std::vector<Expr>& output,std::size_t& work,bool root=false,std::size_t depth=0) {
+    if(!work || depth>=256)return false;--work;
     if(node->operation=="compose" && (root || !expression_properties(node).density)) {
-        factors(node->children[0],output);factors(node->children[1],output);
+        return factors(node->children[0],output,work,false,depth+1) && factors(node->children[1],output,work,false,depth+1);
     } else output.push_back(node);
+    return true;
 }
 MathematicalProperties congruence(const Expr& node) {
     MathematicalProperties p;
-    std::vector<Expr> terms;factors(node,terms,true);
+    const auto& left=node->children[0];const auto& right=node->children[1];
+    if(dual(left,right)) {
+        p.hermitian=p.positive=E::proved;p.projection=expression_properties(left).isometry;
+        if(left->source.is_unit())p.normalized=expression_properties(left).normalized;
+        return p;
+    }
+    if(left->operation=="compose" && dual(left->children[0],right)) {
+        const auto middle=expression_properties(left->children[1]);
+        p.hermitian=middle.hermitian;p.positive=middle.positive;p.density=middle.density;
+        p.normalized=conjunction(middle.normalized,expression_properties(left->children[0]).isometry);
+        return p;
+    }
+    std::vector<Expr> terms;std::size_t work=4096;
+    if(!factors(node,terms,work,true))return p;
     std::size_t first=0,last=terms.size();
     E isometry=E::proved;
     while(last>first+1 && dual(terms[first],terms[last-1])) {
@@ -176,6 +194,13 @@ MathematicalProperties expression_properties(const Expr& expression) {
 }
 MapProperties map_properties(const MapPtr& map) {
     MapProperties result;
+    const auto known=map->property_proof.bits.load(std::memory_order_acquire);
+    if(known) {
+        result.completely_positive=E(known&3);
+        result.trace_preserving=E((known>>2)&3);
+        result.trace_nonincreasing=E((known>>4)&3);
+        return result;
+    }
     const auto& kind=map->kind;
     if(kind=="identity")result.completely_positive=result.trace_preserving=result.trace_nonincreasing=E::proved;
     else if(kind=="kraus" || kind=="instrument") {
@@ -214,6 +239,9 @@ MapProperties map_properties(const MapPtr& map) {
         result.trace_nonincreasing=hermitian;
         if(map->interval->no_jump.empty())result.trace_preserving=hermitian;
     }
+    const auto bits=(1u<<31)|unsigned(result.completely_positive)|
+        (unsigned(result.trace_preserving)<<2)|(unsigned(result.trace_nonincreasing)<<4);
+    map->property_proof.bits.store(bits,std::memory_order_release);
     return result;
 }
 Expr declare_density(const Expr& original) {
