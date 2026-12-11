@@ -6,13 +6,16 @@
 
 配置族最初重构从 `f595f913b939c79accf2d19c3517e4042ff2031c` 开始，当时在
 `refactor/physical-space` 开发。第 8、9 节的测量表和测试总数保留为该阶段的
-历史记录，不能作为当前 Native 版本的性能或验证结果。当前工作继续在
-`refactor/automatic-structure`，没有合并 main。后续
+历史记录，不能作为当前 Native 版本的性能或验证结果。该阶段随后继续在
+`refactor/automatic-structure` 开发。后续
 [自动结构化执行](automatic-structure-study.cn.md) 已移除公共 `OperatorSpace` 和
 `layout=`；文中明确标出的旧布局内容仅解释历史迁移，当前接口以
 [公共 API](public-api.cn.md)为准。
 本轮的端到端结果、Native 状态和执行准备设计见
 [完整 Native 核心研究](native-core-study.cn.md)。
+当前联合态构造、显式归一化、性质证明与结构化数学执行见
+[通用数学完整性研究](mathematical-completeness-study.cn.md)。本页的空间 `&`、`|`
+语义不变；态的乘积由 `joint()` 构造，Ket/Bra 的 `&` 已删除，原有 `|` 保留。
 
 ## 1. 唯一的空间数学语义
 
@@ -158,10 +161,23 @@ H_quadrupole = Qg * (identity(G) @ Iz**2) + Qe * (identity(E) @ Iz**2)
 完整量子态。已经具有完整 `G&N` 端点的复合算符仍受该端点限制，不会被重新解释
 为裸 N 算符。
 
-### Ket、Bra、Scalar 与真实歧义
+### 联合态、Ket、Bra、Scalar 与真实歧义
+
+独立态的联合系统直接写：
+
+```python
+psi_joint = joint(psi_matter, f)
+rho_joint = joint(rho_matter, density(f))
+```
+
+`joint()` 使用同一个配置族张量积检查输入物理身份，不接受自由度重叠的态，
+保留各输入内部已有的关联与权重。多个输入必须同为 Ket、同为 Bra 或同为密度态；
+纯态与混态相配时用 `density()` 明确转换。它不推断关联态、不作统计混合，也不
+自动归一化。A 上的密度态作为状态输入不能被隐式解释为 A&B 上的态；普通算符
+的局域扩展与明确的制备、收缩映射仍按其数学端点执行。
 
 `f:UNIT->F` 自动插入要求 F 与所有输入配置独立；`dag(f)` 自动收缩要求整个输入
-精确等于 F&R。两者保持所有旁观配置的相干：
+精确等于 F&R。它们作为线性映射作用时保持所有旁观配置的相干：
 
 ```python
 psi_joint = f @ psi_matter
@@ -241,6 +257,9 @@ Kraus 和 Instrument 使用完整 $\widetilde K X\widetilde K^\dagger$，包含�
 跨配置块。Native 执行负责旁观坐标对批次和输出端点恢复。复数倍、差、转置及
 线性求解不依赖 Kraus 分解。当前映射始终声明完整 End(H) 数学域；某次输入使用
 自动有效坐标不会缩小 `matrix(E)` 或 `solve(E, rhs)` 所定义的问题。
+当前结构化线性求解也必须检查完整域的可逆性；演化的输入可达闭包不能直接作为
+线性方程的定义域。原生本征分解同样保留完整自映射空间，只有严格证明的独立因子
+或不变分块才能用于分解，返回的 Ket 继续使用原始物理身份。
 
 `partial_trace(X, over=N)` 先证明整个系统精确等于 R&N，再对全矩阵两侧坐标同时
 收缩 N。因此 `(G&N)|(E&N)` 得到 G|E 上包含非对角块的约化算符，保持一般复算符、
@@ -259,6 +278,7 @@ Kraus 和 Instrument 使用完整 $\widetilde K X\widetilde K^\dagger$，包含�
 | `cpp/algebra/spaces.*` | 持久身份、规范空间视图、精确维数、包含、坐标及共同旁观空间 |
 | `cpp/algebra/expression.*`、`placement.*` | 唯一数学表达式 DAG、真实端点、作用范围及统一局域扩展 |
 | `cpp/algebra/models.*` | Dynamics、Instrument、演化区间及一般 OperatorMap 的数学所有权与绑定 |
+| `cpp/structure/properties.*` | 态的数学角色及性质证据，联合构造、代数与映射之间的证明传递 |
 | `cpp/execution/context.*`、`operations.*` | Native 坐标准备、一般作用、偏迹、验证和测量执行 |
 | `hilbera/algebra/spaces.py`、`space_base.py` | 原始基矢与 Basis 的 Python 交互、Native 轻量视图及版本化序列化 |
 | `hilbera/algebra/configurations.py`、`placement.py`、`occurrences.py` | Native 数学对象的语言适配及显式检视，不拥有另一套算法 |

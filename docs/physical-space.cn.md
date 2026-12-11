@@ -5,6 +5,9 @@
 > [局域映射端点规则](operator-binding.cn.md)和[公共 API](public-api.cn.md)。
 > 下文关于不采用分配律、共同自由度存在位置歧义、旧复合坐标及 schema 1 的描述
 > 已被配置族语义取代，不能作为当前行为依据。
+> 后续[通用数学完整性研究](mathematical-completeness-study.cn.md)又将 Ket/Bra 的
+> `&` 统一替换为 `joint()`，并补齐混态联合构造、归一化及数学性质传递。
+> 空间的 `&`、`|` 和 Ket/Bra 的 `|` 保留；下列历史测量数字没有重算。
 
 ## 设计契约
 
@@ -52,13 +55,16 @@ $$
 ### 自然表达及公共接口
 
 ```python
-joint = f @ psi_matter
-matter = dag(f) @ joint
+psi_joint = joint(psi_matter, f)
+matter = dag(f) @ psi_joint
 J = f @ identity(M)
 K = dag(J)
 rho_joint = kraus_map(f) @ rho_matter
 rho_branch = kraus_map(dag(f)) @ rho_joint
 ```
+
+此处联合态示例已迁移为当前 `joint()` 写法；原有 `f @ psi_matter` 仍是合法的
+制备映射作用，`J` 与 Kraus 示例继续表达这一数学操作。`joint()` 不隐式归一化。
 
 真正的内积必须具有相同物理端点。不同空间的 bra 和 ket 不产生标量内积。
 普通外积 `a @ dag(b)` 保留 B 到 A 的矩形映射意义。
@@ -72,6 +78,10 @@ rho_branch = kraus_map(dag(f)) @ rho_joint
 旧 `swap(A, B)` 只重排坐标，本轮删除。真实交换门由明确对应的基矢构造，
 例如两个二能级系统的四个 Dirac 项；同维数不隐含基矢对应。
 态矢的 `&` 与 `|` 保留显式乘积态及直和态构造职责，普通算符不增加这些运算。
+
+**后续替代：**上句是本阶段的接口决定。当前 Ket/Bra 的 `&` 已删除，独立 Ket、
+Bra 或密度态分别用 `joint(...)` 构造；Ket/Bra 的 `|` 仍表示原有直和向量。
+密度作为物理态输入不允许隐式获得旁观自由度，普通局域算符的扩展规则保持。
 
 ### 数值坐标
 
@@ -222,7 +232,7 @@ $$
 需要另一种数组排列时使用 Basis，例如：
 
 ```python
-basis_BA = Basis(*(b & a for b in B.basis for a in A.basis))
+basis_BA = Basis(*(joint(b, a) for b in B.basis for a in A.basis))
 entries_BA = matrix(psi, target_basis=basis_BA)
 restored = ket(entries_BA, space=A & B, basis=basis_BA)
 ```
@@ -255,9 +265,10 @@ restored = ket(entries_BA, space=A & B, basis=basis_BA)
 | 分块累计偏移隐含物理行位置 | 按实际扇区身份计算行索引，支持非连续块 |
 | 旧空间 pickle | 明确拒绝；在旧版本导出坐标，在新模型中声明身份和原坐标 Basis 后导入 |
 
-Ket/Bra 的 `&`、`|` 保留，它们明确声明乘积态和直和态。普通 Operator 没有恢复
-公开直积、直和。其余公共接口继续保留：生成元、演化及采样、仪器、一般算符映射、
-数值导入导出、含时标量、执行环境和精度设置。顶层导出由 57 个减少为 54 个；
+本阶段保留了 Ket/Bra 的 `&`、`|`；其中乘积态 `&` 已在后续研究中被 `joint()`
+替代，直和 `|` 保留。普通 Operator 没有恢复公开直积、直和。其余公共接口包括
+生成元、演化及采样、仪器、一般算符映射、数值导入导出、含时标量、执行环境和
+精度设置。本阶段顶层导出由 57 个减少为 54 个，这是历史计数；当前
 完整名称、参数及返回契约见[公共 API 参考](public-api.cn.md)。上一轮审计文件
 保留为历史材料，文件首部已注明当前契约以本轮文档为准。
 

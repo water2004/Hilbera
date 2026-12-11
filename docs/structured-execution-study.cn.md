@@ -5,6 +5,10 @@
 > 原文中的 Python 模块名称描述当时的生产路径。
 > 本轮架构、生命周期、边界及完整公共生命周期对照见
 > [完整 Native 核心架构研究](native-core-study.cn.md)。
+> 后续[通用数学完整性研究](mathematical-completeness-study.cn.md)将这些精确表示
+> 用于 `joint()`、`norm()`、`normalize()`、性质证明、结构化 `solve()` 和本征分解。
+> 当前 Ket/Bra 的 `&` 已删除，空间的 `&`、`|` 和 Ket/Bra 的 `|` 保留；本页
+> 的历史性能表、测试总数和当时的准备成本不作改写。
 
 ## 1. 范围、基线与交付
 
@@ -19,6 +23,12 @@
 实现的核心入口包括 `evolve`、`sample_evolution`、`evolution_map`、`kraus_map`、
 `measure`、`measurement_outcomes`、`partial_trace`、`transfer` 和显式 `matrix`。
 通用可运行示例为 [structured_execution.py](../examples/structured_execution.py)
+
+该示例已随公共接口迁移为 `joint(psi_A, psi_B)` 和 `joint(rho_A, rho_B)`。
+两者都保留输入内部的关联及范数/迹权重，不隐式归一化；纯态与混态组合需要
+`joint(density(psi_A), rho_B)`。`normalize()` 是显式操作，利用本文的紧凑坐标、
+局域因子和完整 Gram 内积，并保留这些结构。独立态的组成不再借助局域密度算符
+乘总系统单位算符来间接表达。
 
 ## 2. 原来割裂的实际来源
 
@@ -65,7 +75,8 @@ buffer，也可以是局域 `CoordinateData`。`ProductTerms` 只是一次执行
 根据理想生成元给它附加较小支撑。专门的自定义后端测试返回一个数学闭包之外的
 小数值残差，后续原生演化及映射均完整保留它
 
-密度归一化会做 Hermitian 对称化，所以执行闭包事先包含转置伙伴。迁移精度仅
+本阶段演化态的舍入归一化会做 Hermitian 对称化，所以执行闭包事先包含转置伙伴。
+这段历史行为不替代当前显式 `normalize(rho)` 的迹归一化定义。迁移精度仅
 转换已有数值叶并保留坐标，不能把下溢条目从证明中删掉。迁移局域混态后也清除
 不能跨精度沿用的 positivity 验证缓存；Ket 外积仍按其构造保留正性
 
@@ -134,6 +145,11 @@ G(t)=-iH(t)-\frac12\sum_j L_j^\dagger(t)L_j(t)
 | 精度/设备迁移 | 原 Execution/Runtime 迁移已有数值叶，不另建迁移体系 |
 | 不支持的作用、任意外部 PSD 验证 | 自动使用原完整数组与原数值核 |
 
+上表中“完整数学定义域”不要求数值上形成完整超算符。当前 `solve()` 会在不改变
+完整方程、奇异性及唯一解契约的前提下利用结构；`eigh()`、`eig()` 返回保留物理
+空间的 Ket，能够继续参与本文的代数、测量与演化。完整算法选择及实测对照见
+[通用数学完整性研究](mathematical-completeness-study.cn.md)。
+
 针对连续映射、局域测量和偏迹的测试会禁止调用 `CoordinateData.materialize`，
 同时检查完整数学结果。它证明这些公共操作真正保持紧凑存储，而不只检查支撑元数据
 
@@ -184,6 +200,9 @@ minus 通道保持暗态；把乘积项概率相加会破坏这个检查
 无回收确定性作用，继续使用同一标量 VM 和积分器。局域 H 必须具有可依赖的
 Hermiticity 证明，跳跃原本在各因子上独立。CPU 回调只能改变固定算符的系数，
 可变回调每次重新求值，不缓存其物理结果。绝对 `start` 和 breakpoints 契约保持
+
+当前 Native `piecewise()` 还会自动传递已知断点及局部分段表达式，内部时间分段
+继续保留同一个联合等待过程；本节关于普通回调的不透明性和精确证明范围仍适用。
 
 结构消去使用声明二进制常数的 Gaussian rational 值，在叶子合并之前精确化，
 不能先浮点合并再转换成分数。已有 sparse reader 与 scalar mode reader 只增加
@@ -455,7 +474,11 @@ buffer 根节点/单个联合准备对象的旧断言。前两项修复实现，
 算法保持原设计；exact 系数域同时避免依赖 Python 3.12 新增的方法，保留项目
 声明的 Python 3.11 支持。没有在本轮环境实际运行 Windows/CUDA
 
-## 13. 当前明确边界
+## 13. 本阶段明确边界与后续进展
+
+以下保留 `16372ac` 阶段的边界。第 6 项中的一般线性方程已在
+[通用数学完整性研究](mathematical-completeness-study.cn.md)中获得结构化执行，
+其完整域及可逆性契约不变。其他后续修复与测量应以对应研究报告为准。
 
 1. 不从任意数值联合数组反向识别所有乘积态，也不做近似 Schmidt/MPS 压缩。
    结构来自已声明的表达式和已有结果；未知数组保留一般执行
