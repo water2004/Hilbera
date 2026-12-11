@@ -20,6 +20,19 @@ Array identity(Runtime& runtime, std::size_t dimension) {
     return result;
 }
 
+void shift_diagonal(Runtime& runtime, Array& matrix, Complex value) {
+    const auto n=std::min(matrix.rows,matrix.cols);
+    if(!n || value==Complex{})return;
+    std::vector<Index> positions(n);
+    for(std::size_t i=0;i<n;++i)positions[i]=static_cast<Index>(i*(matrix.rows+1));
+    auto diagonal=runtime.empty(n,1),offset=runtime.empty(n,1);
+    const auto indices=runtime.indices(positions);
+    runtime.gather(diagonal,matrix,indices,false);
+    runtime.fill(offset,value);
+    runtime.linear(diagonal,{diagonal,offset},{1.,1.});
+    runtime.scatter(matrix,diagonal,indices);
+}
+
 Array scratch_view(Runtime& runtime, Array& storage, std::size_t rows, std::size_t cols) {
     if (!storage.storage || storage.size() < rows * cols)
         storage = runtime.empty(rows, cols);

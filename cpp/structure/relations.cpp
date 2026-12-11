@@ -145,8 +145,18 @@ class SupportReader {
         if(op=="array"){
             auto leaf=std::dynamic_pointer_cast<const DenseLeaf>(node->leaf);
             if(!leaf || leaf->values.size()>limit)return unknown_relation();
+            // The conservative full relation is already represented by
+            // unknown_relation. Do not allocate, sort, hash and retain every
+            // coordinate when a declared host matrix has no exact zeros.
+            // This inspects immutable host literals, never computed storage.
+            if(!leaf->values.empty() && std::none_of(leaf->values.begin(),leaf->values.end(),[](auto value){return value==ScalarValue{};}))
+                return unknown_relation();
             std::vector<Coordinate> out;
-            for(Index k=0;k<leaf->values.size();++k)if(leaf->values[k]!=std::complex<double>{})out.emplace_back(k%rows,k/rows);
+            // Generate canonical row order directly; the declared dense values
+            // are column-major, but the relation must not need an O(nnz log nnz)
+            // sort to recover its canonical coordinate order.
+            for(Index row=0;row<rows;++row)for(Index col=0;col<columns;++col)
+                if(leaf->values[row+rows*col]!=ScalarValue{})out.emplace_back(row,col);
             return finite_relation(std::move(out),limit);
         }
         if(op=="dag")return adjoint_relation(read(args[0]));

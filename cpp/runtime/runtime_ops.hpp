@@ -29,6 +29,9 @@ inline void transpose_view(Runtime& rt, Array& out, const Array& in, std::size_t
 // The caller holds the runtime mutex.
 void check_finite(Runtime& runtime, const Array& value);
 Array identity(Runtime& runtime, std::size_t dimension);
+// Shift the diagonal in place using O(min(rows,cols)) workspace on the same
+// Runtime. Avoid allocating a full identity for residual/orthogonality checks.
+void shift_diagonal(Runtime& runtime, Array& matrix, Complex value);
 Array scratch_view(Runtime& runtime, Array& storage, std::size_t rows, std::size_t cols);
 inline void copy_to(Runtime& runtime, Array& out, const Array& in) { runtime.linear(out, {in}, {1}); }
 

@@ -91,7 +91,7 @@ void decompose_block(Context& context,Spectrum& result,const Array& matrix,
         // Numerical validation is not an exact Hermiticity certificate. Make
         // the accepted rounding convention explicit and check residuals below
         // against the original matrix, including its small antisymmetric part.
-        input=rt.empty(n,n);rt.linear(input,{matrix,dual},{.5,.5});
+        rt.linear(dual,{matrix,dual},{.5,.5});input=std::move(dual);
     }
     auto basis=rt.complete_eigenbasis(input,hermitian);
     if(!basis.values.storage || !basis.vectors.storage)
@@ -108,15 +108,14 @@ void decompose_block(Context& context,Spectrum& result,const Array& matrix,
         if(!std::isfinite(weight) || weight<=0)throw std::runtime_error("eigensolver returned a zero eigenvector");
         rt.linear(vector,{vector},{1/std::sqrt(weight)});
     }
-    auto defect=rt.empty(n,n),weighted=rt.empty(n,n);
+    auto defect=rt.empty(n,n);
     rt.gemm(defect,matrix,basis.vectors,false,false,1.,0.);
     double max_value=0;
     for(std::size_t column=0;column<n;++column) {
-        auto target=weighted.view(n,1,column*n);
-        rt.linear(target,{basis.vectors.view(n,1,column*n)},{values[column]});
+        auto target=defect.view(n,1,column*n);
+        rt.linear(target,{target,basis.vectors.view(n,1,column*n)},{1.,-values[column]});
         max_value=std::max(max_value,std::abs(values[column]));
     }
-    rt.linear(defect,{defect,weighted},{1.,-1.});
     const auto denominator=(scale+max_value)*rt.one_norm(basis.vectors);
     const auto residual=rt.one_norm(defect)/std::max(denominator,std::numeric_limits<double>::min());
     if(!std::isfinite(residual) || residual>8*tol)
@@ -124,8 +123,7 @@ void decompose_block(Context& context,Spectrum& result,const Array& matrix,
     result.residual=std::max(result.residual,residual);
     if(hermitian) {
         rt.gemm(defect,basis.vectors,basis.vectors,true,false,1.,0.);
-        auto identity=runtime_ops::identity(rt,n);
-        rt.linear(defect,{defect,identity},{1.,-1.});
+        runtime_ops::shift_diagonal(rt,defect,-1.);
         const auto error=rt.max_abs(defect);
         if(!std::isfinite(error) || error>8*tol)
             throw std::runtime_error("Hermitian eigenvectors failed their orthogonality check");
