@@ -113,6 +113,12 @@ opposite ongoing acquisition raises a recoverable exception. It does not retry
 the callback or replay random draws. See the [execution contract](docs/public-api.cn.md#执行环境保存和错误)
 and [architecture](docs/architecture.md) for ownership and lifecycle details.
 
+The same native core supplies [stable QR/SVD and outer contractions](docs/stable-factorization-study.cn.md),
+[certified structured preconditioned solves](docs/preconditioned-solvers-study.cn.md),
+and [triangular exponentials and bounded stiff time-dependent propagation](docs/advanced-propagation-study.cn.md).
+These are automatic numerical capabilities with explicit error and device boundaries;
+they do not add rank truncation or require users to select internal solvers.
+
 ## Electron–nuclear hyperfine Hamiltonian
 
 For two spin-$1/2$ degrees of freedom, define the electronic and nuclear spin operators in their own spaces. Use dimensionless spin operators and frequencies in MHz:

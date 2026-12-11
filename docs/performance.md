@@ -1,8 +1,131 @@
 # Native performance
 
+## Stable factors, structured preconditioning and advanced propagation
+
+This study starts from the actual unmerged `c6e85a5` branch and ends at numerical
+source `83b38ec`. The final Linux CPU extension SHA256 is
+`95e0bfdee3713b5eb51cf9e72219e6240b39194f079dbc8f10bf6d03bab1b9db`.
+The complete local suite reports **1012 passed, 120 skipped**. No CI, CUDA build,
+main merge, tag, release or JIT was used. Windows, oneMKL hardware and CUDA remain
+unverified in this study. No new numerical dependency was introduced.
+
+Detailed contracts, complete tables, primary sources and unsupported cases are in
+[stable factorization](stable-factorization-study.cn.md),
+[preconditioned solvers](preconditioned-solvers-study.cn.md) and
+[advanced propagation](advanced-propagation-study.cn.md). Each measurement records
+its actual binary and relevant source snapshot; intermediate integration binaries
+are not relabeled as the final build. The following results are mathematical
+representatives, not a run of unavailable NV experiment code.
+
+### Complete outer-factor execution
+
+All comparisons use one Runtime thread and one BLAS thread, with fresh processes
+on the same pinned CPU. The full 3×128 solve includes preparation and original
+Frobenius residual validation; the hot value is the median of 15 calls.
+
+| Outer terms | FP64 first ms, baseline → current | FP64 hot ms, baseline → current | FP32 hot ms, baseline → current |
+|---:|---:|---:|---:|
+| 2 | 0.911 → 0.778 | 0.219 → 0.084 | 0.218 → 0.086 |
+| 8 | 1.510 → 0.875 | 0.690 → 0.136 | 0.676 → 0.128 |
+| 16 | 4.111 → 1.041 | 2.784 → 0.175 | 1.710 → 0.164 |
+| 32 | 6.311 → 2.625 | 5.064 → 0.492 | 5.050 → 0.275 |
+| 64 | 19.706 → 3.970 | 17.270 → 0.639 | 17.870 → 0.541 |
+
+The 64-term point improves by 27.0× / 33.0× while its independent solution error
+remains 3.26e-16 / 2.60e-7. Neither version materializes the spectator density.
+The improvement comes from immutable norm reuse, preparation outside Gram cross
+loops and exact single-product norm factorization; it is not a faster GEMM claim.
+A separately timed 128×64 Gram GEMM remains about 89 µs in both builds.
+Result storage, term count and map-cache size are unchanged. FP64 process RSS at
+64 terms is 57.11→56.90 MiB, so this point does not establish a large memory saving.
+The actual scan and its raw P10–P90 ranges are shown below.
+
+![Outer-factor complete solve scaling](figures/stable-factorization-terms.png)
+
+Unresolvable Gram self-contractions can now use economy QR and a small core,
+with final-object numerical allowances. A 1537×1027 FP64 two-term cancellation
+formerly declined at the 8 MiB fallback limit; it now prepares in 0.642 ms,
+reuses in 0.560 µs, retains 82,328 B and has measured squared-norm relative error
+4.92e-11. A 1040² FP32 16-term case similarly changes from a budget failure to
+3.296 ms preparation, 0.701 µs reuse and 1.10e-7 actual error. Its conservative
+norm allowance is much larger than that observed error; it is not an exact or
+interval rank certificate. No component is truncated.
+
+No-jump mixed states now retain exact outer factors and unnormalized weight.
+For the two-term 128-level example, FP64 hot time is 0.966→0.450 ms and FP32 is
+0.653→0.216 ms; output storage falls from 16,384 to 256 elements. At 48 levels,
+hot times instead rise from 0.104→0.185 ms and 0.083→0.144 ms, while output storage
+falls from 2304 to 96 elements. The fixed preparation cost and structural benefit
+must both be reported. FP32 still prepares two full operator matrices; existing
+Context counters are not a complete Runtime allocation profiler.
+
+### Preconditioned complete equations and sparse RHS refinement
+
+The complete nonnormal equation includes its recycling term throughout.
+Preconditioning uses the exact full-domain Sylvester perturbation certificate;
+the result is never accepted from a preconditioned residual alone.
+
+| Hilbert dimension / precision | First ms, baseline → current | Hot ms, baseline → current | Map cache KiB, baseline → current |
+|---|---:|---:|---:|
+| 16 / FP64 | 25.684 → 3.695 | 0.179 → 0.372 | 6145.1 → 24.5 |
+| 32 / FP64 | 501.785 → 12.873 | 2.399 → 1.301 | 98308.1 → 96.5 |
+| 48 / FP64 | 2655.419 → 31.080 | 13.446 → 3.350 | 248841.1 → 216.5 |
+| 64 / FP64 | budget refusal → 57.372 | — → 6.948 | — → 384.5 |
+| 32×4 spectator / FP64 | 648.727 → 31.101 | 12.178 → 19.155 | 98308.1 → 96.5 |
+
+FP64 actual solution errors remain 4.56e-16–2.22e-15. At 48 levels, peak process
+RSS is 528.21→43.21 MiB, distinct from retained cache occupancy. Small systems
+and multi-RHS hot throughput do not uniformly improve: factors are shared but
+Krylov bases remain per RHS. Block Krylov and batched Sylvester are still future
+work. A regression also exposed a prior maximum-entry residual loophole:
+atol=0.1 accepted a complete Frobenius residual of 0.27405. Original-map rechecks
+now use the complete Frobenius contract for structured and iterative paths and
+general arrays with explicit tolerances. The default pure dense direct fallback
+retains Runtime LU's original-coefficient backward-error validation.
+
+For the same n1024 high-fill sparse graph and 16 RHS, correcting only columns
+that fail the unchanged componentwise backward threshold reduces hot time from
+32.928→22.281 ms in FP64 and 25.330→14.680 ms in FP32. Actual errors change from
+1.24e-16→7.16e-16 and 6.68e-8→3.48e-7 because already acceptable columns no longer
+receive redundant extra refinement. This is equal acceptance criteria, not equal
+actual error. No extra residual slab is allocated.
+External SuperLU is faster for this RHS batch but does not yet share Hilbera's
+factor validation contract; it remains a measured research candidate, not a new
+production dependency. PARDISO has no local timing evidence.
+
+### Triangular exponentials and matched-error stiff propagation
+
+The shared triangular kernel improves 128-dimensional FP64 Jordan, near-cluster
+and stiff hot exponentials from 3.271/3.705/6.182 ms to 2.212/2.844/4.534 ms.
+At n64 FP32 stiff, cost is almost unchanged (0.420→0.415 ms), while actual
+triangular error falls from 6.51e-6 to 1.68e-8. A complete Schur transformation
+still has its own preparation, roundoff and double-transform costs. Fixed-time
+full propagator caching remains faster, so general Schur is not forced as default.
+
+For n16, stiffness 1e6 and a nonharmonic drive, all timings include the complete
+Native endpoint, stages, linear solves, residuals and callback costs:
+
+| Path | Requested rtol / atol | First s | Hot s | Actual relative error |
+|---|---|---:|---:|---:|
+| Baseline explicit | 1e-6 / 1e-9 | 3.5173 | 3.3569 | 3.1259e-9 |
+| TR-BDF2, fresh LU every stage, research variant | 3e-11 / 3e-14 | 3.5059 | 3.6141 | 3.6442e-9 |
+| TR-BDF2, frozen LU + shared FGMRES | 3e-11 / 3e-14 | 2.8200 | 2.7854 | 3.6434e-9 |
+
+The final production path gains 1.21× against explicit and 1.30× against fresh LU
+at comparable observed amplitude error. Both implicit cases accept 37,534 steps
+and reject three; reuse reduces LU count from 225,222 to 75,199 while increasing
+matrix actions and workspace. A same-nominal-tolerance candidate is much faster
+but has 3.76e-6 error and is not an equal-accuracy speedup. Survival-weight errors
+also differ (2.75e-16 explicit versus 1.80e-11 implicit) and are reported separately.
+Intermediate-stiffness examples can be much slower with this second-order method;
+those failed candidates led to a conservative dimension/precision cost gate.
+No implicit random-event path or general recycling density integration is claimed.
+
+![Matched-error complete Native stiff propagation](figures/advanced-propagation-stiff.png)
+
 ## Exact low rank and advanced numerics: actual 0d82d96 baseline
 
-The current implementation and support boundaries are documented in
+The preceding study's implementation and support boundaries are documented in
 [exact outer contractions](exact-low-rank-study.cn.md) and
 [advanced numerical algorithms](advanced-numerics-study.cn.md). This section
 supersedes older capability limits below, without rewriting their historical

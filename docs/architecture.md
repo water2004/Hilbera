@@ -434,17 +434,21 @@ maps have bound one; a general Kraus map may obtain a conservative bound from
 the Hilbert-space effect `sum K†K`, without constructing d-fourth-power
 superoperator coordinates. Addition and composition combine these bounds.
 Failure to obtain this sufficient certificate does not imply singularity.
-The shared restarted GMRES uses Runtime actions, reorthogonalization and true
+The shared restarted FGMRES core uses Runtime actions, reorthogonalization and true
 residual checks; RHS scaling preserves tiny probability weights. The inverse
 bound amplifies the residual when q approaches one. If R is CP and a positive,
 the Neumann inverse also preserves density positivity, without unit trace.
 
-Array solve results are checked against the original staged map action, not
+Structured and iterative array solve results, and general array solves with
+explicit tolerances, are checked against the original staged map action, not
 only an assembled CSR matrix. Recursive square/local inverse stages share one
 outer check. Retained product inverses form local original-action residuals,
 then check the complete product sum in the Frobenius norm, including every Gram
-cross term. This differs from the maximum-magnitude residual of array paths;
-the numerical factor providers separately check each RHS column.
+cross term. The corresponding array rechecks use the same complete Frobenius
+residual contract; numerical factor providers additionally check each RHS
+column, and spectator batching divides the absolute budget across columns.
+Without explicit tolerances, a pure dense direct fallback retains Runtime LU's
+original-coefficient backward-error check rather than adding a MapPlan recheck.
 Scale-balanced logarithmic reductions preserve tiny/large coefficients;
 unresolved cancellation uses at most 8 MiB of full-coordinate fallback or
 fails explicitly. It is a residual check, not a general forward-error bound.
@@ -543,7 +547,7 @@ rank; it retains the existing density execution when no exact factor rule applie
 
 Compensated sums carry numerical rounding allowances. CPU widened scalar dot
 and storage-precision Gram GEMM have different error estimates. Cancellation
-that cannot be resolved uses the existing exact coordinate recovery or bounded
+that cannot be resolved by a validated QR core uses existing exact coordinate recovery or bounded
 full-coordinate fallback, then fails if validation remains inconclusive. These
 are numerical checks, not proofs of zero. An entangled pure state's partial
 trace generates the actual outer sum over discarded coordinates; it is not
@@ -605,6 +609,82 @@ The complete capability atlases, mathematical conditions, source references,
 measured tradeoffs and deferred directions are in
 [systematic structure analysis](systematic-structure-study.cn.md) and
 [numerical core research](numerical-core-study.cn.md).
+
+## Stable factors, preconditioned equations and implicit endpoints
+
+CPU Runtime supplies shared economy Householder QR, column-pivoted QR and
+economy/full SVD through LP64 GEQRF/GEQP3/ORGQR/UNGQR/GESVD. All min(m,n)
+components are retained, including singular values below the numerical-rank
+threshold. Reconstruction, orthogonality and condition diagnostics remain numeric
+metadata; they never change symbolic rank, support, PSD or exact degeneracy.
+QR/SVD share one Runtime workspace; oversized scratch is released rather than
+retained past 32 MiB. Other devices default to unsupported capabilities without
+an implicit host transfer. No new numerical dependency or manager is introduced.
+
+Immutable outer self-contractions reuse the existing Context numerical byte pool.
+A record contains the complete norm and its numerical allowance, optionally QR
+bases and the small core `Ru Rv†`. It has a weak expression owner and no algebraic
+evidence. Strict single-product tensor norms combine complete local norms in log
+space. An unreliable Gram self-contraction may use economy QR; factor defects,
+core products and logarithmic balancing errors are charged to the final object.
+Small severe cancellations retain the existing coordinate fallback. Residuals
+use an upper norm allowance and RHS values a lower allowance. These are numerical
+estimates, not interval proofs. No near-zero component is deleted.
+
+No-recycling mixed evolution propagates finite outer factors with the existing
+waiting/amplitude executor. All losses remain in the drift; joint weight is not
+normalized, and no random draw is consumed. The complete weighted sum controls
+factor tolerances, with another final-norm check for lossy propagation. Restricted
+Kernel coordinates include channel destinations needed for `L†L`; exact no-jump
+output support instead follows drift-only reachability. Remaining recycling terms
+retain density execution because their true rank can grow.
+
+Shared bilateral analysis splits a Sylvester principal part from a complete
+remainder. Exact rational Hermitian-part Gershgorin bounds give coercivity alpha;
+conservative exact norms bound the remainder by rho. Only alpha>rho proves the
+full-domain inverse bound `1/(alpha-rho)`. Profitable bounded candidates reuse
+existing Sylvester factors as right inverse actions in shared FGMRES. Every
+iteration applies the original complete map and retains its actual preconditioned
+direction. The original contraction-certified GMRES delegates to this same core.
+Original Frobenius residuals and inverse-amplified residuals govern acceptance,
+including the actual array after physical-scale restoration. Spectator RHS batches
+divide absolute budgets by the square root of batch size. Numerical factors stay
+in the existing MapStorage; iteration workspace has a separate bounded lifetime.
+Small direct and diagonal problems retain their mature routes.
+
+The dense exponential recognizes numerical upper triangular storage on CPU,
+uses triangular products, and repairs diagonal and first-superdiagonal entries
+after every square with stable weighted divided differences. General Schur
+preparation still needs independent amortization and complete error validation.
+This is not full Schur-Parlett or power-norm scaling, and it does not write a
+numerical triangular test into symbolic support evidence.
+
+`propagation/implicit.*` supplies an adaptive TR-BDF2 endpoint controller for
+strongly stiff nonconstant deterministic no-jump amplitudes, after mature
+constant/harmonic/periodic paths. Current admission requires CPU, an already
+materialized local Hilbert drift of at most 128 dimensions, representable stage
+budgets, a conservative dimension/precision work estimate and an independent
+exact all-time dissipativity premise. `exact_hermitian_hamiltonian` groups proven
+real time envelopes and proves their complete constant actions Hermitian; it is
+separate from numerical `verified_hamiltonian`. Unknown callbacks and numerical
+near-Hermiticity cannot establish that stronger premise.
+
+Stage equations consume existing Runtime LU and shared FGMRES. A changed matrix
+uses an old factor only as a preconditioner; every actual stage residual is checked
+against its integration-coupled budget. One full and two half steps estimate the
+local error, and the two-half-step value is accepted without extrapolation or
+normalization. Named precision failures recompute the entire original endpoint
+with the explicit method; illegal models and callback errors are not swallowed.
+No implicit continuous output is supplied. An internal event-search flag follows
+recursive waiting calls, so stochastic thresholds retain established algorithms.
+Generic recycling density equations cannot borrow the no-jump inverse bound.
+L-stability does not imply complete positivity; negative eigenvalues are not
+clipped to hide defects.
+
+Current numerical contracts and measured tradeoffs are documented in
+[stable factorization](stable-factorization-study.cn.md),
+[preconditioned equations](preconditioned-solvers-study.cn.md) and
+[advanced propagation](advanced-propagation-study.cn.md).
 
 ## Numerical Boundary
 
@@ -1024,7 +1104,7 @@ available.
 | Constant dense exponential | Choose a polynomial degree and scaling that minimize matrix products including squarings. Evaluate polynomial blocks using precomputed powers. A repeated constant amplitude interval can amortize the matrix over subsequent calls. | The induced one-norm and storage precision determine scaling. A dominant common imaginary shift can be removed analytically before squaring. The radius limits the Taylor truncation defect in exact arithmetic. Roundoff and conditioning still affect forward error. |
 | Constant linear action on one or more columns | Scaled Taylor and, for a known CSR numerical range, Chebyshev polynomials share each matrix action across columns. Restarted Arnoldi builds a basis per column. The measured first cycle can switch the remaining columns to a common polynomial. | Polynomial plans bound truncation in exact arithmetic. Arnoldi reorthogonalizes twice, scales its absolute budget by the initial column magnitude and checks a projected error estimate together with an upper bound on the transported defect when growth data are available. |
 | Constant contractive density state or explicit endpoint | Skip a triangular generator with a proved Jordan coupling. Price the current direct action or materialization against preparation and spectral execution. Compare streaming CSR work with blocked dense products, including squarings for a full exponential. One expensive request can fund setup. Smaller requests can accumulate savings. Model-scoped caches retain the preparation across durations, including failed decompositions. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, batch the basis transforms within the workspace budget and test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
-| Finite harmonics and genuine periodicity | Proved one-way transfer uses the off-diagonal block of an augmented exponential. Dense and CSR modes can use the same period-power algorithm. Price integration of two full one-period bases and powering against propagating the actual columns for all cycles. | Check the phase of each mode over the skipped cycles and compare coarse/fine powered endpoints on the input, including the tail. Retain absolute phase at jumps. Unproved or rejected timed shortcuts use adaptive Dormand–Prince with frequency and user step limits. |
+| Finite harmonics and genuine periodicity | Proved one-way transfer uses the off-diagonal block of an augmented exponential. Dense and CSR modes can use the same period-power algorithm. Price integration of two full one-period bases and powering against propagating the actual columns for all cycles. | Check the phase of each mode over the skipped cycles and compare coarse/fine powered endpoints on the input, including the tail. Retain absolute phase at jumps. Unproved or rejected timed shortcuts reach ordinary adaptive endpoint selection: eligible stiff deterministic amplitudes may use TR-BDF2, and other paths retain Dormand–Prince with frequency and user step limits. |
 | Explicit matrix export | With no recycling the full endpoint is $\overline U\otimes U$. For a recycling flow compare full dense exponentiation with batched factored or sparse actions. The sparse builder writes batches directly into the output. Structured solve does not request this matrix when its own full-domain inverse path applies. | A common polynomial bounds the truncation defect in an induced norm across the entire sparse matrix in exact arithmetic. Independent column integrations only establish their own endpoint checks. State application continues to use the solver's whole-space or input-specific checks. |
 | Stochastic waiting | Use the proven waiting generator's actual frequency band, including cancellation of collapse phases. Diagonal, independent-factor, invariant-block and constant sparse actions all use the same joint survival threshold. For diagonal drift, reduce bright population or loss directly in double precision. A declined sparse Krylov trial can localize the crossing within a Taylor step. Other crossings use safeguarded survival interpolation and bisection. | Use the norm squared of the joint ket or the trace of the unnormalized mixed state. Evaluate every original collapse channel at the absolute event time and sample from its weight. A prepared basis or period consumes no random draw. |
 

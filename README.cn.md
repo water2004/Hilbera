@@ -63,6 +63,11 @@ Python 负责运算符语法、公共类型、NumPy 导入导出、用户回调�
 或重放随机数。所有权和并发边界见[公共执行契约](docs/public-api.cn.md#执行环境保存和错误)
 及[架构文档](docs/architecture.md)。
 
+同一 Native 核心还提供[稳定 QR/SVD 与外积收缩](docs/stable-factorization-study.cn.md)、
+[具有全域证书的结构化预条件求解](docs/preconditioned-solvers-study.cn.md)，以及
+[三角指数和有界刚性含时传播](docs/advanced-propagation-study.cn.md)。框架自动选择
+适用执行路径，保留误差和设备边界，不默认截断秩，也不要求用户选择内部求解器。
+
 ## 电子与核：从超精细哈密顿量到演化
 
 以两个自旋 $1/2$ 为例。电子和核各有一组基矢，初态为 $|e_1\rangle\otimes |n_0\rangle$。取自旋算符无量纲、频率用 MHz：
