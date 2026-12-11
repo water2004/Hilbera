@@ -67,7 +67,9 @@ def test_original_action_residual_rejects_selected_precision_cancellation(precis
     # including a tiny branch which must not pass an absolute floor.
     for weight in [1., 2.**-100]:
         if dtype == "fp32":
-            with pytest.raises(RuntimeError, match="original map residual.*selected precision"):
+            # A proved scalar spectator factor may expose numerical singularity
+            # already at its 1x1 LU, before the original-action residual check.
+            with pytest.raises(RuntimeError, match="original map residual.*selected precision|numerically singular"):
                 hb.solve(mapping, weight * rhs)
         else:
             result = hb.solve(mapping, weight * rhs)

@@ -71,7 +71,7 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/algebra/configurations.cpp cpp/algebra/spaces.cpp
         cpp/algebra/expression.cpp cpp/algebra/placement.cpp cpp/algebra/models.cpp cpp/algebra/time.cpp
         cpp/structure/relations.cpp cpp/structure/sparse.cpp cpp/structure/scalar_proof.cpp cpp/structure/properties.cpp
-        cpp/structure/operator_analysis.cpp cpp/structure/lindblad.cpp
+        cpp/structure/operator_analysis.cpp cpp/structure/lindblad.cpp cpp/structure/map_analysis.cpp
         cpp/execution/coordinates.cpp cpp/execution/context.cpp cpp/execution/model_plan.cpp
         cpp/execution/products.cpp cpp/execution/density_coordinates.cpp cpp/execution/density_plan.cpp
         cpp/execution/evolution.cpp cpp/execution/operations.cpp cpp/execution/state_operations.cpp cpp/execution/maps.cpp cpp/execution/spectral.cpp

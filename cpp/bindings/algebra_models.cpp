@@ -1,4 +1,5 @@
 #include "bindings/algebra_models.hpp"
+#include "structure/map_analysis.hpp"
 #include "bindings/algebra_expressions.hpp"
 #include "structure/properties.hpp"
 #include <nanobind/stl/complex.h>
@@ -147,5 +148,9 @@ void bind_algebra_models(nb::module_& module) {
         result["trace_nonincreasing"]=names[unsigned(p.trace_nonincreasing)];
         return result;
     });
+    module.def("map_tensor_factor",[](const MapPtr& map) {
+        auto factor=structure::map_tensor_factor(map);
+        return factor ? factor->factored : MapPtr{};
+    },nogil());
 }
 } // namespace hb::bindings

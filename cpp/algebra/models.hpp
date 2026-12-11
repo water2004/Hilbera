@@ -6,6 +6,8 @@
 #include <optional>
 #include <variant>
 
+namespace hb::structure { struct MapTensorFactor; }
+
 namespace hb::algebra {
 
 struct Dynamics;
@@ -82,6 +84,10 @@ struct Map : std::enable_shared_from_this<Map> {
     bool bound = false;
     std::uint64_t id = 0;
     mutable PropertyCache property_proof;
+    // Exact, endpoint-scoped analysis only. The proof owns a reduced graph,
+    // never this root, a numerical preparation, or a Runtime.
+    mutable bool tensor_factor_checked = false;
+    mutable std::shared_ptr<const structure::MapTensorFactor> tensor_factor;
     struct Binding { Space source, target; MapPtr value; };
     mutable std::mutex mutex;
     mutable std::vector<Binding> bindings;

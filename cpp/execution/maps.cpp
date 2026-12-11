@@ -1,5 +1,6 @@
 #include "execution/maps.hpp"
 #include "structure/properties.hpp"
+#include "structure/map_analysis.hpp"
 #include "execution/density_plan.hpp"
 #include "execution/products.hpp"
 #include "execution/operations.hpp"
@@ -299,8 +300,6 @@ struct MapStorage {
         std::vector<std::weak_ptr<Context>> environments;
         std::optional<Array> matrix;std::optional<Factorization> factor;
         std::shared_ptr<SparseLinearSolve> structured;
-        algebra::MapPtr local_inverse;
-        bool local_inverse_checked=false;
         std::shared_ptr<const MapInverseCertificate> certificate;
         bool certificate_checked=false,iterative=false;
         std::size_t bytes=0;
@@ -363,34 +362,6 @@ void env_keys(const MapPlan& plan,std::ostringstream& key,std::vector<std::weak_
 }
 MapStorage::Entry cache_entry(const MapPlan& plan) {
     MapStorage::Entry entry;std::ostringstream key;env_keys(plan,key,&entry.environments);entry.key=key.str();entry.map=plan.map;return entry;
-}
-std::shared_ptr<MapPlan> local_inverse_plan(MapPlan& plan) {
-    if(plan.exported||plan.has_callback||plan.map->kind!="kraus"||plan.map->source!=plan.map->target)return {};
-    algebra::MapPtr reduced;bool checked=false;
-    {
-        std::lock_guard lock(plan.output->runtime->mutex);
-        if(auto entry=cache(*plan.output).get(plan.key())){checked=entry->local_inverse_checked;reduced=entry->local_inverse;}
-    }
-    if(!checked) {
-        // The same tensor-support analysis used by evolution identifies a
-        // common spectator factor, including an already lifted amplitude.
-        if(auto local=structure::local_terms(plan.map->source,{},plan.map->amplitudes)) {
-            auto model=algebra::make_map("kraus",{},local->space,local->space,local->channels);
-            reduced=algebra::bind_map(model,plan.map->source);
-            if(reduced->kind!="local")reduced.reset();
-        }
-        std::lock_guard lock(plan.output->runtime->mutex);
-        auto& pool=cache(*plan.output);auto entry=cache_entry(plan);
-        if(auto previous=pool.get(plan.key()))entry=*previous;
-        entry.local_inverse_checked=true;entry.local_inverse=reduced;
-        entry.bytes+=sizeof(algebra::Map)+plan.map->amplitudes.size()*sizeof(Expr);
-        pool.put(std::move(entry));
-    }
-    if(!reduced)return {};
-    auto result=std::make_shared<MapPlan>();result->map=reduced;result->output=plan.output;
-    result->single_history=plan.single_history;
-    auto child=std::make_shared<MapPlan>();child->map=reduced->children[0];child->output=plan.output;child->single_history=plan.single_history;
-    result->children={std::move(child)};return result;
 }
 std::shared_ptr<const MapInverseCertificate> inverse_certificate(MapPlan& plan) {
     if(plan.has_callback)return {};
@@ -470,6 +441,14 @@ std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,co
     plan->requires_adapter=kind=="evolution"&&!native(*plan);
     if(plan->requires_adapter)plan->external=external;
     for(const auto& child:plan->children){plan->homogeneous=plan->homogeneous&&child->homogeneous&&child->output==plan->output;plan->has_callback=plan->has_callback||child->has_callback;plan->contains_evolution=plan->contains_evolution||child->contains_evolution;plan->single_history=plan->single_history||child->single_history;plan->requires_adapter|=child->requires_adapter;}
+    // Consume one endpoint-scoped mathematical equality for application,
+    // column actions, explicit export and solving. Native evolution itself
+    // already uses these Hilbert tensor facts; a containing map sum needs the
+    // lifted equality to keep its common spectators out of all work arrays.
+    // Resolve environments first: an external adapter must retain its declared
+    // system and a heterogeneous graph must retain its transfer boundaries.
+    if(kind!="identity"&&kind!="local"&&kind!="evolution"&&plan->homogeneous&&!plan->has_callback&&!plan->requires_adapter)
+        if(auto factor=structure::map_tensor_factor(map))return prepare_map(factor->factored,owners,resolve,external);
     return plan;
 }
 std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_ptr<Context> output) {
@@ -609,7 +588,6 @@ Expr MapPlan::solve(const Expr& rhs,const SolveOptions& options) {
     if(!std::isfinite(rtol)||!std::isfinite(atol)||rtol<0||atol<0||(!rtol&&!atol))
         throw std::invalid_argument("solve tolerances must be finite and nonnegative, with at least one positive");
     if(map->kind=="identity"&&!exported)return output->transfer(rhs);
-    if(auto local=local_inverse_plan(*this))return local->solve(rhs,options);
     if(map->kind=="local"&&!exported)if(auto result=local_products(*this,rhs,true,options))return result;
     auto value=output->dense(rhs).view(to,1);auto result=solve_columns(value,output,options);auto n=map->source.numeric_dim();
     Resident data(result.view(n,n));
@@ -662,7 +640,6 @@ Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner
     auto value=import_array(output,owner,input);auto& rt=*output->runtime;
     const auto rtol=options.rtol.value_or(rt.fp32?3e-5:1e-9),atol=options.atol.value_or(0.);
     if(map->kind=="identity")return value;
-    if(auto local=local_inverse_plan(*this)){verify=true;return local->inverse_columns(value,output,options,verify);}
     if(map->kind=="compose"&&children[0]->map->source.dim()==children[0]->map->target.dim()
        &&children[1]->map->source.dim()==children[1]->map->target.dim()) {
         // Invert the factors in reverse composition order. Both factors
