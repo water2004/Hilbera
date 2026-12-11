@@ -4,7 +4,7 @@
 
 Hilbera describes finite-dimensional quantum systems with states, operators, generators and measurement instruments. Its C++17 core owns the mathematical objects, structure analysis and numerical execution; Python provides the public modeling interface. The examples below build a two-spin model and follow a measurement branch through its subsequent evolution.
 
-[Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py) · [Native core study (中文)](docs/native-core-study.cn.md)
+[Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py) · [Mathematical operations example](examples/math_completeness.py) · [Mathematical completeness study (中文)](docs/mathematical-completeness-study.cn.md)
 
 ## Install and configure
 
@@ -151,6 +151,98 @@ Each independent spin has its own persistent space identity. A Hilbert space is 
 
 To start from numerical coordinates, use `hb.ket(amplitudes, space=electron)` or `hb.operator(entries, source=electron)`. A rectangular matrix also takes `target=`. Default coordinates follow a canonical factorization of the physical configuration family, with primitive basis vectors in declaration order; distributively equivalent constructions use the same coordinates. `hb.Basis(*vectors)` explicitly selects an ordered orthonormal basis. Export with `source_basis=` and `target_basis=`; import a ket with `basis=`, or an operator with `source_basis=` and `target_basis=`. Imports convert once to canonical resident coordinates. Space serialization uses schema 3 to preserve identities, the Native configuration DAG and original basis associations. Schemas 1 and 2 are explicitly rejected; export their coordinates with the previous code and import using their original explicit basis.
 
+## Joint states, weights and normalization
+
+`joint()` combines independent systems while preserving correlations already
+inside each input. Use it for kets, bras or density operators:
+
+~~~python
+psi_e = hb.normalize(e0 + .5j * e1)
+psi_n = hb.normalize(n0 + n1)
+psi_product = hb.joint(psi_e, psi_n)
+bra_product = hb.joint(dag(psi_e), dag(psi_n))
+
+rho_e = .6 * hb.density(e0) + .4 * hb.density(e1)
+rho_n = .7 * hb.density(n0) + .3 * hb.density(n1)
+rho_product = hb.joint(rho_e, rho_n)
+rho_with_pure_factor = hb.joint(hb.density(psi_e), rho_n)
+
+K_filter = .8 * (e0 @ dag(e0)) + .4 * (e1 @ dag(e1))
+filtered = K_filter @ rho_product @ dag(K_filter)
+filter_weight = hb.trace(filtered).real
+conditional = hb.normalize(filtered)
+
+ket_branch = K_filter @ psi_product
+ket_weight = hb.norm(ket_branch)**2
+ket_conditional = hb.normalize(ket_branch)
+~~~
+
+Each input must have a complete physical space, and inputs cannot share a
+physical degree of freedom. All inputs must be kets, all bras, or all densities;
+`density()` makes the pure-to-density conversion explicit. `joint()` retains
+exact products, finite product sums, compact coordinates and internal
+correlations where present. It does not add correlations between its inputs or
+change their weights. Ket/Bra `&` has been removed; space `&` and `|`, and the
+existing Ket/Bra direct-sum `|`, remain.
+
+`norm()` is the Hilbert norm of a Ket or Bra. `normalize()` divides a vector by
+that norm, or a density by its positive real trace. It rejects zero norm, zero
+trace, nonfinite input and invalid density data, using the selected precision
+for numerical validation. A zero vector has `norm(...) == 0`. Ordinary Operators
+have no inferred norm or normalization; use `density(X)` only when X is intended
+as a density candidate. Both operations preserve resident precision/device and
+use structured contractions, including all Gram cross terms. Balancing scales
+helps with tiny weights; it cannot recover entries already lost to rounding.
+
+The Native expression retains the density role and distinguishes exact proofs,
+numerical validation, declarations and unknown properties. Positive sums,
+nonnegative scales, complete congruences such as `K @ rho @ dag(K)`, joint
+densities and proved completely positive maps preserve the relevant properties.
+Unit trace is separate. General maps, subtraction and arbitrary complex scaling
+do not automatically preserve density semantics. None of these operations
+normalizes a branch. `evolve` and `expectation` retain their normalized-input
+contract; use `evolution_map(...) @ filtered` to propagate its original weight.
+
+A state on the electron space is not implicitly a state on electron plus
+nucleus. Add the nuclear state with `joint()`, or use an explicit preparation
+map. Ordinary local operators still extend in the physical context supplied by
+an existing state, and valid preparation, contraction and local Kraus actions
+continue to work.
+
+## Eigenstates and selected eigenspaces
+
+Native eigendecomposition returns Hilbera Kets with the original space identity:
+
+~~~python
+system = electron & nucleus
+energies, states = hb.eigh(MHz(H_mhz), space=system)
+Q = states[0] @ dag(states[0]) + states[1] @ dag(states[1])
+omega_rot = 1.7
+frame = hb.identity(system) - Q + hb.harmonic(-omega_rot) * Q
+H_rot = MHz(H_mhz) - omega_rot * Q
+
+complex_values, right_states = hb.eig(Sp + .2j * Sz)
+~~~
+
+Here the eigenvalues of H/ħ are angular frequencies in rad/µs. `eigh()` returns
+ascending real values and normalized eigenstates as two tuples. It validates
+Hermiticity at the selected precision; accepted rounding-sized defects use the
+Hermitian part, with residuals checked against the original input. Independent
+tensor sums and exact reducing blocks use local decompositions, retaining
+product states or compact support. Unresolved expressions need `space=`;
+rectangular maps are rejected. Freeze a timed operator with `at_time()` first.
+
+Eigenvector phase and the basis within a degenerate eigenspace are not unique.
+Selecting an entire eigenspace and summing its outer products gives a projector
+independent of those basis choices. The selection of a physical branch remains
+the caller's responsibility; close numerical eigenvalues are not merged into an
+exact degeneracy. `eig()` returns complex values ordered by real then imaginary
+part, with normalized right eigenvectors. They need not be orthogonal or linearly
+independent for nonnormal or defective matrices. A small backward residual is
+not a forward-error guarantee for a poorly conditioned eigenproblem. Full
+spectra are supported; there is no partial-spectrum or generalized-eigenproblem
+interface, and large opaque dense problems can exceed the preparation budget.
+
 ## Independent decay channels
 
 Take $L_e=\sqrt{\gamma_e}|e_0\rangle\langle e_1|$ and $L_n=\sqrt{\gamma_n}|n_0\rangle\langle n_1|$. The Lindblad equation is
@@ -201,9 +293,30 @@ psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(
 
 Native CPU and CUDA evaluate these coefficients without Python calls during
 integration. `time_coefficient(f)` remains available on CPU and QuTiP for
-opaque callables. CUDA reports an error for such a callback. Use `start=`
-for absolute time, `breakpoints=` for known discontinuities, and
-`max_step=` to resolve short or fast features. FP32 and FP64 have separate
+opaque callables. CUDA reports an error for such a callback. Native piecewise
+expressions expose their interval boundaries directly:
+
+~~~python
+pulse = hb.piecewise((.20, .24, 1.5), (.24, .30, .7 * hb.cos(omega * hb.t)))
+pulsed = coherent(MHz(H_mhz + pulse * Sx))
+psi_pulsed = evolve(psi0, pulsed, .4, start=.1)
+~~~
+
+Each tuple is `(start, end, value)` on an absolute half-open interval
+`start <= t < end`, in microseconds. Bounds must be finite and ordered with
+`start < end`; intervals can be supplied in any order, may touch, and cannot
+overlap. `default=0` applies outside them, including gaps. Values and the default
+can be numbers or symbolic Scalars, evaluated at the original absolute time:
+entering an interval does not reset a carrier's phase. Addition and multiplication
+retain the combined boundaries and local constant/harmonic structure. The
+example needs no repeated `breakpoints` or pulse-width `max_step` declaration.
+
+`start=` remains physical time, `rtol=`/`atol=` specify numerical accuracy, and
+`max_step=` remains optional advanced control. For an opaque callback, supply
+known discontinuities through `breakpoints=` and any required step restriction;
+Hilbera cannot infer all hidden jumps or fast features. Internal native time
+boundaries preserve the single stochastic survival process and channel order.
+FP32 and FP64 have separate
 default tolerances; use FP64 when small rates, detunings, or tight tolerances
 require it. Time and scalar phase remain double precision in both modes.
 
@@ -249,7 +362,7 @@ from hilbera import Instrument, density, instrument_map, measure, measurement_ou
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
-joint = (hb.joint(e0, vacuum) + hb.joint(e1, photon)) / sqrt(2)
+joint = hb.normalize(hb.joint(e0, vacuum) + hb.joint(e1, photon))
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
@@ -274,6 +387,41 @@ recovered = solve(wait, rho_after_wait)
 ~~~
 
 The product applies the click and decay stages in order, leaving `trace(rho_after_wait)` at $1/2$. Solving $\mathrm{wait}(X)=\rho_{\rm after}$ recovers the weighted input to the decay. For a general map, `solve(E, rhs)` requires a square, nonsingular map on its complete mathematical operator domain. A sparse right-hand side does not restrict that domain. Use `apply(E, rho, precision="fp64")` to choose the result environment. Explicit settings on individual stages continue to apply.
+
+### Linear equations for repeated retries
+
+For a retry map R and acceptance map A, a convergent retry series is
+$A\sum_{n\geq0}R^n\rho=A(I-R)^{-1}\rho$. It uses the ordinary map identity and
+linear solve:
+
+~~~python
+retry = .25 * hb.kraus_map(Sp + Sm)
+accept = .75 * hb.identity_map(electron)
+retry_input = .2 * hb.density(e1)
+accumulated = hb.solve(hb.identity_map(electron) - retry, retry_input,
+                       rtol=1e-9, atol=0)
+accepted = accept @ accumulated
+accepted_weight = hb.trace(accepted).real  # 0.2; the input weight is retained
+~~~
+
+Here retry is one quarter of a unitary channel, so its series converges on the
+complete operator space. Native `solve` selects local inverses, sparse blocks
+including one-way coupling, certified matrix-free iteration, or a bounded
+dense factorization, reusing preparations. Its matrix-free route requires a
+complete-domain contraction certificate; convergence for one right-hand side
+alone does not prove invertibility. A singular inactive block is still an error,
+and unsupported large problems fail explicitly rather than choosing a
+pseudoinverse. An arbitrary sum of tensor maps need not have a factored inverse.
+
+`solve(..., rtol=None, atol=None)` defaults to `rtol=1e-9` in FP64 or `3e-5` in
+FP32 and `atol=0`, so small branch weights are not hidden by a default absolute
+tolerance. These controls concern numerical residual and iteration checks.
+Residual, solution error and remaining retry probability are different quantities;
+conditioning or a proved contraction bound is needed to relate them. `solve`
+does not normalize its result or generally assert positivity. When a positive
+inverse is proved, density evidence is retained. See the
+[mathematical study](docs/mathematical-completeness-study.cn.md) for algorithms,
+limits and measured first-use, reuse and memory costs.
 
 `matrix(read_then_wait, space=joint.space)` exports a $4 \times 16$ NumPy array. Its columns act on all column-stacked operators on the four-dimensional input, and its rows describe operators on the two-dimensional electron. Applying the two stages directly avoids allocating this array. To import superoperator coordinates, use `hb.operator_map(entries, source=joint.space, target=electron)`. Its matrix must cover the complete declared input and output operator spaces. Applying a map to one specially supported input never changes later `matrix(E)`, `solve(E, rhs)` or other applications of that map.
 

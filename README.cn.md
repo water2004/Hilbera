@@ -4,7 +4,7 @@
 
 Hilbera 用态矢、算符、演化生成元和测量仪器描述有限维量子系统。C++17 核心持有数学对象、结构分析和数值执行，Python 提供公共建模接口。下面从两个自旋的哈密顿量出发，计算演化、测量概率和带权条件态。
 
-[公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py) · [完整 Native 核心研究](docs/native-core-study.cn.md)
+[公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py) · [通用数学示例](examples/math_completeness.py) · [数学完整性研究](docs/mathematical-completeness-study.cn.md)
 
 ## 安装与配置
 
@@ -101,6 +101,58 @@ H_matrix = matrix(H_mhz, space=electron & nucleus)
 
 已有数值坐标时，用 `hb.ket(amplitudes, space=electron)` 导入态矢，用 `hb.operator(entries, source=electron)` 导入方阵。矩形算符还需给出 `target=`。默认坐标由物理配置族的规范因子化表示确定，原始空间内部按基矢声明顺序排列；按分配律等价的空间采用同一默认数组坐标。`hb.Basis(*vectors)` 则显式给出一组有序正交归一坐标基。导出用 `source_basis=`、`target_basis=`；导入态矢用 `basis=`，导入算符用 `source_basis=`、`target_basis=`。导入时一次转换到统一内部坐标，后续物理计算复用这些坐标。空间序列化现为 schema 3，保存持久身份、Native 配置 DAG 和原始基顺序。schema 1、2 明确拒绝，应先用旧版本导出坐标，再按原来的显式基底导入。
 
+## 联合态、概率权重与显式归一化
+
+`joint()` 组合独立系统，并完整保留每个输入内部的关联。Ket、Bra 和局域混态使用同一入口：
+
+```python
+psi_e = hb.normalize(e0 + .5j * e1)
+psi_n = hb.normalize(n0 + n1)
+psi_product = hb.joint(psi_e, psi_n)
+bra_product = hb.joint(dag(psi_e), dag(psi_n))
+
+rho_e = .6 * hb.density(e0) + .4 * hb.density(e1)
+rho_n = .7 * hb.density(n0) + .3 * hb.density(n1)
+rho_product = hb.joint(rho_e, rho_n)
+rho_with_pure_factor = hb.joint(hb.density(psi_e), rho_n)
+
+K_filter = .8 * (e0 @ dag(e0)) + .4 * (e1 @ dag(e1))
+filtered = K_filter @ rho_product @ dag(K_filter)
+filter_weight = hb.trace(filtered).real
+conditional = hb.normalize(filtered)
+
+ket_branch = K_filter @ psi_product
+ket_weight = hb.norm(ket_branch)**2
+ket_conditional = hb.normalize(ket_branch)
+```
+
+输入必须有完整物理空间，且不同输入不能含有重复或重叠的自由度。输入应同为 Ket、同为 Bra 或同为密度态；纯态与混态组合时由 `density()` 明确转换。`joint()` 保留已有精确乘积、有限乘积和、压缩坐标及因子内部关联，不在输入之间额外创造关联，也不改变权重。Ket/Bra 的 `&` 已删除；空间的 `&`、`|` 和 Ket/Bra 原有直和 `|` 保留。
+
+`norm()` 是 Ket/Bra 的 Hilbert 范数。`normalize()` 将向量除以范数，将密度除以正实迹；零范数、零迹、非有限值和非法密度会报错，密度数值验证采用所选精度。零向量的 `norm()` 为零。普通 Operator 没有被猜测为某种范数或迹归一化；只有确实要作为密度使用时才用 `density(X)` 声明候选。归一化继承驻留设备与精度，通过局域缩放和完整 Gram 收缩保持结构；它能平衡极小乘积权重，但不能恢复已经因舍入丢失的数据。
+
+Native 表达式分别记录密度角色、严格证明、数值验证、用户声明与未知性质。正性保持的和、非负倍、完整 `K @ rho @ dag(K)`、联合密度及可证明完全正的映射会传递相应证据。单位迹是另一项性质；减法、任意复数倍和一般坐标映射没有密度保证。上述操作都不自动归一化。`evolve`、`expectation` 仍要求归一化输入；保留 `filtered` 权重的传播写作 `evolution_map(...) @ filtered`。
+
+电子空间上的态不能因为下一步操作需要电子与核，就自动变成联合态。加入核态应使用 `joint()` 或明确的制备映射；普通局域算符仍可从已有态取得系统并自动扩展，合法的制备、收缩和局域 Kraus 作用继续成立。
+
+## 原生本征态与本征子空间
+
+本征分解直接返回带原始物理空间身份的 Ket：
+
+```python
+system = electron & nucleus
+energies, states = hb.eigh(MHz(H_mhz), space=system)
+Q = states[0] @ dag(states[0]) + states[1] @ dag(states[1])
+omega_rot = 1.7
+frame = hb.identity(system) - Q + hb.harmonic(-omega_rot) * Q
+H_rot = MHz(H_mhz) - omega_rot * Q
+
+complex_values, right_states = hb.eig(Sp + .2j * Sz)
+```
+
+这里分解的是 H/ħ，本征值单位为 rad/µs。`eigh()` 返回两个元组：升序实本征值与归一化本征态。厄米性按所选精度数值验证；容许的舍入缺陷使用厄米部分，并对原输入检查残差。独立张量和及严格不变分块复用局域分解，本征态保留乘积结构或紧凑支撑。未解析的局域表达式需要 `space=`；非自映射不能作普通本征分解，含时算符应先用 `at_time()` 冻结。
+
+本征态相位以及简并子空间内部的基底都不唯一。选择整个本征子空间后求外积和，其投影不依赖这些基底选择；如何按重叠识别物理支路由实验代码决定。数值接近的本征值不会自动合并成严格简并。`eig()` 返回按实部、虚部排序的复本征值和归一化右本征态；非正规或不可对角化算符的结果不保证正交或线性无关，小后向残差也不保证病态问题的前向误差很小。当前提供完整谱，不提供部分谱或广义本征问题；缺少可利用结构的大型稠密问题可能超出准备预算。
+
 ## 自发跃迁：主方程与单条轨迹
 
 若电子和核分别发生独立跃迁，取 $L_e=\sqrt{\gamma_e}|e_0\rangle\langle e_1|$、$L_n=\sqrt{\gamma_n}|n_0\rangle\langle n_1|$：
@@ -148,7 +200,17 @@ H_drive_mhz = Omega * exp(-((t - t0) / sigma)**2 / 2) * cos(omega * t + phi) * S
 psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(500), start=ns(100))
 ```
 
-原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。`start=` 指定绝对时间，`breakpoints=` 指定已知不连续点，`max_step=` 用于解析短脉冲或快速变化的包络。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
+原生 CPU 和 CUDA 直接在积分器中求值这些系数。`time_coefficient(f)` 可在 CPU 或 QuTiP 上执行 Python 回调；CUDA 会明确报错。Native 分段表达式直接提供可分析的断点：
+
+```python
+pulse = hb.piecewise((.20, .24, 1.5), (.24, .30, .7 * hb.cos(omega * hb.t)))
+pulsed = coherent(MHz(H_mhz + pulse * Sx))
+psi_pulsed = evolve(psi0, pulsed, .4, start=.1)
+```
+
+每个三元组是 `(start, end, value)`，区间为绝对时间的左闭右开 `start <= t < end`，单位 µs。端点必须有限且满足 `start < end`；输入次序任意，可相邻但不能重叠。区间外及间隙使用 `default=0`。分段值与默认值均可为数值或 Scalar，其中 `t` 始终是原绝对时间，进入新段不会重置载波相位。普通加乘保留组合断点和各段的常量、有限谐波结构，无需为上例重复传 `breakpoints` 或按脉宽设置 `max_step`。
+
+`start=` 仍描述物理起点，`rtol=`/`atol=` 描述精度要求，`max_step=` 是可选高级控制。对于不透明回调，仍需通过 `breakpoints=` 提供已知突变，并按需限制步长；框架不能自动发现隐藏的全部突变或快速变化。原生内部时间分段保持同一个随机生存过程和通道顺序。两种精度各有默认容差，时间和标量相位始终用双精度；小失谐、极小概率或严格容差宜使用 FP64。
 
 模型首次计算时自动准备，后续复用结构证明和数值准备。原生执行将严格可达坐标
 与局域张量作用结合，Ket 和算符可以在多次调用之间保留紧凑 Runtime 数组。
@@ -184,7 +246,7 @@ from hilbera import Instrument, density, instrument_map, measure, measurement_ou
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
-joint = (hb.joint(e0, vacuum) + hb.joint(e1, photon)) / sqrt(2)
+joint = hb.normalize(hb.joint(e0, vacuum) + hb.joint(e1, photon))
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
@@ -209,6 +271,24 @@ recovered = solve(wait, rho_after_wait)
 ```
 
 复合映射按顺序作用，`trace(rho_after_wait)` 仍为 $1/2$。解方程 $\mathrm{wait}(X)=\rho_{\rm after}$ 可以恢复衰减前的带权算符。`solve(E, rhs)` 要求映射在完整数学定义域上为方形且可逆；右端只有部分非零坐标不会缩小这个定义域。若需显式选择结果的执行环境，可用 `apply(E, rho, precision="fp64")`。各阶段显式指定的设置仍然有效。
+
+### 用普通线性方程表示重复尝试
+
+设 R 是失败重启映射，A 是接受映射。在级数收敛时，最终接受态为 $A\sum_{n\geq0}R^n\rho=A(I-R)^{-1}\rho$。直接使用实际算符映射恒等及通用求解：
+
+```python
+retry = .25 * hb.kraus_map(Sp + Sm)
+accept = .75 * hb.identity_map(electron)
+retry_input = .2 * hb.density(e1)
+accumulated = hb.solve(hb.identity_map(electron) - retry, retry_input,
+                       rtol=1e-9, atol=0)
+accepted = accept @ accumulated
+accepted_weight = hb.trace(accepted).real  # 0.2，保留输入权重
+```
+
+此处 R 是幺正通道的四分之一，级数在完整算符空间收敛。Native `solve` 自动选择局域逆、包括单向耦合在内的稀疏分块、经过证明的矩阵无关迭代或有界稠密分解，并复用准备。矩阵无关路径须先取得完整域上的收缩证明；仅对一个右端迭代收敛不能证明映射可逆。未激活的奇异块仍会报错，不支持的大问题明确拒绝，不静默使用伪逆。一般张量映射和的逆也不一定可分解。
+
+`solve(..., rtol=None, atol=None)` 的默认相对容差为 FP64 的 `1e-9`、FP32 的 `3e-5`，绝对容差默认零，避免极小分支权重被默认绝对误差掩盖。这些参数用于残差和迭代检查；残差、解误差、剩余失败概率是不同量，联系它们需要条件性或可证明收缩界。`solve` 不归一化结果，也不一般性保证正性；证明逆映射保持正性时才传递密度证据。算法边界及首次、复用和内存实测见[数学完整性研究](docs/mathematical-completeness-study.cn.md)。
 
 `matrix(read_then_wait, space=joint.space)` 导出一个 $4 \times 16$ 的 NumPy 数组。四维输入空间上的全部算符按列堆叠后有 16 个坐标，二维电子输出空间上的算符有 4 个坐标。直接用 `@` 作用不需要构造这个矩阵。反过来，`hb.operator_map(entries, source=joint.space, target=electron)` 可以导入覆盖完整输入、输出算符空间的超算符坐标。先作用于一个具有特殊支撑的输入，不会改变该映射以后的 `matrix(E)`、`solve(E, rhs)` 或其他输入的作用。
 
