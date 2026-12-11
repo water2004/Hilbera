@@ -97,6 +97,23 @@ struct SparseFactorization {
     double reciprocal_condition_estimate = 0;
 };
 
+// Unitary Schur coordinates are numerical data, not a diagonalizability or
+// exact spectral-separation proof. The same objects serve structured equations
+// and matrix functions. No Runtime or preparation cache is owned here.
+struct SchurDecomposition {
+    Array triangular, vectors;
+    std::size_t dimension = 0, bytes = 0;
+    double relative_residual = 0, orthogonality_error = 0;
+};
+
+// Complete-domain AX+XB factorization. RHS columns are column-stacked m-by-n
+// matrices. A low-rank RHS does not assert that the solution has that rank.
+struct SylvesterFactorization {
+    std::shared_ptr<void> storage;
+    std::size_t rows = 0, cols = 0, bytes = 0;
+    double reciprocal_condition_estimate = 0;
+};
+
 struct SparseArray {
     std::shared_ptr<void> storage;
     std::size_t rows, cols, entries;
@@ -105,6 +122,15 @@ struct SparseArray {
 
 struct Eigenbasis {
     Array values, vectors;
+};
+
+// Numerical inertia of a Hermitian matrix minus a real shift. available=false
+// means that factorization, resources or validation could not establish it.
+// This is selected-precision numerical evidence, never an exact sign proof.
+struct HermitianInertia {
+    bool available=false;
+    std::size_t negative=0, factor_nonzeros=0, bytes=0;
+    double relative_factor_residual=0, perturbation_bound=0;
 };
 
 enum class DecayPart { stationary, remaining, lost };
@@ -227,6 +253,17 @@ public:
     }
     virtual Factorization factor(const Array& a) = 0;
     virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
+    virtual bool supports_schur() const noexcept { return false; }
+    virtual SchurDecomposition schur(const Array&) {
+        throw std::runtime_error("Schur decomposition is unavailable on this Runtime");
+    }
+    virtual bool supports_sylvester() const noexcept { return false; }
+    virtual SylvesterFactorization sylvester_factor(const Array&, const Array&) {
+        throw std::runtime_error("Sylvester factorization is unavailable on this Runtime");
+    }
+    virtual Array sylvester_solve(const SylvesterFactorization&, const Array&) {
+        throw std::runtime_error("Sylvester solve is unavailable on this Runtime");
+    }
     virtual bool supports_sparse_factor() const noexcept { return false; }
     // Input is canonical host CSR, as supplied by the existing exact support
     // assembly. Providers may convert to CSC internally. A declined resource
@@ -240,6 +277,11 @@ public:
     }
     // An empty basis means that general eigenvectors are not available from
     // this library or that the decomposition failed to converge.
+    virtual bool supports_hermitian_inertia() const noexcept { return false; }
+    virtual HermitianInertia hermitian_inertia(std::size_t,const std::vector<Index>&,
+        const std::vector<Index>&,const std::vector<Complex>&,double,std::size_t) {
+        throw std::runtime_error("Hermitian inertia is unavailable on this Runtime");
+    }
     virtual std::size_t eigenbasis_limit() const noexcept { return 0; }
     virtual Eigenbasis eigenbasis(const Array&) { return {}; }
     // Complete numerical eigenpairs for the public eig/eigh operations.

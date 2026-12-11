@@ -1,6 +1,8 @@
 #include "csr_bound.hpp"
 #include "cpu_linalg.hpp"
+#include "cpu_spectral_inertia.hpp"
 #include "cpu_sparse_linalg.hpp"
+#include "cpu_schur.hpp"
 #include "host_blas.hpp"
 #include "scalar.hpp"
 
@@ -749,6 +751,38 @@ public:
         return out;
     }
 
+    bool supports_schur() const noexcept override { return true; }
+
+    SchurDecomposition schur(const Array& a) override {
+        require(a.rows == a.cols && a.rows, "Schur decomposition requires a nonempty square matrix");
+        Array triangular{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
+        Array vectors{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
+        const auto diagnostics = cpu_detail::schur_decomposition(input(a), a.rows, data<C>(triangular), data<C>(vectors));
+        return {std::move(triangular), std::move(vectors), a.rows,
+                2*a.size()*sizeof(C), diagnostics.first, diagnostics.second};
+    }
+
+    bool supports_sylvester() const noexcept override { return true; }
+
+    SylvesterFactorization sylvester_factor(const Array& a, const Array& b) override {
+        require(a.rows == a.cols && b.rows == b.cols && a.rows && b.rows,
+                "Sylvester coefficients must be nonempty square matrices");
+        const int power = cpu_detail::sylvester_scale(input(a), a.size(), input(b), b.size());
+        Array scaled_a{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, a.size()), a.rows, a.cols};
+        Array scaled_b{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, b.size()), b.rows, b.cols};
+        cpu_detail::scaled_copy(input(a), a.size(), power, data<C>(scaled_a));
+        cpu_detail::scaled_copy(input(b), b.size(), power, data<C>(scaled_b));
+        const auto left = schur(scaled_a), right = schur(scaled_b);
+        return cpu_detail::factor_sylvester(scaled_a, input(scaled_a), scaled_b, input(scaled_b), left, right,
+            input(left.triangular), input(left.vectors), input(right.triangular), input(right.vectors), power);
+    }
+
+    Array sylvester_solve(const SylvesterFactorization& factorization, const Array& rhs) override {
+        Array out{std::make_shared<Storage>(std::in_place_type<std::vector<C>>, rhs.size()), rhs.rows, rhs.cols};
+        cpu_detail::solve_sylvester(factorization, input(rhs), rhs.rows, rhs.cols, data<C>(out));
+        return out;
+    }
+
     bool supports_sparse_factor() const noexcept override { return true; }
 
     SparseFactorization sparse_factor(std::size_t rows, const std::vector<Index>& offsets,
@@ -763,6 +797,14 @@ public:
         const std::shared_lock lock(host_blas::thread_limit);
         cpu_detail::solve_sparse_lu<Real>(factorization,input(rhs),rhs.rows,rhs.cols,data<C>(out));
         return out;
+    }
+
+    bool supports_hermitian_inertia() const noexcept override { return true; }
+
+    HermitianInertia hermitian_inertia(std::size_t rows,const std::vector<Index>& offsets,
+        const std::vector<Index>& columns,const std::vector<Complex>& values,
+        double shift,std::size_t byte_budget) override {
+        return cpu_detail::sparse_hermitian_inertia(fp32,rows,offsets,columns,values,shift,byte_budget);
     }
 
     std::size_t eigenbasis_limit() const noexcept override {

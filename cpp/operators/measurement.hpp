@@ -8,6 +8,8 @@ namespace hb {
 
 // Each column represents one vectorized active block. The caller holds runtime.mutex.
 Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& state);
+Array bilateral_columns(Runtime& runtime, const OperatorAction& left, const OperatorAction& adjoint_right,
+                        const Array& state);
 Array kraus_action(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& rho);
 // Shared outcome selection for every exact state representation. Caller holds
 // runtime.mutex; preparing or checking probabilities consumes no random draw.

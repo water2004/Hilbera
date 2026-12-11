@@ -62,6 +62,18 @@ NB_MODULE(_core, module) {
         .def_ro("dimension", &SparseFactorization::dimension)
         .def_ro("bytes", &SparseFactorization::bytes)
         .def_ro("reciprocal_condition_estimate", &SparseFactorization::reciprocal_condition_estimate);
+    nb::class_<SchurDecomposition>(module, "SchurDecomposition")
+        .def_ro("triangular", &SchurDecomposition::triangular)
+        .def_ro("vectors", &SchurDecomposition::vectors)
+        .def_ro("dimension", &SchurDecomposition::dimension)
+        .def_ro("bytes", &SchurDecomposition::bytes)
+        .def_ro("relative_residual", &SchurDecomposition::relative_residual)
+        .def_ro("orthogonality_error", &SchurDecomposition::orthogonality_error);
+    nb::class_<SylvesterFactorization>(module, "SylvesterFactorization")
+        .def_ro("rows", &SylvesterFactorization::rows)
+        .def_ro("cols", &SylvesterFactorization::cols)
+        .def_ro("bytes", &SylvesterFactorization::bytes)
+        .def_ro("reciprocal_condition_estimate", &SylvesterFactorization::reciprocal_condition_estimate);
     nb::class_<SparseArray>(module, "SparseArray");
     nb::enum_<Op>(module, "ScalarOp")
         .value("const", Op::constant)
@@ -225,6 +237,17 @@ NB_MODULE(_core, module) {
         }, nogil())
         .def("solve", [](Runtime& r, const Factorization& lu, const Array& b) {
             std::lock_guard lock(r.mutex); return r.solve(lu, b);
+        }, nogil())
+        .def_prop_ro("supports_schur", &Runtime::supports_schur)
+        .def("schur", [](Runtime& r, const Array& a) {
+            std::lock_guard lock(r.mutex); return r.schur(a);
+        }, nogil())
+        .def_prop_ro("supports_sylvester", &Runtime::supports_sylvester)
+        .def("sylvester_factor", [](Runtime& r, const Array& a, const Array& b) {
+            std::lock_guard lock(r.mutex); return r.sylvester_factor(a, b);
+        }, nogil())
+        .def("sylvester_solve", [](Runtime& r, const SylvesterFactorization& factor, const Array& rhs) {
+            std::lock_guard lock(r.mutex); return r.sylvester_solve(factor, rhs);
         }, nogil())
         .def_prop_ro("supports_sparse_factor", &Runtime::supports_sparse_factor)
         .def("sparse_factor", [](Runtime& r, std::size_t rows, const std::vector<Index>& offsets,

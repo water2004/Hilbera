@@ -19,4 +19,16 @@ struct MapTensorFactor {
 // factor was proved within the analysis budget, not that none exists.
 std::shared_ptr<const MapTensorFactor> map_tensor_factor(const algebra::MapPtr&);
 
+// Complete action on End(source): sum coefficient * left * X * right.
+// Right multiplication is written without an implicit conjugation. Kraus
+// amplitudes, compositions and tensor extensions use this same proof.
+struct BilateralTerm { algebra::Expr coefficient, left, right; };
+struct BilateralView {
+    algebra::Space source, target;
+    std::vector<BilateralTerm> terms;
+};
+struct SylvesterForm { algebra::Expr left, right; };
+std::shared_ptr<const BilateralView> map_bilateral_action(const algebra::MapPtr&);
+std::shared_ptr<const SylvesterForm> map_sylvester_form(const algebra::MapPtr&);
+
 } // namespace hb::structure

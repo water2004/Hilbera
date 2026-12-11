@@ -56,11 +56,11 @@ class MapTensorReader {
             return {bind_map(combine_map(kind,a,b),source,target),spectator};
         }
         if(map->source!=map->target)return {map};
-        if(kind=="kraus") {
+        if(kind=="kraus" || kind=="bilateral") {
             for(const auto& amplitude:map->amplitudes)if(amplitude->has_callback)return {map};
             budget.spend(map->amplitudes.size());
             if(auto terms=local_terms(map->source,{},map->amplitudes)) {
-                auto local=make_map("kraus",{},terms->space,terms->space,terms->channels,
+                auto local=make_map(kind,{},terms->space,terms->space,terms->channels,
                                     {},0,{},{},1.,map->selection);
                 return {bind_map(local,terms->space),tensor_quotient(map->source,terms->space)};
             }

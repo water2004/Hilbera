@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 
 from . import _core
 from .algebra.expression import OPEN, number, wrap_expression
-from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, from_native, from_node
+from .algebra.linear import Operator, Scalar, SpaceError, _Linear, _scalar, dag, from_native, from_node
 from .algebra.placement import ContextRequired, place_square, resolve_ambient
 from .algebra.spaces import Space, require_space, wrap_space
 from .dynamics.backend import Backend
@@ -106,6 +106,8 @@ def _map_terms(native, *, bound=False):
     if kind == "kraus":
         terms = tuple(from_node(wrap_expression(expr)) for expr in native.amplitudes)
         return (terms, None) if bound else terms
+    if kind == "bilateral":
+        return tuple(from_node(wrap_expression(expr)) for expr in native.amplitudes)
     if kind == "instrument":
         instrument = wrap_instrument(native.instrument)
         return instrument, instrument._labels[native.outcome]
@@ -132,7 +134,7 @@ class OperatorMap:
             children = tuple(child._native for child in terms)
         elif kind == "scale":
             children, coefficient = (terms[0]._native,), terms[1]
-        elif kind == "kraus":
+        elif kind in ("kraus", "bilateral"):
             amplitudes = tuple(term._expression._native for term in terms)
         elif kind == "instrument":
             instrument = terms[0]._native
@@ -321,9 +323,34 @@ def _layout(endpoint: Space) -> DensityCoordinates:
     raise TypeError("map endpoints must be a Hilbert Space")
 
 
-def operator_map(entries: ArrayLike, *, source: Space,
-                 target: Space | None = None) -> OperatorMap:
-    """Import a matrix acting on column-stacked operators. The default target is the source."""
+def operator_map(entries: ArrayLike | None = None, *, source: Space | None = None,
+                 target: Space | None = None, left: _Linear | Number | None = None,
+                 right: _Linear | Number | None = None) -> OperatorMap:
+    """Construct a linear map on complete operator spaces.
+
+    ``operator_map(entries, source=H)`` imports column-stacked coordinates.
+    ``operator_map(left=A, right=B)`` represents ``X -> A @ X @ B``;
+    an omitted factor is identity. There is no implicit adjoint on ``right``.
+    Physical endpoints are inferred from the factors or declared with
+    ``source`` and ``target``. A rectangular left factor requires a matching
+    right factor so that the result is an endomorphism of the target space.
+    """
+    if left is not None or right is not None:
+        if entries is not None:
+            raise TypeError("operator_map accepts either coordinates or left/right factors")
+        factors = []
+        for value in (left, right):
+            if value is None:
+                value = _scalar(1)
+            elif not isinstance(value, _Linear):
+                value = _scalar(value) if isinstance(value, Number) else NotImplemented
+                if value is NotImplemented:
+                    raise TypeError("left/right factors must be Hilbert linear maps or finite scalars")
+            factors.append(value)
+        return OperatorMap._from_terms("bilateral", (factors[0], dag(factors[1])),
+                                       source=source, target=target)
+    if entries is None:
+        raise TypeError("operator_map requires coordinates or a left/right factor")
     source = _layout(source)
     target = source if target is None else _layout(target)
     data = frozen_matrix(entries, (target.dim, source.dim))

@@ -27,5 +27,8 @@ struct OperatorTerm { Expr coefficient, action; };
 using OperatorTerms = std::vector<OperatorTerm>;
 OperatorTerms operator_terms(const Expr& expression, bool separate_summands = false, bool separate_time = true);
 std::vector<Expr> linear_summands(const Expr& expression);
+// Exact immutable expression equality within a bounded traversal. Numerical
+// proximity and separately computed resident values are not equality proofs.
+bool equal_expression(const Expr&, const Expr&, algebra::ProofBudget&);
 
 } // namespace hb::structure

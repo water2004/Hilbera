@@ -152,5 +152,9 @@ void bind_algebra_models(nb::module_& module) {
         auto factor=structure::map_tensor_factor(map);
         return factor ? factor->factored : MapPtr{};
     },nogil());
+    module.def("map_sylvester_form",[](const MapPtr& map) {
+        auto form=structure::map_sylvester_form(map);
+        return form ? std::vector<Expr>{form->left,form->right} : std::vector<Expr>{};
+    },nogil());
 }
 } // namespace hb::bindings

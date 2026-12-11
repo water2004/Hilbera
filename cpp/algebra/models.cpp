@@ -28,7 +28,7 @@ Hint source_hint(const MapPtr& map) {
     const auto& kind = map->kind;
     if (kind == "scale") return source_hint(map->children[0]);
     if (kind == "evolution") return {dynamics_space(map->interval->model), false};
-    if (kind == "kraus") return {kraus_source(map->amplitudes), false};
+    if (kind == "kraus" || kind == "bilateral") return {kraus_source(map->amplitudes), false};
     if (kind == "instrument") return {map->instrument->source.is_empty() ? kraus_source(instrument_terms(map->instrument)) : map->instrument->source, false};
     if (kind == "compose") {
         auto hint = source_hint(map->children[1]);
@@ -57,7 +57,7 @@ std::optional<std::pair<Space,Space>> declared_endpoints(const MapPtr& map) {
     if (!map->target.is_empty()) return {};
     if (map->kind == "scale") return declared_endpoints(map->children[0]);
     std::pair<Space,Space> result;
-    if (map->kind == "kraus") result = kraus_endpoints(map->amplitudes);
+    if (map->kind == "kraus" || map->kind == "bilateral") result = kraus_endpoints(map->amplitudes);
     else if (map->kind == "instrument") result = {map->instrument->source,map->instrument->target};
     else return {};
     return result.first.is_empty() ? std::optional<std::pair<Space,Space>>{} : result;
@@ -119,18 +119,18 @@ MapPtr bind_impl(const MapPtr& map,const Space& source,const Space& target) {
         out->coordinates=map->coordinates;out->selection=map->selection;
         return out;
     }
-    if (kind == "kraus" || kind == "instrument") {
+    if (kind == "kraus" || kind == "bilateral" || kind == "instrument") {
         const auto declared=map->target.is_empty() ? target : map->target;
         if (!target.is_empty() && target != declared) throw AlgebraError("requested target conflicts with the map's declared target");
         std::vector<Expr> amplitudes;
         Space output;
-        if (kind == "kraus") {
+        if (kind == "kraus" || kind == "bilateral") {
             amplitudes=place_group(map->amplitudes,source,declared);output=amplitudes.front()->target;
         } else {
             const auto instrument=bind_instrument(map->instrument,source,declared);
             amplitudes=instrument->groups[map->outcome];output=instrument->target;
         }
-        auto out=result_map("kraus",source,output);
+        auto out=result_map(kind == "bilateral" ? "bilateral" : "kraus",source,output);
         out->amplitudes=std::move(amplitudes);out->selection=map->selection;
         return out;
     }
@@ -295,6 +295,7 @@ MapPtr make_map(std::string kind,std::vector<MapPtr> children,Space source,Space
     out->coordinates=std::move(coordinates);out->coefficient=coefficient;out->selection=std::move(selection);out->id=next_model_id();
     if(out->kind=="instrument" && (!out->instrument || out->outcome>=out->instrument->groups.size()))throw std::invalid_argument("instrument outcome is outside the ordered group table");
     if(out->kind=="kraus" && out->amplitudes.empty())throw std::invalid_argument("a Kraus group needs at least one operator");
+    if(out->kind=="bilateral" && out->amplitudes.size()!=2)throw std::invalid_argument("a bilateral map needs its left factor and adjoint right factor");
     return out;
 }
 MapPtr combine_map(const std::string& kind,const MapPtr& a,const MapPtr& b) {

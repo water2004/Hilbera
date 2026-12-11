@@ -125,6 +125,7 @@ void bind_execution(nb::module_& module) {
             out["matrices"]=info.matrices;out["factors"]=info.factors;
             out["byte_limit"]=info.byte_limit;out["entry_limit"]=info.entry_limit;
             out["factorizations"]=info.factorizations;
+            out["sylvester_factors"]=info.sylvester_factors;
             nb::dict builds;for(const auto& item:info.materializations)builds[nb::str(item.first.c_str())]=item.second;
             out["materializations"]=builds;return out;
         })

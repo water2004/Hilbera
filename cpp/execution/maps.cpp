@@ -3,6 +3,8 @@
 #include "structure/map_analysis.hpp"
 #include "execution/density_plan.hpp"
 #include "execution/products.hpp"
+#include "execution/contractions.hpp"
+#include "structure/outer_products.hpp"
 #include "execution/operations.hpp"
 #include "algebra/placement.hpp"
 #include "operators/measurement.hpp"
@@ -10,6 +12,7 @@
 #include "structure/sparse.hpp"
 #include "propagation/linear_solve.hpp"
 #include "runtime/runtime_ops.hpp"
+#include "runtime/orthogonalization.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -178,8 +181,10 @@ class SparseMapReader {
             for(std::size_t p=0;p<map.coordinates->values.size();++p)if(map.coordinates->values[p]!=Complex{}) {
                 result.emplace(algebra::Coordinate{p%rows,p/rows},map.coordinates->values[p]);budget.storage(result.size());
             }
-        } else if(kind=="kraus") {
-            for(const auto& amplitude:map.amplitudes) {
+        } else if(kind=="kraus" || kind=="bilateral") {
+            const auto count=kind=="bilateral" ? std::size_t(1) : map.amplitudes.size();
+            for(std::size_t term=0;term<count;++term) {
+                const auto& amplitude=map.amplitudes[term];
                 auto entries=structure::sparse_coordinates(amplitude,[&](const Expr& e){return plan.output->scalar(e);},budget);
                 if(!entries)throw algebra::Unproved("opaque Kraus amplitude");
                 // Numerical cancellation cannot prove a missing edge. Use
@@ -188,9 +193,18 @@ class SparseMapReader {
                 const auto support=structure::expression_support(amplitude,budget.entries);
                 if(support->unknown)throw algebra::Unproved("Kraus support exceeds proof budget");
                 for(const auto& key:support->entries)entries->try_emplace(key,0.);
-                if(entries->size()&&entries->size()>budget.entries/entries->size())throw algebra::Unproved("Kraus map coordinates exceed budget");
-                budget.spend(entries->size()*entries->size());
-                for(const auto& [ij,a]:*entries)for(const auto& [kl,b]:*entries) {
+                std::optional<structure::SparseEntries> right;
+                if(kind=="bilateral") {
+                    right=structure::sparse_coordinates(map.amplitudes[1],[&](const Expr& e){return plan.output->scalar(e);},budget);
+                    if(!right)throw algebra::Unproved("opaque bilateral right factor");
+                    auto support_right=structure::expression_support(map.amplitudes[1],budget.entries);
+                    if(support_right->unknown)throw algebra::Unproved("bilateral right support exceeds proof budget");
+                    for(const auto& key:support_right->entries)right->try_emplace(key,0.);
+                }
+                const auto& right_entries=right ? *right : *entries;
+                if(entries->size()&&right_entries.size()>budget.entries/entries->size())throw algebra::Unproved("bilateral map coordinates exceed budget");
+                budget.spend(entries->size()*right_entries.size());
+                for(const auto& [ij,a]:*entries)for(const auto& [kl,b]:right_entries) {
                     const algebra::Coordinate key{ij.first+out*kl.first,ij.second+in*kl.second};
                     auto value=a*std::conj(b);auto found=result.find(key);
                     if(found!=result.end())value+=found->second;
@@ -335,6 +349,7 @@ struct MapStorage {
         std::string key;std::weak_ptr<const algebra::Map> map;
         std::vector<std::weak_ptr<Context>> environments;
         std::optional<Array> matrix;std::optional<Factorization> factor;
+        std::optional<SylvesterFactorization> sylvester;
         std::shared_ptr<SparseLinearSolve> structured;
         std::shared_ptr<const MapInverseCertificate> certificate;
         bool certificate_checked=false,iterative=false;
@@ -449,7 +464,7 @@ MapCacheInfo map_cache_info(Context& context) {
     MapCacheInfo out;out.bytes=pool.bytes;out.entries=pool.entries.size();
     out.byte_limit=pool.byte_limit;out.entry_limit=pool.entry_limit;
     out.factorizations=pool.factorizations;out.materializations=pool.materializations;
-    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor)||bool(entry.structured);}
+    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor)||bool(entry.structured)||bool(entry.sylvester);out.sylvester_factors+=bool(entry.sylvester);}
     return out;
 }
 void map_cache_limits(Context& context,std::size_t bytes,std::size_t entries) {
@@ -501,7 +516,7 @@ std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,co
             if(kind=="evolution"&&map->interval->duration) {
                 for(const auto* group:{&map->interval->model->coherent,&map->interval->model->collapse})for(const auto& expr:*group){append(actual,storage_info(expr).owners);plan->has_callback=plan->has_callback||expr->has_callback;}
                 plan->contains_evolution=true;
-            } else if(kind=="kraus")for(const auto& amplitude:map->amplitudes){auto info=storage_info(amplitude);append(actual,info.owners);plan->single_history=plan->single_history||info.single_history;}
+            } else if(kind=="kraus" || kind=="bilateral")for(const auto& amplitude:map->amplitudes){auto info=storage_info(amplitude);append(actual,info.owners);plan->single_history=plan->single_history||info.single_history;plan->has_callback=plan->has_callback||amplitude->has_callback;}
             plan->output=resolve(actual,map->selection);
         }
         plan->single_history=plan->single_history||plan->output->runtime->fp32;
@@ -564,6 +579,16 @@ Expr MapPlan::apply(const Expr& input) {
         auto data=output->resident(input);auto proof=structure::kraus_relation(map->amplitudes,structure::expression_support(input));
         return output->buffer(output->kraus(map->amplitudes,data),map->target,map->target,false,false,single_history,proof);
     }
+    if(kind=="bilateral") {
+        ContextTransaction transaction(*output,map->amplitudes,{},input);
+        auto intermediate=algebra::make_expression("compose",{map->amplitudes[0],input},map->source,map->target);
+        auto expression=algebra::make_expression("compose",{intermediate,algebra::adjoint_expression(map->amplitudes[1])},map->target,map->target);
+        if(auto view=product_terms(expression);view&&view->groups.size()>1&&view->profitable(false))
+            return resident_products(*output,*view);
+        if(auto outer=structure::outer_products(expression);outer&&outer->profitable())
+            return resident_outer(*output,*outer);
+        return output->buffer(output->resident(expression),map->target,map->target,false,false,single_history,structure::expression_support(expression));
+    }
     auto state=output->dense(input);auto n=map->source.numeric_dim();
     auto result=columns(state.view(checked_area(n,n),1),output);
     return output->buffer(Resident(result.view(map->target.numeric_dim(),map->target.numeric_dim())),map->target,map->target,false,false,single_history);
@@ -601,6 +626,11 @@ Array MapPlan::columns(const Array& input,std::shared_ptr<Context> owner) {
     if(kind=="kraus") {
         std::vector<OperatorAction> actions;for(const auto& expr:map->amplitudes)actions.push_back(output->action(expr,map->source.numeric_dim()*values.cols));
         return kraus_columns(rt,actions,values);
+    }
+    if(kind=="bilateral") {
+        auto left=output->action(map->amplitudes[0],map->source.numeric_dim()*values.cols);
+        auto right=output->action(map->amplitudes[1],map->source.numeric_dim()*values.cols);
+        return bilateral_columns(rt,left,right,values);
     }
     throw std::invalid_argument("unknown native operator map execution kind");
 }
@@ -696,8 +726,20 @@ Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,c
         auto evaluated=columns(result,output);auto value=import_array(output,owner,input);
         auto& rt=*output->runtime;std::lock_guard lock(rt.mutex);
         auto residual=runtime_ops::combination(rt,{value,evaluated},{1.,-1.});
-        const auto error=rt.max_abs(residual),scale=rt.max_abs(value);
         const auto rtol=options.rtol.value_or(rt.fp32?3e-5:1e-9),atol=options.atol.value_or(0.);
+        if(homogeneous&&!has_callback&&!requires_adapter&&structure::map_sylvester_form(map)) {
+            // Matrix-equation error is Frobenius error. Check every independent
+            // RHS, so a large column cannot mask a tiny column's failure.
+            Array scratch;
+            for(std::size_t j=0;j<value.cols;++j) {
+                const auto error=runtime_ops::balanced_norm(rt,residual.view(residual.rows,1,j*residual.rows),scratch);
+                const auto scale=runtime_ops::balanced_norm(rt,value.view(value.rows,1,j*value.rows),scratch);
+                if(!std::isfinite(error)||!std::isfinite(scale)||error>static_cast<long double>(rtol)*scale+atol)
+                    throw std::runtime_error("linear solve cannot meet the original Sylvester equation Frobenius residual tolerance in the selected precision");
+            }
+            return result;
+        }
+        const auto error=rt.max_abs(residual),scale=rt.max_abs(value);
         if(!std::isfinite(error)||!std::isfinite(scale)||
            error>static_cast<long double>(rtol)*scale+atol)
             throw std::runtime_error("linear solve cannot meet the original map residual tolerance in the selected precision; use higher precision or a better-conditioned map");
@@ -730,12 +772,33 @@ Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner
         std::lock_guard lock(rt.mutex);
         return ungrouped_density(output->runtime,solved,map->source,map->input_axes,value.cols);
     }
-    std::optional<Factorization> factor;std::shared_ptr<SparseLinearSolve> structured;bool iterative=false;
-    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;structured=entry->structured;iterative=entry->iterative;}}
+    std::optional<Factorization> factor;std::optional<SylvesterFactorization> sylvester;
+    std::shared_ptr<SparseLinearSolve> structured;bool iterative=false;
+    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;sylvester=entry->sylvester;structured=entry->structured;iterative=entry->iterative;}}
+    if(sylvester){verify=true;std::lock_guard lock(rt.mutex);return rt.sylvester_solve(*sylvester,value);}
     if(structured){verify=true;std::lock_guard lock(rt.mutex);return structured->solve(rt,value,rtol,atol);}
     if(iterative)if(auto certificate=inverse_certificate(*this)) {
         verify=true;
         return solve_certified(*this,*certificate,value,rtol,atol);
+    }
+    // A complete bilateral proof, not an observed RHS support, establishes
+    // AX+XB. GEES/TRSYL then work with two Hilbert matrices rather than d^4
+    // coefficients. The numerical factor checks the full Sylvester operator
+    // and its adjoint; every solve still passes the original staged action.
+    const auto dimension=map->source.numeric_dim();
+    constexpr std::size_t sylvester_budget=256u<<20;
+    const auto scalar_bytes=rt.fp32?8u:16u;
+    if(!factor&&homogeneous&&!has_callback&&!requires_adapter&&rt.supports_sylvester()&&dimension>=4&&
+       from<=sylvester_budget/(8u*scalar_bytes)) {
+        if(auto equation=structure::map_sylvester_form(map)) {
+            ContextTransaction transaction(*output,{equation->left,equation->right});
+            auto a=output->dense(equation->left),b=output->dense(equation->right);
+            sylvester=rt.sylvester_factor(a,b);verify=true;
+            auto& pool=cache(*output);++pool.factorizations;
+            auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
+            entry.sylvester=sylvester;entry.bytes+=sylvester->bytes;pool.put(std::move(entry));
+            return rt.sylvester_solve(*sylvester,value);
+        }
     }
     if(!factor&&from>=64&&homogeneous&&!has_callback&&!requires_adapter) {
         try {

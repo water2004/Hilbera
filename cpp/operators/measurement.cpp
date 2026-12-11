@@ -98,7 +98,8 @@ std::size_t sample_outcome(Runtime& runtime, const std::vector<double>& weights,
     return index == weights.size() ? last : index;
 }
 
-Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& state) {
+static Array sandwich_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& state,
+                              const OperatorAction* different_right=nullptr) {
     if (kraus.empty() || !kraus.front().rows() || !kraus.front().cols())
         throw std::invalid_argument("a Kraus group cannot be empty");
     const auto n = kraus.front().cols(), d = kraus.front().rows();
@@ -108,6 +109,8 @@ Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, 
     for (const auto& k : kraus)
         if (k.cols() != n || k.rows() != d)
             throw std::invalid_argument("incompatible local Kraus shapes");
+    if(different_right && (different_right->cols()!=n || different_right->rows()!=d || kraus.size()!=1))
+        throw std::invalid_argument("bilateral factors must have matching physical matrix shapes");
 
     const auto count = state.cols;
     extent(in_stride, count);
@@ -124,8 +127,9 @@ Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, 
         auto left = runtime_ops::scratch_view(runtime, left_storage, d, n * batch);
         for (std::size_t i = 0; i < kraus.size(); ++i) {
             const auto& k = kraus[i];
+            const auto& right_action=different_right ? *different_right : k;
             k.apply(runtime, left, rho, false, scratch);
-            if (const auto* matrix = k.dense()) {
+            if (const auto* matrix = right_action.dense()) {
                 auto planes = target.view(d, d);
                 runtime.gemm_batch(planes, left.view(d, n), *matrix, false, true, 1, i ? 1 : 0,
                                    batch, out_stride, left_stride, 0);
@@ -136,13 +140,21 @@ Array kraus_columns(Runtime& runtime, const std::vector<OperatorAction>& kraus, 
             auto adjoint = runtime_ops::scratch_view(runtime, adjoint_storage, n, d * batch);
             runtime_ops::transpose_view(runtime, adjoint, left, d, true);
             auto right = runtime_ops::scratch_view(runtime, right_storage, d, d * batch);
-            k.apply(runtime, right, adjoint, false, scratch);
+            right_action.apply(runtime, right, adjoint, false, scratch);
             auto term = i ? runtime_ops::scratch_view(runtime, contribution_storage, d, d * batch) : target;
             runtime_ops::transpose_view(runtime, term, right, d * batch, true);
             if (i) runtime.linear(target, {target, term}, {1, 1});
         }
     }
     return result;
+}
+
+Array kraus_columns(Runtime& runtime,const std::vector<OperatorAction>& kraus,const Array& state) {
+    return sandwich_columns(runtime,kraus,state);
+}
+Array bilateral_columns(Runtime& runtime,const OperatorAction& left,const OperatorAction& adjoint_right,
+                        const Array& state) {
+    return sandwich_columns(runtime,{left},state,&adjoint_right);
 }
 
 Array kraus_action(Runtime& runtime, const std::vector<OperatorAction>& kraus, const Array& rho) {

@@ -138,6 +138,10 @@ void initialize_mkl(const std::filesystem::path& path, int requested) {
     HB_LOOKUP_BLAS(cheevd)
     HB_LOOKUP_BLAS(zlacn2)
     HB_LOOKUP_BLAS(clacn2)
+    HB_LOOKUP_BLAS(zgees)
+    HB_LOOKUP_BLAS(cgees)
+    HB_LOOKUP_BLAS(ztrsyl)
+    HB_LOOKUP_BLAS(ctrsyl)
 #undef HB_LOOKUP_BLAS
     const auto set_local = reinterpret_cast<SetMklThreads>(symbol("MKL_Set_Num_Threads_Local"));
     const auto max_threads = reinterpret_cast<int (*)()>(symbol("MKL_Get_Max_Threads"));

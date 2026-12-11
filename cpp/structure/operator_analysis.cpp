@@ -214,6 +214,7 @@ TensorAnalysisCacheInfo tensor_analysis_cache_info() {
     }
     return {tensor_cache_bytes,tensor_cache.size(),tensor_byte_limit,tensor_entry_limit,tensor_cache_hits,tensor_cache_misses};
 }
+bool equal_expression(const Expr& a,const Expr& b,ProofBudget& budget){return same_expression(a,b,&budget);}
 OperatorTerms operator_terms(const Expr&expression,bool separate_summands,bool separate_time){return TermReader(separate_summands,separate_time).read(resolve_ambient(expression));}
 std::vector<Expr> linear_summands(const Expr&expression){std::vector<Expr> result;for(const auto&t:operator_terms(expression,true,false)){if(t.coefficient->operation=="scalar"&&t.coefficient->value==std::complex<double>(1))result.push_back(t.action);else result.push_back(make_expression("scale",{t.coefficient,t.action},t.action->source,t.action->target));}return result;}
 TensorAction tensor_action(const Expr&expression){try{return TensorReader{}.read(expression);}catch(const Unproved&){auto leaves=factors(expression->source);std::vector<Index>axes;for(Index i=0;i<leaves.size();++i)axes.push_back(i);return {std::move(axes),expression};}}

@@ -33,7 +33,8 @@ void set_threads(int requested);
     X(sgetrs) X(dgetrs) X(cgetrs) X(zgetrs) \
     X(sgecon) X(dgecon) X(cgecon) X(zgecon)
 enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) HB_LAPACK_LU_ROUTINES(HB_BLAS_ENUM)
-                     zgeev, cgeev, zheevd, cheevd, zlacn2, clacn2, count };
+                     zgeev, cgeev, zheevd, cheevd, zlacn2, clacn2,
+                     zgees, cgees, ztrsyl, ctrsyl, count };
 #undef HB_BLAS_ENUM
 
 using Symbol = void (*)();
@@ -81,5 +82,16 @@ void lacn2(const int* n, std::complex<double>* v, std::complex<double>* x,
            double* estimate, int* kase, int* isave);
 void lacn2_single(const int* n, std::complex<float>* v, std::complex<float>* x,
                   float* estimate, int* kase, int* isave);
+
+// Complex Schur form is used for real inputs too, giving a uniform triangular
+// representation without a separate real quasi-triangular execution path.
+int schur(int n, std::complex<double>* triangular, std::complex<double>* vectors);
+int schur(int n, std::complex<float>* triangular, std::complex<float>* vectors);
+int triangular_sylvester(int m, int n, const std::complex<double>* a,
+                         const std::complex<double>* b, std::complex<double>* rhs,
+                         bool adjoint, double& scale);
+int triangular_sylvester(int m, int n, const std::complex<float>* a,
+                         const std::complex<float>* b, std::complex<float>* rhs,
+                         bool adjoint, float& scale);
 
 } // namespace hb::host_blas

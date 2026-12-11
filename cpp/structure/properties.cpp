@@ -213,7 +213,17 @@ MapProperties map_properties(const MapPtr& map) {
     }
     const auto& kind=map->kind;
     if(kind=="identity")result.completely_positive=result.trace_preserving=result.trace_nonincreasing=E::proved;
-    else if(kind=="kraus" || kind=="instrument") {
+    else if(kind=="bilateral") {
+        try {
+            ProofBudget budget;
+            if(equal_expression(map->amplitudes[0],map->amplitudes[1],budget)) {
+                result.completely_positive=E::proved;
+                const auto p=expression_properties(map->amplitudes[0]);
+                result.trace_preserving=p.isometry;
+                result.trace_nonincreasing=std::max(p.isometry,p.projection);
+            }
+        }catch(const Unproved&){}
+    } else if(kind=="kraus" || kind=="instrument") {
         result.completely_positive=E::proved;
         const auto& amplitudes=kind=="kraus" ? map->amplitudes : map->instrument->groups.at(map->outcome);
         if(amplitudes.size()==1) {
