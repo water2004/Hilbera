@@ -25,7 +25,7 @@ def main():
 
     # Independent propagation keeps local values. The written order and
     # parentheses do not change their physical factor identities.
-    psi = hb.evolve(a1 & b1, local, .3)
+    psi = hb.evolve(hb.joint(a1, b1), local, .3)
     psi = hb.evolve(psi, local, .2)
     np.testing.assert_allclose(hb.scalar_value(hb.dag(psi) @ psi), 1, atol=2e-10)
 
@@ -33,8 +33,8 @@ def main():
     # coherent products must retain their relative complex phase.
     plus, minus = (L_A + 1j * L_B) / sqrt(2), (L_A - 1j * L_B) / sqrt(2)
     branch = plus @ psi
-    weight = hb.scalar_value(hb.dag(branch) @ branch).real
-    conditional = branch / sqrt(weight)
+    weight = hb.norm(branch)**2
+    conditional = hb.normalize(branch)
     conditional = hb.evolve(conditional, local, .2)
     reduced_A = hb.partial_trace(conditional, over=B)
     np.testing.assert_allclose(hb.trace(reduced_A), 1, atol=2e-10)
@@ -45,11 +45,10 @@ def main():
     shot = hb.sample_evolution(psi, open_model, .4, rng=np.random.default_rng(17))
     np.testing.assert_allclose(hb.scalar_value(hb.dag(shot) @ shot), 1, atol=2e-10)
 
-    # Products of local mixed operators use the same endpoint and placement
-    # rules. No tensor-storage constructor is needed for an Operator.
+    # Independent density states declare the combined physical system directly.
     rho_A = .35 * hb.density(a0) + .65 * hb.density(a1)
     rho_B = .6 * hb.density(b0) + .4 * hb.density(b1)
-    rho = hb.density(hb.identity(A & B) @ rho_A @ rho_B)
+    rho = hb.joint(rho_A, rho_B)
     independent = local + hb.dissipator(L_A) + hb.dissipator(L_B)
     rho = hb.evolve(rho, independent, .15)
     rho = hb.evolve(rho, independent, .15)

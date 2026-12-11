@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import sqrt
 
 import numpy as np
@@ -25,49 +26,49 @@ def test_deferred_sum_and_product_use_the_same_physical_space_for_all_orders():
     assert_allclose(matrix(H, space=A & B, time=0.3), explicit)
     assert_allclose(matrix(X @ P, space=B & A), np.kron(matrix(X), matrix(P)))
 
-    psi = ((a0 & b0) + (a1 & b1)) / sqrt(2)
+    psi = ((joint_state(a0, b0)) + (joint_state(a1, b1))) / sqrt(2)
     assert expectation(psi, P) == pytest.approx(0.5)
     assert expectation(density(psi), P) == pytest.approx(0.5)
-    assert_allclose(matrix(P @ density(psi) @ P), matrix(0.5 * density(a1 & b1)))
+    assert_allclose(matrix(P @ density(psi) @ P), matrix(0.5 * density(joint_state(a1, b1))))
 
 
 def test_local_composite_support_is_resolved_by_identity():
     a0, a1, b0, c0, c1 = (Ket() for _ in range(5))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0), HilbertSpace(c0, c1)
     op = ((a1 @ dag(a0)) @ (c0 @ dag(c1))) @ identity(A & C)
-    psi = (a0 & b0) & c1
-    assert_allclose(matrix(op @ psi), matrix((a1 & b0) & c0))
+    psi = joint_state(joint_state(a0, b0), c1)
+    assert_allclose(matrix(op @ psi), matrix(joint_state(joint_state(a1, b0), c0)))
     assert (op @ identity(psi.space)).source == psi.space
     with pytest.raises(SpaceError):
-        (a1 @ dag(a0)) @ (a0 & a1)
-    assert_allclose(matrix(op @ (c1 & a0)), matrix(a1 & c0))
+        (a1 @ dag(a0)) @ (joint_state(a0, a1))
+    assert_allclose(matrix(op @ (joint_state(c1, a0))), matrix(joint_state(a1, c0)))
     O = A | C
     assert_allclose(matrix(identity(A) @ (O.inclusion(A) @ a0)), matrix(O.inclusion(A) @ a0))
-    assert_allclose(matrix(a0 @ b0), matrix(a0 & b0))
-    assert_allclose(matrix(a0 & c1), matrix(c1 & a0))
+    assert_allclose(matrix(a0 @ b0), matrix(joint_state(a0, b0)))
+    assert_allclose(matrix(joint_state(a0, c1)), matrix(joint_state(c1, a0)))
 
 
 def test_destructive_local_measurement_leaves_other_tensor_factors_untouched():
     a0, a1, f0, f1, c0 = (Ket() for _ in range(5))
     A, F, C = HilbertSpace(a0, a1), HilbertSpace(f0, f1), HilbertSpace(c0)
     read = Instrument({0: dag(f0), 1: dag(f1)})
-    psi = (((a0 & f0) & c0) + ((a1 & f1) & c0)) / sqrt(2)
+    psi = ((joint_state(joint_state(a0, f0), c0)) + (joint_state(joint_state(a1, f1), c0))) / sqrt(2)
     for state in (psi, density(psi)):
         out = measurement_outcomes(state, read)
         assert out[1].probability == pytest.approx(0.5)
         assert out[1].state.space == A & C
-        expected = a1 & c0 if state is psi else density(a1 & c0)
+        expected = joint_state(a1, c0) if state is psi else density(joint_state(a1, c0))
         assert_allclose(matrix(out[1].state), matrix(expected))
     assert scalar_value(measurement_outcomes(f0, read)[0].state) == 1
     weighted = instrument_map(read, 1, source=psi.space) @ density(psi)
-    assert_allclose(matrix(weighted), matrix(0.5 * density(a1 & c0)))
+    assert_allclose(matrix(weighted), matrix(0.5 * density(joint_state(a1, c0))))
 
 
 def test_linear_superoperator_lift_and_explicit_projection_preserve_declared_action():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     L = (a0 @ dag(a0) + (a1 @ dag(a1)) @ (c0 @ dag(c1))) @ identity(A & C)
-    psi = (((a0 & b0) & c0) + ((a1 & b1) & c1)) / sqrt(2)
+    psi = ((joint_state(joint_state(a0, b0), c0)) + (joint_state(joint_state(a1, b1), c1))) / sqrt(2)
     local = kraus_map((L,)) @ density(psi)
     known = L @ identity(psi.space)
     assert_allclose(matrix(local), matrix(known @ density(psi) @ dag(known)))
@@ -77,17 +78,17 @@ def test_linear_superoperator_lift_and_explicit_projection_preserve_declared_act
     K = d0 @ dag(b1)
     rect = kraus_map((K,)) @ density(psi)
     assert rect.source == (A & D) & C
-    assert_allclose(matrix(rect), matrix(0.5 * density((a1 & d0) & c1)))
+    assert_allclose(matrix(rect), matrix(0.5 * density(joint_state(joint_state(a1, d0), c1))))
 
     excited = A | C
     included_a, included_c = excited.inclusion(A), excited.inclusion(C)
     projectors = (included_a @ dag(included_a), included_c @ dag(included_c))
     projection = kraus_map(projectors, source=excited)
     aa, cc = included_a @ a0, included_c @ c0
-    before = density((aa & b0) + (cc & b1))
+    before = density((joint_state(aa, b0)) + (joint_state(cc, b1)))
     after = projection @ before
     assert after.source == after.target == excited & B
-    assert_allclose(matrix(after), matrix(density(aa & b0) + density(cc & b1)))
+    assert_allclose(matrix(after), matrix(density(joint_state(aa, b0)) + density(joint_state(cc, b1))))
 
 
 def test_operator_algebra_uses_the_declared_sum_or_product():
@@ -116,7 +117,7 @@ def test_density_supplies_both_intermediate_endpoints_of_rectangular_sandwich():
     a, b, c, d, f0, f1 = (Ket() for _ in range(6))
     source, target, record = HilbertSpace(a, b, c), HilbertSpace(d), HilbertSpace(f0, f1)
     k = d @ dag(a + 1j*b)
-    psi = (a & f0) + (b & f1)
+    psi = (joint_state(a, f0)) + (joint_state(b, f1))
     rho = density(psi)
     joint_k = np.kron([[1, -1j, 0]], np.eye(2))
     reference = joint_k @ matrix(rho)

@@ -15,7 +15,7 @@ def main(precision="fp64"):
     spin_a, spin_b = hb.HilbertSpace(a0, a1), hb.HilbertSpace(b0, b1)
     spins = spin_a & spin_b
     assert spins == spin_b & spin_a
-    np.testing.assert_allclose(hb.matrix(a1 & b0), hb.matrix(b0 & a1))
+    np.testing.assert_allclose(hb.matrix(hb.joint(a1, b0)), hb.matrix(hb.joint(b0, a1)))
     raise_a, raise_b = a1 @ hb.dag(a0), b1 @ hb.dag(b0)
     excited_a, excited_b = a1 @ hb.dag(a1), b1 @ hb.dag(b1)
 
@@ -24,7 +24,7 @@ def main(precision="fp64"):
     exchange = raise_a @ hb.dag(raise_b)
     H = hb.MHz(.3 * excited_a + .3 * excited_b + exchange + hb.dag(exchange))
     pulse = hb.coherent(H)
-    pair = hb.evolve(a1 & b0, pulse, hb.ns(125))
+    pair = hb.evolve(hb.joint(a1, b0), pulse, hb.ns(125))
     np.testing.assert_allclose(hb.expectation(pair, excited_b), .5, atol=tolerance)
     H_matrix = hb.matrix(H, space=spins)
     np.testing.assert_allclose(H_matrix, H_matrix.conj().T)

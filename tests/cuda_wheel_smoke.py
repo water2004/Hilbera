@@ -84,7 +84,7 @@ def verify(no_device):
         assert abs(hb.expectation(rho, P_e) - exp(-0.4)) < tolerance
         label, state = hb.measure(hb.sample_evolution(e, decay, 0.4), read)
         assert isinstance(state, hb.Ket) and label in ("g", "e")
-        entangled = ((g & vacuum) + (e & photon)) / sqrt(2)
+        entangled = (hb.joint(g, vacuum) + hb.joint(e, photon)) / sqrt(2)
         click = hb.instrument_map(read_field, 1) @ hb.density(entangled)
         assert click.source == click.target == e.space
         assert abs(hb.trace(click) - 0.5) < tolerance

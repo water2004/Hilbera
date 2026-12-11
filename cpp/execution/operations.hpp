@@ -23,6 +23,8 @@ struct DensityDiagnostics {
 };
 DensityDiagnostics density_diagnostics(Context&, const algebra::Expr&);
 Complex trace_expression(Context&, const algebra::Expr&, const algebra::Space& space = {});
+double norm_expression(Context&, const algebra::Expr&);
+algebra::Expr normalize_expression(Context&, const algebra::Expr&);
 Complex expectation_expression(Context&, const algebra::Expr& state, const algebra::Expr& operation,
                                bool pure, bool positive = false);
 

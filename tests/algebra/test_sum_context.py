@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import sqrt
 
 import numpy as np
@@ -34,34 +35,34 @@ def test_transition_with_joint_support_selects_sum_sectors_and_tensor_spectators
     E = O & G
     nv = G | E
     nuclear = (n0 + 1j * n1) / sqrt(2)
-    D = g @ dag(orbital & g)
+    D = g @ dag(joint_state(orbital, g))
     joint = (nv & N) & F
-    initial = ((nv.inclusion(E) @ (orbital & g)) & nuclear) & v
-    ground = ((nv.inclusion(G) @ g) & nuclear) & v
+    initial = joint_state(joint_state(nv.inclusion(E) @ (joint_state(orbital, g)), nuclear), v)
+    ground = joint_state(joint_state(nv.inclusion(G) @ g, nuclear), v)
     assert_allclose(matrix(D @ initial), matrix(ground))
 
     # The optical operator has unequal source/target tensor ranks before
     # placement. The joint term still acts on the optical and photon axes only.
     emitted = (D @ (photon @ dag(v))) @ initial
     assert emitted.space == joint
-    assert_allclose(matrix(emitted), matrix(((nv.inclusion(G) @ g) & nuclear) & photon))
-    assert_allclose(matrix(D @ ((orbital & g) & nuclear)), matrix(g & nuclear))
+    assert_allclose(matrix(emitted), matrix(joint_state(joint_state(nv.inclusion(G) @ g, nuclear), photon)))
+    assert_allclose(matrix(D @ (joint_state(joint_state(orbital, g), nuclear))), matrix(joint_state(g, nuclear)))
 
     local_interaction = identity(G) @ (n1 @ dag(n1))
     # G is physically shared by both configurations here: E is O&G.
-    for sector, vector in ((G, g), (E, orbital & g)):
-        state = (nv.inclusion(sector) @ vector) & n1
+    for sector, vector in ((G, g), (E, joint_state(orbital, g))):
+        state = joint_state(nv.inclusion(sector) @ vector, n1)
         assert_allclose(matrix(local_interaction @ state), matrix(state))
     local_interaction = (nv.inclusion(G) @ dag(nv.inclusion(G))) @ (n1 @ dag(n1))
-    expected = (nv.inclusion(G) @ g) & n1
+    expected = joint_state(nv.inclusion(G) @ g, n1)
     assert_allclose(matrix(local_interaction @ expected), matrix(expected))
-    assert not np.any(matrix(local_interaction @ ((nv.inclusion(E) @ (orbital & g)) & n1)))
+    assert not np.any(matrix(local_interaction @ (joint_state(nv.inclusion(E) @ (joint_state(orbital, g)), n1))))
 
     # Distributing the same spectator leaves the physical space and its
     # canonical coordinates unchanged.
     resolved_sectors = (G & N) | (E & N)
-    initial = resolved_sectors.inclusion(E & N) @ ((orbital & g) & nuclear)
-    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(G & N) @ (g & nuclear)))
+    initial = resolved_sectors.inclusion(E & N) @ (joint_state(joint_state(orbital, g), nuclear))
+    assert_allclose(matrix(D @ initial), matrix(resolved_sectors.inclusion(G & N) @ (joint_state(g, nuclear))))
 
 
 def test_resolution_never_guesses_sector_identity_or_ket_embedding():
@@ -106,20 +107,20 @@ def test_transition_across_alternating_sum_and_tensor_sectors_keeps_nuclear_cohe
     expected[4:, :2] = np.eye(2)
     assert_allclose(matrix(decay, space=system), expected)
     nuclear = (n0 + 1j * n1) / sqrt(2)
-    initial = system.inclusion(optical & N) @ ((optical.inclusion(A) @ a) & nuclear)
-    assert_allclose(matrix(decay @ initial), matrix(system.inclusion(C & N) @ (c & nuclear)))
+    initial = system.inclusion(optical & N) @ (joint_state(optical.inclusion(A) @ a, nuclear))
+    assert_allclose(matrix(decay @ initial), matrix(system.inclusion(C & N) @ (joint_state(c, nuclear))))
 
 
 def test_rectangular_local_factors_keep_distinct_spectator_identity():
     a, b, k0, k1, r0, r1 = (Ket() for _ in range(6))
     A, B, K, R = HilbertSpace(a), HilbertSpace(b), HilbertSpace(k0, k1), HilbertSpace(r0, r1)
-    transition = (b & k1) @ dag(a & k0)
+    transition = (joint_state(b, k1)) @ dag(joint_state(a, k0))
     source, target = (A & R) & K, (B & R) & K
     selected = identity(target) @ transition @ identity(source)
     assert selected.source == source and selected.target == target
     flip = np.array([[0, 0], [1, 0]])
     assert_allclose(matrix(selected), np.kron(flip, np.eye(2)))
-    assert_allclose(matrix(selected @ ((k0 & r1) & a)), matrix((r1 & b) & k1))
+    assert_allclose(matrix(selected @ (joint_state(joint_state(k0, r1), a))), matrix(joint_state(joint_state(r1, b), k1)))
 
 
 @pytest.mark.parametrize("second_has_sectors", [False, True])

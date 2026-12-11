@@ -1,6 +1,7 @@
 #include "execution/operations.hpp"
 #include "execution/products.hpp"
 #include "structure/relations.hpp"
+#include "structure/properties.hpp"
 #include "operators/measurement.hpp"
 #include "runtime/runtime_ops.hpp"
 
@@ -325,8 +326,19 @@ OperationValue partial_trace_expression(Context& context,const Expr& original,co
     ContextTransaction lock(context,expression);
     const bool normalized=validated_buffer(context,expression);
     positive=pure || (density && (normalized || (positive && !changed_precision(context,expression))));
-    if(auto result=factor_partial_trace(context,expression,discarded,pure))
+    if(auto result=factor_partial_trace(context,expression,discarded,pure)) {
+        if(pure || density) {
+            MathematicalProperties properties;properties.density=true;
+            properties.positive=properties.hermitian=positive ? PropertyEvidence::validated : PropertyEvidence::declared;
+            if(!changed_precision(context,expression)) {
+                const auto original=structure::expression_properties(expression);
+                properties.positive=std::max(properties.positive,pure ? PropertyEvidence::proved : original.positive);
+                properties.hermitian=properties.positive;properties.normalized=original.normalized;
+            }
+            result=with_properties(result,properties);
+        }
         return {result,false,positive,normalized};
+    }
     const auto value=context.resident(expression);
     const auto reduced=context.partial_trace(value,space,kept,discarded,pure);
     const auto result=context.buffer(reduced,kept,kept,normalized,positive,storage_info(expression).single_history,

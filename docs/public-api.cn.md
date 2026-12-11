@@ -1,7 +1,7 @@
 # 公共 API 参考
 
 Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量仪器描述有限维量子系统。
-数学对象由 Native 核心持有，数值计算自动准备。当前入口共 53 个导出名，普通演化
+数学对象由 Native 核心持有，数值计算自动准备。公共导出集中于 `hilbera.__all__`，普通演化
 自动选择有效坐标，不提供公共布局对象或优化开关。本轮内部架构见
 [完整 Native 核心研究](native-core-study.cn.md)。更早的公共接口迁移见
 [旧手动布局接口迁移](#旧手动布局接口迁移)，此前的数学依据和测量保留在
@@ -18,7 +18,7 @@ Xa = a0 @ hb.dag(a1) + a1 @ hb.dag(a0)
 Zb = b0 @ hb.dag(b0) - b1 @ hb.dag(b1)
 H = hb.MHz(.4 * Xa + .2 * Zb + .1 * (Xa @ Zb))
 assert A & B == B & A
-psi = hb.evolve(b1 & a0, hb.coherent(H), hb.ns(100))
+psi = hb.evolve(hb.joint(b1, a0), hb.coherent(H), hb.ns(100))
 H_coordinates = hb.matrix(H, space=A & B)
 ```
 
@@ -26,6 +26,22 @@ H_coordinates = hb.matrix(H, space=A & B)
 带权分支及线性求解。
 
 ## Native 所有权与 Python 适配
+
+`joint(*states)` 用已有独立态构造联合系统，支持同类 Ket、Bra 或密度算符；
+纯态与混态混用时先显式调用 `density(psi)`。输入内部的关联、物理身份和权重
+保留，重复自由度报错。Ket/Bra 的旧 `&` 已移除，空间的 `&` 与 `|` 保留。
+
+`norm(psi)` 返回 Ket/Bra 的 Hilbert 范数；`normalize(psi)` 除以此范数，
+`normalize(rho)` 除以正实迹。零态、非法密度和非有限值报错。普通 Operator
+不适用这两个接口；可明确用 `density(X)` 声明待验证的密度。
+它们支持 `backend=`、`device=`、`precision=`，利用局域因子和 Gram 收缩保持
+结构，归一化前平衡局域尺度以避免极小乘积权重下溢。
+
+密度角色与正性证据由 Native 表达式持有。`K @ rho @ dag(K)`、非负倍与和、
+联合态及完全正映射作用保持密度角色。减法、任意复数倍与一般坐标 OperatorMap
+没有这项保证。证据区分未知、声明、数值验证和严格证明；单位迹另行记录，
+上述操作均不自动归一化。`evolve` 继续要求单位范数/单位迹输入，带权线性传播
+使用 `evolution_map`；测量保留既有的归一化条件态约定。
 
 `HilbertSpace`、Ket、Bra、Operator、Scalar、Dynamics、OperatorMap 和 Instrument
 在构造时就持有 Native 数学对象。空间身份、配置 DAG、表达式子节点、真实端点和
@@ -103,7 +119,7 @@ UNIT 是包含空配置的空间，也可以成为 `UNIT | A` 中的一个真实
 | `Scalar @ X`、`X @ Scalar` | 张量单位的局域作用，按标量乘法处理 |
 | `Operator ** n` | 非负整数幂，必须具有或能够确定同一输入、输出空间 |
 | `dag(X)` | 交换映射端点并取伴随 |
-| `a & b`、`a \| b` | 显式乘积态或直和态；Bra 同样支持 |
+| `joint(a, b)`、`a \| b` | 独立系统的联合态或原有直和态；Bra 同样支持 |
 | `identity(H)`、`zero(H)` | 有明确数学空间的恒等和零映射 |
 
 普通算符不提供 `&` 或 `|`。多个独立局域算符的和与积仍需要实际联合空间确定
@@ -164,7 +180,7 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 原始默认坐标按基矢声明顺序；组合默认坐标由配置族恢复的规范因子结构决定。
 `A & B` 与 `B & A`，以及 `(G|E)&N` 与 `(G&N)|(E&N)` 的默认数组坐标相同。
 需要 B 在外层、A 在内层的数值排列时，
-直接使用 `Basis(*(b & a for b in B.basis for a in A.basis))`。导出传
+直接使用 `Basis(*(hb.joint(b, a) for b in B.basis for a in A.basis))`。导出传
 `target_basis=` 或 `source_basis=`；导入使用相应 Basis，一次转换到统一内部坐标。
 `ket(matrix(psi), space=psi.space)` 是默认坐标往返。
 
@@ -227,14 +243,14 @@ weighted = E @ (0.3 * rho0)
 及偏迹能够继续使用已保留的结构；新的相互作用使支撑或乘积项数增加时自动调整
 
 ```python
-psi = psi_A & psi_B
+psi = hb.joint(psi_A, psi_B)
 psi = hb.evolve(psi, dynamics_A + dynamics_B, dt)
 psi = (L_A + 1j * L_B) @ psi
 psi = psi / hb.scalar_value(hb.dag(psi) @ psi).real**0.5
 psi = hb.evolve(psi, hb.coherent(H_A + H_B), dt)
 
 # 普通算符的局域组合仍使用现有 @ 和完整数学上下文
-rho = hb.density(hb.identity(A & B) @ rho_A @ rho_B)
+rho = hb.joint(rho_A, rho_B)
 rho = hb.evolve(rho, dynamics_A + dynamics_B, dt)
 reduced = hb.partial_trace(rho, over=B)
 ```

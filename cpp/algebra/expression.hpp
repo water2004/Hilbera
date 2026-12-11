@@ -3,6 +3,7 @@
 #include "algebra/spaces.hpp"
 #include "algebra/exact.hpp"
 #include "algebra/coordinates.hpp"
+#include "algebra/properties.hpp"
 
 #include <complex>
 #include <cstdint>
@@ -71,6 +72,8 @@ struct Expression : std::enable_shared_from_this<Expression> {
     // owned child (for example A**0). Lifecycle management still sees that
     // child's callback declaration even though it must never be executed.
     bool owns_callback = false;
+    MathematicalProperties facts;
+    mutable PropertyCache property_proof;
 
     bool open() const noexcept;
     bool scalar() const noexcept;
@@ -87,6 +90,7 @@ Expr make_expression(std::string operation, std::vector<Expr> children,
                      std::shared_ptr<const LeafData> leaf = {},
                      Rational frequency = Rational{});
 Expr with_scope(const Expr& expr);
+Expr with_properties(const Expr& expr, MathematicalProperties properties);
 Expr with_operand(const Expr& expr, std::shared_ptr<const Operand> operand);
 Expr as_placement(const Expr& expr, const Expr& original, std::vector<Space> occurrence);
 Expr literal(ScalarValue value);

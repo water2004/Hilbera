@@ -2,6 +2,7 @@
 #include "bindings/algebra_integer.hpp"
 #include "bindings/execution_leaf.hpp"
 #include "algebra/placement.hpp"
+#include "structure/properties.hpp"
 
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/function.h>
@@ -174,6 +175,8 @@ void bind_algebra_expressions(nb::module_& module) {
         .def_ro("has_callback",&Expression::has_callback)
         .def_ro("owns_callback",&Expression::owns_callback)
         .def_ro("has_resident",&Expression::has_resident)
+        .def_prop_ro("density",[](const Expr& expr){return expr->endomorphism() && !expr->scalar() && structure::expression_properties(expr).density;})
+        .def_prop_ro("positive_established",[](const Expr& expr){return established(structure::expression_properties(expr).positive);})
         .def_ro("operand",&Expression::operand)
         .def_prop_ro("linear_kind",&Expression::linear_kind)
         .def_prop_ro("open",&Expression::open)
@@ -209,6 +212,27 @@ void bind_algebra_expressions(nb::module_& module) {
         return make_expression(operation,std::move(children),Space::unit(),Space::unit());
     },"operation"_a,"left"_a,"right"_a.none()=nb::none());
     module.def("expression_tensor",&tensor_expression,nogil());
+    module.def("expression_joint",&structure::joint_states,nogil());
+    module.def("expression_density",&structure::declare_density,nogil());
+    module.def("expression_facts",[](const Expr& expr){const auto& p=expr->facts;return std::vector<unsigned>{unsigned(p.density),
+        unsigned(p.hermitian),unsigned(p.positive),unsigned(p.positive_definite),unsigned(p.isometry),unsigned(p.unitary),unsigned(p.projection),unsigned(p.normalized)};});
+    module.def("restore_expression_facts",[](const Expr& expr,const std::vector<unsigned>& values){
+        if(values.size()!=8 || values[0]>1 || std::any_of(values.begin()+1,values.end(),[](unsigned x){return x>3;}))
+            throw std::invalid_argument("invalid mathematical property evidence");
+        MathematicalProperties p;p.density=bool(values[0]);
+        p.hermitian=PropertyEvidence(values[1]);p.positive=PropertyEvidence(values[2]);p.positive_definite=PropertyEvidence(values[3]);
+        p.isometry=PropertyEvidence(values[4]);p.unitary=PropertyEvidence(values[5]);p.projection=PropertyEvidence(values[6]);p.normalized=PropertyEvidence(values[7]);
+        return with_properties(expr,p);
+    });
+    module.def("expression_properties",[](const Expr& expr) {
+        const auto p=structure::expression_properties(expr);
+        const char* names[]={"unknown","declared","validated","proved"};
+        nb::dict result;
+        result["hermitian"]=names[unsigned(p.hermitian)];result["positive"]=names[unsigned(p.positive)];
+        result["positive_definite"]=names[unsigned(p.positive_definite)];result["isometry"]=names[unsigned(p.isometry)];
+        result["unitary"]=names[unsigned(p.unitary)];result["projection"]=names[unsigned(p.projection)];
+        result["normalized"]=names[unsigned(p.normalized)];return result;
+    });
     module.def("expression_adjoint",&adjoint_expression,nogil());
     module.def("expression_power",[](const Expr& expr,nb::handle exponent){auto n=integer_from(exponent);nb::gil_scoped_release release;return power_expression(expr,n);});
     module.def("expression_freeze",[](const Expr& expr,double time,nb::object resolve){auto resolver=scalar_resolver(resolve);nb::gil_scoped_release release;return freeze_expression(expr,time,resolver);},"expr"_a,"time"_a,"resolve"_a.none()=nb::none());

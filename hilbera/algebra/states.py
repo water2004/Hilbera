@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from .. import _core
 from .expression import Expression
-from .linear import Ket, Operator, Scalar, SpaceError, dag, from_native
+from .linear import Ket, Operator, Scalar, SpaceError, _Linear, dag, from_native
 from .placement import resolve_ambient
 
 if TYPE_CHECKING:
@@ -14,9 +14,13 @@ if TYPE_CHECKING:
 
 
 class DensityOperator(Operator):
-    """A candidate density on one space; physical state operations check unit trace and positivity."""
+    """A positive density candidate on one physical space, with explicit trace weight."""
 
-    __slots__ = ("_positive_by_construction",)
+    __slots__ = ()
+
+    @property
+    def _positive_by_construction(self):
+        return self._native_expression.positive_established
 
     def __init__(self):
         raise TypeError("construct a density with density(ket_or_operator)")
@@ -25,26 +29,21 @@ class DensityOperator(Operator):
         super().__setstate__(state)
         # Historical density pickles kept the scope in the Python type.
         # Revalidate positivity when that format did not record its proof.
-        object.__setattr__(self, "_node", self._expression.with_scope())
-        positive = isinstance(state, dict) and state.get("_positive_by_construction", False)
-        object.__setattr__(self, "_positive_by_construction", positive)
+        object.__setattr__(self, "_node", _core.expression_density(self._native_expression))
 
     @property
     def space(self) -> Space:
         return self.target
 
 
-def density_expression(expr: Expression | _core.NativeExpression, *, positive_by_construction: bool = False) -> DensityOperator | Scalar:
-    """Wrap an endomorphism node with its trusted construction-time positivity."""
+def density_expression(expr: Expression | _core.NativeExpression) -> DensityOperator | Scalar:
+    """Declare the physical density role on the Native expression."""
     native = expr._native if isinstance(expr, Expression) else expr
     if not native.endomorphism:
         raise SpaceError("a density requires an endomorphism on one declared space")
     if native.linear_kind == 3:
         return from_native(native)
-    result = object.__new__(DensityOperator)
-    object.__setattr__(result, "_node", expr if native.scoped else expr.with_scope())
-    object.__setattr__(result, "_positive_by_construction", positive_by_construction)
-    return result
+    return from_native(_core.expression_density(native))
 
 
 def density(state: Ket | Operator | Scalar) -> DensityOperator | Scalar:
@@ -52,7 +51,18 @@ def density(state: Ket | Operator | Scalar) -> DensityOperator | Scalar:
     if isinstance(state, (DensityOperator, Scalar)):
         return state
     if isinstance(state, Ket):
-        return density_expression((state @ dag(state))._native_expression, positive_by_construction=True)
+        return density_expression((state @ dag(state))._native_expression)
     if not isinstance(state, Operator):
         raise SpaceError("a density requires an endomorphism on one declared space")
     return density_expression(resolve_ambient(state._expression))
+
+
+def joint(*states):
+    """Form an unnormalized product of independent kets, bras, or densities.
+
+    Correlations inside each input are retained. Mixed input kinds require an
+    explicit conversion, such as joint(density(psi), rho).
+    """
+    if any(not isinstance(state, _Linear) for state in states):
+        raise TypeError("joint requires quantum states")
+    return from_native(_core.expression_joint(tuple(state._native_expression for state in states)))

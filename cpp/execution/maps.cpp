@@ -1,4 +1,5 @@
 #include "execution/maps.hpp"
+#include "structure/properties.hpp"
 #include "execution/density_plan.hpp"
 #include "execution/products.hpp"
 #include "algebra/placement.hpp"
@@ -359,7 +360,7 @@ Expr apply_map(const MapPtr& mapping,const Expr& input,const EnvironmentResolver
     if(bound->kind=="identity"&&!export_selected)return state;
     auto plan=prepare_map(bound,storage_info(state).owners,resolve,external);
     if(export_selected)plan=export_map(plan,resolve({plan->output},{}));
-    return plan->apply(state);
+    return structure::map_result_properties(plan->apply(state),bound,state);
 }
 Expr solve_map(const MapPtr& mapping,const Expr& input,const Space& requested,
                const EnvironmentResolver& resolve,const ExternalEvolution& external,bool export_selected) {

@@ -18,7 +18,7 @@ def _sum_basis(*spaces):
 
 
 def _product_basis(left, right):
-    return hb.Basis(*(a & b for a in left.vectors for b in right.vectors))
+    return hb.Basis(*(hb.joint(a, b) for a in left.vectors for b in right.vectors))
 
 
 def _in_basis(entries, space, basis):
@@ -193,12 +193,12 @@ def test_multiconfiguration_local_map_uses_the_complete_shared_context_family():
     space = pieces[0]
     for piece in (*pieces[1:], unrelated & field):
         space = space | piece
-    vectors = tuple(space.inclusion(local & spectator) @ (vector & rest)
+    vectors = tuple(space.inclusion(local & spectator) @ (hb.joint(vector, rest))
                     for spectator in (nucleus, field)
                     for rest in spectator.basis
                     for local in (a, b, c, d)
                     for vector in local.basis)
-    vectors += (space.inclusion(unrelated & field) @ (unrelated.basis[0] & field.basis[0]),)
+    vectors += (space.inclusion(unrelated & field) @ (hb.joint(unrelated.basis[0], field.basis[0])),)
     basis = hb.Basis(*vectors)
     rng = np.random.default_rng(719)
     coefficients = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))

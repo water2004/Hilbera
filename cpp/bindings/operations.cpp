@@ -25,6 +25,8 @@ void bind_operations(nb::module_& module) {
     module.def("validate_expression",&validate_expression,"context"_a,"expression"_a,"pure"_a,"positive"_a=false,nogil());
     module.def("validated_buffer",&validated_buffer,nogil());
     module.def("state_resident",&state_resident,"context"_a,"expression"_a,"pure"_a,"positive"_a=false,nogil());
+    module.def("norm_expression",&norm_expression,nogil());
+    module.def("normalize_expression",&normalize_expression,nogil());
     module.def("trace_expression",&trace_expression,"context"_a,"expression"_a,"space"_a=algebra::Space{},nogil());
     module.def("expectation_expression",&expectation_expression,"context"_a,"state"_a,"operation"_a,
                "pure"_a,"positive"_a=false,nogil());

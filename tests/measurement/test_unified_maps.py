@@ -172,7 +172,7 @@ def test_sector_specific_destruction_preserves_shared_nucleus_without_copying_ac
     g, e0, e1, n0, n1 = (hb.Ket() for _ in range(5))
     ground, excited, nucleus = hb.HilbertSpace(g), hb.HilbertSpace(e0, e1), hb.HilbertSpace(n0, n1)
     nuclear = (n0 + 1j * n1) / sqrt(2)
-    joint = ((g & nuclear) | (2 * (e0 & n1))) / sqrt(5)
+    joint = ((hb.joint(g, nuclear)) | (2 * (hb.joint(e0, n1)))) / sqrt(5)
     assert joint.space == (nucleus & excited) | (nucleus & ground)
     electronic = ground | excited
     instrument = hb.Instrument({"g": hb.dag(electronic.inclusion(ground) @ g),

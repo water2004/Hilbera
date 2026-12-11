@@ -75,7 +75,7 @@ def test_coherent_chain_preserves_small_products_and_consumes_no_rng(precision, 
     a, b = space(2), space(2)
     x = np.array([[0, 1], [1, 0]], complex)
     va, vb = np.array([1, .7j]) / sqrt(1.49), np.array([.3, 1j]) / sqrt(1.09)
-    initial = hb.transfer(hb.ket(va, space=a) & hb.ket(vb, space=b), precision=precision)
+    initial = hb.transfer(hb.joint(hb.ket(va, space=a), hb.ket(vb, space=b)), precision=precision)
     old_b = view(initial, (a, b), 1).terms[0][1][1]._native.id
     duration, start = .23, .17
     if control == "constant":
@@ -107,7 +107,7 @@ def test_single_local_trajectory_reuses_spectator_and_original_channels(precisio
     g, e, f = a.basis
     local = np.array([.2, .6j, .7]) / sqrt(.89)
     remote = np.exp(.2j * np.arange(11)) / sqrt(11)
-    psi = hb.ket(local, space=a) & hb.ket(remote, space=b)
+    psi = hb.joint(hb.ket(local, space=a), hb.ket(remote, space=b))
     initial = hb.density(psi) if mixed else psi
     initial = hb.transfer(initial, precision=precision)
     before = view(initial, (a, b), 1)
@@ -146,7 +146,7 @@ def test_local_fourier_waiting_and_product_state_coexist():
     model += hb.dissipator(.8 * g @ hb.dag(e))
     va = np.array([1., 1j, 0]) / sqrt(2)
     vb = np.exp(.13j * np.arange(64)) / 8
-    initial = hb.transfer(hb.ket(va, space=a) & hb.ket(vb, space=b))
+    initial = hb.transfer(hb.joint(hb.ket(va, space=a), hb.ket(vb, space=b)))
     old_b = view(initial, (a, b), 1).terms[0][1][1]._native.id
     context = execution()._native
     context.clear()
@@ -175,7 +175,7 @@ def test_local_fourier_waiting_and_product_state_coexist():
 def test_local_complete_jump_preserves_a_small_coherent_product_sum():
     a, b = space(2), space(2)
     g, e = a.basis
-    initial = ((g & b.basis[0]) + .7j * (e & b.basis[1])) / sqrt(1.49)
+    initial = ((hb.joint(g, b.basis[0])) + .7j * (hb.joint(e, b.basis[1]))) / sqrt(1.49)
     jump = (g @ hb.dag(g) + 1j * g @ hb.dag(e)) / sqrt(2)
     local = np.array([[1, 1j], [0, 0]], complex) / sqrt(2)
     drift = -.5 * local.conj().T @ local
@@ -197,13 +197,13 @@ def test_single_precision_local_normalization_avoids_reciprocal_overflow():
     a, b = space(2), space(3)
     local = hb.ket([0, 1e-39], space=a)
     spectator = (b.basis[0] + 1j * b.basis[1] + b.basis[2]) / sqrt(3)
-    initial = hb.transfer((1e39 * local) & spectator, precision="fp32")
+    initial = hb.transfer(hb.joint(1e39 * local, spectator), precision="fp32")
     stream = Draws((1e-8,))
     model = hb.dissipator(.8 * a.basis[0] @ hb.dag(a.basis[1]))
     result = hb.sample_evolution(initial, model, .1, precision="fp32", rng=stream)
     view(result, (a, b), 1)
     assert stream.count == 1
-    assert_allclose(hb.matrix(result), hb.matrix(a.basis[1] & spectator), atol=3e-6)
+    assert_allclose(hb.matrix(result), hb.matrix(hb.joint(a.basis[1], spectator)), atol=3e-6)
 
 
 @pytest.mark.parametrize("scale", [1e-200, 1e200])
@@ -211,7 +211,7 @@ def test_reciprocal_product_scales_do_not_square_to_zero_or_infinity(scale):
     a, b = space(2), space(2)
     local = hb.ket(np.array([1, 1], complex) * scale / sqrt(2), space=a)
     spectator = hb.ket([.6, .8j], space=b)
-    initial = (1 / scale) * (local & spectator)
+    initial = (1 / scale) * (hb.joint(local, spectator))
     model = hb.coherent(a.basis[1] @ hb.dag(a.basis[1]))
     model += hb.dissipator(.5 * a.basis[0] @ hb.dag(a.basis[1]))
     stream = Draws((.1,))
@@ -228,7 +228,7 @@ def test_opaque_entangled_block_coarsens_one_joint_stochastic_process():
     lower = np.array([[0, 1], [0, 0]], complex)
     excited = np.diag([0., 1.])
     pair = np.array([1., 0., 0., 1j]) / sqrt(2)
-    initial = hb.ket(pair, space=a & b) & c.basis[1]
+    initial = hb.joint(hb.ket(pair, space=a & b), c.basis[1])
     ha, hb_, hc = (.2 * excited, .3 * excited, .4 * excited)
     model = hb.coherent(hb.operator(ha, source=a) + hb.operator(hb_, source=b) + hb.operator(hc, source=c))
     # Preserve this declaration order, including through the AB/C coarsening.
@@ -271,7 +271,7 @@ def test_collective_active_block_does_not_expand_an_independent_active_factor():
                         + hb.operator(.4 * excited, source=c))
     model += hb.dissipator(.5 * lc) + hb.dissipator((la + 1j * lb) / sqrt(2))
     model += hb.dissipator((la - 1j * lb) / sqrt(2))
-    initial = a.basis[1] & b.basis[1] & c.basis[1]
+    initial = hb.joint(hb.joint(a.basis[1], b.basis[1]), c.basis[1])
     left, right = np.kron(lower, identity), np.kron(identity, lower)
     channels = (np.kron(np.eye(4), .5 * lower),
                 np.kron((left + 1j * right) / sqrt(2), identity),
@@ -310,7 +310,7 @@ def test_crossing_state_and_activity_groups_keep_the_remaining_factor():
     model += hb.dissipator(.4 * lc) + hb.dissipator((la + 1j * lb) / sqrt(2))
     model += hb.dissipator((la - 1j * lb) / sqrt(2)) + hb.dissipator(.5 * ld)
     pair = np.array([1., 0., 0., 1j]) / sqrt(2)
-    initial = hb.ket(pair, space=a & c) & b.basis[1] & d.basis[1]
+    initial = hb.joint(hb.joint(hb.ket(pair, space=a & c), b.basis[1]), d.basis[1])
     raw = np.einsum("ac,b,d->abcd", pair.reshape(2, 2), [0, 1], [0, 1]).ravel()
     left, right = np.kron(lower, identity), np.kron(identity, lower)
     channels = (np.kron(np.eye(4), np.kron(.4 * lower, identity)),
@@ -341,7 +341,7 @@ def test_crossing_state_and_activity_groups_keep_the_remaining_factor():
 def test_collective_jump_sum_survives_microwave_measurement_and_next_window():
     a, b = space(16), space(16)
     local = np.exp(.19j * np.arange(16)) / 4
-    initial = hb.ket(local, space=a) & hb.ket(local.conj(), space=b)
+    initial = hb.joint(hb.ket(local, space=a), hb.ket(local.conj(), space=b))
     lower = np.zeros((16, 16), complex)
     lower[0, 1] = 1
     h_a, h_b = np.diag(.013 * np.arange(16)), np.diag(.017 * np.arange(16))

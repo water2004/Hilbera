@@ -29,7 +29,7 @@ def test_primitive_identity_is_not_dimension_name_or_basis_coordinates():
     A, B, C = space(2), space(2), space(1)
     assert A != B and len({A, B}) == 2
     assert C != UNIT and C.dim == UNIT.dim == 1
-    restored = pickle.loads(pickle.dumps((A, B, A & B, A.basis[1] & B.basis[0])))
+    restored = pickle.loads(pickle.dumps((A, B, A & B, hb.joint(A.basis[1], B.basis[0]))))
     assert restored[0] == A and restored[1] == B
     assert hash(restored[0]) == hash(A)
     assert restored[2] == B & A
@@ -48,7 +48,7 @@ def test_legacy_ordered_space_pickle_states_are_rejected_explicitly():
 
 def test_serialized_space_keys_remain_valid_in_a_fresh_hash_process():
     A, B, C = space(2), space(3), space(1)
-    payload = pickle.dumps((A, B, C, A & B, (A | C) & B, A.basis[1] & B.basis[0]))
+    payload = pickle.dumps((A, B, C, A & B, (A | C) & B, hb.joint(A.basis[1], B.basis[0])))
     environment = dict(os.environ)
     environment["PYTHONHASHSEED"] = "98765"
     environment["PYTHONPATH"] = os.pathsep.join((str(Path(hb.__file__).resolve().parents[1]),
@@ -145,18 +145,18 @@ def test_product_state_order_and_parentheses_have_identical_coordinates():
     c = hb.ket([2, -1j], space=C)
     reference = np.kron(np.kron([1, 2j], [.5j, -2, 3]), [2, -1j])[:, None]
     for order in permutations((a, b, c)):
-        assert_allclose(hb.matrix(product(order)), reference)
-    assert_allclose(hb.matrix((a & b) & c), hb.matrix(a & (b & c)))
-    assert_allclose(hb.matrix((a & b) + (b & a)), 2 * np.kron([1, 2j], [.5j, -2, 3])[:, None])
+        assert_allclose(hb.matrix(hb.joint(*order)), reference)
+    assert_allclose(hb.matrix(hb.joint(hb.joint(a, b), c)), hb.matrix(hb.joint(a, hb.joint(b, c))))
+    assert_allclose(hb.matrix((hb.joint(a, b)) + (hb.joint(b, a))), 2 * np.kron([1, 2j], [.5j, -2, 3])[:, None])
 
 
 def test_coordinate_basis_can_reverse_tensor_order_without_a_physical_map():
     A, B = space(2), space(3)
     a = hb.ket([1, 2j], space=A)
     b = hb.ket([3j, -1, .5], space=B)
-    reversed_basis = hb.Basis(*(bk & ak for bk in B.basis for ak in A.basis))
+    reversed_basis = hb.Basis(*(hb.joint(bk, ak) for bk in B.basis for ak in A.basis))
     reversed_entries = np.kron([3j, -1, .5], [1, 2j])[:, None]
-    assert_allclose(hb.matrix(b & a, target_basis=reversed_basis), reversed_entries)
+    assert_allclose(hb.matrix(hb.joint(b, a), target_basis=reversed_basis), reversed_entries)
     recovered = hb.ket(reversed_entries, space=A & B, basis=reversed_basis)
     assert_allclose(hb.matrix(recovered), np.kron([1, 2j], [3j, -1, .5])[:, None])
     transform = np.arange(36).reshape(6, 6) + 1j * np.eye(6)
@@ -171,8 +171,8 @@ def test_coordinate_basis_can_reverse_tensor_order_without_a_physical_map():
 
 def test_rectangular_coordinate_import_converts_source_and_target_separately():
     A, B, C, D = space(2), space(3), space(2), space(2)
-    source_basis = hb.Basis(*(b & a for b in B.basis for a in A.basis))
-    target_basis = hb.Basis(*(d & c for d in D.basis for c in C.basis))
+    source_basis = hb.Basis(*(hb.joint(b, a) for b in B.basis for a in A.basis))
+    target_basis = hb.Basis(*(hb.joint(d, c) for d in D.basis for c in C.basis))
     entries = np.arange(24).reshape(4, 6) + .25j
     value = hb.operator(entries, source=B & A, target=D & C,
                         source_basis=source_basis, target_basis=target_basis)
@@ -221,11 +221,11 @@ def test_sum_scope_preserves_local_and_whole_zeroth_powers():
 def test_physical_swap_uses_explicit_basis_correspondence():
     A, B = space(2), space(2)
     gate = reduce(lambda a, b: a + b,
-                  ((A.basis[j] & B.basis[i]) @ hb.dag(A.basis[i] & B.basis[j])
+                  ((hb.joint(A.basis[j], B.basis[i])) @ hb.dag(hb.joint(A.basis[i], B.basis[j]))
                    for i in range(2) for j in range(2)))
-    input_state = A.basis[0] & B.basis[1]
+    input_state = hb.joint(A.basis[0], B.basis[1])
     assert_allclose(hb.matrix(gate @ input_state), [[0], [0], [1], [0]])
-    assert_allclose(hb.matrix(B.basis[1] & A.basis[0]), hb.matrix(input_state))
+    assert_allclose(hb.matrix(hb.joint(B.basis[1], A.basis[0])), hb.matrix(input_state))
     assert_allclose(hb.matrix(gate @ gate), np.eye(4))
     for removed in ("on", "reorder", "swap"):
         assert not hasattr(hb, removed)

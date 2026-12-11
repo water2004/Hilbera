@@ -25,7 +25,7 @@ def test_configuration_and_tensor_support_preserve_every_coherence():
     system = (ground & nuclear) | (excited & nuclear)
     g = electronic.inclusion(ground) @ ground.basis[1]
     e = electronic.inclusion(excited) @ excited.basis[0]
-    psi = (g + 1j * e) & nuclear.basis[2]
+    psi = hb.joint(g + 1j * e, nuclear.basis[2])
     indices = {
         coordinate_index(system, coordinate_at(part, index) + coordinate_at(nuclear, 2))
         for part, index in ((ground, 1), (excited, 0))
@@ -105,14 +105,14 @@ def test_host_literals_use_exact_zeros_and_analysis_has_a_budget():
     factors = [_space(2) for _ in range(28)]
     psi = factors[-1].basis[1]
     for factor in reversed(factors[:-1]):
-        psi = psi & factor.basis[0]
+        psi = hb.joint(psi, factor.basis[0])
     assert psi.space.dim == 2**28
     assert support(psi._expression) == frozenset(((1, 0),))
     # A completely supported product density also has a cheap conservative
     # answer; it must not enumerate the square of the joint dimension.
     psi = factors[-1].basis[0] + factors[-1].basis[1]
     for factor in reversed(factors[:-1]):
-        psi = psi & (factor.basis[0] + factor.basis[1])
+        psi = hb.joint(psi, factor.basis[0] + factor.basis[1])
     assert support(hb.density(psi)._expression) is None
 
 
@@ -137,7 +137,7 @@ def test_partial_trace_and_transfer_keep_proved_support(precision):
     electronic = ground | excited
     g = electronic.inclusion(ground) @ ground.basis[0]
     e = electronic.inclusion(excited) @ excited.basis[0]
-    joint = (g & field.basis[0]) + 1j * (e & field.basis[0])
+    joint = (hb.joint(g, field.basis[0])) + 1j * (hb.joint(e, field.basis[0]))
     reduced = hb.partial_trace(.3 * hb.density(joint), over=field, precision=precision)
     expected = .3 * np.array([[1, -1j, 0], [1j, 1, 0], [0, 0, 0]])
     assert_allclose(hb.matrix(reduced), expected, atol=1e-7)
@@ -153,7 +153,7 @@ def test_measurement_preserves_branch_support_and_normalization(precision):
     system, field = _space(3), _space(2)
     a, b, c = system.basis
     zero, one = field.basis
-    psi = ((a & zero) + (b & one)) / sqrt(2)
+    psi = ((hb.joint(a, zero)) + (hb.joint(b, one))) / sqrt(2)
     instrument = hb.Instrument({0: hb.dag(zero), 1: hb.dag(one)})
     branches = hb.measurement_outcomes(psi, instrument, precision=precision)
     for index, branch in enumerate(branches):

@@ -32,9 +32,9 @@ def test_partial_trace_shared_factor_keeps_cross_configuration_coherence(precisi
     source = (ground & nuclear & field) | (excited & nuclear & field)
     kept = electronic & field
     electronic_vectors = _electronic_basis(ground, excited)
-    input_basis = hb.Basis(*(e & f & n for e in electronic_vectors
+    input_basis = hb.Basis(*(hb.joint(hb.joint(e, f), n) for e in electronic_vectors
                              for f in field.basis for n in nuclear.basis))
-    output_basis = hb.Basis(*(e & f for e in electronic_vectors for f in field.basis))
+    output_basis = hb.Basis(*(hb.joint(e, f) for e in electronic_vectors for f in field.basis))
     rng = np.random.default_rng(138)
     amplitudes = (rng.normal(size=source.dim) + 1j * rng.normal(size=source.dim)) / 9
     psi = hb.ket(amplitudes, space=source, basis=input_basis)
@@ -64,7 +64,7 @@ def test_partial_trace_composite_sum_factor_and_unit():
     electronic = ground | excited
     source = (ground & nuclear) | (excited & nuclear)
     electronic_vectors = _electronic_basis(ground, excited)
-    basis = hb.Basis(*(e & n for e in electronic_vectors for n in nuclear.basis))
+    basis = hb.Basis(*(hb.joint(e, n) for e in electronic_vectors for n in nuclear.basis))
     entries = np.arange(source.dim**2).reshape(source.dim, source.dim) + 1j * np.eye(source.dim)
     general = hb.operator(entries, source=source, source_basis=basis, target_basis=basis)
     reduced = hb.partial_trace(general, over=electronic)
@@ -82,7 +82,7 @@ def test_empty_configuration_keeps_coherence_until_explicit_projection():
     vacuum = electronic.inclusion(UNIT)
     present = electronic.inclusion(occupied) @ occupied.basis[0]
     electronic_basis = hb.Basis(vacuum, present)
-    basis = hb.Basis(*(e & n for e in (vacuum, present) for n in nuclear.basis))
+    basis = hb.Basis(*(hb.joint(e, n) for e in (vacuum, present) for n in nuclear.basis))
     amplitudes = np.array([1, 2j, 3 - 1j, -2]) / 7
     psi = hb.ket(amplitudes, space=source, basis=basis)
     reduced = hb.partial_trace(psi, over=nuclear)
@@ -114,11 +114,11 @@ def test_explicit_sector_projection_preserves_full_mathematical_endpoints():
     sectors = (ground & nuclear, excited & nuclear)
     projectors = tuple((j := total.inclusion(sector)) @ hb.dag(j) for sector in sectors)
     dephase = hb.kraus_map(projectors, source=total, target=total)
-    psi = (ground.basis[0] | (1j * excited.basis[0])) & nuclear.basis[0]
+    psi = hb.joint(ground.basis[0] | (1j * excited.basis[0]), nuclear.basis[0])
     original = hb.density(psi)
     projected = dephase @ original
     components = tuple(hb.density(total.inclusion(sector) @ state) for sector, state in zip(
-        sectors, (ground.basis[0] & nuclear.basis[0], excited.basis[0] & nuclear.basis[0])))
+        sectors, (hb.joint(ground.basis[0], nuclear.basis[0]), hb.joint(excited.basis[0], nuclear.basis[0]))))
     expected = components[0] + components[1]
     assert dephase.source == dephase.target == total
     assert projected.source == projected.target == total
@@ -137,9 +137,9 @@ def test_shared_factor_evolution_and_general_complex_solve_preserve_full_domain(
     g, e = ground.basis[0], excited.basis[0]
     n0, n1 = nuclear.basis
     electron_vectors = _electronic_basis(ground, excited)
-    basis = hb.Basis(*(v & n for v in electron_vectors for n in nuclear.basis))
-    source = .4 * hb.density(total.inclusion(ground & nuclear) @ (g & n0))
-    source += .6 * hb.density(total.inclusion(excited & nuclear) @ (e & n1))
+    basis = hb.Basis(*(hb.joint(v, n) for v in electron_vectors for n in nuclear.basis))
+    source = .4 * hb.density(total.inclusion(ground & nuclear) @ (hb.joint(g, n0)))
+    source += .6 * hb.density(total.inclusion(excited & nuclear) @ (hb.joint(e, n1)))
     source = hb.density(source)
     x = n0 @ hb.dag(n1) + n1 @ hb.dag(n0)
     result = hb.evolve(source, hb.coherent(.7 * x), .3)

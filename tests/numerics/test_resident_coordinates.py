@@ -25,7 +25,7 @@ def test_map_chain_kraus_trace_and_transfer_do_not_materialize(precision, tolera
     wait = hb.evolution_map(hb.coherent(h), .3, space=matter & field)
     # A declared joint coordinate input exercises the coordinate representation;
     # a written tensor input is deliberately handled by the product executor.
-    initial = hb.operator(.23 * hb.matrix(hb.density(a & x)), source=matter & field)
+    initial = hb.operator(.23 * hb.matrix(hb.density(hb.joint(a, x))), source=matter & field)
     first = hb.apply(wait, initial, precision=precision)
     assert isinstance(first._expression.args[1], CoordinateData)
     assert first._expression.args[1].size == 4
@@ -84,7 +84,7 @@ def test_explicit_map_matrix_and_solve_keep_the_complete_domain():
 
 def test_compact_ket_outer_product_and_reordered_partial_trace():
     field, matter = _space(3), _space(5)
-    psi = (matter.basis[0]&field.basis[1]) + 1j*(matter.basis[3]&field.basis[1])
+    psi = (hb.joint(matter.basis[0], field.basis[1])) + 1j*(hb.joint(matter.basis[3], field.basis[1]))
     pure = hb.evolve(psi/np.sqrt(2), hb.coherent(hb.zero(psi.space)), 0)
     assert isinstance(pure._expression.args[1], CoordinateData)
     runtime = execution_for(pure._expression).runtime
@@ -101,7 +101,7 @@ def test_local_measurement_preserves_compact_storage_and_rng(pure):
     matter, field = _space(7), _space(3)
     a, b = matter.basis[:2]
     zero, one, two = field.basis
-    initial = (a&zero) + 1j*(b&one)
+    initial = (hb.joint(a, zero)) + 1j*(hb.joint(b, one))
     initial = hb.ket(hb.matrix(initial).ravel()/np.sqrt(2), space=matter&field)
     state = hb.evolve(initial if pure else hb.density(initial), hb.coherent(hb.zero(initial.space)), 0)
     instrument = hb.Instrument({0: hb.dag(zero), 1: hb.dag(one), 2: hb.dag(two)})

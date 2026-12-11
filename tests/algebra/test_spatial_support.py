@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -91,7 +92,7 @@ def test_coordinate_basis_permutation_preserves_physical_active_factors():
     space, grouped = (A & S) & F, (F & A) & S
     assert space == grouped
     coordinates = np.arange(64).reshape(8, 8) + 1j * np.eye(8)
-    alternate = Basis(*(f & a for f in F.basis for a in A.basis))
+    alternate = Basis(*(joint_state(f, a) for f in F.basis for a in A.basis))
     local_op = operator(coordinates, source=F & A, source_basis=alternate, target_basis=alternate)
     value = from_node(place(local_op._expression, grouped))
     axes, resolved, (local,), () = local_terms(space, (value._expression,), ())
@@ -122,7 +123,7 @@ def test_apply_lift_and_its_algebra_without_materializing_spectator_matrices():
 def test_partial_trace_does_not_descend_into_a_direct_sum_leaf():
     A, B, C, S = (_space(2) for _ in range(4))
     sectors = (A & B) | C
-    state = (sectors.inclusion(A & B) @ (A.basis[0] & B.basis[0])) & S.basis[1]
+    state = joint_state(sectors.inclusion(A & B) @ (joint_state(A.basis[0], B.basis[0])), S.basis[1])
     with pytest.raises(SpaceError):
         partial_trace(state, over=A & B)
     with pytest.raises((TypeError, ValueError, SpaceError)):

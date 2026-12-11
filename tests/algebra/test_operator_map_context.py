@@ -1,10 +1,11 @@
+from hilbera import joint as joint_state
 from math import sqrt
 
 import pytest
 from numpy.testing import assert_allclose
 
 from hilbera import (
-    HilbertSpace, Instrument, Ket, Operator, SpaceError,
+    DensityOperator, HilbertSpace, Instrument, Ket, Operator, SpaceError,
     dag, density, identity, identity_map, instrument_map, kraus_map, matrix, operator, operator_map, scalar_value, solve, trace,
 )
 from hilbera.numerics import map_execution
@@ -28,11 +29,11 @@ def test_destructive_map_composes_on_surviving_space_in_either_tensor_order(monk
     monkeypatch.setattr(map_execution, "coordinates", unexpected_matrix)
 
     for psi, surviving, expected in (
-        (((a0 & f0) & c0) + 2j * ((a1 & f1) & c0), a1 & c0, a0 & d0),
-        (((c0 & f0) & a0) + 2j * ((c0 & f1) & a1), c0 & a1, d0 & a0),
+        ((joint_state(joint_state(a0, f0), c0)) + 2j * (joint_state(joint_state(a1, f1), c0)), joint_state(a1, c0), joint_state(a0, d0)),
+        ((joint_state(joint_state(c0, f0), a0)) + 2j * (joint_state(joint_state(c0, f1), a1)), joint_state(c0, a1), joint_state(d0, a0)),
     ):
         weighted = click @ density(psi)
-        assert type(weighted) is Operator
+        assert isinstance(weighted, DensityOperator)
         assert weighted.source == surviving.space
         assert_allclose(matrix(weighted), matrix(4 * density(surviving)))
 
@@ -49,7 +50,7 @@ def test_destructive_map_requires_matching_identity_and_can_end_in_unit():
     click = instrument_map(Instrument({1: [dag(f1)]}), 1)
     assert scalar_value(click @ density(f1)) == 1
     with pytest.raises(SpaceError):
-        click @ density((a0 & f0) & f1)
+        click @ density(joint_state(joint_state(a0, f0), f1))
     with pytest.raises(SpaceError):
         click @ density(a0)
 
@@ -59,7 +60,7 @@ def test_discarding_outcome_terms_does_not_create_coherence_or_normalize():
     a, f = HilbertSpace(a0, a1), HilbertSpace(f0, f1)
     click = instrument_map(Instrument({1: [dag(f0), dag(f1)]}), 1)
     plus = (a0 + a1) / sqrt(2)
-    x = density(2 * (a0 & f0) + 3j * (plus & f1))
+    x = density(2 * (joint_state(a0, f0)) + 3j * (joint_state(plus, f1)))
     expected = 4 * density(a0) + 9 * density(plus)
     assert_allclose(matrix(click @ x), matrix(expected))
     assert trace(click @ x) == pytest.approx(13)
@@ -83,7 +84,7 @@ def test_deferred_sum_uses_context_and_requires_matching_output_spaces():
     remove_a = kraus_map([dag(a0)])
     remove_b = kraus_map([dag(b0)])
     with pytest.raises(SpaceError, match="addition requires matching target"):
-        (remove_a + remove_b) @ density(a0 & b0)
+        (remove_a + remove_b) @ density(joint_state(a0, b0))
 
 
 def test_kraus_and_instrument_resolve_cross_sector_terms_in_declared_sum():
@@ -112,7 +113,7 @@ def test_solve_resolves_the_joint_rhs_instead_of_using_the_local_default():
     a, f = HilbertSpace(a0, a1), HilbertSpace(f0, f1)
     residual = kraus_map([2 * identity(a)]) - identity_map()
     assert residual.source is a
-    weighted = 3j * density((a0 & f0) + (a1 & f1))
+    weighted = 3j * density((joint_state(a0, f0)) + (joint_state(a1, f1)))
     result = solve(residual, weighted)
     assert result.source == result.target == a & f
     assert_allclose(matrix(result), matrix(weighted) / 3)
@@ -125,7 +126,7 @@ def test_solve_with_a_bound_rectangular_kraus_map_recovers_the_input_factor():
     a, b, f = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(f0, f1)
     change = b1 @ dag(a0) + 1j * (b0 @ dag(a1))
     channel = kraus_map(change, source=a)
-    rho = density((f0 & a0) + 2j * (f1 & a1))
+    rho = density((joint_state(f0, a0)) + 2j * (joint_state(f1, a1)))
     rhs = channel @ rho
     assert rhs.source == f & b
     recovered = solve(channel, rhs)
@@ -140,8 +141,8 @@ def test_bound_local_maps_can_compose_after_receiving_a_joint_context():
     xb = b1 @ dag(b0) + b0 @ dag(b1)
     flip, phase = kraus_map(xb, source=b), kraus_map(za, source=a)
     chain = flip @ phase
-    psi = (a0 & b0) + 2j * (a1 & b1)
-    expected = (a0 & b1) - 2j * (a1 & b0)
+    psi = (joint_state(a0, b0)) + 2j * (joint_state(a1, b1))
+    expected = (joint_state(a0, b1)) - 2j * (joint_state(a1, b0))
     assert_allclose(matrix(chain @ density(psi)), matrix(density(expected)))
     summed = (flip + phase) @ density(psi)
     assert_allclose(matrix(summed), matrix(density(za @ psi) + density(xb @ psi)))
@@ -156,7 +157,7 @@ def test_destructive_solve_infers_missing_unit_dimension_factor_by_identity():
     restored = solve(discard, rhs, space=f & a)
     assert_allclose(matrix(inferred), matrix(restored))
     assert restored.source == f & a
-    assert_allclose(matrix(restored), matrix(2 * density(f0 & a1)))
+    assert_allclose(matrix(restored), matrix(2 * density(joint_state(f0, a1))))
 
 
 def test_input_support_never_restricts_an_identity_maps_domain():

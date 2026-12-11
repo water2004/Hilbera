@@ -24,7 +24,7 @@ def test_raw_and_endpoint_bound_models_share_native_preparation():
     assert raw is placed
     # Ordinary evolution uses that same canonical mathematical binding; its
     # local preparations remain usable with a different numerical input.
-    for ket in (left.basis[0] & right.basis[1],left.basis[1] & right.basis[0]):
+    for ket in (hb.joint(left.basis[0], right.basis[1]),hb.joint(left.basis[1], right.basis[0])):
         hb.evolve(ket,model,.13,backend="native",precision="fp64")
         assert _core.prepare_native(exe._native,model._native,space._native) is raw
 

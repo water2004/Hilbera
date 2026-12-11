@@ -253,7 +253,7 @@ def test_derived_native_views_anchor_callback_ownership(kind):
         expression = hb.time_coefficient(callback) * hb.identity(a)
         owner = _core.LindbladAnalysis(a._native, [expression._expression._native], [])
     else:
-        expression = hb.time_coefficient(callback) * (a.basis[0] & b.basis[0])
+        expression = hb.time_coefficient(callback) * (hb.joint(a.basis[0], b.basis[0]))
         owner = _core.product_terms(expression._expression._native)
     callback.root = owner
     reference = weakref.ref(callback)

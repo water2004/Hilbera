@@ -30,7 +30,7 @@ def test_local_two_slot_measurement_preserves_entangled_spectator_phases(backend
         vac, left, right = (hb.Ket() for _ in range(3))
         slots.append(hb.HilbertSpace(vac, left, right))
         bases.append([vac, (left + right) / sqrt(2), (left - right) / sqrt(2)])
-    instrument = hb.Instrument({(i, j): hb.dag(a) & hb.dag(b)
+    instrument = hb.Instrument({(i, j): hb.joint(hb.dag(a), hb.dag(b))
                                 for i, a in enumerate(bases[0]) for j, b in enumerate(bases[1])})
     rng = np.random.default_rng(594)
     amplitudes = rng.normal(size=(2592, 9)) + 1j * rng.normal(size=(2592, 9))
@@ -105,8 +105,8 @@ def test_rectangular_kraus_product_in_declared_input_and_output_bases(backend, p
 
     a, b, c, d = [hb.HilbertSpace(*(hb.Ket() for _ in range(size))) for size in (2, 3, 3, 2)]
     source, target = a & b, c & d
-    source_basis = hb.Basis(*(x & y for x in a.basis for y in b.basis))
-    target_basis = hb.Basis(*(x & y for x in c.basis for y in d.basis))
+    source_basis = hb.Basis(*(hb.joint(x, y) for x in a.basis for y in b.basis))
+    target_basis = hb.Basis(*(hb.joint(x, y) for x in c.basis for y in d.basis))
     left = np.array([[1, 0], [0, 2j], [-1, 3]])
     right = np.array([[1j, 0, 2], [3, -2j, 0]])
     k = hb.operator(left, source=a, target=c) @ hb.operator(csr_matrix(right), source=b, target=d)
@@ -127,7 +127,7 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     amplitude = np.arange(1, 33).reshape(2, 2, 2, 2, 2) + 0.25j
     amplitude /= np.linalg.norm(amplitude)
     joint = a & ((m & k) & (s & n))
-    record = a.basis[0] & k.basis[1]
+    record = hb.joint(a.basis[0], k.basis[1])
     bra = hb.dag(record)
     psi = hb.ket(amplitude.ravel(), space=joint)
     surviving = m & (s & n)
@@ -141,7 +141,7 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
         raise AssertionError("measurement must consume its existing Native Instrument")
 
     monkeypatch.setattr(hb.Instrument, "outcomes", property(inspect_groups))
-    instrument = hb.Instrument({(i, j): hb.dag(x & y) for i, x in enumerate(a.basis) for j, y in enumerate(k.basis)})
+    instrument = hb.Instrument({(i, j): hb.dag(hb.joint(x, y)) for i, x in enumerate(a.basis) for j, y in enumerate(k.basis)})
     branch = hb.measurement_outcomes(psi, instrument)[1]
     assert branch.outcome == (0, 1) and branch.state.space == surviving
     assert branch.probability == pytest.approx(np.vdot(column, column).real)
@@ -151,8 +151,8 @@ def test_destructive_bra_handles_nonadjacent_or_repeated_record_factors(monkeypa
     distinct = (a & k) & other
     x = amplitude.reshape(8, 4)[:, 0]
     state = hb.ket(x, space=distinct)
-    for record, expected in ((a.basis[0] & k.basis[1], x.reshape(2, 2, 2)[0, 1, :]),
-                             (a.basis[0] & other.basis[1], x.reshape(2, 2, 2)[0, :, 1])):
+    for record, expected in ((hb.joint(a.basis[0], k.basis[1]), x.reshape(2, 2, 2)[0, 1, :]),
+                             (hb.joint(a.basis[0], other.basis[1]), x.reshape(2, 2, 2)[0, :, 1])):
         actual = hb.dag(record) @ state
         assert_allclose(hb.matrix(actual).ravel(), expected)
     with pytest.raises(hb.SpaceError):

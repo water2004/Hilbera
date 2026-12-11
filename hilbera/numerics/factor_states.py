@@ -122,7 +122,7 @@ def factor_normalized(state, weight, exe, *, positive=False):
     if native is None:
         return None
     expr = wrap_expression(native)
-    return (density_expression(expr, positive_by_construction=True)
+    return (density_expression(expr)
             if positive and not isinstance(state, Ket) else from_node(expr))
 
 
@@ -136,7 +136,7 @@ def factor_partial_trace(state, over, exe):
     expr = wrap_expression(native)
     positive = pure or (isinstance(state, DensityOperator) and state._positive_by_construction
                        and not changed_precision(state._expression, exe))
-    return (density_expression(expr, positive_by_construction=positive)
+    return (density_expression(expr)
             if expr.target is not UNIT and isinstance(state, (Ket, DensityOperator)) else from_node(expr))
 
 
@@ -191,4 +191,4 @@ def try_factor_evolution(state, bound, exe, segments, options, *, sample=False, 
         return None
     expr = wrap_expression(native)
     return (from_node(expr) if expr.source is UNIT else
-            density_expression(expr, positive_by_construction=True))
+            density_expression(expr))

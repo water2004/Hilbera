@@ -264,7 +264,7 @@ def test_constant_nojump_blocks_retain_jump_phase_and_spectator(environment, cou
     hb.HilbertSpace(s0, s1)
     emission = math.sqrt(2) * (g0 @ hb.dag(e0)) + math.sqrt(10) * (g1 @ hb.dag(e1))
     H = coupling * (e0 @ hb.dag(e1) + e1 @ hb.dag(e0)) + .4 * (g1 @ hb.dag(g1))
-    initial = ((e0 & s0) + (e1 & s1)) / math.sqrt(2)
+    initial = ((hb.joint(e0, s0)) + (hb.joint(e1, s1))) / math.sqrt(2)
     model = hb.coherent(H) + hb.dissipator(emission)
 
     duration, jump_time = .3, .1
@@ -301,7 +301,7 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
     beat, amplitude, duration = 7.3, .7, .4
     L = ((g0 @ hb.dag(e)) + hb.harmonic(omega) * (g1 @ hb.dag(e))) / math.sqrt(2)
     H = amplitude * hb.cos(beat * hb.t) * (up @ hb.dag(down) + down @ hb.dag(up))
-    initial, model = e & up, hb.coherent(H) + hb.dissipator(L)
+    initial, model = hb.joint(e, up), hb.coherent(H) + hb.dissipator(L)
     exe = execution()
     kernel = _core.prepare_native(exe._native, model._native, initial.space._native).full
     assert kernel.waiting_frequency == pytest.approx(beat)
@@ -324,7 +324,7 @@ def test_waiting_uses_drift_band_but_retains_the_absolute_jump_phase(environment
         actual = export_array(exe, state)
     matter = (g0 + np.exp(1j * omega * (start + delay)) * g1) / math.sqrt(2)
     theta = amplitude / beat * (math.sin(beat * (start + duration)) - math.sin(beat * start))
-    expected = matter & (math.cos(theta) * up - 1j * math.sin(theta) * down)
+    expected = hb.joint(matter, math.cos(theta) * up - 1j * math.sin(theta) * down)
     assert_allclose(actual, hb.matrix(expected), rtol=0,
                     atol=2e-3 if precision == "fp32" else 5e-8)
 
@@ -353,7 +353,7 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
         superposition = (left + right) / math.sqrt(2)
         return hb.density(.6 * hb.density(superposition) + .4 * hb.density(left)) if mixed else superposition
 
-    initial = state_from_paths((((eA & gB) & vac) & s0), (((gA & eB) & vac) & s1))
+    initial = state_from_paths((hb.joint(hb.joint(hb.joint(eA, gB), vac), s0)), (hb.joint(hb.joint(hb.joint(gA, eB), vac), s1)))
     if precision == "fp64":
         prepared = prepare_dynamics(model, initial.space, execution()).generator
         kernel = prepared.full
@@ -367,8 +367,8 @@ def test_product_waiting_preserves_the_collective_jump_and_spectator(environment
 
     state = hb.sample_evolution(initial, model, .4, rng=Draws())
     expected = state_from_paths(
-        np.exp(-1j * omega_A * jump_time) * (((gA & gB) & a) & s0),
-        np.exp(-1j * omega_B * jump_time) * (((gA & gB) & b) & s1),
+        np.exp(-1j * omega_A * jump_time) * (hb.joint(hb.joint(hb.joint(gA, gB), a), s0)),
+        np.exp(-1j * omega_B * jump_time) * (hb.joint(hb.joint(hb.joint(gA, gB), b), s1)),
     )
     assert_allclose(hb.matrix(state), hb.matrix(expected), rtol=0, atol=2e-5 if precision == "fp32" else 1e-10)
 
@@ -391,10 +391,10 @@ def test_continuation_does_not_download_state(environment):
     # arrays while preparing its numerical propagator. Reusing that model in
     # the continuing protocol must not download resident state arrays.
     warm_state = hb.sample_evolution(e, stage, 0.1)
-    hb.evolve((U @ warm_state) & vac, emit, 0.3)
+    hb.evolve(hb.joint(U @ warm_state, vac), emit, 0.3)
     before = runtime.host_download_count
     state = hb.sample_evolution(e, stage, 0.1)
-    joint = (U @ state) & vac
+    joint = hb.joint(U @ state, vac)
     unconditional = hb.evolve(joint, emit, 0.3)
     weighted = click @ unconditional
     p = hb.trace(weighted)
@@ -465,13 +465,13 @@ def test_local_kraus_keeps_spectator_coherence_without_joint_operators(environme
     hb.HilbertSpace(a, b, f)
     counter = hb.HilbertSpace(n0, n1)
     hb.HilbertSpace(x, y)
-    psi = (((a & n0) & x) + 1j * ((b & n1) & y)) / math.sqrt(2)
+    psi = ((hb.joint(hb.joint(a, n0), x)) + 1j * (hb.joint(hb.joint(b, n1), y))) / math.sqrt(2)
     P0, P1 = n0 @ hb.dag(n0), n1 @ hb.dag(n1)
     keep = hb.Instrument({0: [P0, P1]})
     discard = hb.Instrument({0: [hb.dag(n0), hb.dag(n1)]})
-    ket_terms = [(a & n0) & x, (b & n1) & y]
+    ket_terms = [hb.joint(hb.joint(a, n0), x), hb.joint(hb.joint(b, n1), y)]
     expected_joint = sum((hb.matrix(hb.density(term)) for term in ket_terms)) / 2
-    expected_reduced = (hb.matrix(hb.density(a & x)) + hb.matrix(hb.density(b & y))) / 2
+    expected_reduced = (hb.matrix(hb.density(hb.joint(a, x))) + hb.matrix(hb.density(hb.joint(b, y)))) / 2
     weighted = hb.instrument_map(discard, 0)
     context = execution()._native
     context.clear()
@@ -584,8 +584,8 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
     p0, p1 = P.basis
     q0, q1 = Q.basis
     joint = (A & B) & (P & Q)
-    vacuum = p0 & q0
-    initial = ((ae & bg) + (ag & be)) / math.sqrt(2) & vacuum
+    vacuum = hb.joint(p0, q0)
+    initial = hb.joint(((hb.joint(ae, bg)) + (hb.joint(ag, be))) / math.sqrt(2), vacuum)
     a = (ag @ hb.dag(ae)) @ (p1 @ hb.dag(p0)) @ (q0 @ hb.dag(q0))
     b = (bg @ hb.dag(be)) @ (p0 @ hb.dag(p0)) @ (q1 @ hb.dag(q0))
     gamma, loss, omega = 2.0, 0.4, 5.7
@@ -593,11 +593,11 @@ def test_large_joint_channel_keeps_the_emission_phase_without_dense_lowering(env
     model = (hb.coherent(0.31 * (ae @ hb.dag(ae) + be @ hb.dag(be))) + hb.dissipator(L)
              + hb.dissipator(math.sqrt(loss) * (lost_a @ hb.dag(ae)))
              + hb.dissipator(math.sqrt(loss) * (lost_b @ hb.dag(be))))
-    dipole_a, dipole_b = p1 & q0, p0 & q1
+    dipole_a, dipole_b = hb.joint(p1, q0), hb.joint(p0, q1)
     instrument = hb.Instrument({
         "+": [hb.dag((dipole_a + dipole_b) / math.sqrt(2))],
         "-": [hb.dag((dipole_a - dipole_b) / math.sqrt(2))],
-        "vacuum": [hb.dag(vacuum), hb.dag(p1 & q1)],
+        "vacuum": [hb.dag(vacuum), hb.dag(hb.joint(p1, q1))],
     })
     context = execution()._native
     context.clear()

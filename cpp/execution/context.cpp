@@ -1,4 +1,5 @@
 #include "execution/context.hpp"
+#include "structure/properties.hpp"
 #include "algebra/placement.hpp"
 #include "structure/relations.hpp"
 #include "structure/sparse.hpp"
@@ -240,7 +241,12 @@ Expr Context::buffer(const Resident& data,const Space& source,const Space& targe
         throw std::invalid_argument("numerical storage does not match mathematical endpoints");
     auto leaf=std::make_shared<ResidentLeaf>(shared_from_this(),data,normalized,positive,
                                            single_history||runtime->fp32,std::move(proof));
-    return algebra::make_expression("buffer",{},source,target,true,0,0,{},std::move(leaf));
+    auto result=algebra::make_expression("buffer",{},source,target,true,0,0,{},std::move(leaf));
+    algebra::MathematicalProperties properties;
+    if(normalized)properties.normalized=algebra::PropertyEvidence::validated;
+    if(positive){properties.positive=properties.hermitian=algebra::PropertyEvidence::validated;properties.density=true;}
+    if(normalized && source.is_unit())properties.isometry=algebra::PropertyEvidence::validated;
+    return normalized || positive ? algebra::with_properties(result,properties) : result;
 }
 Resident Context::resident(const Expr& input) {
     auto expr=algebra::resolve_ambient(input);
@@ -639,11 +645,19 @@ Expr Context::transfer(const Expr& expression) {
             auto out=buffer(resident(expr),expr->source,expr->target,
                             leaf->normalized&&leaf->context->runtime->fp32==runtime->fp32,
                             leaf->positive&&leaf->context->runtime->fp32==runtime->fp32,leaf->single_history,leaf->proof);
+            auto facts=structure::expression_properties(expr);
+            if(leaf->context->runtime->fp32!=runtime->fp32) {
+                facts.normalized=facts.isometry=facts.unitary=facts.projection=facts.positive_definite=algebra::PropertyEvidence::unknown;
+                if(facts.positive!=algebra::PropertyEvidence::unknown)facts.positive=algebra::PropertyEvidence::declared;
+                if(facts.hermitian!=algebra::PropertyEvidence::unknown)facts.hermitian=algebra::PropertyEvidence::declared;
+            }
+            out=algebra::with_properties(out,facts);
             out=algebra::with_operand(out,expr->operand);memo.emplace(expr->id,out);return out;
         }
         std::vector<Expr> children;for(const auto& child:expr->children) children.push_back(visit(child));
         auto out=children==expr->children?expr:algebra::make_expression(expr->operation,std::move(children),expr->source,expr->target,
                     expr->scoped,expr->value,expr->integer,expr->indices,expr->leaf,expr->frequency);
+        out=structure::evaluated_properties(out,expr);
         out=algebra::with_operand(out,expr->operand);memo.emplace(expr->id,out);return out;
     };
     return visit(expression);

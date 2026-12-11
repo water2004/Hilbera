@@ -104,13 +104,13 @@ def test_distributed_states_basis_roundtrip_and_serialization_share_coordinates(
     e0, e1 = E.basis
     n0, n1 = N.basis
     nuclear = (n0 + 2j*n1) / np.sqrt(5)
-    left = (g | (e0 + 3j*e1)) & nuclear
-    right = (g & nuclear) | ((e0 + 3j*e1) & nuclear)
+    left = hb.joint(g | (e0 + 3j*e1), nuclear)
+    right = (hb.joint(g, nuclear)) | (hb.joint(e0 + 3j*e1, nuclear))
     assert left.space == right.space
     assert_allclose(hb.matrix(left), hb.matrix(right))
     electronic = G | E
     vectors = (electronic.inclusion(G) @ g, electronic.inclusion(E) @ e0, electronic.inclusion(E) @ e1)
-    alternate = hb.Basis(*(e & n for e in vectors for n in N.basis))
+    alternate = hb.Basis(*(hb.joint(e, n) for e in vectors for n in N.basis))
     amplitudes = np.kron([1, 1, 3j], [1, 2j]) / np.sqrt(5)
     assert_allclose(hb.matrix(right, target_basis=alternate).ravel(), amplitudes)
     restored = hb.ket(amplitudes, space=right.space, basis=alternate)

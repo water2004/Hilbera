@@ -93,7 +93,7 @@ def test_resident_cuda_continuation_and_same_device_precision_cast(cuda):
         psi = hb.sample_evolution(cpu, phase, .2, device=0, precision="fp32")
         assert storage_owners(psi._expression) == {cuda}
         psi = hb.sample_evolution(psi, phase, .2)
-        joint = psi & vac
+        joint = hb.joint(psi, vac)
         outcome, psi = hb.measure(joint, probe, precision="fp64")
         assert outcome == 0 and psi.space is matter
         assert storage_owners(psi._expression) == {double}

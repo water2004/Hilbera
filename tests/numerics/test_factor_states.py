@@ -28,7 +28,7 @@ def coupling(system, strength):
 def test_immutable_product_views_reuse_alignment_without_retaining_the_root():
     A, B = space(12), space(13)
     a, b = A.basis, B.basis
-    state = ((a[0] + .3j*a[1]) & (b[0] + .2*b[1]))
+    state = (hb.joint(a[0] + .3j*a[1], b[0] + .2*b[1]))
     first = product_terms(state._expression)
     aligned = product_terms(state._expression, (A, B))
     assert product_terms(state._expression)._native is first._native
@@ -47,8 +47,8 @@ def test_product_validation_and_plans_do_not_reuse_another_states_values(precisi
     a, b = A.basis, B.basis
     H = coupling(A, .3) + coupling(B, .6)
     model = hb.coherent(H)
-    left = (a[0] & b[1])
-    right = ((a[0] + 1j*a[1]) & (b[0] - b[1])) / 2
+    left = (hb.joint(a[0], b[1]))
+    right = (hb.joint(a[0] + 1j*a[1], b[0] - b[1])) / 2
     reference_left, reference_right = hb.matrix(left), hb.matrix(right)
     ha = hb.matrix(coupling(A, .3)); hb_ = hb.matrix(coupling(B, .6))
     for _ in range(3):
@@ -68,7 +68,7 @@ def test_product_view_cache_does_not_hide_a_self_capturing_callback():
 
     A, B = space(8), space(9)
     callback = Coefficient()
-    callback.root = hb.time_coefficient(callback) * (A.basis[0] & B.basis[0])
+    callback.root = hb.time_coefficient(callback) * (hb.joint(A.basis[0], B.basis[0]))
     view = product_terms(callback.root._expression)
     assert view is not None
     reference = weakref.ref(callback)
@@ -80,7 +80,7 @@ def test_product_view_cache_does_not_hide_a_self_capturing_callback():
 def test_consecutive_product_normalizations_do_not_retain_the_stage_history():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
-    raw = (a[0] & (b[0]+.2j*b[1])) + (.3+.7j)*((a[0]+a[1]) & b[1])
+    raw = (hb.joint(a[0], b[0]+.2j*b[1])) + (.3+.7j)*(hb.joint(a[0]+a[1], b[1]))
     initial = raw / np.linalg.norm(hb.matrix(raw))
     model = hb.coherent(coupling(A,.3)+coupling(B,.5))
     first = hb.evolve(initial,model,.01)
@@ -104,7 +104,7 @@ def test_public_product_evolution_never_builds_joint_ket(precision, atol):
     ha = np.diag(np.linspace(-.4, .7, 64)) + np.diag(np.full(63, .2), 1) + np.diag(np.full(63, .2), -1)
     hb_ = np.diag(np.linspace(.6, -.2, 64)) + np.diag(np.full(63, .3), 1) + np.diag(np.full(63, .3), -1)
     model = hb.coherent(hb.operator(ha, source=A) + hb.operator(hb_, source=B))
-    psi = hb.ket(b, space=B) & hb.ket(a, space=A)
+    psi = hb.joint(hb.ket(b, space=B), hb.ket(a, space=A))
     context = execution("native", precision=precision)._native
     context.clear()
     out = hb.evolve(psi, model, .3, precision=precision)
@@ -120,15 +120,15 @@ def test_public_product_evolution_never_builds_joint_ket(precision, atol):
 def test_three_factors_survive_construction_order_and_joined_active_group():
     A, B, C = space(4), space(5), space(8)
     a, b, c = A.basis, B.basis, C.basis
-    paired = (a[0] & b[0]) @ hb.dag(a[1] & b[1])
+    paired = (hb.joint(a[0], b[0])) @ hb.dag(hb.joint(a[1], b[1]))
     H = paired + hb.dag(paired)
     model = hb.coherent(H + coupling(C, .3))
-    psi = c[0] & (b[0] & a[0])
+    psi = hb.joint(c[0], hb.joint(b[0], a[0]))
     out = hb.evolve(psi, model, .4)
     view = product_terms(out._expression)
     assert view is not None and len(view.groups) == 2
     assert view.elements == 4  # two reachable amplitudes in each active group
-    reference = np.kron(expm(-.4j * hb.matrix(H)) @ hb.matrix(a[0] & b[0]),
+    reference = np.kron(expm(-.4j * hb.matrix(H)) @ hb.matrix(hb.joint(a[0], b[0])),
                         expm(-.4j * hb.matrix(coupling(C, .3))) @ hb.matrix(c[0]))
     assert_allclose(hb.matrix(out), reference, atol=2e-11)
 
@@ -144,7 +144,7 @@ def test_opaque_entangled_factor_coarsens_independent_generators_without_joint_a
     pair_model = hb.coherent(ha + hb_)
     opaque = hb.evolve(hb.ket(pair, space=AB), pair_model, .13)
     assert opaque._expression.operation == "buffer"
-    initial = opaque & hb.ket(spectator, space=C)
+    initial = hb.joint(opaque, hb.ket(spectator, space=C))
     model = pair_model + hb.coherent(hc)
     mapping = hb.evolution_map(model, .27, space=joint)
     context = execution()._native
@@ -168,7 +168,7 @@ def test_nonorthogonal_finite_sum_uses_full_complex_gram_and_relative_phase():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
     u, v = a[0] + .3j * a[1], b[0] + .7 * b[1]
-    raw = (u & b[0]) + (.2 + .5j) * (a[0] & v)
+    raw = (hb.joint(u, b[0])) + (.2 + .5j) * (hb.joint(a[0], v))
     reference = hb.matrix(raw)
     norm = np.linalg.norm(reference)
     psi = raw / norm
@@ -213,7 +213,7 @@ def test_public_local_mixed_product_keeps_local_effective_coordinates():
 def test_complete_collective_amplitude_retains_interference_and_local_contraction():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
-    psi = ((a[0] + a[1]) & (b[0] + 1j * b[1])) / 2
+    psi = (hb.joint(a[0] + a[1], b[0] + 1j * b[1])) / 2
     L = (a[0] @ hb.dag(a[1]) + (0.4 + .2j) * b[0] @ hb.dag(b[1]))
     acted = L @ psi
     # Composition resolves the complete physical endpoints of the amplitude.
@@ -234,7 +234,7 @@ def test_complete_collective_amplitude_retains_interference_and_local_contractio
 def test_general_complex_product_operator_maps_and_full_domain_solve():
     A, B = space(3), space(4)
     a, b = A.basis, B.basis
-    X = (1.3 - .7j) * ((a[0] & b[1]) @ hb.dag(a[1] & (b[0] + .2j * b[2])))
+    X = (1.3 - .7j) * ((hb.joint(a[0], b[1])) @ hb.dag(hb.joint(a[1], b[0] + .2j * b[2])))
     H = coupling(A, .4) + coupling(B, .7)
     model = hb.coherent(H)
     E = hb.evolution_map(model, .23, space=A & B)
@@ -257,24 +257,24 @@ def test_product_precision_transfer_and_tiny_branch_scale_preserve_weight():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
     model = hb.coherent(coupling(A, .2) + coupling(B, .3))
-    out = hb.evolve(a[0] & b[1], model, .2)
+    out = hb.evolve(hb.joint(a[0], b[1]), model, .2)
     moved = hb.transfer(out, precision="fp32")
     assert all(owner.fp32 for owner in storage_owners(moved._expression))
     assert product_terms(moved._expression).elements == 4
     assert_allclose(hb.matrix(moved), hb.matrix(out), atol=8e-8)
 
     exe = execution("native", precision="fp32")
-    small = hb.ket(np.eye(16, dtype=complex)[:, 0] * 1e-40, space=A) & b[0]
+    small = hb.joint(hb.ket(np.eye(16, dtype=complex)[:, 0] * 1e-40, space=A), b[0])
     view = product_terms(small._expression)
     probability = inner_products(view, view, exe).real
     assert 0 < probability < 1e-79
     normalized = factor_normalized(small, probability, exe)
-    assert_allclose(hb.matrix(normalized), hb.matrix(a[0] & b[0]), atol=2e-7)
+    assert_allclose(hb.matrix(normalized), hb.matrix(hb.joint(a[0], b[0])), atol=2e-7)
 
 
 def test_factor_partial_trace_migrates_kept_leaves_and_rechecks_positivity():
     A, B = space(16), space(17)
-    initial = A.basis[0] & B.basis[1]
+    initial = hb.joint(A.basis[0], B.basis[1])
     model = hb.coherent(coupling(A, .2) + coupling(B, .3))
     state = hb.density(hb.evolve(initial, model, .2, precision="fp64"))
     assert state._positive_by_construction
@@ -292,7 +292,7 @@ def test_factor_partial_trace_migrates_kept_leaves_and_rechecks_positivity():
 def test_high_gram_cost_does_not_erase_unchanged_local_product_sum():
     A, B = space(4), space(5)
     a, b = A.basis, B.basis
-    psi = ((a[0] & b[0]) + 1j * (a[1] & b[1]) + (a[2] & b[2])) / np.sqrt(3)
+    psi = ((hb.joint(a[0], b[0])) + 1j * (hb.joint(a[1], b[1])) + (hb.joint(a[2], b[2]))) / np.sqrt(3)
     assert not product_terms(psi._expression).profitable()
     H = coupling(A, .3) + coupling(B, .4)
     out = hb.evolve(psi, hb.coherent(H), .2)
@@ -317,9 +317,9 @@ def test_heterogeneous_zero_map_materialization_keeps_full_columns():
 def test_large_cancelling_gram_coefficients_use_exact_coordinate_fallback():
     A, B = space(64), space(64)
     a = np.eye(64, dtype=complex)[:, 0]
-    x = hb.ket(a, space=A) & hb.ket(a, space=B)
-    y = hb.ket(a.copy(), space=A) & hb.ket(a.copy(), space=B)
-    z = A.basis[1] & B.basis[1]
+    x = hb.joint(hb.ket(a, space=A), hb.ket(a, space=B))
+    y = hb.joint(hb.ket(a.copy(), space=A), hb.ket(a.copy(), space=B))
+    z = hb.joint(A.basis[1], B.basis[1])
     psi = 1e200 * x - 1e200 * y + z
     view = product_terms(psi._expression)
     assert view.profitable()
@@ -331,7 +331,7 @@ def test_large_cancelling_gram_coefficients_use_exact_coordinate_fallback():
 def test_exact_shared_factor_is_retained_without_numeric_rank_detection():
     A, B = space(16), space(17)
     a, b = A.basis, B.basis
-    state = ((a[0] & b[0]) + 1j * (a[0] & b[1])) / np.sqrt(2)
+    state = ((hb.joint(a[0], b[0])) + 1j * (hb.joint(a[0], b[1]))) / np.sqrt(2)
     view = product_terms(state._expression)
     assert len(view.terms) == 1
     out = hb.evolve(state, hb.coherent(coupling(A, .3) + coupling(B, .4)), .2)
@@ -347,8 +347,8 @@ def test_normalized_product_keeps_support_of_a_rounded_scalar_zero():
     a, b = space(16), space(17)
     coefficient = (hb.sin(0) + 1e16 + 1) - 1e16
     assert hb.scalar_value(coefficient) == 0
-    state = (a.basis[0] & b.basis[0]) + coefficient * (a.basis[1] & b.basis[1])
+    state = (hb.joint(a.basis[0], b.basis[0])) + coefficient * (hb.joint(a.basis[1], b.basis[1]))
     result = factor_normalized(state, 1., execution())
     assert support(result._expression) == support(state._expression)
     assert (18, 0) in support(result._expression)
-    assert_allclose(hb.matrix(result), hb.matrix(a.basis[0] & b.basis[0]), atol=0)
+    assert_allclose(hb.matrix(result), hb.matrix(hb.joint(a.basis[0], b.basis[0])), atol=0)

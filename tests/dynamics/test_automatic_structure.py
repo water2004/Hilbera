@@ -129,10 +129,10 @@ def test_large_shared_record_proves_local_waits_without_splitting_the_jump():
 
     # One joint jump with a fixed survival threshold produces a coherent
     # superposition of the two paths, including the relative waiting phase.
-    initial = (((a1 & b0) + (a0 & b1)) / sqrt(2)) & v1 & v2
+    initial = hb.joint(hb.joint(((hb.joint(a1, b0)) + (hb.joint(a0, b1))) / sqrt(2), v1), v2)
     jump_time = -log(.9)
-    expected = (a0 & b0) & ((np.exp(-.35j*jump_time) * a_path1
-                             + np.exp(-.6j*jump_time) * b_path1) / sqrt(2)) & v2
+    expected = hb.joint(hb.joint(hb.joint(a0, b0), (np.exp(-.35j*jump_time) * a_path1
+                             + np.exp(-.6j*jump_time) * b_path1) / sqrt(2)), v2)
     rng = SimpleNamespace(random=iter((.9, .2, .9, .9)).__next__)
     result = hb.sample_evolution(initial, model, .21, backend="native", precision="fp64", rng=rng)
     assert_allclose(hb.scalar_value(hb.dag(expected) @ result), 1, atol=1e-9)
@@ -248,7 +248,7 @@ def test_weighted_kraus_contraction_and_partial_trace_keep_future_dynamics():
     system, field = _space(3), _space(2)
     a, b, c = system.basis
     vacuum, photon = field.basis
-    joint = ((a & vacuum) + 1j*(b & photon)) / sqrt(2)
+    joint = ((hb.joint(a, vacuum)) + 1j*(hb.joint(b, photon))) / sqrt(2)
     weighted = hb.kraus_map(hb.dag(photon)) @ hb.density(joint)
     assert weighted.source == weighted.target == system
     assert hb.trace(weighted).real == pytest.approx(.5)

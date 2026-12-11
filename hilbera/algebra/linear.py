@@ -108,11 +108,6 @@ class _Linear:
 class _Vector(_Linear):
     __slots__ = ()
 
-    def __and__(self, other):
-        if type(self) is not type(other):
-            return NotImplemented
-        return from_native(_core.expression_tensor(self._native_expression, other._native_expression).with_scope())
-
     def __or__(self, other):
         if type(self) is not type(other):
             return NotImplemented
@@ -237,6 +232,9 @@ def from_native(native):
     if known is not None:
         return known
     cls = _LINEAR_KINDS[native.linear_kind]
+    if native.density:
+        from .states import DensityOperator
+        cls = DensityOperator
     value = object.__new__(cls)
     object.__setattr__(value, "_node", native)
     # This weak language alias cannot retain the public wrapper or its model.

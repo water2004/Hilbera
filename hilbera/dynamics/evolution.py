@@ -115,7 +115,7 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
             native_options, pure, getattr(state, "_positive_by_construction", False), sample, draw)
         if pure and native.linear_kind in (1, 3):
             return from_native(native)
-        return density_expression(native, positive_by_construction=True)
+        return density_expression(native)
 
     # External Python backends receive complete canonical arrays. Their own
     # callbacks and solver methods are the language boundary, not a duplicate

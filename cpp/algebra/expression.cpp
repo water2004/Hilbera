@@ -134,6 +134,13 @@ Expr with_scope(const Expr& expr) {
     out->scoped = true; out->id = next_node.fetch_add(1, std::memory_order_relaxed);
     return out;
 }
+Expr with_properties(const Expr& expr, MathematicalProperties properties) {
+    auto out = std::make_shared<Expression>(*expr);
+    out->facts = merge_properties(out->facts,properties);
+    out->property_proof.reset();
+    out->id = next_node.fetch_add(1, std::memory_order_relaxed);
+    return out;
+}
 Expr with_operand(const Expr& expr, std::shared_ptr<const Operand> operand) {
     if (expr->operand == operand) return expr;
     auto out = std::make_shared<Expression>(*expr);

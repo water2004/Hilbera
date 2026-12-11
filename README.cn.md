@@ -90,12 +90,12 @@ H_mhz = (
     + A_perp / 2 * (Sp @ Im + Sm @ Ip)
 )
 
-psi0 = e1 & n0
+psi0 = hb.joint(e1, n0)
 psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
 H_matrix = matrix(H_mhz, space=electron & nucleus)
 ```
 
-`Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到联合物理系统；`electron & nucleus` 与 `nucleus & electron` 是同一空间，`e1 & n0` 与 `n0 & e1` 是同一物理态。`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
+`Sz` 只定义在电子空间，`Iz` 只定义在核空间。演化从 `psi0` 得到联合物理系统；`electron & nucleus` 与 `nucleus & electron` 是同一空间，`hb.joint(e1, n0)` 与 `hb.joint(n0, e1)` 是同一物理态。`Sz @ Iz` 是联合空间中的 $S_z\otimes I_z$，`nu_e * Sz` 自动成为 $\nu_e S_z\otimes\mathbb I_n$。`MHz(...)` 把 $H/h$ 从 MHz 转为求解器使用的 $H/\hbar$，单位 rad/µs。
 
 每个独立自旋都有持久的空间身份。整个 Hilbert 空间由这些身份所组成的合法配置决定：张量积描述独立自由度共同存在，直和描述可以量子叠加的正交配置。交换顺序、改变括号以及按分配律展开都不改变空间。`electron & electron` 会报错，第二个独立自旋需要另行声明空间；直和中重复同一物理配置也会报错。演化从输入态取得联合空间；单独检查矩阵时用 `space=electron & nucleus` 提供完整系统。只有两个局域算符时，框架仍不会猜测它们应当属于张量积还是直和。
 
@@ -156,7 +156,7 @@ psi_shot = sample_evolution(psi_shot, dynamics + coherent(MHz(H_drive_mhz)), ns(
 局域测量和偏迹可以继续使用这种存储；新生成元能够连接更多坐标时自动扩大。
 不规则支撑及跨扇区相干均保留，直和空间并不意味着密度算符是块对角的
 
-对 `psi = psi_A & psi_B`，普通 `evolve` 能直接传播已有局域因子。有限个乘积态
+对 `psi = hb.joint(psi_A, psi_B)`，普通 `evolve` 能直接传播已有局域因子。有限个乘积态
 的相干叠加、局域混态的乘积，也可以在有计算收益时持续保留。范数及集体跳跃
 权重包含完整 Gram 交叉项。随机轨迹仍使用一个联合生存阈值和原始有序通道；
 FP32 随机过程在压缩生存概率会破坏相位精度时保留原有等待执行
@@ -184,7 +184,7 @@ from hilbera import Instrument, density, instrument_map, measure, measurement_ou
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
-joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
+joint = (hb.joint(e0, vacuum) + hb.joint(e1, photon)) / sqrt(2)
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
@@ -245,7 +245,7 @@ assert hash(shared) == hash((G | E) & nucleus)
 
 common_nuclear = matrix(Iz, space=shared)
 ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
-rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
+rho_electronic = hb.partial_trace(hb.density(hb.joint(psi_exciting, n0)), over=nucleus)
 ```
 
 `Iz` 在两个配置中的同一个核上作用，`identity(G) @ Iz` 将作用限定在基态扇区。
@@ -259,7 +259,7 @@ rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
 Jg, Je = shared.inclusion(G & nucleus), shared.inclusion(E & nucleus)
 Pg, Pe = Jg @ dag(Jg), Je @ dag(Je)
 dephase = hb.kraus_map((Pg, Pe))
-rho_dephased = dephase @ hb.density(psi_exciting & n0)
+rho_dephased = dephase @ hb.density(hb.joint(psi_exciting, n0))
 ```
 
 这个映射执行 $\mathcal P(X)=P_gXP_g+P_eXP_e$，保留扇区内部的相干和迹，

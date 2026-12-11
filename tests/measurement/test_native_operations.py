@@ -45,7 +45,7 @@ def test_shared_native_instrument_preparation_is_safe_across_python_threads():
     spectator = hb.HilbertSpace(hb.Ket(), hb.Ket())
     a, b = active.basis
     s, t = spectator.basis
-    state = ((a & s) + 1j*(b & t)) / np.sqrt(2)
+    state = ((hb.joint(a, s)) + 1j*(hb.joint(b, t))) / np.sqrt(2)
     instrument = hb.Instrument({"a": hb.dag(a), "b": hb.dag(b)})
     def compute(_):
         outcomes = hb.measurement_outcomes(state, instrument)

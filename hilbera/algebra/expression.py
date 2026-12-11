@@ -24,7 +24,7 @@ class _Ambient(Enum):
 OPEN = _Ambient.REQUIRED
 _views = WeakValueDictionary()
 _SCHEMA = "hilbera.native-expression"
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 
 class Expression:
@@ -86,7 +86,8 @@ class Expression:
         from .spaces import wrap_space
         return (_restore_expression, (_SCHEMA, _SCHEMA_VERSION, self.operation, self.args,
                 self.source, self.target, self.scoped, self.operand.symbol,
-                tuple(wrap_space(space) for space in self.operand.occurrence)))
+                tuple(wrap_space(space) for space in self.operand.occurrence),
+                tuple(_core.expression_facts(self._native))))
 
     def __setstate__(self, state):
         raise ValueError("unsupported serialized expression schema; recreate the model with this version")
@@ -108,12 +109,12 @@ def wrap_expression(native):
     return value
 
 
-def _restore_expression(schema, version, operation, args, source, target, scoped, symbol, occurrence):
-    if (schema, version) != (_SCHEMA, _SCHEMA_VERSION):
+def _restore_expression(schema, version, operation, args, source, target, scoped, symbol, occurrence, facts=None):
+    if schema != _SCHEMA or version not in (1, _SCHEMA_VERSION):
         raise ValueError("unsupported serialized expression schema; recreate the model with this version")
     result = Expression(operation, args, source, target, scoped)
-    return wrap_expression(_core.restore_expression_operand(
-        result._native, symbol, tuple(space._native for space in occurrence)))
+    native = _core.restore_expression_operand(result._native, symbol, tuple(space._native for space in occurrence))
+    return wrap_expression(native if facts is None else _core.restore_expression_facts(native, facts))
 
 
 def is_endomorphism(expr):

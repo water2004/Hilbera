@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import exp, log, pi, sqrt
 
 import numpy as np
@@ -32,7 +33,7 @@ def test_local_dynamics_lift_only_into_a_compatible_state():
     O, N = HilbertSpace(g, e), HilbertSpace(n)
     H = e @ dag(e)
     L = g @ dag(e)
-    psi = e & n
+    psi = joint_state(e, n)
     model = coherent(H) + dissipator(L)
     result = evolve(psi, model, 0.5)
     expected = evolve(psi, coherent(H @ identity(O & N)) + dissipator(L @ identity(O & N)), 0.5)
@@ -45,7 +46,7 @@ def test_amplitude_decay_of_a_ket_preserves_spectator_coherence():
     g, e, n0, n1 = (Ket() for _ in range(4))
     O, N = HilbertSpace(g, e), HilbertSpace(n0, n1)
     spin = (n0 + 1j * n1) / sqrt(2)
-    e_state, g_state = e & spin, g & spin
+    e_state, g_state = joint_state(e, spin), joint_state(g, spin)
     rate, duration = 1.7, 0.6
     jump = sqrt(rate) * (g @ dag(e))
 
@@ -167,7 +168,7 @@ def test_saturating_counter_has_poisson_tail_and_preserves_driven_system_margina
         + dissipator(jump @ S_up)
         + dissipator(jump @ P_overflow)
     )
-    joint = evolve(psi & n0, counted_model, duration)
+    joint = evolve(joint_state(psi, n0), counted_model, duration)
 
     mu = rate * duration
     p0, p1 = exp(-mu), mu * exp(-mu)

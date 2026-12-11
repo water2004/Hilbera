@@ -114,7 +114,7 @@ def _emitters(n=16, *, timed=False, imbalance=1):
         h = .2 * (ea @ hb.dag(ea)) + .15 * (eb @ hb.dag(eb))
         x, y = la, 1j * lb
     model = hb.coherent(h) + hb.dissipator((x+y)/sqrt(2)) + hb.dissipator(imbalance*(x-y)/sqrt(2))
-    return a, b, model, ea & eb
+    return a, b, model, hb.joint(ea, eb)
 
 
 def test_collective_jump_retains_exact_relative_phase_and_gram_cross_terms():
@@ -133,13 +133,13 @@ def test_collective_jump_retains_exact_relative_phase_and_gram_cross_terms():
     assert_allclose(events[0][1], [exp(-.2), exp(-.2)], atol=3e-12)
     ga, ea = a.basis[:2]
     gb, eb = b.basis[:2]
-    expected = np.exp(-.035j) * (np.exp(-.03j) * (ga & eb) +
-                                1j * np.exp(-.04j) * (ea & gb)) / sqrt(2)
+    expected = np.exp(-.035j) * (np.exp(-.03j) * (hb.joint(ga, eb)) +
+                                1j * np.exp(-.04j) * (hb.joint(ea, gb))) / sqrt(2)
     assert_allclose(hb.matrix(result), hb.matrix(expected), atol=3e-11)
     continued = hb.evolve(result, hb.coherent(.7 * (ea @ hb.dag(ea))), .2)
     assert continued._expression.args[1].size == 4
     assert_allclose(hb.matrix(continued), hb.matrix(expected -
-                    (1-np.exp(-.14j))*1j*np.exp(-.075j)*(ea & gb)/sqrt(2)), atol=3e-11)
+                    (1-np.exp(-.14j))*1j*np.exp(-.075j)*(hb.joint(ea, gb))/sqrt(2)), atol=3e-11)
     # After this first plus jump, the minus collective channel is dark only
     # when the local phases agree. Treating term weights classically would
     # predict a nonzero second minus rate even in the equal-phase model.
@@ -152,7 +152,7 @@ def test_collective_jump_retains_exact_relative_phase_and_gram_cross_terms():
     assert events2[1][1][1] == pytest.approx(0, abs=3e-14)
     assert events2[1][2] == 0
     assert stream2.count == 5
-    assert_allclose(hb.matrix(result2), hb.matrix(ga & gb), atol=3e-11)
+    assert_allclose(hb.matrix(result2), hb.matrix(hb.joint(ga, gb)), atol=3e-11)
 
 
 def test_rank_growth_falls_back_inside_same_joint_sampling_loop():
@@ -164,7 +164,7 @@ def test_rank_growth_falls_back_inside_same_joint_sampling_loop():
     assert stream.count == 5
     assert len(events) == 2
     assert result._expression.operation == "buffer"
-    assert_allclose(np.abs(hb.matrix(result)), hb.matrix(a.basis[0] & b.basis[0]), atol=2e-11)
+    assert_allclose(np.abs(hb.matrix(result)), hb.matrix(hb.joint(a.basis[0], b.basis[0])), atol=2e-11)
 
 
 def test_compact_continuation_reuses_the_proved_product_waiting_flow():
@@ -257,7 +257,7 @@ def test_timed_product_waiting_preserves_user_step_limits_and_joint_rng():
 
 def test_general_entangled_input_uses_timed_product_wait_without_factor_state_assumption():
     a, b, model, _ = _emitters(3, timed=True)
-    state = (a.basis[0] & b.basis[1]) + .7j*(a.basis[1] & b.basis[0])
+    state = (hb.joint(a.basis[0], b.basis[1])) + .7j*(hb.joint(a.basis[1], b.basis[0]))
     state = hb.ket(hb.matrix(state)/sqrt(1.49), space=a & b)
     prepared, exe = prepare_dynamics(model, state.space, execution()), execution()
     events, stream = [], Draws((.9, .2, 1e-5))
@@ -294,7 +294,7 @@ def test_product_trajectory_retains_compact_local_factors_and_exact_two_term_sta
     coefficient = np.exp(.31j*np.arange(local)) / sqrt(local)
     initial_local = np.zeros(64, complex)
     initial_local[:local] = coefficient
-    initial = hb.ket(initial_local, space=a) & hb.ket(initial_local.conjugate(), space=b)
+    initial = hb.joint(hb.ket(initial_local, space=a), hb.ket(initial_local.conjugate(), space=b))
     h = np.diag(np.linspace(0, .6, local))
     l = np.zeros((local, local), complex)
     l[0, 1:] = 1/sqrt(local-1)
@@ -381,7 +381,7 @@ def test_independent_nonfourier_nojump_keeps_absolute_time_and_native_event(opaq
     h = (.3*envelope*(la+hb.dag(la))+.2*hb.t**2*(ea@hb.dag(ea)) +
          .4*(1-.1*hb.t)*(lb+hb.dag(lb))+.15*hb.t*(eb@hb.dag(eb)))
     model = hb.coherent(h)+hb.dissipator((.7+.2*hb.t)*la)+hb.dissipator((.6+.1*hb.t**2)*lb)
-    initial = ea&eb
+    initial = hb.joint(ea, eb)
     prepared = prepare_dynamics(model,initial.space,execution())
     assert not prepared.generator.full.factor_modes
     assert len(prepared.generator.full.callback_factors) == 2

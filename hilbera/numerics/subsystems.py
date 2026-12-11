@@ -38,5 +38,5 @@ def partial_trace(state, *, over, backend=None, device=None, precision=None):
                                            getattr(state, "_positive_by_construction", False))
     expression = value.expression
     if expression.linear_kind != 3 and isinstance(state, (Ket, DensityOperator)):
-        return density_expression(expression, positive_by_construction=value.positive)
+        return density_expression(expression)
     return from_native(expression)

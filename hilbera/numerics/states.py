@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 from .. import _core
-from ..algebra.linear import Ket, Operator, Scalar, SpaceError
+from ..algebra.linear import Bra, Ket, Operator, Scalar, SpaceError, from_native
 from ..algebra.spaces import Space
 from ..algebra.states import DensityOperator
 from .lowering import execution_for
 
 State = Ket | DensityOperator
+
+
+def norm(state: Ket | Bra, *, backend=None, device=None, precision=None) -> float:
+    """The Hilbert norm of a ket or bra; no operator norm is inferred."""
+    if not isinstance(state, (Ket, Bra)):
+        raise TypeError("norm requires a Ket or Bra")
+    native = state._native_expression
+    exe = execution_for(native, backend=backend, device=device, precision=precision)
+    return _core.norm_expression(exe._native, native)
+
+
+def normalize(state: Ket | Bra | DensityOperator, *, backend=None, device=None, precision=None):
+    """Explicitly divide a vector by its norm or a density by its positive trace.
+
+    Zero and nonfinite inputs are rejected. Density positivity is checked at
+    the selected numerical precision unless established by its construction.
+    """
+    if not isinstance(state, (Ket, Bra, DensityOperator)):
+        raise TypeError("normalize requires a Ket, Bra, or DensityOperator")
+    native = state._native_expression
+    exe = execution_for(native, backend=backend, device=device, precision=precision)
+    return from_native(_core.normalize_expression(exe._native, native))
 
 
 def validated_state_buffer(expr, exe):

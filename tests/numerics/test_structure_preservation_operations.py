@@ -30,7 +30,7 @@ def test_small_local_measurement_retains_spectator_leaf_and_conditional_phase(pr
     av = np.array([np.sqrt(.3), 1j*np.sqrt(.7)])
     bv = np.array([.6, .8j], complex)
     a, b = resident_ket(av, A, precision), resident_ket(bv, B, precision)
-    initial = a & b
+    initial = hb.joint(a, b)
     # Four stored elements equal the complete dimension: the old profitability
     # gate discarded this exact product before the next stage could use it.
     assert not product_terms(initial._expression).profitable()
@@ -80,7 +80,7 @@ def test_finite_sum_survives_rectangular_action_then_destructive_measurement(pre
     A, B, C, D = space(2), space(2), space(2), space(3)
     a, b = A.basis, B.basis
     c = resident_ket([0, 1], C, precision)
-    raw = ((a[0] & (b[0]+.2j*b[1])) + (.3+.4j)*((a[0]+a[1]) & b[1])) & c
+    raw = hb.joint((hb.joint(a[0], b[0]+.2j*b[1])) + (.3+.4j)*(hb.joint(a[0]+a[1], b[1])), c)
     initial = raw / np.linalg.norm(hb.matrix(raw))
     isometry = np.array([[1, 0], [0, 0], [0, 1j]], complex)
     K = hb.operator(isometry, source=A, target=D)
@@ -151,8 +151,7 @@ def test_partial_trace_preserves_remaining_groups_and_precision(precision, atol)
     pair = np.array([.3, .4j, .1+.2j, .5], complex)
     pair /= np.linalg.norm(pair)
     cv, dv = np.array([.6, .8j]), np.array([0, 1, 0], complex)
-    ket = (resident_ket(pair, A & B, precision) & resident_ket(cv, C, precision)
-           & resident_ket(dv, D, precision))
+    ket = (hb.joint(hb.joint(resident_ket(pair, A & B, precision), resident_ket(cv, C, precision)), resident_ket(dv, D, precision)))
     context = execution("native", precision=precision)._native
     context.clear()
     out = hb.partial_trace(ket, over=B, precision=precision)
@@ -179,8 +178,8 @@ def test_partial_trace_preserves_remaining_groups_and_precision(precision, atol)
 def test_complex_arithmetic_density_and_export_leave_original_product_graph_intact():
     A, B = space(2), space(2)
     a, b = A.basis, B.basis
-    first = a[0] & (b[0]+.3j*b[1])
-    second = (a[0]+.7*a[1]) & b[1]
+    first = hb.joint(a[0], b[0]+.3j*b[1])
+    second = hb.joint(a[0]+.7*a[1], b[1])
     psi = first + (.2+.5j)*second
     root = psi._native_expression
     view = product_terms(psi._expression)

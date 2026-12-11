@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import exp, pi, sqrt
 
 import numpy as np
@@ -34,8 +35,8 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
     x_a = a0 @ dag(a1) + a1 @ dag(a0)
     x_b = b0 @ dag(b1) + b1 @ dag(b0)
     model = coherent(pi / 2 * (x_a @ x_b))
-    psi = ((a0 & b0 & c0) + 1j * (a1 & b1 & c1)) / sqrt(2)
-    expected = -1j * ((a1 & b1 & c0) + 1j * (a0 & b0 & c1)) / sqrt(2)
+    psi = ((joint_state(joint_state(a0, b0), c0)) + 1j * (joint_state(joint_state(a1, b1), c1))) / sqrt(2)
+    expected = -1j * ((joint_state(joint_state(a1, b1), c0)) + 1j * (joint_state(joint_state(a0, b0), c1))) / sqrt(2)
 
     assert model.space is None
     with pytest.raises(SpaceError, match="source"):
@@ -46,8 +47,8 @@ def test_open_hamiltonian_resolves_from_entangled_state(backend):
         assert endpoint.space == psi.space
         assert_allclose(matrix(endpoint), matrix(expected), rtol=0, atol=2e-9)
 
-    assert_allclose(matrix(evolution_map(model, 0, space=A & B, backend=backend) @ density(b0 & a0)),
-                    matrix(density(a0 & b0)))
+    assert_allclose(matrix(evolution_map(model, 0, space=A & B, backend=backend) @ density(joint_state(b0, a0))),
+                    matrix(density(joint_state(a0, b0))))
 
 
 def test_contextual_decay_channels_remain_independent(backend):
@@ -55,7 +56,7 @@ def test_contextual_decay_channels_remain_independent(backend):
     B, b0, b1 = _qubit()
     l_a, l_b = a0 @ dag(a1), b0 @ dag(b1)
     model = dissipator(l_a) + dissipator(l_b)
-    initial = a1 & b1
+    initial = joint_state(a1, b1)
     duration = 0.7
     survival = exp(-duration)
     decay = 1 - survival
@@ -86,7 +87,7 @@ def test_local_trajectory_preserves_spectator_coherence(backend):
     _, b0, b1 = _qubit()
     l_a = a0 @ dag(a1)
     spectator = (b0 + 1j * b1) / sqrt(2)
-    initial = spectator & a1
+    initial = joint_state(spectator, a1)
     model = dissipator(l_a)
     explicit = dissipator(l_a @ identity(initial.space))
     kwargs = dict(backend=backend, start=0.35)
@@ -108,14 +109,14 @@ def test_invalid_placements_are_rejected_even_for_zero_duration(backend):
     with pytest.raises(SpaceError):
         sample_evolution(b0, model, 0, backend=backend, rng=np.random.default_rng(0))
     with pytest.raises(SpaceError):
-        a0 & a1
+        joint_state(a0, a1)
     with pytest.raises(SpaceError):
         A | A
     with pytest.raises(TypeError, match="layout"):
         evolution_map(model, 0, space=A, layout=B, backend=backend)
     for factory in (coherent, dissipator):
         with pytest.raises(SpaceError):
-            evolve(a0 & b0, factory(b0 @ dag(a0)), 0, backend=backend)
+            evolve(joint_state(a0, b0), factory(b0 @ dag(a0)), 0, backend=backend)
 
 
 def test_cross_sector_dissipation_preserves_spectator_coherence(backend):
@@ -124,8 +125,8 @@ def test_cross_sector_dissipation_preserves_spectator_coherence(backend):
     optical = G | E
     nv = C | optical
     psi_n = (n0 + 1j * n1) / sqrt(2)
-    initial = (nv.inclusion(E) @ e) & psi_n
-    final = (nv.inclusion(G) @ g) & psi_n
+    initial = joint_state(nv.inclusion(E) @ e, psi_n)
+    final = joint_state(nv.inclusion(G) @ g, psi_n)
     L = sqrt(2) * (g @ dag(e))
     dynamics = dissipator(L)
     duration = 0.31
@@ -155,13 +156,13 @@ def test_preparation_reuses_target_and_preserves_native_tensor_fast_path():
         return result
 
     backend = Backend("recorded Native", prepare)
-    evolve(a0 & b0, model, 0.2, backend=backend)
+    evolve(joint_state(a0, b0), model, 0.2, backend=backend)
     bound_map = evolution_map(model, 0.2, backend=backend, space=a0.space & B)
-    bound_map @ density(a0 & b0)
-    sample_evolution(a1 & b0, model, 0.2, backend=backend, rng=np.random.default_rng(0))
-    evolve(a0 & c0, model, 0.2, backend=backend)
-    evolve(a0 & b0, model, 0.2, backend=backend, precision="fp32")
-    evolve(a0 & b0, model, 0.2, backend=backend, precision="fp64")
+    bound_map @ density(joint_state(a0, b0))
+    sample_evolution(joint_state(a1, b0), model, 0.2, backend=backend, rng=np.random.default_rng(0))
+    evolve(joint_state(a0, c0), model, 0.2, backend=backend)
+    evolve(joint_state(a0, b0), model, 0.2, backend=backend, precision="fp32")
+    evolve(joint_state(a0, b0), model, 0.2, backend=backend, precision="fp64")
     assert preparations == [(a0.space & B, "fp64"), (a0.space & C, "fp64"), (a0.space & B, "fp32")]
 
 
@@ -184,9 +185,9 @@ def test_native_keeps_a_shared_spectator_outside_the_resolved_active_union():
     # The same trajectory on matter and field leaves the spectator's phase intact.
     gg = optical.inclusion(G) @ g
     spectator = (s0 + 1j * s1) / sqrt(2)
-    run = sample_evolution((gg & spectator) & vacuum, model, 0.7, rng=np.random.default_rng(17), backend="native")
-    local = sample_evolution(gg & vacuum, model, 0.7, backend="native", rng=np.random.default_rng(17))
-    assert_allclose(matrix(run), matrix(local & spectator), atol=2e-9)
+    run = sample_evolution(joint_state(joint_state(gg, spectator), vacuum), model, 0.7, rng=np.random.default_rng(17), backend="native")
+    local = sample_evolution(joint_state(gg, vacuum), model, 0.7, backend="native", rng=np.random.default_rng(17))
+    assert_allclose(matrix(run), matrix(joint_state(local, spectator)), atol=2e-9)
 
 
 def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeypatch):
@@ -214,7 +215,7 @@ def test_automatic_coordinates_are_shared_by_evolution_and_maps(backend, monkeyp
             return original(prepared, coordinates, silent)
 
         monkeypatch.setattr(prepared_type, "operator_flow", operator_flow)
-    initial = a1 & b0
+    initial = joint_state(a1, b0)
     op_map = evolution_map(model, 0.4, space=space, backend=backend)
     assert op_map.source == op_map.target == space
     if backend == "native":
@@ -298,7 +299,7 @@ def test_native_product_density_uses_local_support_for_either_coherent_spelling(
     h_a = 0.8 * (a0 @ dag(a1) + a1 @ dag(a0))
     h_f = -0.3 * (f0 @ dag(f1) + f1 @ dag(f0))
     c = dissipator(a0 @ dag(a1))
-    psi = ((a0 & b0 & f0) + 1j * (a1 & b1 & f1)) / sqrt(2)
+    psi = ((joint_state(joint_state(a0, b0), f0)) + 1j * (joint_state(joint_state(a1, b1), f1))) / sqrt(2)
     expected = matrix(evolve(density(psi), coherent(h_a + h_f) + c, 0.4, backend="qutip"))
 
     from hilbera.backends import structured_density
@@ -346,7 +347,7 @@ def test_channel_physical_identities_survive_cache_eviction():
     space = A & B
     first, second = g @ dag(e), b0 @ dag(b1)
     model = dissipator(first) + dissipator(second)
-    initial = density(e & b1)
+    initial = density(joint_state(e, b1))
     survival = exp(-0.5)
     expected = np.diag([0, 0, survival * (1 - survival), survival**2])
     assert_allclose(matrix(evolution_map(model, 0.5, no_jump=(first,)) @ initial), expected, atol=1e-12)
@@ -382,7 +383,7 @@ def test_channel_identities_survive_regrouping_and_serialization():
     system = spin & spectator & other
     first, last = g @ dag(e), g2 @ dag(e2)
     model = dissipator(first) + dissipator(last)
-    initial = density(e2 & b & e)
+    initial = density(joint_state(joint_state(e2, b), e))
     duration = .4
     survival = exp(-duration)
     reference = np.zeros(8)

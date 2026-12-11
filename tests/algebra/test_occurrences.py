@@ -1,5 +1,6 @@
 """Local endpoints in exclusive sectors and labeled tensor factors."""
 
+from hilbera import joint as joint_state
 from functools import reduce
 
 import numpy as np
@@ -28,8 +29,8 @@ def test_destructive_sector_contraction_keeps_the_surviving_spectator():
     # A partial contraction has an explicit surviving endpoint; no automatic
     # disappearance of the A sector is inferred from a bare Bra.
     with pytest.raises(SpaceError):
-        matrix(dag(b & (f0 + 1j*f1)) @ identity(space))
-    erase = identity(N) @ dag(b & (f0 + 1j*f1)) @ identity(space)
+        matrix(dag(joint_state(b, f0 + 1j*f1)) @ identity(space))
+    erase = identity(N) @ dag(joint_state(b, f0 + 1j*f1)) @ identity(space)
     expected = np.kron([[0, 1, -1j]], np.eye(2))
     assert erase.target == N
     assert_allclose(matrix(erase), expected)
@@ -42,7 +43,7 @@ def test_rectangular_replacement_preserves_labeled_spectators():
     N = HilbertSpace(n0, n1)
     source = A & (N & F)
     target = U & (N & V)
-    pair = (2j * (u & v)) @ dag(a & f)
+    pair = (2j * (joint_state(u, v))) @ dag(joint_state(a, f))
     result = pair @ identity(source)
     assert result.target == target
     assert_allclose(matrix(result), 2j * np.eye(2))

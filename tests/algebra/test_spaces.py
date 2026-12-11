@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import sqrt
 from weakref import WeakSet
 
@@ -88,16 +89,16 @@ def test_tensor_order_grouping_and_explicit_identities():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
     x = a1 @ dag(a0) + a0 @ dag(a1)
-    psi = a0 & b1
-    assert_allclose(matrix(x @ psi), matrix(a1 & b1))
-    assert_allclose(matrix((x @ identity(B & A)) @ psi), matrix(a1 & b1))
-    same = identity(A & (B & C)) @ ((a0 & b1) & c0)
+    psi = joint_state(a0, b1)
+    assert_allclose(matrix(x @ psi), matrix(joint_state(a1, b1)))
+    assert_allclose(matrix((x @ identity(B & A)) @ psi), matrix(joint_state(a1, b1)))
+    same = identity(A & (B & C)) @ (joint_state(joint_state(a0, b1), c0))
     assert same.space == (A & B) & C
-    assert_allclose(matrix(same), matrix((a0 & b1) & c0))
-    grouped = ((a0 & b1) & c0) + 1j * ((a1 & b0) & c1)
+    assert_allclose(matrix(same), matrix(joint_state(joint_state(a0, b1), c0)))
+    grouped = (joint_state(joint_state(a0, b1), c0)) + 1j * (joint_state(joint_state(a1, b0), c1))
     assert grouped.space == A & (B & C)
-    assert_allclose(matrix(grouped), matrix((a0 & (b1 & c0)) + 1j * (a1 & (b0 & c1))))
-    assert_allclose(matrix(b1 & a0), matrix(psi))
+    assert_allclose(matrix(grouped), matrix((joint_state(a0, joint_state(b1, c0))) + 1j * (joint_state(a1, joint_state(b0, c1)))))
+    assert_allclose(matrix(joint_state(b1, a0)), matrix(psi))
 
 
 def test_tensor_permutations_keep_independent_sum_factors_whole():
@@ -106,8 +107,8 @@ def test_tensor_permutations_keep_independent_sum_factors_whole():
     c = sectors.inclusion(C) @ C.basis[1]
     source, target = (A & B) & sectors, sectors & (B & A)
     assert source == target
-    psi = (A.basis[1] & B.basis[0]) & c
-    assert_allclose(matrix(psi), matrix(c & (B.basis[0] & A.basis[1])))
+    psi = joint_state(joint_state(A.basis[1], B.basis[0]), c)
+    assert_allclose(matrix(psi), matrix(joint_state(c, joint_state(B.basis[0], A.basis[1]))))
     with pytest.raises(SpaceError):
         (A & B) & (A | D)
 
@@ -118,9 +119,9 @@ def test_repeated_physical_factor_requires_a_distinct_declaration():
     with pytest.raises(SpaceError):
         S & S
     with pytest.raises(SpaceError):
-        a & b
+        joint_state(a, b)
     T = HilbertSpace(Ket(), Ket())
-    assert (a & T.basis[1]).space == S & T
+    assert (joint_state(a, T.basis[1])).space == S & T
 
 
 def test_remove_and_insert_a_fixed_ket_without_reordering():
@@ -130,14 +131,14 @@ def test_remove_and_insert_a_fixed_ket_without_reordering():
     assert isinstance(remove, Operator)
     assert remove.source == A & C and remove.target is A
     assert_allclose(matrix(remove), [[0, 1, 0, 0], [0, 0, 0, 1]])
-    assert_allclose(matrix(remove @ (a1 & c1)), matrix(a1))
-    assert_allclose(matrix(dag(remove) @ a0), matrix(a0 & c1))
-    assert_allclose(matrix(remove @ (c1 & a1)), matrix(a1))
+    assert_allclose(matrix(remove @ (joint_state(a1, c1))), matrix(a1))
+    assert_allclose(matrix(dag(remove) @ a0), matrix(joint_state(a0, c1)))
+    assert_allclose(matrix(remove @ (joint_state(c1, a1))), matrix(a1))
 
     outer = a0 @ dag(c1)
     assert outer.source is C and outer.target is A
     assert_allclose(matrix(outer), [[0, 1], [0, 0]])
-    assert_allclose(matrix(dag(a1) & dag(c1)), matrix(dag(a1 & c1)))
+    assert_allclose(matrix(joint_state(dag(a1), dag(c1))), matrix(dag(joint_state(a1, c1))))
 
 
 def test_equal_dimensions_and_scalar_objects_do_not_imply_compatibility():
@@ -222,8 +223,8 @@ def test_density_construction_defers_trace_and_positivity_checks():
 def test_partial_trace_discards_group_or_factor_by_physical_identity():
     a0, a1, b0, b1, c0, c1 = (Ket() for _ in range(6))
     A, B, C = HilbertSpace(a0, a1), HilbertSpace(b0, b1), HilbertSpace(c0, c1)
-    psi = ((a0 & (b0 & c1)) + 1j * (a1 & (b1 & c1))) / sqrt(2)
-    bell = ((a0 & b0) + 1j * (a1 & b1)) / sqrt(2)
+    psi = ((joint_state(a0, joint_state(b0, c1))) + 1j * (joint_state(a1, joint_state(b1, c1)))) / sqrt(2)
+    bell = ((joint_state(a0, b0)) + 1j * (joint_state(a1, b1))) / sqrt(2)
 
     for state in (psi, density(psi)):
         marginal = partial_trace(state, over=B & C)
@@ -239,7 +240,7 @@ def test_partial_trace_discards_group_or_factor_by_physical_identity():
 def test_partial_trace_uses_physical_identity_and_rejects_integer_paths():
     a, b, c, d = Ket(), Ket(), Ket(), Ket()
     S, T = HilbertSpace(a, b), HilbertSpace(c, d)
-    psi = a & d
+    psi = joint_state(a, d)
     assert_allclose(matrix(partial_trace(psi, over=S)), matrix(density(d)))
     assert_allclose(matrix(partial_trace(psi, over=T)), matrix(density(a)))
     for invalid in ((0,), (1,)):

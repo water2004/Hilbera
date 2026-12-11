@@ -16,7 +16,7 @@ def numeric_value(values, exe, source, target, *, normalized=False, positive=Fal
                   support=None):
     native = exe._native.buffer(_native(values), source._native, target._native, normalized,
                                 positive, single_history or exe.fp32, _core.as_relation(support))
-    return (density_expression(native, positive_by_construction=True) if positive else from_native(native))
+    return (density_expression(native) if positive else from_native(native))
 
 
 def storage_info(expr):
@@ -59,8 +59,7 @@ def move_value(value, exe):
     if node == old:
         return value
     if isinstance(value, DensityOperator):
-        return density_expression(node, positive_by_construction=(
-            value._positive_by_construction and not changed_precision(old, exe)))
+        return density_expression(node)
     return from_native(node)
 
 

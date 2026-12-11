@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
@@ -122,7 +123,7 @@ def test_lift_extends_each_coefficient_in_declared_order(axes):
         a, c, b = space_of(2), space_of(2), space_of(3)
     local, ambient = a & c, a & (b & c)
     x = np.arange(16).reshape(4, 4) + 2j
-    diagonal = (a.basis[0] & c.basis[1]) @ dag(a.basis[0] & c.basis[1])
+    diagonal = (joint_state(a.basis[0], c.basis[1])) @ dag(joint_state(a.basis[0], c.basis[1]))
     value = harmonic(-3) * operator(x, source=local, target=local) + diagonal
     expression = Expression("lift", (value._expression, axes), ambient, ambient)
     coefficients = modes(expression)

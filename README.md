@@ -140,12 +140,12 @@ H_mhz = (
     + A_perp / 2 * (Sp @ Im + Sm @ Ip)
 )
 
-psi0 = e1 & n0
+psi0 = hb.joint(e1, n0)
 psi = evolve(psi0, coherent(MHz(H_mhz)), ns(20))
 H_matrix = matrix(H_mhz, space=electron & nucleus)
 ~~~
 
-The input state identifies the joint physical system. `electron & nucleus` and `nucleus & electron` are the same space, and `e1 & n0` and `n0 & e1` are the same physical state. In that system, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
+The input state identifies the joint physical system. `electron & nucleus` and `nucleus & electron` are the same space, and `hb.joint(e1, n0)` and `hb.joint(n0, e1)` are the same physical state. In that system, `Sz @ Iz` means $S_z\otimes I_z$, and `nu_e * Sz` means $\nu_e S_z\otimes\mathbb I_n$. `MHz(...)` converts $H/h$ in MHz to $H/\hbar$ in rad/µs.
 
 Each independent spin has its own persistent space identity. A Hilbert space is determined by its allowed configurations of these identities. Tensor products describe simultaneous independent degrees of freedom; direct sums describe orthogonal alternatives that can remain in quantum superposition. Order, parentheses and distributing a product over a sum do not change the space. `electron & electron` is rejected: a second physical spin requires a second space declaration. Repeating the same configuration in a direct sum also raises an error. The input supplies the complete system for evolution; `space=electron & nucleus` supplies it for matrix inspection. Independent local operators alone do not choose between a tensor product and a direct sum.
 
@@ -215,7 +215,7 @@ local measurement and partial trace can continue from this storage, and a new
 generator can enlarge it. Irregular support and cross-sector coherences remain
 valid: a direct sum alone never implies a block-diagonal density operator.
 
-For `psi = psi_A & psi_B`, ordinary `evolve` can propagate the existing local
+For `psi = hb.joint(psi_A, psi_B)`, ordinary `evolve` can propagate the existing local
 factors directly. Coherent sums of a few products, and products of local mixed
 states, can also remain factored. Their norms and collective-jump weights
 include all Gram cross terms. Sampled evolution still uses one joint survival
@@ -249,7 +249,7 @@ from hilbera import Instrument, density, instrument_map, measure, measurement_ou
 
 vacuum, photon = Ket(), Ket()
 field = HilbertSpace(vacuum, photon)
-joint = ((e0 & vacuum) + (e1 & photon)) / sqrt(2)
+joint = (hb.joint(e0, vacuum) + hb.joint(e1, photon)) / sqrt(2)
 read_light = Instrument({0: dag(vacuum), 1: dag(photon)})
 
 outcome, electron_after = measure(joint, read_light)
@@ -310,7 +310,7 @@ assert hash(shared) == hash((G | E) & nucleus)
 
 common_nuclear = matrix(Iz, space=shared)
 ground_nuclear = matrix(hb.identity(G) @ Iz, space=shared)
-rho_electronic = hb.partial_trace(hb.density(psi_exciting & n0), over=nucleus)
+rho_electronic = hb.partial_trace(hb.density(hb.joint(psi_exciting, n0)), over=nucleus)
 ~~~
 
 `Iz` acts on the one physical nucleus in both configurations. `identity(G) @ Iz`
@@ -326,7 +326,7 @@ that operation with sector projectors:
 Jg, Je = shared.inclusion(G & nucleus), shared.inclusion(E & nucleus)
 Pg, Pe = Jg @ dag(Jg), Je @ dag(Je)
 dephase = hb.kraus_map((Pg, Pe))
-rho_dephased = dephase @ hb.density(psi_exciting & n0)
+rho_dephased = dephase @ hb.density(hb.joint(psi_exciting, n0))
 ~~~
 
 This map explicitly applies $\mathcal P(X)=P_gXP_g+P_eXP_e$. It retains

@@ -42,7 +42,7 @@ def _value(value):
     if native is None:
         return None
     if value.positive and native.linear_kind != 3:
-        return density_expression(native, positive_by_construction=True)
+        return density_expression(native)
     return from_native(native)
 
 

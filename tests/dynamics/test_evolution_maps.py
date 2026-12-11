@@ -1,3 +1,4 @@
+from hilbera import joint as joint_state
 from math import exp
 
 import numpy as np
@@ -40,7 +41,7 @@ def test_joint_readout_then_evolution_resolves_the_surviving_space(backend):
     HilbertSpace(vacuum, photon)
     optical = G | E
     gg, ee = optical.inclusion(G) @ g, optical.inclusion(E) @ e
-    joint = ((gg & vacuum) + (ee & photon)) / np.sqrt(2)
+    joint = ((joint_state(gg, vacuum)) + (joint_state(ee, photon))) / np.sqrt(2)
     click = instrument_map(Instrument({0: (dag(vacuum),), 1: (dag(photon),)}), 1)
     decay = evolution_map(dissipator(g @ dag(e)), 0.7, backend=backend)
     chain = (identity_map() @ decay @ click) @ density(joint)

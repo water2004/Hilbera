@@ -17,7 +17,7 @@ def _system():
     electronic = ground | excited
     vectors = (electronic.inclusion(ground) @ ground.basis[0],
                electronic.inclusion(excited) @ excited.basis[0])
-    basis = hb.Basis(*(v & n for v in vectors for n in nucleus.basis))
+    basis = hb.Basis(*(hb.joint(v, n) for v in vectors for n in nucleus.basis))
     return ground, excited, nucleus, (ground & nucleus) | (excited & nucleus), basis
 
 

@@ -1,4 +1,5 @@
 #include "execution/products.hpp"
+#include "structure/properties.hpp"
 #include "execution/operations.hpp"
 #include "algebra/placement.hpp"
 #include "structure/relations.hpp"
@@ -391,7 +392,7 @@ Expr resident_products(Context& context,const ProductView& view){
             // Spectators and shared resident leaves remain the same immutable
             // numerical fact. Only an actual local expression is evaluated.
             auto expression=part->operation=="buffer" ? context.transfer(part) : Expr{};
-            if(!expression){auto data=context.resident(part);expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));}
+            if(!expression){auto data=context.resident(part);expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));expression=structure::evaluated_properties(expression,part);}
             it=prepared.emplace(part->id,expression).first;
         }local.push_back(it->second);}
         rows.push_back({context.transfer(row.coefficient),std::move(local)});
