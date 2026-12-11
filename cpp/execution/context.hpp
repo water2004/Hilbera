@@ -81,7 +81,9 @@ public:
                          const algebra::Space& target, bool normalized = false,
                          bool positive = false, bool single_history = false,
                          algebra::CoordinateRelationPtr proof = {});
-    algebra::Expr transfer(const algebra::Expr& expression);
+    // Completed structured results can realize numerical leaves while keeping
+    // outer products, sums and tensor factors in their existing exact form.
+    algebra::Expr transfer(const algebra::Expr& expression, bool realize_leaves = false);
     void clear();
     std::size_t cache_bytes() const;
     std::map<std::pair<std::size_t,std::size_t>,std::size_t> materializations()const;

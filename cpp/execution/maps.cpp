@@ -153,7 +153,7 @@ Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false,const Sol
     else partition[0]={local->map->target,local->map->target};
     ProductView result{map.target,map.target,std::move(partition),std::move(rows)};
     auto expr=product_expression(result);
-    return plan.output->transfer(expr);
+    return plan.output->transfer(expr,true);
 }
 
 // Reuse the Hilbert-expression sparse reader, then form the complete map

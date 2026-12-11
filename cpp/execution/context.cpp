@@ -636,7 +636,7 @@ Resident Context::partial_trace(const Resident& input,const Space& space,const S
     const auto plan=trace_indices(space,kept,discarded,false);
     return Resident(runtime_ops::partial_sum(rt,data.values,plan.values,out,out,discarded.numeric_dim()));
 }
-Expr Context::transfer(const Expr& expression) {
+Expr Context::transfer(const Expr& expression,bool realize_leaves) {
     ContextTransaction transaction(*this,expression);
     std::unordered_map<std::uint64_t,Expr> memo;
     std::function<Expr(const Expr&)> visit=[&](const Expr& expr)->Expr {
@@ -653,6 +653,16 @@ Expr Context::transfer(const Expr& expression) {
                 if(facts.hermitian!=algebra::PropertyEvidence::unknown)facts.hermitian=algebra::PropertyEvidence::declared;
             }
             out=algebra::with_properties(out,facts);
+            out=algebra::with_operand(out,expr->operand);memo.emplace(expr->id,out);return out;
+        }
+        if(realize_leaves && !expr->scalar() && expr->children.empty()) {
+            // Reuse the ordinary immutable-leaf cache for uploads. Completing
+            // a spectator outer product needs its vector leaves, not a dense
+            // spectator density or a complete joint state. Existing compact
+            // coordinate proofs and the chosen Runtime remain authoritative.
+            auto out=buffer(resident(expr),expr->source,expr->target,false,false,
+                            storage_info(expr).single_history,structure::expression_support(expr));
+            out=structure::evaluated_properties(out,expr);
             out=algebra::with_operand(out,expr->operand);memo.emplace(expr->id,out);return out;
         }
         std::vector<Expr> children;for(const auto& child:expr->children) children.push_back(visit(child));

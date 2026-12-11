@@ -106,7 +106,7 @@ void bind_execution(nb::module_& module) {
         .def("partial_trace",&Context::partial_trace,"value"_a,"space"_a,"kept"_a,"discarded"_a,"pure"_a=false,nogil())
         .def("buffer",&Context::buffer,"data"_a,"source"_a,"target"_a,"normalized"_a=false,
              "positive"_a=false,"single_history"_a=false,"proof"_a=nb::none(),nogil())
-        .def("transfer",&Context::transfer,nogil())
+        .def("transfer",[](Context& context,const algebra::Expr& expression){return context.transfer(expression);},nogil())
         .def("clear",&Context::clear,nogil())
         .def_prop_ro("materializations",[](const Context& context){
             auto events=context.materializations();nb::dict out;

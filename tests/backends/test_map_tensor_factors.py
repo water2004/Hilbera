@@ -175,6 +175,26 @@ def test_common_spectator_certificate_releases_its_reduced_map_graph(numerical):
     assert np.all(np.isfinite(hb.matrix(solved)))
 
 
+def test_completed_local_map_realizes_spectator_vectors_without_dense_density(numerical):
+    precision, context, tolerance = numerical
+    a, b = space(2), space(257)
+    vector = np.exp(.13j*np.arange(b.dim))/np.sqrt(b.dim)
+    rhs = hb.joint(hb.density(a.basis[0]), hb.density(hb.ket(vector, space=b)))
+    mapping = hb.identity_map(a & b) - .2*hb.kraus_map(
+        hb.operator([[.7, .1j], [.2, .9]], source=a)
+    )
+    for value in (mapping @ rhs, hb.solve(mapping, rhs)):
+        info = hb._core.state_storage_info(value._native_expression)
+        assert info["host_leaf_bytes"] == 0
+        assert info["resident_elements"] <= a.dim*a.dim + b.dim
+        assert hb.matrix(value).dtype == (np.complex64 if precision == "fp32" else np.complex128)
+    uploads = context.materializations.get((b.dim, 1), 0)
+    assert uploads == 1
+    repeated = mapping @ rhs
+    assert context.materializations.get((b.dim, 1), 0) == uploads
+    assert_allclose(hb.matrix(mapping @ hb.solve(mapping, rhs)), hb.matrix(rhs), atol=tolerance)
+
+
 @pytest.mark.parametrize("precision", ["fp64", "fp32"])
 @pytest.mark.parametrize("kind", ["identity", "kraus", "evolution"])
 def test_factor_preparation_keeps_explicit_environment_over_opposite_input_and_default(precision, kind):
