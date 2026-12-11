@@ -687,7 +687,8 @@ Expr Context::transfer(const Expr& expression,bool realize_leaves) {
 StateStorageInfo state_storage_info(const Expr& expression) {
     StateStorageInfo info;std::vector<Expr> pending{expression};
     std::unordered_set<std::uint64_t> seen;
-    std::unordered_set<const void*> arrays,leaves,coordinates,proofs;
+    std::unordered_set<const void*> leaves,coordinates,proofs;
+    std::unordered_map<const void*,std::size_t> array_extents;
     while(!pending.empty()) {
         auto expr=pending.back();pending.pop_back();if(!seen.insert(expr->id).second)continue;
         ++info.nodes;info.metadata_bytes+=sizeof(algebra::Expression)+expr->children.capacity()*sizeof(Expr)+expr->indices.capacity()*sizeof(std::size_t);
@@ -695,8 +696,15 @@ StateStorageInfo state_storage_info(const Expr& expression) {
         if(!expr->leaf||!leaves.insert(expr->leaf.get()).second)continue;
         if(auto leaf=std::dynamic_pointer_cast<const ResidentLeaf>(expr->leaf)) {
             info.metadata_bytes+=sizeof(ResidentLeaf);
-            if(arrays.insert(leaf->data.values.storage.get()).second) {
-                info.resident_elements+=leaf->data.size();info.resident_bytes+=leaf->data.size()*(leaf->context->runtime->fp32?8:16);
+            // Distinct immutable vector leaves may be column views of one
+            // factor batch. Counting only the first view underreports that
+            // shared storage. Charge the complete extent retained by all
+            // exposed views, including their offsets, once per allocation.
+            const auto extent=leaf->data.values.offset+leaf->data.size();
+            auto& previous=array_extents[leaf->data.values.storage.get()];
+            if(extent>previous) {
+                const auto added=extent-previous;previous=extent;
+                info.resident_elements+=added;info.resident_bytes+=added*(leaf->context->runtime->fp32?8:16);
             }
             if(leaf->data.coordinates) {
                 if(coordinates.insert(leaf->data.coordinates.get()).second)

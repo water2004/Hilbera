@@ -1,5 +1,6 @@
 #include "execution/operations.hpp"
 #include "execution/products.hpp"
+#include "execution/contractions.hpp"
 #include "structure/properties.hpp"
 #include "structure/sparse.hpp"
 #include <cmath>
@@ -218,6 +219,27 @@ class StateBalance {
             auto output=product_expression({view->source,view->target,view->groups,std::move(rows)});
             return {scaled_properties(output,expression),largest,false};
         }
+        if(auto view=structure::outer_products(expression);view&&view->profitable(true)) {
+            // Balance u and v before any squaring. Retain the exact outer
+            // relation; forming a local density merely to obtain its scale
+            // would destroy the same advantage as forming a joint density.
+            std::vector<structure::OuterTerm> rows;std::vector<Polar> scales;
+            double largest=-std::numeric_limits<double>::infinity();
+            for(const auto& term:view->terms) {
+                auto scale=scalar(term.coefficient);
+                const auto left=read(term.left),right=read(term.right);
+                scale.logarithm+=left.logarithm+right.logarithm;
+                scale.zero=scale.zero||left.zero||right.zero;
+                if(!scale.zero)largest=std::max(largest,scale.logarithm);
+                scales.push_back(scale);rows.push_back({{},left.expression,right.expression});
+            }
+            if(!std::isfinite(largest))return {expression,0,true};
+            for(std::size_t i=0;i<rows.size();++i)
+                rows[i].coefficient=numeric_scalar(scales[i].zero?Complex{}:
+                    scales[i].phase*std::exp(scales[i].logarithm-largest));
+            const auto output=structure::outer_expression({view->source,view->target,std::move(rows)});
+            return {scaled_properties(output,expression),largest,false};
+        }
         if(op=="compose") {
             // Reuse the ordinary expression's immutable resident cache when
             // its computed values are already safely representable. Rebuilding
@@ -263,16 +285,25 @@ public:
     Balanced stable(const Expr& original,bool pure,
                     std::size_t fallback_bytes=std::numeric_limits<std::size_t>::max()) {
         auto result=read(original);if(result.zero)return result;
-        const auto view=product_terms(result.expression);if(!view)return result;
+        const auto view=product_terms(result.expression);
         bool reliable;
         if(pure) {
-            const auto checked=checked_inner_products(context_,*view,*view,true);
-            reliable=checked.reliable;result.weight=checked.value;
+            if(view) {
+                const auto checked=checked_inner_products(context_,*view,*view,true);
+                reliable=checked.reliable;result.weight=checked.value;
+            } else if(auto checked=checked_outer_inner(context_,result.expression,result.expression,true)) {
+                reliable=checked->reliable;result.weight=checked->value;
+            } else return result;
         }
         else {
-            const auto weight=trace_products(context_,*view);
-            result.weight=weight;
-            reliable=finite(weight)&&std::abs(weight)>64*std::ldexp(1.,context_.runtime->fp32?-23:-52);
+            if(view) {
+                const auto checked=checked_trace_products(context_,*view);
+                result.weight=checked.value;
+                reliable=checked.reliable&&std::abs(checked.value)>std::max(checked.error,64*std::ldexp(1.,context_.runtime->fp32?-23:-52));
+            } else if(auto checked=checked_outer_trace(context_,result.expression)) {
+                result.weight=checked->value;
+                reliable=checked->reliable&&std::abs(checked->value)>checked->error;
+            } else return result;
         }
         if(reliable)return result;
         if(auto recovered=exact(original))return *recovered;
@@ -293,8 +324,8 @@ public:
 };
 
 Complex weight(Context& context,const Expr& expression,bool pure) {
-    if(auto view=product_terms(expression))
-        return pure ? inner_products(context,*view,*view,true) : trace_products(context,*view);
+    auto factored=pure?factor_inner(context,expression,expression):factor_trace(context,expression);
+    if(factored)return *factored;
     const auto resident=context.resident(expression);
     return pure ? inner(*context.runtime,resident,resident) : trace(*context.runtime,resident);
 }
@@ -307,7 +338,7 @@ double positive_weight(Context& context,const Expr& expression,bool pure,std::op
 }
 Expr normalized_value(Context& context,const Expr& expression,bool pure,std::optional<Complex> known={}) {
     const double total=positive_weight(context,expression,pure,known);
-    if(auto result=factor_normalized(context,expression,total,pure))return result;
+    if(auto result=factor_normalized(context,expression,total,pure))return scaled_properties(result,expression);
     const auto data=divided(*context.runtime,context.resident(expression),pure?std::sqrt(total):total);
     return context.buffer(data,expression->source,expression->target,false,false,storage_info(expression).single_history,
                           data.compact()?CoordinateRelationPtr{}:structure::expression_support(expression));

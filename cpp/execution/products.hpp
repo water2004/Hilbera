@@ -35,12 +35,13 @@ ProductPtr align_products(const ProductView&,const ProductPartition&);
 algebra::Expr product_expression(const ProductView&, algebra::MathematicalProperties properties = {});
 algebra::Expr product_coefficient(const algebra::Expr&,const algebra::Expr&);
 algebra::Expr resident_products(Context&,const ProductView&);
-struct ProductInnerResult { Complex value; bool reliable; };
+struct ProductInnerResult { Complex value; bool reliable; double error=0; };
 // The caller can recover an ill-conditioned Gram contraction from exact
 // coordinates or a scaled residual without first squaring an underflowed norm.
 ProductInnerResult checked_inner_products(Context&,const ProductView&,const ProductView&,bool same = false);
 Complex inner_products(Context&,const ProductView&,const ProductView&,bool same = false);
 Complex trace_products(Context&,const ProductView&);
+ProductInnerResult checked_trace_products(Context&,const ProductView&);
 std::optional<Complex> factor_inner(Context&,const algebra::Expr&,const algebra::Expr&);
 std::optional<Complex> factor_trace(Context&,const algebra::Expr&);
 std::optional<Complex> factor_scalar(Context&,const algebra::Expr&);

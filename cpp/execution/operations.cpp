@@ -1,5 +1,6 @@
 #include "execution/operations.hpp"
 #include "execution/products.hpp"
+#include "execution/contractions.hpp"
 #include "structure/relations.hpp"
 #include "structure/properties.hpp"
 #include "operators/measurement.hpp"
@@ -188,8 +189,7 @@ Branches probabilities(Context& context,const Expr& state,const InstrumentPtr& i
 
 Expr normalized_branch(Context& context,const Expr& expression,double probability,
                        bool pure,bool normalized,bool single) {
-    if(auto view=product_terms(expression);view && view->groups.size()>1)
-        if(auto result=factor_normalized(context,expression,probability,pure))return result;
+    if(auto result=factor_normalized(context,expression,probability,pure))return result;
     auto values=context.resident(expression);
     const double denominator=pure ? std::sqrt(probability) : probability;
     const double maximum=context.runtime->fp32 ? std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
@@ -226,6 +226,8 @@ OperationValue condition(Context& context,const Branches& prepared,const Branch&
         if(auto view=product_terms(projected);view && view->groups.size()>1 &&
                 (view->terms.size()==1 || view->profitable(false)))
             projected=resident_products(context,*view);
+        else if(auto outer=structure::outer_products(projected);outer&&outer->profitable())
+            projected=resident_outer(context,*outer);
         else projected=context.buffer(context.resident(projected),target,target,true,true,prepared.single_history,
                                       structure::expression_support(projected));
         remember_validation(context,projected,false);
@@ -236,6 +238,12 @@ OperationValue condition(Context& context,const Branches& prepared,const Branch&
     bool valid=false;
     if(auto view=product_terms(result);view && (view->terms.size()==1 || view->profitable(false)))
         valid=validate_products(context,*view,result,false,false);
+    if(!valid&&established(structure::expression_properties(result).positive))
+        if(auto checked=checked_outer_trace(context,result)) {
+            valid=checked->reliable&&std::abs(checked->value-Complex{1})+checked->error<=tolerance;
+            if(!valid&&result->target.dim()*result->source.dim()*(context.runtime->fp32?8:16)>8u*1024*1024)
+                throw std::length_error("outer-product trace is numerically unresolved within the materialization budget");
+        }
     if(!valid) {
         try {
             const auto values=context.resident(result);
@@ -287,6 +295,19 @@ void validate_expression(Context& context,const Expr& original,bool pure,bool po
     if(auto view=product_terms(expression);view && (view->terms.size()==1 || view->profitable(pure))) {
         if(validate_products(context,*view,expression,pure,positive)) {
             remember_validation(context,expression,pure);return;
+        }
+    }
+    if(!pure) {
+        const auto properties=structure::expression_properties(expression);
+        const bool proven_positive=properties.positive==PropertyEvidence::proved ||
+            (established(properties.positive)&&!changed_precision(context,expression));
+        if(proven_positive)if(auto checked=checked_outer_trace(context,expression)) {
+            const auto tolerance=operation_tolerance(context,expression->target,storage_info(expression).single_history);
+            if(checked->reliable&&std::abs(checked->value-Complex{1})+checked->error<=tolerance){
+                remember_validation(context,expression,false);return;
+            }
+            if(expression->target.dim()*expression->source.dim()*(context.runtime->fp32?8:16)>8u*1024*1024)
+                throw std::length_error("outer-product trace is numerically unresolved within the materialization budget");
         }
     }
     const auto values=context.resident(expression);

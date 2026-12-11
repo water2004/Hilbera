@@ -1,4 +1,5 @@
 #include "execution/products.hpp"
+#include "execution/contractions.hpp"
 #include "structure/properties.hpp"
 #include "execution/operations.hpp"
 #include "algebra/placement.hpp"
@@ -185,6 +186,7 @@ ProductPtr aligned(const Space& source,const Space& target,const std::vector<Pro
 }
 BigInt stored_elements(const Expr& expr){
     if(auto resident=std::dynamic_pointer_cast<const ResidentLeaf>(expr->leaf))return resident->data.size();
+    if(auto outer=structure::outer_products(expr);outer&&outer->profitable())return outer->elements();
     return expr->source.dim()*expr->target.dim();
 }
 std::pair<ProductPtr,ProductPtr> common(const ProductView& a,const ProductView& b){
@@ -350,7 +352,8 @@ BigInt ProductView::gram_work()const{
     for(std::size_t axis=0;axis<groups.size();++axis){
         BigInt maximum=0;
         for(const auto& row:terms){const auto& part=row.parts[axis];BigInt count;
-            if(part->operation=="buffer")count=stored_elements(part);
+            if(auto outer=structure::outer_products(part);outer&&outer->profitable(true))count=outer->gram_work();
+            else if(part->operation=="buffer")count=stored_elements(part);
             else{auto support=structure::expression_support(part);count=!support||support->unknown ? part->source.dim()*part->target.dim() : BigInt(support->entries.size());}
             if(count>maximum)maximum=count;
         }
@@ -395,6 +398,8 @@ Expr resident_products(Context& context,const ProductView& view){
             // Spectators and shared resident leaves remain the same immutable
             // numerical fact. Only an actual local expression is evaluated.
             auto expression=part->operation=="buffer" ? context.transfer(part) : Expr{};
+            if(!expression)if(auto outer=structure::outer_products(part);outer&&outer->profitable())
+                expression=structure::evaluated_properties(resident_outer(context,*outer,part),part);
             if(!expression){auto data=context.resident(part);expression=context.buffer(data,part->source,part->target,false,false,storage_info(part).single_history,structure::expression_support(part));expression=structure::evaluated_properties(expression,part);}
             it=prepared.emplace(part->id,expression).first;
         }local.push_back(it->second);}
@@ -410,21 +415,41 @@ ProductInnerResult checked_inner_products(Context& context,const ProductView& in
     ProductPtr aligned_a,aligned_b;
     const auto* a=&initial_a;const auto* b=&initial_b;
     if(a->groups!=b->groups){std::tie(aligned_a,aligned_b)=common(initial_a,initial_b);a=aligned_a.get();b=aligned_b.get();}
-    const auto va=values(context,*a);
-    const auto distinct=same ? Values{} : values(context,*b);
-    const auto& vb=same ? va : distinct;
-    std::map<std::pair<std::uint64_t,std::uint64_t>,Complex> overlaps;
+    std::unordered_map<std::uint64_t,Resident> prepared;
+    auto value=[&](const Expr& expression)->const Resident& {
+        auto found=prepared.find(expression->id);
+        if(found==prepared.end())found=prepared.emplace(expression->id,context.resident(expression)).first;
+        return found->second;
+    };
+    std::vector<Complex> ca,cb;
+    for(const auto& row:a->terms)ca.push_back(context.scalar(row.coefficient));
+    if(!same)for(const auto& row:b->terms)cb.push_back(context.scalar(row.coefficient));
+    const auto& right_coefficients=same?ca:cb;
+    std::map<std::pair<std::uint64_t,std::uint64_t>,ContractionResult> overlaps;
     std::vector<Complex> terms;
+    long double rounding=0;
     for(std::size_t i=0;i<a->terms.size();++i)for(std::size_t j=0;j<b->terms.size();++j){
-        Complex coefficient=std::conj(va.coefficients[i])*vb.coefficients[j];
-        for(std::size_t k=0;k<a->groups.size();++k){auto key=std::make_pair(a->terms[i].parts[k]->id,b->terms[j].parts[k]->id);auto found=overlaps.find(key);if(found==overlaps.end())found=overlaps.emplace(key,inner(*context.runtime,va.terms[i][k],vb.terms[j][k])).first;coefficient*=found->second;}
+        Complex coefficient=std::conj(ca[i])*right_coefficients[j];double error=0;
+        for(std::size_t k=0;k<a->groups.size();++k){
+            const auto& left=a->terms[i].parts[k];const auto& right=b->terms[j].parts[k];
+            auto key=std::make_pair(left->id,right->id);auto found=overlaps.find(key);
+            if(found==overlaps.end()){
+                auto contracted=checked_outer_inner(context,left,right,left==right);
+                const auto local=contracted?*contracted:ContractionResult{inner(*context.runtime,value(left),value(right)),0,true};
+                found=overlaps.emplace(key,local).first;
+            }
+            const auto& local=found->second;
+            error=error*(std::abs(local.value)+local.error)+std::abs(coefficient)*local.error;
+            coefficient*=local.value;
+        }
+        rounding+=error;
         terms.push_back(coefficient);
     }
     const auto result=compensated_sum(terms);long double magnitude=0;for(const auto& term:terms)magnitude+=std::abs(term);
     const auto epsilon=std::ldexp(1.,context.runtime->fp32 ? -23 : -52);
     const bool reliable=finite(result)&&std::all_of(terms.begin(),terms.end(),[](Complex term){return finite(term);})&&
-        !(same&&magnitude&&result.real()<=64*epsilon*magnitude);
-    return {result,reliable};
+        std::isfinite(rounding)&&!(same&&(magnitude||rounding)&&result.real()<=64*epsilon*magnitude+rounding);
+    return {result,reliable,double(64*epsilon*magnitude+rounding)};
 }
 Complex inner_products(Context& context,const ProductView& a,const ProductView& b,bool same){
     const auto result=checked_inner_products(context,a,b,same);
@@ -433,19 +458,45 @@ Complex inner_products(Context& context,const ProductView& a,const ProductView& 
     std::lock_guard lock(context.runtime->mutex);
     return runtime_ops::dot(*context.runtime,left,right);
 }
-Complex trace_products(Context& context,const ProductView& view){
+ProductInnerResult checked_trace_products(Context& context,const ProductView& view){
     if(view.source!=view.target)throw std::invalid_argument("factor trace requires an endomorphism");
-    ContextTransaction transaction(context,dependencies(view));const auto data=values(context,view);std::vector<Complex> terms;
-    std::unordered_map<std::uint64_t,Complex> traces;
-    for(std::size_t i=0;i<data.terms.size();++i){
-        auto weight=data.coefficients[i];
-        for(std::size_t k=0;k<data.terms[i].size();++k){const auto id=view.terms[i].parts[k]->id;auto found=traces.find(id);if(found==traces.end())found=traces.emplace(id,trace(*context.runtime,data.terms[i][k])).first;weight*=found->second;}
-        terms.push_back(weight);
+    ContextTransaction transaction(context,dependencies(view));std::vector<Complex> terms;
+    std::unordered_map<std::uint64_t,ContractionResult> traces;
+    long double rounding=0,magnitude=0;
+    for(const auto& row:view.terms){
+        auto weight=context.scalar(row.coefficient);double error=0;
+        for(const auto& part:row.parts){const auto id=part->id;auto found=traces.find(id);if(found==traces.end()){
+            auto contracted=checked_outer_trace(context,part);
+            found=traces.emplace(id,contracted?*contracted:ContractionResult{trace(*context.runtime,context.resident(part)),0,true}).first;
+        }const auto& local=found->second;
+            error=error*(std::abs(local.value)+local.error)+std::abs(weight)*local.error;
+            weight*=local.value;
+        }
+        terms.push_back(weight);rounding+=error;magnitude+=std::abs(weight);
     }
-    return compensated_sum(terms);
+    const auto result=compensated_sum(terms);
+    const double error=double(rounding+32*std::numeric_limits<double>::epsilon()*magnitude);
+    return {result,finite(result)&&std::isfinite(error),error};
 }
-std::optional<Complex> factor_inner(Context& context,const Expr& left,const Expr& right){auto a=product_terms(left),b=left==right ? a : product_terms(right);if(!a||!b||(a->terms.size()!=1&&!a->profitable())||(b->terms.size()!=1&&!b->profitable()))return {};return inner_products(context,*a,*b,left==right);}
-std::optional<Complex> factor_trace(Context& context,const Expr& expr){auto view=product_terms(expr);if(!view||(view->terms.size()!=1&&!view->profitable(false)))return {};return trace_products(context,*view);}
+Complex trace_products(Context& context,const ProductView& view){return checked_trace_products(context,view).value;}
+std::optional<Complex> factor_inner(Context& context,const Expr& left,const Expr& right){
+    ContextTransaction transaction(context,std::vector<Expr>{left,right});
+    auto a=product_terms(left),b=left==right ? a : product_terms(right);
+    if(a&&b&&(a->terms.size()==1||a->profitable())&&(b->terms.size()==1||b->profitable()))return inner_products(context,*a,*b,left==right);
+    if(auto result=checked_outer_inner(context,left,right,left==right)){
+        if(result->reliable)return result->value;
+        if(left->source.dim()*left->target.dim()*(context.runtime->fp32?8:16)>8u*1024*1024)
+            throw std::length_error("outer-product contraction is numerically unresolved within the materialization budget");
+        return inner(*context.runtime,context.resident(left),context.resident(right));
+    }
+    return {};
+}
+std::optional<Complex> factor_trace(Context& context,const Expr& expr){
+    auto view=product_terms(expr);
+    if(view&&(view->terms.size()==1||view->profitable(false)))return trace_products(context,*view);
+    if(auto result=checked_outer_trace(context,expr))return result->value;
+    return {};
+}
 std::optional<Complex> factor_scalar(Context& context,const Expr& expr){if(expr->operation!="compose"||!expr->scalar()||!expr->children[0]->target.is_unit()||!expr->children[1]->source.is_unit())return {};return factor_inner(context,adjoint_expression(expr->children[0]),expr->children[1]);}
 Expr factor_action(Context& context,const Expr& operation,const Expr& state){
     if(operation->source!=state->target)return {};
@@ -454,7 +505,11 @@ Expr factor_action(Context& context,const Expr& operation,const Expr& state){
     const auto input=product_terms(state);
     const bool retained=view&&view->groups.size()>1&&
         (view->terms.size()==1||(input&&view->preserves(*input))||view->profitable());
-    return retained ? resident_products(context,*view) : Expr{};
+    if(retained)return resident_products(context,*view);
+    if(state->source.is_unit())if(auto outer=structure::outer_products(operation);outer&&outer->profitable())
+        return outer_action(context,*outer,state);
+    if(auto outer=structure::outer_products(expr);outer&&outer->profitable())return resident_outer(context,*outer);
+    return {};
 }
 Expr factor_kraus(Context& context,const Expr& state,const std::vector<Expr>& amplitudes,bool keep_pure){
     if(amplitudes.empty())return {};
@@ -472,19 +527,36 @@ Expr factor_kraus(Context& context,const Expr& state,const std::vector<Expr>& am
     auto view=product_terms(combined),input=product_terms(projected);
     const bool retained=view&&view->groups.size()>1&&
         (view->terms.size()==1||(input&&view->preserves(*input))||view->profitable(false));
-    return retained ? resident_products(context,*view) : Expr{};
+    if(retained)return resident_products(context,*view);
+    if(auto outer=structure::outer_products(combined);outer&&outer->profitable())return resident_outer(context,*outer);
+    return {};
 }
 namespace {
 using NormalizedLeaves=std::unordered_map<std::uint64_t,std::pair<double,Expr>>;
 Expr normalized_product(Context& context,const Expr& state,double weight,bool pure,NormalizedLeaves& prepared){
-    auto view=product_terms(state);if(!view)return {};
     if(!std::isfinite(weight)||weight<=0)throw std::invalid_argument("cannot normalize a zero or nonfinite branch");
-    ContextTransaction transaction(context,state);const auto data=values(context,*view);
+    auto view=product_terms(state);
+    if(!view){
+        if(auto outer=structure::outer_products(state);outer&&outer->profitable())
+            return scale_expression(resident_outer(context,*outer),numeric_scalar(pure?1/std::sqrt(weight):1/weight));
+        return {};
+    }
+    ContextTransaction transaction(context,state);
     const double denominator=(pure ? .5 : 1)*std::log(weight),max_scale=context.runtime->fp32 ? std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
     std::vector<ProductTerm> rows;
-    for(std::size_t i=0;i<view->terms.size();++i){const auto coefficient=data.coefficients[i];double logarithm=coefficient==Complex{} ? 0 : std::log(std::abs(coefficient))-denominator;std::vector<Expr> local;
+    for(std::size_t i=0;i<view->terms.size();++i){const auto coefficient=context.scalar(view->terms[i].coefficient);double logarithm=coefficient==Complex{} ? 0 : std::log(std::abs(coefficient))-denominator;std::vector<Expr> local;
         for(std::size_t j=0;j<view->groups.size();++j){const auto part=view->terms[i].parts[j];auto it=prepared.find(part->id);if(it==prepared.end()){
-            auto value=data.terms[i][j];
+            if(auto outer=structure::outer_products(part);outer&&outer->profitable(true)) {
+                const auto checked=checked_outer_inner(context,part,part,true);
+                if(checked&&checked->reliable) {
+                    const double norm=std::sqrt(std::max(0.,checked->value.real()));
+                    auto expression=resident_outer(context,*outer);
+                    if(norm&&norm!=1)expression=scale_expression(expression,numeric_scalar(1/norm));
+                    it=prepared.emplace(part->id,std::make_pair(norm,std::move(expression))).first;
+                }
+            }
+            if(it==prepared.end()){
+            auto value=context.resident(part);
             // A previously validated resident spectator need not be rescaled
             // to correct its last-bit norm. Keeping its values unchanged also
             // keeps its original numerical norm in the full Gram probability.
@@ -495,6 +567,7 @@ Expr normalized_product(Context& context,const Expr& state,double weight,bool pu
                 context.buffer(value,part->source,part->target,false,false,
                                storage_info(part).single_history,structure::expression_support(part));
             it=prepared.emplace(part->id,std::make_pair(norm,std::move(leaf))).first;
+            }
         }local.push_back(it->second.second);if(it->second.first)logarithm+=std::log(it->second.first);}
         const Complex balanced=coefficient==Complex{} ? Complex{} : coefficient/std::abs(coefficient)*std::exp(logarithm);
         rows.push_back({numeric_scalar(balanced),std::move(local)});
@@ -513,14 +586,24 @@ std::vector<Expr> factor_normalized_branches(Context& context,const std::vector<
     NormalizedLeaves prepared;std::vector<Expr> result;
     for(const auto& state:states){
         const auto view=product_terms(state);
-        result.push_back(view&&view->groups.size()>1 ? normalized_product(context,state,weight,pure,prepared) : Expr{});
+        const auto outer=structure::outer_products(state);
+        result.push_back((view&&view->groups.size()>1)||(outer&&outer->profitable()) ?
+            normalized_product(context,state,weight,pure,prepared) : Expr{});
     }
     return result;
 }
 Expr factor_partial_trace(Context& context,const Expr& state,const Space& over,bool pure){
     ContextTransaction transaction(context,state);
-    auto initial=product_terms(state);if(!initial||initial->groups.size()<2)return {};
     auto projected=pure ? make_expression("compose",{state,adjoint_expression(state)},state->target,state->target) : state;
+    auto initial=product_terms(state);
+    if(!initial||initial->groups.size()<2) {
+        const auto kept=tensor_quotient(state->target,over);
+        if(kept.is_empty())return {};
+        if(kept.is_unit()){if(auto value=factor_trace(context,projected))return numeric_scalar(*value);return {};}
+        if(auto outer=structure::outer_products(projected);outer&&outer->profitable())
+            return outer_partial_trace(context,*outer,kept,over);
+        return {};
+    }
     auto view=product_terms(projected);if(!view)return {};
     const auto discarded=over.identities();std::unordered_map<std::uint64_t,Expr> cache;std::vector<ProductTerm> output;
     for(const auto& row:view->terms){auto coefficient=row.coefficient;std::vector<Expr> kept;
@@ -534,15 +617,20 @@ Expr factor_partial_trace(Context& context,const Expr& state,const Space& over,b
                     const bool zero=proof&&!proof->unknown&&std::none_of(proof->entries.begin(),proof->entries.end(),
                         [](const auto& coordinate){return coordinate.first==coordinate.second;});
                     if(zero)value=literal(0.);
+                    else if(auto contracted=factor_trace(context,part))value=numeric_scalar(*contracted);
                     else{auto data=context.resident(part);std::lock_guard lock(context.runtime->mutex);value=numeric_scalar(trace(*context.runtime,data));}
                 }else{
                     std::vector<Space> selected;for(const auto& factor:factors(over))if(subset(factor.identities(),active_ids))selected.push_back(factor);
                     const auto local_over=tensor_product(selected);Identities shared;std::set_intersection(active_ids.begin(),active_ids.end(),discarded.begin(),discarded.end(),std::back_inserter(shared));
                     if(local_over.identities()!=shared)return {};
                     const auto rest=tensor_quotient(part->target,local_over);if(rest.is_empty())return {};
-                    auto data=context.partial_trace(context.resident(part),part->target,rest,local_over,false);
-                    value=context.buffer(data,rest,rest,false,false,storage_info(part).single_history,
-                        structure::traced_relation(part,rest,local_over,false));
+                    if(auto outer=structure::outer_products(part);outer&&outer->profitable())
+                        value=outer_partial_trace(context,*outer,rest,local_over);
+                    if(!value){
+                        auto data=context.partial_trace(context.resident(part),part->target,rest,local_over,false);
+                        value=context.buffer(data,rest,rest,false,false,storage_info(part).single_history,
+                            structure::traced_relation(part,rest,local_over,false));
+                    }
                 }
                 it=cache.emplace(part->id,value).first;
             }
@@ -598,7 +686,8 @@ bool validate_products(Context& context,const ProductView& view,const Expr& orig
     const bool single=context.runtime->fp32||storage_info(original).single_history;
     const double tolerance=state_tolerance(view.target,single);
     if(pure){unit_weight(inner_products(context,view,view,true),tolerance,true);remember_valid_state(context,original,pure);return true;}
-    unit_weight(trace_products(context,view),tolerance,false);
+    const auto trace_check=checked_trace_products(context,view);
+    if(!trace_check.reliable||std::abs(trace_check.value-Complex{1})+trace_check.error>tolerance)return false;
     if(positive&&!precision_changed(context,original)){remember_valid_state(context,original,pure);return true;}
     if(view.terms.size()!=1)return false;
     const auto data=values(context,view);
@@ -685,6 +774,73 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
     if(reduced){std::lock_guard lock(context->runtime->mutex);data=retained(*context->runtime,current,selected,model.space.numeric_dim(),1);}
     else {data=Resident(current);proof={};}
     return context->buffer(data,Space::unit(),model.space,false,false,storage_info(state).single_history,proof);
+}
+
+Expr outer_coherent_evolution(std::shared_ptr<Context> context,const Expr& state,const Space& space,
+    const std::vector<Expr>& coherent,const std::vector<Expr>& channels,const EvolutionOptions& options,
+    bool normalize,const std::shared_ptr<PreparedModel>& prepared) {
+    if(!channels.empty())return {}; // Recycling can create genuinely new rank.
+    const auto initial=structure::outer_products(state);
+    if(!initial||!initial->profitable(true)||initial->terms.empty())return {};
+    if(!prepared->full->verified_hamiltonian())return {};
+    if(normalize)validate_expression(*context,state,false,
+        established(structure::expression_properties(state).positive));
+    // For a unitary U, ||d(U X U*)||F is controlled by the sum of the
+    // outer-term norms, not by r separate residual decisions. Tighten the
+    // ordinary amplitude solver by their amplification relative to ||X||F.
+    // A severely cancelling representation returns to the existing full
+    // density executor instead of accepting an unattainable factor tolerance.
+    const auto logarithm=log_frobenius_norm(*context,state);
+    double largest=-std::numeric_limits<double>::infinity();std::vector<double> scales;
+    for(const auto& term:initial->terms) {
+        const auto c=context->scalar(term.coefficient);if(!finite(c))return {};
+        if(c==Complex{})continue;
+        const auto value=std::log(std::abs(c))+log_frobenius_norm(*context,term.left)+log_frobenius_norm(*context,term.right);
+        if(std::isfinite(value)){largest=std::max(largest,value);scales.push_back(value);}
+    }
+    if(!std::isfinite(largest)||!std::isfinite(logarithm))return {};
+    double magnitude=0;for(auto value:scales)magnitude+=std::exp(value-largest);
+    const double amplification=std::exp(largest+std::log(magnitude)-logarithm);
+    const double budget=options.rtol+(options.atol>0?std::exp(std::log(options.atol)-logarithm):0.);
+    const double target=std::min(options.rtol>0?options.rtol:budget,budget/(8*std::max(1.,amplification)));
+    if(!std::isfinite(target)||target<8*runtime_ops::storage_epsilon(*context->runtime))return {};
+    LocalModel model;model.space=space;model.coherent=coherent;model.kernel=prepared->full;
+    Expr current=resident_outer(*context,*initial,state);
+    for(const auto& [start,duration]:intervals(options)) {
+        auto view=structure::outer_products(current);if(!view)return {};
+        EvolutionOptions stage=options;stage.start=start;stage.duration=duration;stage.segments={{start,duration}};
+        stage.rtol=target;
+        std::unordered_map<std::uint64_t,Expr> values;
+        auto propagate=[&](const Expr& vector) {
+            auto found=values.find(vector->id);
+            if(found==values.end()) {
+                auto local=stage;
+                // Existing integrators require a positive absolute tolerance.
+                // Allocate it from this vector's norm so zero components do
+                // not demand impossible relative-only accuracy. Together with
+                // rtol this costs at most two of the eight allocated shares.
+                const auto absolute=std::exp(std::log(target)+log_frobenius_norm(*context,vector)-.5*std::log(double(space.numeric_dim())));
+                local.atol=std::max(std::numeric_limits<double>::min(),absolute);
+                found=values.emplace(vector->id,local_evolution(context,vector,model,local,true,{})).first;
+            }
+            return found->second;
+        };
+        std::vector<structure::OuterTerm> rows;
+        for(const auto& row:view->terms)rows.push_back({context->transfer(row.coefficient),propagate(row.left),propagate(row.right)});
+        current=structure::outer_expression({space,space,std::move(rows)});
+        if(normalize) {
+            const auto weight=checked_outer_trace(*context,current);
+            if(!weight||!weight->reliable)throw std::runtime_error("outer-product evolution trace is numerically unresolved");
+            const auto basic=state_tolerance(space,context->runtime->fp32||storage_info(state).single_history);
+            const auto tolerance=std::min(.05,std::max(basic,32*(options.rtol+space.numeric_dim()*options.atol)));
+            if(std::abs(weight->value-Complex{1})+weight->error>tolerance)
+                throw std::runtime_error("outer-product evolution cannot verify the complete trace tolerance");
+            const auto total=unit_weight(weight->value,tolerance,false);
+            current=with_properties(scale_expression(current,numeric_scalar(1/total)),normalized_properties(false));
+        }
+    }
+    if(normalize)remember_valid_state(*context,current,false);
+    return current;
 }
 
 // A single active factor and exact spectators have precisely one stochastic
@@ -1348,13 +1504,14 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         }
         return kernel->product_trajectory->apply(state,options,std::move(uniform),std::move(observe));
     }
-    auto models=independent_models(*prepared);if(models.size()<2)return {};
+    auto outer_fallback=[&]()->Expr {return pure?Expr{}:outer_coherent_evolution(context,state,space,coherent,channels,options,normalize,prepared);};
+    auto models=independent_models(*prepared);if(models.size()<2)return outer_fallback();
     auto view=product_terms(state,state_partition(models,pure));
-    if(!view){const auto natural=product_terms(state);if(!natural)return {};models=coarsened_models(models,natural->groups);if(models.size()<2)return {};view=product_terms(state,state_partition(models,pure));}
+    if(!view){const auto natural=product_terms(state);if(!natural)return outer_fallback();models=coarsened_models(models,natural->groups);if(models.size()<2)return outer_fallback();view=product_terms(state,state_partition(models,pure));}
     // Local linear propagation cannot increase the number of product terms.
     // Its immediate Gram/dispatch cost is not a reason to erase the known
     // decomposition needed by a later operation.
-    if(!view||view->groups.size()<2)return {};
+    if(!view||view->groups.size()<2)return outer_fallback();
     try{for(const auto& model:models)if(!model.coherent.empty()||!model.channels.empty())
         (model.kernel ? model.kernel : prepare_kernel(context,model.space,model.coherent,model.channels))->verified_hamiltonian();}
     catch(const std::invalid_argument& error){if(std::string(error.what()).find("Hamiltonian must be Hermitian")==std::string::npos)throw;return {};}
@@ -1381,7 +1538,13 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         const auto state_budget=state_tolerance(space,context->runtime->fp32||storage_info(state).single_history);
         const double size=std::sqrt(result.full_elements().convert_to<double>());
         const double tolerance=std::min(.05,std::max(state_budget,32*(options.rtol+size*options.atol)));
-        const auto weight=unit_weight(density_output ? trace_products(*context,result) : inner_products(*context,result,result,true),tolerance,!density_output);
+        Complex total;
+        if(density_output){const auto checked=checked_trace_products(*context,result);
+            if(!checked.reliable||std::abs(checked.value-Complex{1})+checked.error>tolerance)
+                throw std::runtime_error("product evolution cannot verify the complete trace tolerance");
+            total=checked.value;
+        }else total=inner_products(*context,result,result,true);
+        const auto weight=unit_weight(total,tolerance,!density_output);
         auto output=product_expression(*scaled_products(result,density_output ? 1/weight : 1/std::sqrt(weight)),normalized_properties(!density_output));
         remember_valid_state(*context,output,!density_output);
         return output;
