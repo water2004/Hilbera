@@ -769,7 +769,15 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
     if(model.coherent.empty()&&model.channels.empty())return context->transfer(state);
     if(!pure)return evolve_linear(context,state,model.space,model.coherent,model.channels,options,silent);
     auto kernel=model.kernel ? model.kernel : prepare_kernel(context,model.space,model.coherent,model.channels);
-    auto proof=structure::amplitude_closure(structure::generator_relations(model.coherent,model.channels),model.space.numeric_dim(),structure::expression_support(state));
+    const auto relations=structure::generator_relations(model.coherent,model.channels);
+    const auto initial_support=structure::expression_support(state);
+    auto proof=structure::amplitude_closure(relations,model.space.numeric_dim(),initial_support);
+    // Kernel::restricted retains every channel target so forming L*L stays
+    // correct. A deterministic no-jump OUTPUT instead follows only the drift:
+    // jump destinations must not enlarge its exact amplitude support.
+    const auto output_proof=model.channels.empty()?proof:relations?
+        structure::amplitude_closure(model.space.numeric_dim(),initial_support,{relations->drift}):
+        structure::unknown_relation();
     std::vector<Index> selected;
     if(proof&&!proof->unknown)for(const auto& [i,j]:proof->entries)selected.push_back(static_cast<Index>(i));
     std::sort(selected.begin(),selected.end());selected.erase(std::unique(selected.begin(),selected.end()),selected.end());
@@ -793,6 +801,14 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
     }
     if(reduced){std::lock_guard lock(context->runtime->mutex);data=retained(*context->runtime,current,selected,model.space.numeric_dim(),1);}
     else {data=Resident(current);proof={};}
+    if(output_proof&&!output_proof->unknown&&output_proof!=proof){
+        std::vector<Index> coordinates;
+        for(const auto& [i,j]:output_proof->entries)coordinates.push_back(static_cast<Index>(i));
+        std::lock_guard lock(context->runtime->mutex);
+        data=retained(*context->runtime,gather(*context->runtime,data,coordinates,coordinates.size()),
+                      coordinates,model.space.numeric_dim(),1);
+        proof=output_proof;
+    }
     return context->buffer(data,Space::unit(),model.space,false,false,storage_info(state).single_history,proof);
 }
 
