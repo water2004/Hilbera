@@ -289,8 +289,13 @@ def apply(mapping: OperatorMap, other: Operator | Scalar | Number, *, backend=No
 
 
 def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space | None = None,
-          backend=None, device=None, precision=None) -> Operator | Scalar:
-    """Solve mapping @ x = rhs without normalizing, materializing only for the solve."""
+          backend=None, device=None, precision=None, rtol=None, atol=None) -> Operator | Scalar:
+    """Solve the complete invertible map without changing the RHS weight.
+
+    Native analysis selects local, sparse block, certified iterative or bounded
+    dense execution. ``atol`` defaults to zero to preserve tiny branch weights;
+    ``rtol`` defaults to 1e-9 (FP64) or 3e-5 (FP32).
+    """
     if not isinstance(mapping, OperatorMap):
         raise TypeError("solve requires an OperatorMap")
     if not isinstance(rhs, (Operator, Scalar)):
@@ -303,7 +308,7 @@ def solve(mapping: OperatorMap, rhs: Operator | Scalar | Number, *, space: Space
     if space is not None:
         require_space(space)
     native = execute_map(mapping._native, rhs._native_expression, backend, device, precision,
-                         solve=True, space=None if space is None else space._native)
+                         solve=True, space=None if space is None else space._native, rtol=rtol, atol=atol)
     return from_native(native)
 
 

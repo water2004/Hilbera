@@ -9,6 +9,7 @@ using EnvironmentResolver=std::function<std::shared_ptr<Context>(const Contexts&
 using ExternalEvolution=std::function<Array(const algebra::IntervalPtr&,const algebra::Space&,const std::vector<Index>&,
                                             std::shared_ptr<Context>,const Array&,bool)>;
 struct MapStorage;
+struct SolveOptions { std::optional<double> rtol,atol; };
 struct MapCacheInfo {
     std::size_t bytes=0,entries=0,matrices=0,factors=0,byte_limit=0,entry_limit=0;
     std::uint64_t factorizations=0;
@@ -26,9 +27,9 @@ public:
     bool exported=false,homogeneous=true,has_callback=false,contains_evolution=false,single_history=false,requires_adapter=false;
     algebra::Expr apply(const algebra::Expr& state);
     Array columns(const Array& value,std::shared_ptr<Context> owner);
-    Array solve_columns(const Array& value,std::shared_ptr<Context> owner);
+    Array solve_columns(const Array& value,std::shared_ptr<Context> owner,const SolveOptions& options = {});
     Array matrix(bool retain=true);
-    algebra::Expr solve(const algebra::Expr& rhs);
+    algebra::Expr solve(const algebra::Expr& rhs,const SolveOptions& options = {});
     const std::string& key()const;
 private:
     mutable std::string cache_key_;
@@ -40,5 +41,6 @@ std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_pt
 algebra::Expr apply_map(const algebra::MapPtr&,const algebra::Expr&,const EnvironmentResolver&,
                        const ExternalEvolution& = {},bool export_selected=false);
 algebra::Expr solve_map(const algebra::MapPtr&,const algebra::Expr&,const algebra::Space&,
-                       const EnvironmentResolver&,const ExternalEvolution& = {},bool export_selected=false);
+                       const EnvironmentResolver&,const ExternalEvolution& = {},bool export_selected=false,
+                       const SolveOptions& options = {});
 } // namespace hb::execution

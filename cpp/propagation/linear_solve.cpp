@@ -71,8 +71,8 @@ struct SparseLinearSolve::Impl {
         std::optional<Factorization> factor;
     };
     Size dimension=0,bytes=0,blocks=0;
-    double infinity_norm=0;
     SparseArray matrix{};
+    std::vector<Index> outgoing_offsets,outgoing_rows;
     std::vector<Step> steps;
     Array triangular(Runtime& rt,const Array& rhs) const {
         auto result=rt.zeros(dimension,rhs.cols);
@@ -94,7 +94,7 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
         throw std::invalid_argument("invalid sparse linear-system coordinates");
     auto structure=components(n,offsets,columns);
     const auto item=rt.fp32?8u:16u;
-    Size estimate=(n+1)*sizeof(Index)+values.size()*(item+sizeof(Index))+n*sizeof(Index)*4;
+    Size estimate=2*(n+1)*sizeof(Index)+values.size()*(item+2*sizeof(Index))+n*sizeof(Index)*4;
     for(const auto& block:structure.rows)if(block.size()>1) {
         if(block.size()>budget/item/block.size())return {};
         const auto cost=block.size()*block.size()*item+16*block.size();
@@ -107,7 +107,11 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
     auto impl=std::make_shared<Impl>();impl->dimension=n;impl->blocks=structure.rows.size();
     impl->bytes=sizeof(Impl)+estimate;
     impl->matrix=rt.sparse(n,n,offsets,columns,values);
-    for(Size i=0;i<n;++i){double row=0;for(Index p=offsets[i];p<offsets[i+1];++p)row+=std::abs(values[p]);impl->infinity_norm=std::max(impl->infinity_norm,row);}
+    impl->outgoing_offsets.assign(n+1,0);impl->outgoing_rows.resize(columns.size());
+    for(const auto j:columns)++impl->outgoing_offsets[j+1];
+    for(Size i=0;i<n;++i)impl->outgoing_offsets[i+1]+=impl->outgoing_offsets[i];
+    auto cursor=impl->outgoing_offsets;
+    for(Size i=0;i<n;++i)for(Index p=offsets[i];p<offsets[i+1];++p)impl->outgoing_rows[cursor[columns[p]]++]=Index(i);
     std::map<Size,std::vector<Index>> singletons;
     std::map<Size,std::vector<std::vector<Index>>> levels;
     for(Size block=0;block<structure.rows.size();++block) {
@@ -161,19 +165,18 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
     return std::shared_ptr<SparseLinearSolve>(new SparseLinearSolve(std::move(impl)));
 }
 
-Array SparseLinearSolve::solve(Runtime& rt,const Array& rhs) const {
+Array SparseLinearSolve::solve(Runtime& rt,const Array& rhs,double rtol,double atol) const {
     if(rhs.rows!=impl_->dimension)throw std::invalid_argument("linear solve dimension mismatch");
     auto result=impl_->triangular(rt,rhs);
-    const auto tolerance=64*runtime_ops::storage_epsilon(rt);
     const auto bnorm=rt.max_abs(rhs);
     for(unsigned iteration=0;iteration<3;++iteration) {
         auto residual=rt.copy(rhs);rt.spmm(residual,impl_->matrix,result,-1.,1.);
         const auto rnorm=rt.max_abs(residual),xnorm=rt.max_abs(result);
         if(!std::isfinite(rnorm)||!std::isfinite(xnorm))throw std::runtime_error("nonfinite structured linear solution");
-        // This is a backward error; it is deliberately not called a state
-        // error or a probability-tail bound.
-        const long double scale=static_cast<long double>(impl_->infinity_norm)*xnorm+bnorm;
-        if(rnorm<=tolerance*scale||rnorm==0)return result;
+        // This is a complete-equation residual, not a state error or a
+        // probability-tail bound. Conditioning remains a separate issue.
+        const long double tolerance=static_cast<long double>(rtol)*bnorm+atol;
+        if(rnorm<=tolerance||rnorm==0)return result;
         if(iteration==2)break;
         auto correction=impl_->triangular(rt,residual);rt.linear(result,{result,correction},{1.,1.});
     }
@@ -181,4 +184,102 @@ Array SparseLinearSolve::solve(Runtime& rt,const Array& rhs) const {
 }
 std::size_t SparseLinearSolve::storage_bytes()const noexcept{return impl_->bytes;}
 std::size_t SparseLinearSolve::block_count()const noexcept{return impl_->blocks;}
+std::vector<Index> SparseLinearSolve::solution_support(const std::vector<Index>& initial)const {
+    // This reduction is valid only after preparation has checked every
+    // diagonal block, including blocks absent from the right-hand side.
+    // An invariant subspace of a finite invertible L is invariant under L^-1.
+    std::vector<bool> seen(impl_->dimension);std::vector<Index> pending;
+    for(const auto i:initial) {
+        if(i<0||Size(i)>=impl_->dimension)throw std::invalid_argument("rhs support exceeds linear-system domain");
+        if(!seen[i]){seen[i]=true;pending.push_back(i);}
+    }
+    for(Size next=0;next<pending.size();++next) {
+        const auto i=pending[next];
+        for(Index p=impl_->outgoing_offsets[i];p<impl_->outgoing_offsets[i+1];++p) {
+            const auto j=impl_->outgoing_rows[p];if(!seen[j]){seen[j]=true;pending.push_back(j);}
+        }
+    }
+    std::sort(pending.begin(),pending.end());return pending;
+}
+
+Array certified_linear_solve(Runtime& rt,const std::function<Array(const Array&)>& action,
+    const Array& rhs,Size dimension,double contraction,double rtol,double atol) {
+    if(!(contraction>=0&&contraction<1))throw std::invalid_argument("missing complete-domain contraction certificate");
+    const auto n=rhs.rows;const auto item=rt.fp32?8u:16u;
+    const auto restart=std::min<Size>({48,n,std::max<Size>(4,(96u<<20)/(n*item))});
+    const auto epsilon=runtime_ops::storage_epsilon(rt);
+    // ||E||_1 <= ||residual||_1/(1-q) <= sqrt(d)||residual||_F/(1-q).
+    // This amplification is kept separate from the raw residual test.
+    const auto amplification=std::sqrt(double(dimension))/(1-contraction);
+    auto result=rt.empty(n,rhs.cols);
+    const auto norm=[&](const Array& value){return std::sqrt(std::max(0.,rt.dot(value,value).real()));};
+    for(Size column=0;column<rhs.cols;++column) {
+        auto original=rhs.view(n,1,column*n);const auto scale=rt.max_abs(original);
+        if(!std::isfinite(scale))throw std::runtime_error("nonfinite rhs for certified linear solve");
+        auto answer=result.view(n,1,column*n);
+        if(scale==0){rt.fill(answer,0.);continue;}
+        // Divide in bounded powers of two: 1/scale can overflow (or cast to
+        // infinity in FP32) even when the normalized RHS is entirely finite.
+        int exponent=0;const auto mantissa=std::frexp(scale,&exponent);
+        auto b=rt.copy(original);const auto chunk=rt.fp32?100:900;
+        while(exponent>chunk){rt.linear(b,{b},{std::ldexp(1.,-chunk)});exponent-=chunk;}
+        while(exponent<-chunk){rt.linear(b,{b},{std::ldexp(1.,chunk)});exponent+=chunk;}
+        rt.linear(b,{b},{std::ldexp(1.,-exponent)/mantissa});
+        auto x=rt.zeros(n,1);bool converged=false;
+        const auto absolute=atol/scale;
+        const auto residual_tolerance=absolute+rtol*norm(b);
+        for(Size cycle=0;cycle<32;++cycle) {
+            auto residual=runtime_ops::combination(rt,{b,action(x)},{1.,-1.});
+            auto beta=norm(residual),xnorm=norm(x);
+            if(!std::isfinite(beta)||!std::isfinite(xnorm))throw std::runtime_error("nonfinite certified linear iterate");
+            if((beta<=residual_tolerance&&amplification*beta<=absolute+rtol*xnorm)||beta==0){converged=true;break;}
+            std::vector<Array> basis;basis.reserve(restart+1);
+            basis.push_back(runtime_ops::combination(rt,{residual},{1/beta}));
+            std::vector<std::vector<Complex>> h(restart+1,std::vector<Complex>(restart));
+            std::vector<Complex> s(restart),g(restart+1);std::vector<double> c(restart);g[0]=beta;
+            Size count=0;
+            for(Size j=0;j<restart;++j) {
+                auto v=action(basis[j]);const auto initial=norm(v);
+                // Two orthogonalization passes are necessary near a solved
+                // invariant subspace, especially for non-normal maps.
+                for(unsigned pass=0;pass<2;++pass)for(Size i=0;i<=j;++i) {
+                    auto coefficient=rt.dot(basis[i],v);h[i][j]+=coefficient;
+                    rt.linear(v,{v,basis[i]},{1.,-coefficient});
+                }
+                const auto next=norm(v);h[j+1][j]=next;
+                for(Size i=0;i<j;++i) {
+                    auto upper=c[i]*h[i][j]+s[i]*h[i+1][j];
+                    h[i+1][j]=-std::conj(s[i])*h[i][j]+c[i]*h[i+1][j];h[i][j]=upper;
+                }
+                const auto a=h[j][j],bnext=h[j+1][j];const auto aa=std::abs(a),bb=std::abs(bnext);
+                if(bb==0){c[j]=1.;s[j]=0.;}
+                else if(aa==0){c[j]=0.;s[j]=std::conj(bnext)/bb;}
+                else {const auto length=std::hypot(aa,bb);c[j]=aa/length;s[j]=(a/aa)*std::conj(bnext)/length;}
+                h[j][j]=c[j]*a+s[j]*bnext;h[j+1][j]=0.;
+                auto upper=c[j]*g[j]+s[j]*g[j+1];g[j+1]=-std::conj(s[j])*g[j]+c[j]*g[j+1];g[j]=upper;
+                count=j+1;
+                if(next<=8*epsilon*initial||next==0||amplification*std::abs(g[j+1])<=absolute+rtol*std::max(xnorm,1.))break;
+                basis.push_back(runtime_ops::combination(rt,{v},{1/next}));
+            }
+            std::vector<Complex> y(count);
+            for(Size i=count;i;--i) {
+                const auto k=i-1;auto value=g[k];
+                for(Size j=k+1;j<count;++j)value-=h[k][j]*y[j];
+                if(h[k][k]==Complex{})throw std::runtime_error("certified linear iteration suffered numerical breakdown");
+                y[k]=value/h[k][k];
+            }
+            std::vector<Array> terms{x};std::vector<Complex> weights{1.};
+            for(Size j=0;j<count;++j){terms.push_back(basis[j]);weights.push_back(y[j]);}
+            rt.linear(x,terms,weights);
+        }
+        if(!converged) {
+            auto residual=runtime_ops::combination(rt,{b,action(x)},{1.,-1.});
+            const auto magnitude=norm(residual);
+            converged=magnitude<=residual_tolerance&&amplification*magnitude<=absolute+rtol*norm(x);
+        }
+        if(!converged)throw std::runtime_error("certified linear solve did not meet its residual amplification bound at the selected precision");
+        rt.linear(answer,{x},{scale});runtime_ops::check_finite(rt,answer);
+    }
+    return result;
+}
 } // namespace hb

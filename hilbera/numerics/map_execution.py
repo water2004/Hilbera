@@ -49,11 +49,11 @@ def _language_selection(backend, device, precision):
     return choose
 
 
-def execute_map(mapping, expression, backend, device, precision, *, solve=False, space=None):
+def execute_map(mapping, expression, backend, device, precision, *, solve=False, space=None, rtol=None, atol=None):
     choose = _language_selection(backend, device, precision)
     selected = backend is not None or device is not None or precision is not None
     if solve:
-        return _core.solve_operator_map(mapping, expression, space or _core.MathSpace(), choose, _external, selected)
+        return _core.solve_operator_map(mapping, expression, space or _core.MathSpace(), choose, _external, selected, rtol, atol)
     return _core.apply_operator_map(mapping, expression, choose, _external, selected)
 
 

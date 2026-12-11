@@ -6,6 +6,7 @@
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/optional.h>
 
 namespace nb=nanobind;
 using namespace nb::literals;
@@ -43,7 +44,9 @@ void bind_maps(nb::module_& module) {
         .def_ro("single",&MapPlan::single_history)
         .def("apply",&MapPlan::apply,nogil())
         .def("matrix",&MapPlan::matrix,"retain"_a=true,nogil())
-        .def("solve",&MapPlan::solve,nogil());
+        .def("solve",[](MapPlan& plan,const algebra::Expr& rhs,std::optional<double> rtol,std::optional<double> atol){
+            return plan.solve(rhs,{rtol,atol});
+        },"rhs"_a,"rtol"_a=nb::none(),"atol"_a=nb::none(),nogil());
     module.def("prepare_map_plan",[](const algebra::MapPtr& map,const Contexts& owners,
            nb::object choose,nb::object external) {
         LanguageAdapters adapters(choose,external);
@@ -59,11 +62,11 @@ void bind_maps(nb::module_& module) {
         return apply_map(map,state,adapters.resolve,adapters.external,selected);
     },"map"_a,"state"_a,"choose"_a,"external"_a.none(),"selected"_a);
     module.def("solve_operator_map",[](const algebra::MapPtr& map,const algebra::Expr& state,const algebra::Space& space,
-                   nb::object choose,nb::object external,bool selected){
+                   nb::object choose,nb::object external,bool selected,std::optional<double> rtol,std::optional<double> atol){
         LanguageAdapters adapters(choose,external);
         nb::gil_scoped_release release;
-        return solve_map(map,state,space,adapters.resolve,adapters.external,selected);
-    },"map"_a,"state"_a,"space"_a,"choose"_a,"external"_a.none(),"selected"_a);
+        return solve_map(map,state,space,adapters.resolve,adapters.external,selected,{rtol,atol});
+    },"map"_a,"state"_a,"space"_a,"choose"_a,"external"_a.none(),"selected"_a,"rtol"_a=nb::none(),"atol"_a=nb::none());
     module.def("export_map_plan",&export_map,nogil());
 }
 }
