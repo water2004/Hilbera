@@ -26,9 +26,24 @@ bool dual(const Expr& a,const Expr& b,std::size_t& work) {
     if(b->operation=="dag")return same(a,b->children[0],work);
     if(a->operation=="compose" && b->operation=="compose")
         return dual(a->children[0],b->children[1],work) && dual(a->children[1],b->children[0],work);
+    if(a->operation==b->operation && (a->operation=="lift" || a->operation=="tensor" || a->operation=="sum") &&
+       a->source==b->target && a->target==b->source && a->indices==b->indices && a->children.size()==b->children.size()) {
+        for(std::size_t i=0;i<a->children.size();++i)if(!dual(a->children[i],b->children[i],work))return false;
+        return true;
+    }
     return same(a,b,work) && expression_properties(a).hermitian==E::proved;
 }
 bool dual(const Expr& a,const Expr& b){std::size_t work=4096;return dual(a,b,work);}
+E normalized_congruence(const Expr& action,const Expr& state) {
+    const auto normalized=expression_properties(state).normalized;
+    if(normalized==E::unknown || state->open() || !state->endomorphism())return E::unknown;
+    try {
+        // A local isometry may extend over existing spectators. It cannot
+        // certify the trace of a state expanded onto newly invented ones.
+        const auto bound=place(action,state->target);
+        return conjunction(normalized,expression_properties(bound).isometry);
+    } catch(const AlgebraError&) {return E::unknown;}
+}
 bool factors(const Expr& node,std::vector<Expr>& output,std::size_t& work,bool root=false,std::size_t depth=0) {
     if(!work || depth>=256)return false;--work;
     if(node->operation=="compose" && (root || !expression_properties(node).density)) {
@@ -47,15 +62,13 @@ MathematicalProperties congruence(const Expr& node) {
     if(left->operation=="compose" && dual(left->children[0],right)) {
         const auto middle=expression_properties(left->children[1]);
         p.hermitian=middle.hermitian;p.positive=middle.positive;p.density=middle.density;
-        p.normalized=conjunction(middle.normalized,expression_properties(left->children[0]).isometry);
+        p.normalized=normalized_congruence(left->children[0],left->children[1]);
         return p;
     }
     std::vector<Expr> terms;std::size_t work=4096;
     if(!factors(node,terms,work,true))return p;
     std::size_t first=0,last=terms.size();
-    E isometry=E::proved;
     while(last>first+1 && dual(terms[first],terms[last-1])) {
-        isometry=conjunction(isometry,expression_properties(terms[first]).isometry);
         ++first;--last;
     }
     if(first==0)return p;
@@ -71,7 +84,14 @@ MathematicalProperties congruence(const Expr& node) {
         const auto inner=expression_properties(terms[first]);
         p.hermitian=inner.hermitian;p.positive=inner.positive;
         p.density=inner.density && p.positive!=E::unknown;
-        p.normalized=conjunction(inner.normalized,isometry);
+        p.normalized=inner.normalized;
+        auto space=terms[first]->target;
+        if(terms[first]->open())p.normalized=E::unknown;
+        for(std::size_t i=first;i>0 && p.normalized!=E::unknown;--i)try {
+            const auto bound=place(terms[i-1],space);
+            p.normalized=conjunction(p.normalized,expression_properties(bound).isometry);
+            space=bound->target;
+        } catch(const AlgebraError&) {p.normalized=E::unknown;}
     }
     return p;
 }
@@ -142,9 +162,11 @@ MathematicalProperties infer(const Expr& node) {
     } else if(op=="compose") {
         p=merge_properties(p,congruence(node));
         const auto a=expression_properties(args[0]),b=expression_properties(args[1]);
-        p.isometry=std::max(p.isometry,conjunction(a.isometry,b.isometry));
-        p.unitary=std::max(p.unitary,conjunction(a.unitary,b.unitary));
-        if(node->source.is_unit())p.normalized=std::max(p.normalized,conjunction(a.isometry,b.normalized));
+        if(!node->open() && args[0]->source==args[1]->target) {
+            p.isometry=std::max(p.isometry,conjunction(a.isometry,b.isometry));
+            p.unitary=std::max(p.unitary,conjunction(a.unitary,b.unitary));
+            if(node->source.is_unit())p.normalized=std::max(p.normalized,conjunction(a.isometry,b.normalized));
+        }
     } else if(op=="power") {
         const auto child=expression_properties(args[0]);
         if(node->integer==0) {
@@ -243,6 +265,15 @@ MapProperties map_properties(const MapPtr& map) {
         (unsigned(result.trace_preserving)<<2)|(unsigned(result.trace_nonincreasing)<<4);
     map->property_proof.bits.store(bits,std::memory_order_release);
     return result;
+}
+Expr resolve_state_expression(const Expr& original) {
+    if(!original->open() || !expression_properties(original).density)return original;
+    try {
+        // The physical state already supplies its ambient system. Re-prove
+        // properties after placement, because a zero/spectator extension can
+        // change isometry, trace and physical state role.
+        return with_scope(resolve_ambient(original));
+    } catch(const AlgebraError&) {return original;}
 }
 Expr declare_density(const Expr& original) {
     const auto expression=resolve_ambient(original);

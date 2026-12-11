@@ -207,7 +207,9 @@ void bind_algebra_expressions(nb::module_& module) {
     module.def("restore_expression_operand",[](const Expr& expr,const std::string& symbol,std::vector<Space> occurrence){
         return with_operand(expr,std::make_shared<Operand>(Operand{std::make_shared<OperandSymbol>(OperandSymbol{symbol}),std::move(occurrence)}));
     },nogil());
-    module.def("expression_binary",&binary_expression,nogil());
+    module.def("expression_binary",[](const std::string& operation,const Expr& left,const Expr& right){
+        return structure::resolve_state_expression(binary_expression(operation,left,right));
+    },nogil());
     module.def("expression_scale",[](const Expr& expression,nb::handle coefficient,bool divide) {
         auto factor=scalar_argument(coefficient);
         nb::gil_scoped_release release;

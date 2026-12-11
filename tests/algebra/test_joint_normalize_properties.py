@@ -196,3 +196,33 @@ def test_map_evidence_visits_shared_composition_dags_once():
     assert evidence == {"completely_positive": "proved", "trace_preserving": "unknown",
                         "trace_nonincreasing": "proved"}
     assert _core.map_properties((branch + branch)._native)["trace_nonincreasing"] == "unknown"
+
+
+def test_local_congruence_resolves_joint_state_and_preserves_physical_role():
+    A, B, C = space(2), space(4), space(3)
+    a0, a1 = A.basis
+    rho = hb.joint(.6*hb.density(a0)+.4*hb.density(a1), hb.density(B.basis[2]))
+    K = .8*(a0 @ hb.dag(a0)) + .4*(a1 @ hb.dag(a1))
+    result = K @ rho @ hb.dag(K)
+    assert isinstance(result, hb.DensityOperator)
+    assert result.space == A & B
+    assert facts(result)["positive"] == "proved"
+    assert hb.trace(result) == pytest.approx(.448)
+    assert hb.joint(hb.normalize(result), hb.density(C.basis[0])).space == A & B & C
+    transition = C.basis[1] @ hb.dag(a1)
+    moved = transition @ rho @ hb.dag(transition)
+    assert isinstance(moved, hb.DensityOperator) and moved.space == B & C
+    assert hb.trace(moved) == pytest.approx(.4)
+
+
+def test_unresolved_local_isometries_do_not_prove_global_unitarity_or_trace():
+    A, B = space(2), space(3)
+    product = hb.identity(A) @ hb.identity(B)
+    assert facts(product)["unitary"] == "unknown"
+    assert facts(product)["isometry"] == "unknown"
+    assert_allclose(hb.matrix(product, space=A | B), np.zeros((5, 5)))
+    assert_allclose(hb.matrix(product, space=A & B), np.eye(6))
+    rho = hb.density(A.basis[0])
+    expanded = hb.identity(A & B) @ rho @ hb.identity(A & B)
+    assert facts(expanded)["normalized"] == "unknown"
+    assert hb.trace(expanded) == pytest.approx(3)

@@ -4,6 +4,7 @@
 namespace hb::structure {
 algebra::MathematicalProperties expression_properties(const algebra::Expr&);
 algebra::MapProperties map_properties(const algebra::MapPtr&);
+algebra::Expr resolve_state_expression(const algebra::Expr&);
 algebra::Expr declare_density(const algebra::Expr&);
 algebra::Expr joint_states(const std::vector<algebra::Expr>&);
 // Numerical execution preserves mathematical provenance without using it as
