@@ -273,6 +273,7 @@ void validate_expression(Context& context,const Expr& original,bool pure,bool po
         throw std::invalid_argument(pure ? "expected a ket state" : "expected a square density state");
     ContextTransaction lock(context,expression);
     if(validated_buffer(context,expression) || remembered_validation(context,expression,pure))return;
+    if(!pure)validate_density_factors(context,expression);
     if(auto view=product_terms(expression);view && (view->terms.size()==1 || view->profitable(pure))) {
         if(validate_products(context,*view,expression,pure,positive)) {
             remember_validation(context,expression,pure);return;
@@ -324,6 +325,7 @@ OperationValue partial_trace_expression(Context& context,const Expr& original,co
     const auto space=expression->target,kept=tensor_quotient(space,discarded);
     if(kept.is_empty())throw AlgebraError("discarded space must be a complete common tensor factor of the input");
     ContextTransaction lock(context,expression);
+    if(density)validate_density_factors(context,expression);
     const bool normalized=validated_buffer(context,expression);
     positive=pure || (density && (normalized || (positive && !changed_precision(context,expression))));
     if(auto result=factor_partial_trace(context,expression,discarded,pure)) {

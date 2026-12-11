@@ -14,6 +14,9 @@ bool validated_buffer(const Context&, const algebra::Expr&);
 // execution. Entries are weak and scoped to the selected Runtime Context.
 bool known_valid_state(Context&, const algebra::Expr&, bool pure);
 void remember_valid_state(Context&, const algebra::Expr&, bool pure);
+// A joint state's density inputs must each be physical, before their trace
+// phases or signs can cancel in the enclosing tensor product.
+void validate_density_factors(Context&, const algebra::Expr&);
 void validate_expression(Context&, const algebra::Expr&, bool pure, bool positive = false);
 Resident state_resident(Context&, const algebra::Expr&, bool pure, bool positive = false);
 

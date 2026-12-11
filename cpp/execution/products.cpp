@@ -399,7 +399,7 @@ Expr resident_products(Context& context,const ProductView& view){
     }
     return product_expression({view.source,view.target,view.groups,std::move(rows)});
 }
-Complex inner_products(Context& context,const ProductView& initial_a,const ProductView& initial_b,bool same){
+ProductInnerResult checked_inner_products(Context& context,const ProductView& initial_a,const ProductView& initial_b,bool same){
     if(initial_a.source!=initial_b.source||initial_a.target!=initial_b.target)throw std::invalid_argument("factor inner product requires equal endpoints");
     auto roots=dependencies(initial_a);auto right_roots=dependencies(initial_b);
     roots.insert(roots.end(),right_roots.begin(),right_roots.end());
@@ -419,11 +419,16 @@ Complex inner_products(Context& context,const ProductView& initial_a,const Produ
     }
     const auto result=compensated_sum(terms);long double magnitude=0;for(const auto& term:terms)magnitude+=std::abs(term);
     const auto epsilon=std::ldexp(1.,context.runtime->fp32 ? -23 : -52);
-    if(!finite(result)||std::any_of(terms.begin(),terms.end(),[](Complex term){return !finite(term);})||(same&&magnitude&&result.real()<=64*epsilon*magnitude)){
-        const auto left=context.dense(product_expression(*a));const auto right=same ? left : context.dense(product_expression(*b));
-        return runtime_ops::dot(*context.runtime,left,right);
-    }
-    return result;
+    const bool reliable=finite(result)&&std::all_of(terms.begin(),terms.end(),[](Complex term){return finite(term);})&&
+        !(same&&magnitude&&result.real()<=64*epsilon*magnitude);
+    return {result,reliable};
+}
+Complex inner_products(Context& context,const ProductView& a,const ProductView& b,bool same){
+    const auto result=checked_inner_products(context,a,b,same);
+    if(result.reliable)return result.value;
+    const auto left=context.dense(product_expression(a));const auto right=same ? left : context.dense(product_expression(b));
+    std::lock_guard lock(context.runtime->mutex);
+    return runtime_ops::dot(*context.runtime,left,right);
 }
 Complex trace_products(Context& context,const ProductView& view){
     if(view.source!=view.target)throw std::invalid_argument("factor trace requires an endomorphism");
@@ -586,6 +591,7 @@ ProductValue combine_products(Context& context,const std::vector<ProductValue>& 
 bool validate_products(Context& context,const ProductView& view,const Expr& original,bool pure,bool positive){
     auto roots=dependencies(view);roots.push_back(original);ContextTransaction transaction(context,roots);
     if(known_valid_state(context,original,pure))return true;
+    if(!pure)validate_density_factors(context,original);
     const bool single=context.runtime->fp32||storage_info(original).single_history;
     const double tolerance=state_tolerance(view.target,single);
     if(pure){unit_weight(inner_products(context,view,view,true),tolerance,true);remember_valid_state(context,original,pure);return true;}
