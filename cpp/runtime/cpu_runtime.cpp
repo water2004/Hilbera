@@ -724,6 +724,12 @@ public:
         return lowest(eigen_real_, data<Real>(a));
     }
 
+    std::size_t factor_storage_bytes(std::size_t dimension) const noexcept override {
+        const auto base = Runtime::factor_storage_bytes(dimension);
+        const auto limit = (std::numeric_limits<std::size_t>::max)();
+        return base > (limit-256)/2 ? limit : 2*base+256;
+    }
+
     Factorization factor(const Array& a) override {
         require(a.rows == a.cols, "factorization requires a square matrix");
         if (a.rows && !std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");

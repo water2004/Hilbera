@@ -1,6 +1,5 @@
 #include "cpu_linalg.hpp"
-
-#include <Eigen/LU>
+#include "host_blas.hpp"
 
 #include <cmath>
 #include <limits>
@@ -10,123 +9,189 @@ namespace hb::cpu_detail {
 namespace {
 
 template<class T> using Matrix = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
-template<class T> using FullLU = Eigen::FullPivLU<Matrix<T>>;
-template<class T> using PartialLU = Eigen::PartialPivLU<Matrix<T>>;
-template<class Real> using LU = std::variant<std::monostate, FullLU<Real>, FullLU<std::complex<Real>>,
-                                            PartialLU<Real>, PartialLU<std::complex<Real>>>;
+template<class T> using RealOf = typename Eigen::NumTraits<T>::Real;
 
-constexpr std::size_t partial_pivot_min_rows = 512;
-
-template<class T> Eigen::Map<Matrix<T>> matrix(T* data, std::size_t rows, std::size_t cols) {
-    return {data, static_cast<Eigen::Index>(rows), static_cast<Eigen::Index>(cols)};
+template<class T> bool finite(T x) { return std::isfinite(x); }
+template<class Real> bool finite(std::complex<Real> x) {
+    return std::isfinite(x.real()) && std::isfinite(x.imag());
+}
+template<class T> double component_max(T x) { return std::abs(double(x)); }
+template<class Real> double component_max(std::complex<Real> x) {
+    return std::max(std::abs(double(x.real())), std::abs(double(x.imag())));
+}
+template<class T> T scale_binary(T value, int power) { return std::scalbn(value, power); }
+template<class Real> std::complex<Real> scale_binary(std::complex<Real> value, int power) {
+    return {std::scalbn(value.real(), power), std::scalbn(value.imag(), power)};
 }
 
-template<class T> Eigen::Map<const Matrix<T>> matrix(const T* data, std::size_t rows, std::size_t cols) {
-    return {data, static_cast<Eigen::Index>(rows), static_cast<Eigen::Index>(cols)};
+int lapack_size(std::size_t value) {
+    if (value > std::size_t((std::numeric_limits<int>::max)()))
+        throw std::length_error("LU dimensions exceed LP64 integer range");
+    return static_cast<int>(value);
 }
 
+template<class T> struct LapackLU {
+    std::size_t dimension = 0;
+    int matrix_power = 0;
+    double infinity_norm = 0, reciprocal_condition = 1;
+    // Keep the original, uniformly scaled coefficients for actual residuals
+    // and refinement. Neither the factor nor its condition estimate is an
+    // exact mathematical inverse certificate.
+    std::vector<T> original, factors;
+    std::vector<int> pivots;
+
+    std::size_t storage_bytes() const {
+        return (original.capacity() + factors.capacity()) * sizeof(T)
+             + pivots.capacity() * sizeof(int);
+    }
+    void compute(const T* input, std::size_t n) {
+        dimension = n;
+        if (!n) return;
+        const int order = lapack_size(n);
+        double maximum = 0;
+        for (std::size_t i = 0; i < n*n; ++i) {
+            if (!finite(input[i])) throw std::runtime_error("factor matrix is nonfinite");
+            maximum = std::max(maximum, component_max(input[i]));
+        }
+        if (!(maximum > 0)) throw std::runtime_error("matrix is numerically singular");
+        matrix_power = -std::ilogb(maximum);
+        original.resize(n*n);
+        for (std::size_t i = 0; i < n*n; ++i)
+            original[i] = scale_binary(input[i], matrix_power);
+        factors = original;
+        pivots.resize(n);
+        double one_norm = 0;
+        std::vector<double> row_norms(n, 0);
+        for (std::size_t j = 0; j < n; ++j) {
+            double column_norm = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto magnitude = std::abs(original[i+n*j]);
+                column_norm += magnitude;
+                row_norms[i] += magnitude;
+            }
+            one_norm = std::max(one_norm, column_norm);
+        }
+        infinity_norm = *std::max_element(row_norms.begin(), row_norms.end());
+        const int info = host_blas::lu_factor(order, factors.data(), pivots.data());
+        if (info < 0) throw std::runtime_error("LAPACK LU factorization argument failure");
+        if (info > 0 || !std::all_of(factors.begin(), factors.end(), [](const T& x) { return finite(x); }))
+            throw std::runtime_error("matrix is numerically singular (LU pivot failure)");
+        reciprocal_condition = host_blas::lu_condition(order, factors.data(), one_norm);
+        // Test the complete numerical factor, including when every RHS is
+        // zero. GETRF pivot success alone does not resolve near singularity.
+        const double tolerance = std::numeric_limits<RealOf<T>>::epsilon();
+        if (!std::isfinite(reciprocal_condition) || reciprocal_condition <= tolerance)
+            throw std::runtime_error("matrix is numerically singular at the selected precision (LU condition estimate)");
+    }
+
+    template<class Read, class Write>
+    void solve(std::size_t columns, Read read, Write write) const {
+        if (!dimension || !columns) return;
+        const auto n = dimension;
+        const int order = lapack_size(n);
+        // Three RHS arrays share an 8 MiB scratch target. A single long RHS
+        // remains valid; no n-by-n inverse is formed to estimate conditioning.
+        const auto width = std::max(std::size_t{1}, std::min(columns, (8u << 20) / sizeof(T) / n / 3));
+        const Eigen::Map<const Matrix<T>> coefficients(original.data(), order, order);
+        const double eps = std::numeric_limits<RealOf<T>>::epsilon();
+        for (std::size_t first = 0; first < columns; first += width) {
+            const auto count = std::min(width, columns-first);
+            const int nrhs = lapack_size(count);
+            Matrix<T> b(order, nrhs), solution(order, nrhs), residual(order, nrhs);
+            std::vector<int> rhs_power(count, 0);
+            for (std::size_t j = 0; j < count; ++j) {
+                double maximum = 0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const T value = read(i, first+j);
+                    if (!finite(value)) throw std::runtime_error("nonfinite CPU LU right-hand side");
+                    b(i,j) = value;
+                    maximum = std::max(maximum, component_max(value));
+                }
+                // Independent power-of-two scaling preserves tiny columns
+                // beside large ones, and avoids overflowing a complex modulus
+                // when both finite components are close to the type limit.
+                rhs_power[j] = maximum > 0 ? -std::ilogb(maximum) : 0;
+                for (std::size_t i = 0; i < n; ++i)
+                    b(i,j) = scale_binary(b(i,j), rhs_power[j]);
+            }
+            solution = b;
+            if (host_blas::lu_solve(order, nrhs, factors.data(), pivots.data(), solution.data()))
+                throw std::runtime_error("LAPACK LU solve failed");
+            double worst = 0;
+            for (int refinement = 0; ; ++refinement) {
+                if (!solution.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
+                residual.noalias() = -coefficients * solution;
+                residual += b;
+                worst = 0;
+                for (std::size_t j = 0; j < count; ++j) {
+                    const double xnorm = solution.col(j).cwiseAbs().maxCoeff();
+                    const double bnorm = b.col(j).cwiseAbs().maxCoeff();
+                    const double defect = residual.col(j).cwiseAbs().maxCoeff();
+                    const double denominator = infinity_norm*xnorm + bnorm;
+                    const double error = denominator > 0 ? defect/denominator : defect;
+                    if (!std::isfinite(error)) throw std::runtime_error("CPU LU backward error is nonfinite");
+                    worst = std::max(worst, error);
+                }
+                if (worst <= 8*eps || refinement == 3) break;
+                if (host_blas::lu_solve(order, nrhs, factors.data(), pivots.data(), residual.data()))
+                    throw std::runtime_error("LAPACK LU refinement failed");
+                solution += residual;
+            }
+            if (worst > 64*eps*std::max(std::size_t{1}, n))
+                throw std::runtime_error("CPU LU solution failed its backward-error check");
+            for (std::size_t j = 0; j < count; ++j) for (std::size_t i = 0; i < n; ++i) {
+                const T value = scale_binary(solution(i,j), matrix_power-rhs_power[j]);
+                if (!finite(value)) throw std::runtime_error("nonfinite CPU LU solution");
+                write(i, first+j, value);
+            }
+        }
+    }
+};
+
+template<class Real> using LU = std::variant<LapackLU<Real>, LapackLU<std::complex<Real>>>;
 template<class Real> const LU<Real>& get_lu(const Factorization& factorization) {
-    if (!factorization.storage) throw std::invalid_argument("missing CPU factorization");
+    // CPU precision is part of a numerical factor's ownership. Never cast a
+    // factor from another precision (or CUDA) into this representation.
+    if (!factorization.storage ||
+        !std::get_deleter<std::default_delete<LU<Real>>>(factorization.storage))
+        throw std::invalid_argument("invalid CPU LU factorization or precision");
     return *static_cast<const LU<Real>*>(factorization.storage.get());
 }
-
-template<class T>
-void check_partial_lu(const PartialLU<T>& lu, Eigen::Map<const Matrix<T>> original) {
-    const auto singular = "matrix is numerically singular";
-    // PartialPivLU assumes full rank. Reject zero pivots before estimating conditioning.
-    if (!lu.matrixLU().allFinite() || (lu.matrixLU().diagonal().array().abs() == 0).any())
-        throw std::runtime_error(singular);
-    const auto tolerance = std::numeric_limits<double>::epsilon() * lu.rows();
-    const auto rcond = lu.rcond();
-    if (!std::isfinite(rcond) || rcond <= tolerance)
-        throw std::runtime_error(singular);
-
-    // Check normalized backward error on a deterministic RHS without forming an inverse.
-    using Vector = Eigen::Matrix<T, Eigen::Dynamic, 1>;
-    Vector rhs(lu.rows());
-    for (Eigen::Index i = 0; i < rhs.size(); ++i)
-        rhs[i] = (i % 7 - 3) / 3.0;
-    const Vector x = lu.solve(rhs);
-    const Vector residual = original * x - rhs;
-    const double scale = original.cwiseAbs().rowwise().sum().maxCoeff() * x.template lpNorm<Eigen::Infinity>() + 1;
-    if (!x.allFinite() || !residual.allFinite() || !std::isfinite(scale) ||
-        residual.template lpNorm<Eigen::Infinity>() > 8 * tolerance * scale)
-        throw std::runtime_error(singular);
-}
-
 } // namespace
 
 template<class Real>
 Factorization factor_lu(Values<Real> input, std::size_t rows) {
-    auto lu = std::make_shared<LU<Real>>();
-    if (rows) {
-        const auto compute = [&](const auto* data) {
-            using T = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>;
-            const auto source = matrix(data, rows, rows);
-            if constexpr (std::is_same_v<Real, double>) {
-                if (rows >= partial_pivot_min_rows) {
-                    check_partial_lu(lu->template emplace<PartialLU<T>>(source), source);
-                    return;
-                }
-            }
-            const auto& factor = lu->template emplace<FullLU<T>>(source);
-            if (!factor.matrixLU().allFinite() || !factor.isInvertible())
-                throw std::runtime_error("matrix is numerically singular");
-        };
-        if (input.is_complex) compute(input.complex);
-        else compute(input.real);
-    }
-    return {std::move(lu)};
+    auto factor = std::shared_ptr<LU<Real>>(new LU<Real>, std::default_delete<LU<Real>>{});
+    if (input.is_complex) factor->template emplace<LapackLU<std::complex<Real>>>().compute(input.complex, rows);
+    else std::get<LapackLU<Real>>(*factor).compute(input.real, rows);
+    std::size_t bytes = sizeof(LU<Real>);
+    double rcond = 1;
+    std::visit([&](const auto& value) { bytes += value.storage_bytes(); rcond = value.reciprocal_condition; }, *factor);
+    return {std::move(factor), rows, bytes, rcond};
 }
 
 template<class Real>
 bool complex_lu(const Factorization& factorization) {
-    using C = std::complex<Real>;
-    const auto& factor = get_lu<Real>(factorization);
-    return std::holds_alternative<FullLU<C>>(factor) || std::holds_alternative<PartialLU<C>>(factor);
+    return std::holds_alternative<LapackLU<std::complex<Real>>>(get_lu<Real>(factorization));
 }
 
 template<class Real>
 void solve_lu(const Factorization& factorization, Values<Real> rhs,
               std::size_t rows, std::size_t cols, Real* real, std::complex<Real>* complex) {
     using C = std::complex<Real>;
-    const auto check_rows = [&](std::size_t expected) {
-        if (rows != expected) throw std::invalid_argument("solve dimension mismatch");
-    };
     const auto& factor = get_lu<Real>(factorization);
-    const auto solve_real = [&](const auto& lu) {
-        check_rows(lu.rows());
-        if (!cols) return;
+    if (rows != factorization.dimension) throw std::invalid_argument("solve dimension mismatch");
+    if (const auto* lu = std::get_if<LapackLU<Real>>(&factor)) {
         if (rhs.is_complex) {
-            const auto src = matrix(rhs.complex, rows, cols);
-            auto dest = matrix(complex, rows, cols);
-            dest.real() = lu.solve(src.real());
-            dest.imag() = lu.solve(src.imag());
-            if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
-        } else {
-            auto dest = matrix(real, rows, cols);
-            dest = lu.solve(matrix(rhs.real, rows, cols));
-            if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
-        }
-    };
-    const auto solve_complex = [&](const auto& lu) {
-        check_rows(lu.rows());
-        if (!cols) return;
-        auto dest = matrix(complex, rows, cols);
-        if (rhs.is_complex) dest = lu.solve(matrix(rhs.complex, rows, cols));
-        else {
-            const Matrix<C> src = matrix(rhs.real, rows, cols).template cast<C>();
-            dest = lu.solve(src);
-        }
-        if (!dest.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
-    };
-    if (const auto* lu = std::get_if<FullLU<Real>>(&factor)) return solve_real(*lu);
-    if (const auto* lu = std::get_if<FullLU<C>>(&factor)) return solve_complex(*lu);
-    if constexpr (std::is_same_v<Real, double>) {
-        if (const auto* lu = std::get_if<PartialLU<Real>>(&factor)) return solve_real(*lu);
-        if (const auto* lu = std::get_if<PartialLU<C>>(&factor)) return solve_complex(*lu);
-    }
-    check_rows(0);
+            lu->solve(cols, [&](auto i,auto j) { return rhs.complex[i+rows*j].real(); },
+                [&](auto i,auto j,Real x) { complex[i+rows*j] = C(x, 0); });
+            lu->solve(cols, [&](auto i,auto j) { return rhs.complex[i+rows*j].imag(); },
+                [&](auto i,auto j,Real x) { complex[i+rows*j].imag(x); });
+        } else lu->solve(cols, [&](auto i,auto j) { return rhs.real[i+rows*j]; },
+                [&](auto i,auto j,Real x) { real[i+rows*j] = x; });
+    } else std::get<LapackLU<C>>(factor).solve(cols,
+        [&](auto i,auto j) { return rhs.template get<C>(i+rows*j); },
+        [&](auto i,auto j,C x) { complex[i+rows*j] = x; });
 }
 
 template Factorization factor_lu<float>(Values<float>, std::size_t);

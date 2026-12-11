@@ -710,12 +710,12 @@ Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner
     // A dense fallback is useful only while it fits a bounded complete
     // factorization. Never silently allocate d^4 storage for a large map.
     constexpr std::size_t dense_budget=256u<<20;
-    if(!factor&&from&&from>dense_budget/(rt.fp32?8:16)/from)
-        throw std::runtime_error("complete operator map exceeds the dense solve budget; no certified structured inverse is available");
+    if(!factor&&rt.factor_storage_bytes(from)>dense_budget)
+        throw std::runtime_error("complete operator map exceeds the dense solve budget; structured factorization is unavailable or exceeds its resource budget, and no certified iterative route applies");
     if(!factor){auto dense=matrix(false);std::lock_guard lock(rt.mutex);factor=rt.factor(dense);
         auto& pool=cache(*output);++pool.factorizations;
         if(!has_callback){auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
-            if(!entry.factor)entry.bytes+=dense.size()*(rt.fp32?8:16)+16*from;
+            if(!entry.factor)entry.bytes+=factor->bytes?factor->bytes:rt.factor_storage_bytes(from);
             entry.factor=factor;pool.put(std::move(entry));}}
     Array solved;{std::lock_guard lock(rt.mutex);solved=rt.solve(*factor,value);}
     return solved;

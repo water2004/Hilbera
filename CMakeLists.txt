@@ -75,7 +75,7 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/execution/coordinates.cpp cpp/execution/context.cpp cpp/execution/model_plan.cpp
         cpp/execution/products.cpp cpp/execution/density_coordinates.cpp cpp/execution/density_plan.cpp
         cpp/execution/evolution.cpp cpp/execution/operations.cpp cpp/execution/state_operations.cpp cpp/execution/maps.cpp cpp/execution/spectral.cpp
-        cpp/runtime/host_blas.cpp cpp/runtime/cpu_runtime.cpp cpp/runtime/cpu_linalg.cpp
+        cpp/runtime/host_blas.cpp cpp/runtime/host_lu.cpp cpp/runtime/cpu_runtime.cpp cpp/runtime/cpu_linalg.cpp
         cpp/runtime/cpu_eigenbasis.cpp cpp/runtime/runtime_ops.cpp
         cpp/operators/operator_action.cpp cpp/operators/density_ops.cpp cpp/operators/measurement.cpp
         cpp/dynamics/scalar_program.cpp cpp/dynamics/lindblad.cpp cpp/dynamics/evolution.cpp

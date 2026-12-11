@@ -129,6 +129,7 @@ void initialize_mkl(const std::filesystem::path& path, int requested) {
     decltype(mkl_routines) routines;
 #define HB_LOOKUP_BLAS(name) routines[static_cast<std::size_t>(Routine::name)] = symbol(#name);
     HB_EIGEN_BLAS_ROUTINES(HB_LOOKUP_BLAS)
+    HB_LAPACK_LU_ROUTINES(HB_LOOKUP_BLAS)
     HB_LOOKUP_BLAS(zgeev)
     HB_LOOKUP_BLAS(cgeev)
     HB_LOOKUP_BLAS(zheevd)

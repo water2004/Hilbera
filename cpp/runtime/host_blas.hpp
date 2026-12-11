@@ -28,7 +28,12 @@ void set_threads(int requested);
     X(ssyrk) X(dsyrk)
 
 #define HB_BLAS_ENUM(name) name,
-enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) zgeev, cgeev, zheevd, cheevd, count };
+#define HB_LAPACK_LU_ROUTINES(X) \
+    X(sgetrf) X(dgetrf) X(cgetrf) X(zgetrf) \
+    X(sgetrs) X(dgetrs) X(cgetrs) X(zgetrs) \
+    X(sgecon) X(dgecon) X(cgecon) X(zgecon)
+enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) HB_LAPACK_LU_ROUTINES(HB_BLAS_ENUM)
+                     zgeev, cgeev, zheevd, cheevd, count };
 #undef HB_BLAS_ENUM
 
 using Symbol = void (*)();
@@ -59,5 +64,17 @@ void heevd(const char* jobz, const char* uplo, const int* n, std::complex<double
 void heevd_single(const char* jobz, const char* uplo, const int* n, std::complex<float>* a,
                   const int* lda, float* w, std::complex<float>* work, const int* lwork,
                   float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info);
+
+// Square, column-major LP64 LU. Callers hold thread_limit; these wrappers
+// preserve the provider and the thread-local oneMKL override used by BLAS.
+#define HB_DECLARE_LU(T) \
+    int lu_factor(int n, T* a, int* pivots); \
+    int lu_solve(int n, int columns, const T* a, const int* pivots, T* rhs); \
+    double lu_condition(int n, const T* a, double one_norm);
+HB_DECLARE_LU(float)
+HB_DECLARE_LU(double)
+HB_DECLARE_LU(std::complex<float>)
+HB_DECLARE_LU(std::complex<double>)
+#undef HB_DECLARE_LU
 
 } // namespace hb::host_blas

@@ -54,7 +54,10 @@ NB_MODULE(_core, module) {
         .def_prop_ro("size", &Array::size)
         .def("view", &Array::view, "rows"_a, "cols"_a, "first"_a = 0);
     nb::class_<Indices>(module, "Indices");
-    nb::class_<Factorization>(module, "Factorization");
+    nb::class_<Factorization>(module, "Factorization")
+        .def_ro("dimension", &Factorization::dimension)
+        .def_ro("bytes", &Factorization::bytes)
+        .def_ro("reciprocal_condition_estimate", &Factorization::reciprocal_condition_estimate);
     nb::class_<SparseArray>(module, "SparseArray");
     nb::enum_<Op>(module, "ScalarOp")
         .value("const", Op::constant)

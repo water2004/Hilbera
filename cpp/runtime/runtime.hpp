@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <deque>
@@ -74,6 +75,10 @@ struct SeriesTerm {
 
 struct Factorization {
     std::shared_ptr<void> storage;
+    // Numerical diagnostics belong to this particular factorization and its
+    // storage precision. They are never exact rank or invertibility proofs.
+    std::size_t dimension = 0, bytes = 0;
+    double reciprocal_condition_estimate = 0;
 };
 
 struct SparseArray {
@@ -196,6 +201,14 @@ public:
     virtual double error(const Array& a, const Array& b, const Array& delta,
                          double rtol, double atol) = 0; // max scaled local error
     virtual double lowest_eigenvalue(const Array& a) = 0; // Hermitian input
+    // Conservative retained storage for a complete dense factor. This is an
+    // admission estimate, not a peak-RSS claim about an external library.
+    virtual std::size_t factor_storage_bytes(std::size_t dimension) const noexcept {
+        const std::size_t item = fp32 ? 8 : 16;
+        const auto limit = (std::numeric_limits<std::size_t>::max)();
+        if (dimension > limit/item || (dimension && dimension > (limit/item-dimension)/dimension)) return limit;
+        return dimension*dimension*item + dimension*item;
+    }
     virtual Factorization factor(const Array& a) = 0;
     virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
     // An empty basis means that general eigenvectors are not available from
