@@ -267,6 +267,10 @@ Expr declare_density(const Expr& original) {
     const auto expression=resolve_ambient(original);
     if(!expression->endomorphism())throw AlgebraError("a density requires an endomorphism on one declared space");
     if(expression->scalar())return expression;
+    // State execution already records the physical role on the final root.
+    // Asking only for that role must not prove unrelated spectral/isometry
+    // facts (or inspect a computed normalization coefficient) again.
+    if(expression->facts.density)return with_scope(expression);
     const auto known=expression_properties(expression);
     if(known.density)return with_scope(expression);
     MathematicalProperties p;p.density=true;
