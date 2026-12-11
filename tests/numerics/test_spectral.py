@@ -37,6 +37,9 @@ def test_dense_hermitian_eigenpairs_and_projector(precision, tol):
     np.testing.assert_allclose(columns.conj().T @ columns, np.eye(7), atol=tol)
     for state in states:
         assert {owner.precision for owner in storage_info(state._native_expression)[0]} == {precision}
+    continued = hb.evolve(states[4], hb.coherent(op), .07, precision=precision)
+    np.testing.assert_allclose(hb.matrix(continued).ravel(),
+                               columns[:, 4] * np.exp(-.07j * energies[4]), atol=tol * 10)
     # A degenerate subspace has a unique projector despite its arbitrary basis.
     projector = states[1] @ hb.dag(states[1]) + states[2] @ hb.dag(states[2])
     np.testing.assert_allclose(hb.matrix(projector), q[:, 1:3] @ q[:, 1:3].conj().T, atol=tol * 4)

@@ -204,7 +204,7 @@ SpectrumPtr prepare(Context& context,const Expr& expression,bool hermitian,std::
     auto result=std::make_shared<Spectrum>();result->space=expression->source;
     auto support=structure::expression_support(expression);
     std::vector<std::vector<std::size_t>> groups;
-    if(support && !support->unknown) {
+    if(support && !support->unknown && support->entries.size()<checked_area(dimension,dimension)) {
         std::vector<std::vector<std::size_t>> edges;edges.reserve(dimension+support->entries.size());
         for(std::size_t i=0;i<dimension;++i)edges.push_back({i});
         for(const auto& [row,column]:support->entries)if(row!=column)edges.push_back({row,column});
