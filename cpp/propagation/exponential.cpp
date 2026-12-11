@@ -44,6 +44,86 @@ void scaled_copy(Runtime& rt, Array& out, const Array& in, double scale) {
     }
 }
 
+// exp(z)-1 without losing the real part near the origin. Complex expm1 is
+// absent from C++17; this identity uses the standard real expm1 and sin.
+Complex complex_expm1(Complex z) {
+    const double sine=std::sin(z.imag()/2);
+    return {std::expm1(z.real())*std::cos(z.imag())-2*sine*sine,
+            std::exp(z.real())*std::sin(z.imag())};
+}
+
+double log_magnitude(Complex value) {
+    const double scale=std::max(std::abs(value.real()),std::abs(value.imag()));
+    return std::log(scale)+std::log(std::hypot(value.real()/scale,value.imag()/scale));
+}
+
+Complex scaled_exponential(Complex exponent,double scale,Complex coupling,Complex shape) {
+    if(scale==0||coupling==Complex{}||shape==Complex{})return 0.;
+    const auto weighted=scale*coupling;
+    const auto base=std::exp(exponent)*weighted;
+    const auto ordinary=base*shape;
+    const auto normal=[](Complex value){
+        return std::max(std::abs(value.real()),std::abs(value.imag()))>=std::numeric_limits<double>::min();
+    };
+    if(normal(weighted)&&normal(base)&&exponent.real()>=std::log(std::numeric_limits<double>::min())&&
+       std::isfinite(ordinary.real())&&std::isfinite(ordinary.imag())&&ordinary!=Complex{})return ordinary;
+    // A tiny scalar exponential and a large coupling can have a perfectly
+    // representable product. Combine their logarithms only on that extreme
+    // path, without clipping a mathematically nonzero superdiagonal.
+    const double logarithm=exponent.real()+std::log(std::abs(scale))+
+                            log_magnitude(coupling)+log_magnitude(shape);
+    // Keep small factor phases separate from a huge carrier frequency.
+    // Adding them to that angle could round away a physically real rotation.
+    auto phase=std::polar(1.,exponent.imag())*std::polar(1.,std::arg(coupling))*
+               std::polar(1.,std::arg(shape));
+    if(scale<0)phase=-phase;
+    const double magnitude=std::exp(logarithm);
+    if(std::isfinite(magnitude))return magnitude*phase;
+    const auto component=[&](double part){
+        return part==0?0.:std::copysign(std::exp(logarithm+std::log(std::abs(part))),part);
+    };
+    return {component(phase.real()),component(phase.imag())};
+}
+
+Complex exponential_superdiagonal(Complex a,Complex b,double scale,Complex coupling) {
+    const auto half=(a-b)*.5;
+    if(std::abs(half)<.25){
+        // sinh(z)/z is entire at repeated eigenvalues. The numerical choice
+        // of a local series is not an exact spectral-degeneracy proof.
+        Complex term=1,sum=1;
+        for(int k=1;k<=12;++k){
+            term*=half*half/double((2*k)*(2*k+1));sum+=term;
+            if(std::abs(term)<=std::numeric_limits<double>::epsilon()*std::abs(sum))break;
+        }
+        // The midpoint must not overflow for equal, very large carriers.
+        return scaled_exponential(a-half,scale,coupling,sum);
+    }
+    // Anchor at the larger real part to avoid exp(mid)*sinh(half) overflow
+    // when both final scalar exponentials are representable.
+    if(a.real()<b.real())std::swap(a,b);
+    return scaled_exponential(a,scale,coupling,(-complex_expm1(b-a))/(a-b));
+}
+
+struct TriangularCorrection {
+    Runtime& rt;
+    std::size_t n;
+    std::vector<Complex> band,values;
+    Indices positions;
+    TriangularCorrection(Runtime& runtime,std::size_t dimension,std::vector<Complex> input)
+        :rt(runtime),n(dimension),band(std::move(input)),values(band.size()) {
+        std::vector<Index> indices;indices.reserve(values.size());
+        for(std::size_t i=0;i<n;++i)indices.push_back(static_cast<Index>(i+i*n));
+        for(std::size_t i=0;i+1<n;++i)indices.push_back(static_cast<Index>(i+(i+1)*n));
+        positions=rt.indices(indices);
+    }
+    void apply(Array& result,double scale){
+        for(std::size_t i=0;i<n;++i)values[i]=std::exp(scale*band[i]);
+        for(std::size_t i=0;i+1<n;++i)
+            values[n+i]=exponential_superdiagonal(scale*band[i],scale*band[i+1],scale,band[n+i]);
+        auto resident=rt.upload(values.size(),1,values.data());rt.scatter(result,resident,positions);
+    }
+};
+
 } // namespace
 
 bool RecentDurations::repeated(double duration) {
@@ -309,6 +389,12 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
         return result;
     }
 
+    auto triangular=rt.upper_triangle_band(generator);
+    if(triangular&&n==2){
+        TriangularCorrection correction(rt,n,std::move(*triangular));
+        correction.apply(id,scale);check_finite(rt,id);return id;
+    }
+
     // A common rotation commutes exactly with every matrix. If it dominates
     // the one-norm, repeated squaring needlessly amplifies a tiny phase or
     // amplitude error. Center only when it saves a factor two in scaling.
@@ -333,10 +419,17 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
                 }
                 operand = std::move(centered);
                 bound = reduced;
+                if(triangular)for(std::size_t i=0;i<n;++i)(*triangular)[i]-=Complex(0,frequency);
             }
         }
     }
     const auto [best, squares, products] = dense_plan(rt.fp32, std::log2(bound) + std::log2(std::abs(scale)));
+    std::optional<TriangularCorrection> correction;
+    if(triangular)correction.emplace(rt,n,std::move(*triangular));
+    const auto multiply=[&](Array& out,const Array& a,const Array& b,Complex beta){
+        if(correction)rt.upper_product(out,a,b,1,beta);
+        else rt.gemm(out,a,b,false,false,1,beta);
+    };
 
     // Paterson–Stockmeyer: form I, X, ..., X^stride, then evaluate blocks
     // of coefficients in powers of X^stride. No LU solve or eigenbasis.
@@ -345,7 +438,7 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     operand = {};
     for (int k = 2; k <= best.stride; ++k) {
         powers.push_back(rt.empty(n, n));
-        rt.gemm(powers[k], powers[1], powers[k - 1], false, false, 1, 0);
+        multiply(powers[k],powers[1],powers[k-1],0);
     }
     std::array<double, 19> coefficients{1};
     for (int k = 1; k <= best.degree; ++k)
@@ -360,12 +453,17 @@ Array exponential(Runtime& rt, const Array& generator, double scale) {
     for (offset -= best.stride; offset >= 0; offset -= best.stride) {
         weights.assign(coefficients.begin() + offset, coefficients.begin() + offset + best.stride);
         rt.linear(work, powers, weights);
-        rt.gemm(work, block_power, result, false, false, 1, 1);
+        multiply(work,block_power,result,1);
         std::swap(result, work);
     }
+    // Al-Mohy/Higham's triangular correction applies after the base
+    // approximation and EACH squaring. Higher diagonals still use the shared
+    // bounded polynomial; no unstable Parlett divisions or spectral clusters.
+    if(correction)correction->apply(result,std::ldexp(scale,-squares));
     for (int k = 0; k < squares; ++k) {
-        rt.gemm(work, result, result, false, false, 1, 0);
+        multiply(work,result,result,0);
         std::swap(result, work);
+        if(correction)correction->apply(result,std::ldexp(scale,k+1-squares));
     }
     if (carrier != Complex(1))
         rt.linear(result, {result}, {carrier});

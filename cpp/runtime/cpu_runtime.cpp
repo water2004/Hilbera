@@ -373,6 +373,41 @@ public:
         });
     }
 
+    void upper_product(Array& out,const Array& a,const Array& b,Complex alpha,Complex beta) override {
+        require(a.rows==a.cols&&out.rows==a.rows&&b.rows==a.cols&&out.cols==b.cols,
+                "upper-triangular product dimension mismatch");
+        // Eigen's scaled TriangularView product is not supported uniformly
+        // by the pinned provider. Matrix functions use unit product scaling;
+        // other callers retain the established general GEMM implementation.
+        if(alpha!=Complex{1}){gemm(out,a,b,false,false,alpha,beta);return;}
+        const bool temporary=overlaps(out,a)||overlaps(out,b);
+        const bool complex=is_complex(a)||is_complex(b)||alpha.imag()!=0||beta.imag()!=0;
+        write(out,complex,temporary,[&](auto* destination){
+            using T=std::remove_pointer_t<decltype(destination)>;
+            const auto am=cmap(gemm_input<T>(a,gemm_a_),a);
+            const auto bm=cmap(gemm_input<T>(b,gemm_b_),b);
+            auto result=map(destination,out);
+            if(beta!=Complex{}){
+                if(temporary)result=narrow<T>(beta)*cmap(data<T>(out),out);
+                else if(beta!=Complex{1})result*=narrow<T>(beta);
+            }
+            const std::shared_lock lock(host_blas::thread_limit);
+            if(beta==Complex{})result.noalias()=am.template triangularView<Eigen::Upper>()*bm;
+            else result.noalias()+=am.template triangularView<Eigen::Upper>()*bm;
+        });
+    }
+
+    std::optional<std::vector<Complex>> upper_triangle_band(const Array& a) override {
+        require(a.rows==a.cols,"triangular band requires a square matrix");
+        const auto values=input(a);const auto n=a.rows;
+        for(std::size_t j=0;j<n;++j)for(std::size_t i=j+1;i<n;++i)
+            if(values.template get<C>(i+j*n)!=C{})return std::nullopt;
+        std::vector<Complex> band(n?n*2-1:0);
+        for(std::size_t i=0;i<n;++i)band[i]=static_cast<Complex>(values.template get<C>(i+i*n));
+        for(std::size_t i=0;i+1<n;++i)band[n+i]=static_cast<Complex>(values.template get<C>(i+(i+1)*n));
+        return band;
+    }
+
     void transform(Array& out, const Array& a, bool transpose, bool conjugate) override {
         require(out.rows == (transpose ? a.cols : a.rows) &&
                 out.cols == (transpose ? a.rows : a.cols), "transform dimension mismatch");

@@ -8,6 +8,7 @@
 #include <memory>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <deque>
 #include <unordered_map>
@@ -207,6 +208,15 @@ public:
     // Conjugate transpose is the only transposition needed by GEMM.
     virtual void gemm(Array& out, const Array& a, const Array& b,
                       bool adjoint_a, bool adjoint_b, Complex alpha, Complex beta) = 0;
+    // Numerical upper-triangular multiplication. The caller supplies exact
+    // zero lower entries in a; it is not a symbolic support/rank assertion.
+    virtual void upper_product(Array& out,const Array& a,const Array& b,Complex alpha,Complex beta) {
+        gemm(out,a,b,false,false,alpha,beta);
+    }
+    // Optional small host scalar reduction of an already resident matrix.
+    // Return diagonal followed by first superdiagonal only when EVERY lower
+    // entry is zero. Unsupported devices decline without a host transfer.
+    virtual std::optional<std::vector<Complex>> upper_triangle_band(const Array&) { return std::nullopt; }
     virtual void gemm_batch(Array& out, const Array& a, const Array& b, bool adjoint_a, bool adjoint_b,
                             Complex alpha, Complex beta, std::size_t count, std::size_t stride_out,
                             std::size_t stride_a, std::size_t stride_b) {
