@@ -733,7 +733,8 @@ public:
 
     Factorization factor(const Array& a) override {
         require(a.rows == a.cols, "factorization requires a square matrix");
-        if (a.rows && !std::isfinite(max_abs(a))) throw std::runtime_error("factor matrix is nonfinite");
+        // Factor preparation checks the actual components before safe binary
+        // scaling. A finite complex value can have an overflowing modulus.
         const std::shared_lock lock(host_blas::thread_limit);
         return cpu_detail::factor_lu(input(a), a.rows);
     }

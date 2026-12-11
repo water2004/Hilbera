@@ -56,8 +56,11 @@ template<class T> struct LapackLU {
         if (!(maximum > 0)) throw std::runtime_error("matrix is numerically singular");
         matrix_power = -std::ilogb(maximum);
         original.resize(n*n);
-        for (std::size_t i = 0; i < n*n; ++i)
+        for (std::size_t i = 0; i < n*n; ++i) {
             original[i] = scale_binary(input[i], matrix_power);
+            if (input[i] != T{} && original[i] == T{})
+                throw std::runtime_error("dense coefficient scaling underflows selected precision");
+        }
         factors = original;
         pivots.resize(n);
         double one_norm = 0;
@@ -111,8 +114,12 @@ template<class T> struct LapackLU {
                 // beside large ones, and avoids overflowing a complex modulus
                 // when both finite components are close to the type limit.
                 rhs_power[j] = maximum > 0 ? -std::ilogb(maximum) : 0;
-                for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t i = 0; i < n; ++i) {
+                    const T previous = b(i,j);
                     b(i,j) = scale_binary(b(i,j), rhs_power[j]);
+                    if (previous != T{} && b(i,j) == T{})
+                        throw std::runtime_error("dense RHS scaling underflows selected precision");
+                }
             }
             solution = b;
             if (host_blas::lu_solve(order, nrhs, factors.data(), pivots.data(), solution.data()))
@@ -122,12 +129,14 @@ template<class T> struct LapackLU {
                 if (!solution.allFinite()) throw std::runtime_error("nonfinite CPU LU solution");
                 residual.noalias() = -coefficients * solution;
                 residual += b;
+                if (!residual.allFinite()) throw std::runtime_error("CPU LU residual is nonfinite");
                 worst = 0;
                 for (std::size_t j = 0; j < count; ++j) {
                     const double xnorm = solution.col(j).cwiseAbs().maxCoeff();
                     const double bnorm = b.col(j).cwiseAbs().maxCoeff();
                     const double defect = residual.col(j).cwiseAbs().maxCoeff();
                     const double denominator = infinity_norm*xnorm + bnorm;
+                    if (!std::isfinite(denominator)) throw std::runtime_error("CPU LU backward-error scale is nonfinite");
                     const double error = denominator > 0 ? defect/denominator : defect;
                     if (!std::isfinite(error)) throw std::runtime_error("CPU LU backward error is nonfinite");
                     worst = std::max(worst, error);
@@ -142,6 +151,8 @@ template<class T> struct LapackLU {
             for (std::size_t j = 0; j < count; ++j) for (std::size_t i = 0; i < n; ++i) {
                 const T value = scale_binary(solution(i,j), matrix_power-rhs_power[j]);
                 if (!finite(value)) throw std::runtime_error("nonfinite CPU LU solution");
+                if (solution(i,j) != T{} && value == T{})
+                    throw std::runtime_error("dense LU solution underflows selected precision");
                 write(i, first+j, value);
             }
         }

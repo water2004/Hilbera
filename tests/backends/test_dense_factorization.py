@@ -71,3 +71,31 @@ def test_dense_factor_cannot_be_reinterpreted_in_other_precision(context):
     factor = context.runtime.factor(upload_array(context,np.eye(3)))
     with pytest.raises(ValueError,match="factorization or precision"):
         other.runtime.solve(factor,upload_array(other,np.ones((3,1))))
+
+
+def test_dense_lu_extreme_columns_keep_independent_scales(context):
+    exponent = 100 if context.precision == "fp32" else 900
+    a = np.array([[2+1j, .2], [.5j, 1.3-.7j]])
+    x = np.array([[.3+2j, 1-.2j], [-.5j, .7j]])
+    scales = np.array([2.**exponent, 2.**-exponent])
+    factor = context.runtime.factor(upload_array(context,a))
+    result = export_array(context,context.runtime.solve(factor,upload_array(context,(a@x)*scales)))
+    assert_allclose(result/scales,x,rtol=3e-6,atol=3e-6)
+
+
+def test_dense_lu_finite_complex_components_need_no_finite_modulus(context):
+    real = np.float32 if context.precision == "fp32" else np.float64
+    large = float(np.finfo(real).max)*.8
+    a = np.array([[complex(large,large)]])
+    factor = context.runtime.factor(upload_array(context,a))
+    result = export_array(context,context.runtime.solve(factor,upload_array(context,a*.5)))
+    assert_allclose(result,[[.5]],rtol=2e-6,atol=2e-6)
+
+
+def test_dense_lu_reports_unrepresentable_rhs_dynamic_range(context):
+    real = np.float32 if context.precision == "fp32" else np.float64
+    info = np.finfo(real)
+    factor = context.runtime.factor(upload_array(context,np.eye(2)))
+    rhs = np.array([[info.max/2],[info.tiny]])
+    with pytest.raises(RuntimeError,match="underflows"):
+        context.runtime.solve(factor,upload_array(context,rhs))

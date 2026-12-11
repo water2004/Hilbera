@@ -111,14 +111,15 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
         sparse_blocks[k]=rt.supports_sparse_factor()&&block.size()>64&&
             static_cast<long double>(entries[k])*4<static_cast<long double>(block.size())*block.size();
         if(sparse_blocks[k])continue;
-        if(block.size()>budget/item/block.size())return {};
-        const auto cost=block.size()*block.size()*item+16*block.size();
+        const auto factor_cost=rt.factor_storage_bytes(block.size());
+        if(factor_cost>budget||block.size()>(budget-factor_cost)/16)return {};
+        const auto cost=factor_cost+16*block.size();
         if(estimate>budget||cost>budget-estimate)return {};
         estimate+=cost;
     }
     // A sparse graph which becomes one dense block has no storage advantage.
     if(structure.rows.size()==1&&n>64&&!sparse_blocks[0])return {};
-    if(estimate>budget)return {};
+    if(estimate>budget||sizeof(Impl)>budget-estimate)return {};
     auto impl=std::make_shared<Impl>();impl->dimension=n;impl->blocks=structure.rows.size();
     impl->bytes=sizeof(Impl)+estimate;
     impl->matrix=rt.sparse(n,n,offsets,columns,values);
@@ -180,8 +181,21 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
             auto prepared=rt.sparse_factor(count,diagonal_offsets,diagonal_columns,diagonal_values,budget-impl->bytes);
             if(!prepared.storage)return {};
             impl->bytes+=prepared.bytes;step.sparse_factor=std::move(prepared);
-        } else step.factor=rt.factor(rt.upload(count,count,dense.data()));
+        } else {
+            auto prepared=rt.factor(rt.upload(count,count,dense.data()));
+            // Admission and retained cache accounting use the same provider
+            // contract. CPU LU retains the original matrix for refinement;
+            // charging only one dense matrix would undercount it by half.
+            const auto planned=rt.factor_storage_bytes(count);
+            const auto actual=prepared.bytes?prepared.bytes:planned;
+            if(actual>planned) {
+                if(impl->bytes>budget||actual-planned>budget-impl->bytes)return {};
+                impl->bytes+=actual-planned;
+            } else impl->bytes-=planned-actual;
+            step.factor=std::move(prepared);
+        }
         impl->bytes+=sizeof(Impl::Step)+(coupling_values.size()+diagonal_values.size())*(item+sizeof(Index))+(2*count+2)*sizeof(Index);
+        if(impl->bytes>budget)return {};
         impl->steps.push_back(std::move(step));
         for(auto i:impl->steps.back().rows->positions)local[i]=-1;
     }
