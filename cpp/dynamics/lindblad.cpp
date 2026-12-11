@@ -38,9 +38,9 @@ void LindbladKernel::TermScratch::apply(Runtime& rt, Array& out, const Array& in
 LindbladKernel::LindbladKernel(std::shared_ptr<Runtime> rt, std::vector<Instruction> code,
                               std::vector<std::vector<OperatorTerm>> terms,
                               std::vector<ScalarCallback> scalar_callbacks,
-                              bool verified, std::optional<OperatorAction> drift,bool exact_dissipativity)
+                              bool verified, std::optional<OperatorAction> drift)
     : runtime(std::move(rt)), callbacks(std::move(scalar_callbacks)), verified_hamiltonian(verified),
-      dissipative_proof(exact_dissipativity),static_drift(std::move(drift)) {
+      static_drift(std::move(drift)) {
     if (!runtime)
         throw std::invalid_argument("a generator requires a runtime");
     if (terms.empty())

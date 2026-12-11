@@ -4,6 +4,8 @@
 #include "propagation/exponential.hpp"
 #include "propagation/implicit.hpp"
 
+#include <functional>
+
 namespace hb {
 
 struct Clock;
@@ -14,7 +16,8 @@ class LindbladEvolution {
 public:
     using Action = LindbladKernel::Action;
 
-    explicit LindbladEvolution(LindbladKernel generator) : kernel(std::move(generator)) {}
+    LindbladEvolution(LindbladKernel generator, std::function<bool()> proof)
+        : kernel(std::move(generator)), certify_dissipation(std::move(proof)) {}
 
     LindbladKernel kernel;
     ImplicitStatistics implicit_statistics;
@@ -26,6 +29,7 @@ public:
     std::size_t storage_bytes() const noexcept;
 
 private:
+    std::function<bool()> certify_dissipation;
     struct Endpoint {
         GeneratorMode mode;
         double duration;

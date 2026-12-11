@@ -22,14 +22,14 @@ public:
     // Groups are the Hamiltonian followed by collapse channels in model order.
     // A callback instruction's a operand is an index into callbacks.
     // verified_hamiltonian is the established all-time numerical validation;
-    // it need not prove EXACT Hermiticity. dissipative_proof is separate and
-    // may be set only from an exact all-time H=H^H mathematical certificate.
+    // it need not prove EXACT Hermiticity. Only an exact all-time H=H^H
+    // certificate may establish dissipativity for an implicit solve.
     // static_drift, if supplied, must equal -i H - sum(L^dagger L)/2 for all times.
     Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
               std::vector<std::vector<OperatorTerm>> groups,
               std::vector<ScalarCallback> callbacks = {}, bool verified_hamiltonian = false,
               std::optional<OperatorAction> static_drift = std::nullopt,
-              bool dissipative_proof = false);
+              std::function<bool()> certify_dissipation = {});
     ~Generator();
 
     Generator(const Generator&) = delete;

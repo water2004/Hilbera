@@ -36,7 +36,7 @@ class LindbladKernel {
 public:
     LindbladKernel(std::shared_ptr<Runtime> rt, std::vector<Instruction> code,
                    std::vector<std::vector<OperatorTerm>> terms, std::vector<ScalarCallback> callbacks,
-                   bool verified, std::optional<OperatorAction> drift,bool dissipative_proof=false);
+                   bool verified, std::optional<OperatorAction> drift);
 
     Runtime& rt() const { return *runtime; }
     std::size_t dimension() const { return dim; }
@@ -44,10 +44,7 @@ public:
     bool empty_hamiltonian() const { return groups.front().terms.empty(); }
     bool materializes_groups() const;
     bool supports_prepared_wait() const;
-    // A structural all-times H=H^H proof and explicit whole-channel losses
-    // certify dissipativity on the entire Hilbert space. Pointwise numerical
-    // Hamiltonian tests cannot supply the implicit solver's inverse bound.
-    bool proved_dissipative_amplitude() const { return dissipative_proof && has_collapse; }
+    bool has_losses() const { return has_collapse; }
     void check_waiting_hamiltonian(double time);
     void begin_operation();
     // Retained workspaces and programs; immutable OperatorActions are owned
@@ -96,7 +93,6 @@ private:
     std::size_t dim = 0;
     bool timed = false, has_collapse = false, materialize = false;
     const bool verified_hamiltonian;
-    const bool dissipative_proof;
     const std::optional<OperatorAction> static_drift;
     ScalarProgram coherent_vm, full_vm;
     Array coherent_g, full_g, static_g, h_diagonal, coherent_rates;

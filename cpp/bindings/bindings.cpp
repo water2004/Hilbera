@@ -360,7 +360,8 @@ NB_MODULE(_core, module) {
         .def(nb::new_([](std::shared_ptr<Runtime> rt,std::vector<Instruction> code,
                       std::vector<std::vector<OperatorTerm>> groups,std::vector<ScalarCallback> callbacks,
                       bool verified,std::optional<OperatorAction> drift,bool dissipative_proof){
-            return std::make_shared<Generator>(std::move(rt),std::move(code),std::move(groups),std::move(callbacks),verified,std::move(drift),dissipative_proof);
+            return std::make_shared<Generator>(std::move(rt),std::move(code),std::move(groups),std::move(callbacks),
+                verified,std::move(drift),[dissipative_proof]{return dissipative_proof;});
         }), "runtime"_a, "code"_a, "groups"_a,
              "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(),
              "dissipative_proof"_a = false, nogil())

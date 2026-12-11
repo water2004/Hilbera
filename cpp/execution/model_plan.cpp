@@ -125,16 +125,21 @@ std::shared_ptr<Generator> Kernel::core(bool prepare_drift) {
     // Its fallback generator only needs Hamiltonian and ordered amplitudes;
     // preparing a second joint loss action would be unused work.
     auto drift=prepare_drift?static_drift():std::optional<OperatorAction>{};
-    // Only the bounded nonconstant CPU amplitude path consumes this stricter
-    // proof. A restricted invariant coordinate set inherits Hermiticity as a
-    // principal compression of the COMPLETE proved Hamiltonian; RHS support
-    // never supplies the proof. Other paths keep their existing preparation.
-    const auto size=positions?positions->size():space.numeric_dim();
-    const bool dissipative_proof=!channels.empty()&&analysis->timed&&
-        context->runtime->device<0&&size<=128&&analysis->exact_hermitian_hamiltonian();
+    // Only the implicit endpoint solver needs an exact all-time certificate.
+    // Restricted kernels share the proof of the full H, never just the RHS.
+    std::function<bool()> certify_dissipation;
+    if(!channels.empty()&&analysis->timed&&context->runtime->device<0) {
+        certify_dissipation=[source=analysis,owner=weak_from_this()] {
+            if(auto kernel=owner.lock()) {
+                AccountAnalysis account{*kernel};
+                return source->exact_hermitian_hamiltonian();
+            }
+            return source->exact_hermitian_hamiltonian();
+        };
+    }
     auto candidate=std::make_shared<Generator>(context->runtime,std::move(code.instructions),std::move(groups),
                          std::move(code.callbacks),verified_hamiltonian(),std::move(drift),
-                         dissipative_proof);
+                         std::move(certify_dissipation));
     core_=candidate;
     action_bytes_=action_bytes;
     generator_bytes_=core_->storage_bytes();

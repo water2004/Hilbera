@@ -160,7 +160,7 @@ Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, G
     // real stiffness, not rapid coherent oscillation. The norm comparison is
     // only a cost heuristic; dissipativity comes from the complete model.
     if(!result.storage && mode==GeneratorMode::no_jump && !clock.event_search &&
-       rt.device<0 && kernel.materializes_groups() && kernel.proved_dissipative_amplitude() &&
+       rt.device<0 && kernel.materializes_groups() && kernel.has_losses() && certify_dissipation &&
        kernel.dimension()<=128 &&
        clock.atol>=32*runtime_ops::storage_epsilon(rt)*rt.max_abs(state)){
         const auto& initial=action.prepare_matrix(clock.left);
@@ -174,7 +174,7 @@ Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, G
         // This conservative crossover is calibrated by paired true-error
         // measurements; it is neither a stiffness nor an error certificate.
         const double crossover=std::max(8192.,10*kernel.dimension()*std::pow(clock.rtol,-1./3));
-        if(decay*clock.duration>=crossover && decay>=16*oscillation){
+        if(decay*clock.duration>=crossover && decay>=16*oscillation && certify_dissipation()){
             try{
                 result=implicit_endpoint(rt,state,clock,[&](double time)->const Array&{
                     return action.prepare_matrix(time);
@@ -196,10 +196,11 @@ Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, G
 
 Generator::Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
                      std::vector<std::vector<OperatorTerm>> groups, std::vector<ScalarCallback> callbacks,
-                     bool verified_hamiltonian, std::optional<OperatorAction> static_drift,bool dissipative_proof)
+                     bool verified_hamiltonian, std::optional<OperatorAction> static_drift,
+                     std::function<bool()> certify_dissipation)
     : evolution_(std::make_unique<LindbladEvolution>(LindbladKernel(
           std::move(runtime), std::move(code), std::move(groups), std::move(callbacks),
-          verified_hamiltonian, std::move(static_drift),dissipative_proof))) {}
+          verified_hamiltonian, std::move(static_drift)), std::move(certify_dissipation))) {}
 
 Generator::~Generator() = default;
 

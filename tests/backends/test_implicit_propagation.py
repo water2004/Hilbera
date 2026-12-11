@@ -118,6 +118,12 @@ def test_public_no_jump_map_uses_exact_hamiltonian_certificate_and_preserves_wei
     initial = np.array([.3+.1j, .4-.2j, .1+.5j])
     ket = hb.ket(initial, space=space)
     start, duration = .37, .06
+    # Trajectories use the same prepared generator, but never the implicit
+    # endpoint algorithm. Save the exact proof for the stiff solve below.
+    hb.sample_evolution(hb.normalize(ket), model, 1e-8, start=start,
+                        rng=np.random.default_rng(73), precision="fp64", backend="native")
+    assert not prepared.full.core.implicit_statistics.used
+    assert "exact_hermitian_proof_ns_calls" not in prepared.full.analysis.diagnostics
     quiet = hb.evolution_map(model, duration, start=start, no_jump=(collapse,),
                              rtol=2e-7, atol=2e-9, max_step=.01, precision="fp64")
     output = hb.matrix(quiet@hb.density(ket))
@@ -134,6 +140,7 @@ def test_public_no_jump_map_uses_exact_hamiltonian_certificate_and_preserves_wei
     assert reference.success
     exact = reference.y[:3, -1]+1j*reference.y[3:, -1]
     assert prepared.full.core.implicit_statistics.used
+    assert prepared.full.analysis.diagnostics["exact_hermitian_proof_ns_calls"] == 1
     assert_allclose(output, np.outer(exact, exact.conj()), rtol=3e-5, atol=2e-7)
     assert np.trace(output).real < np.vdot(initial, initial).real
 

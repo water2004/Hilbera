@@ -664,7 +664,9 @@ strongly stiff nonconstant deterministic no-jump amplitudes, after mature
 constant/harmonic/periodic paths. Current admission requires CPU, an already
 materialized local Hilbert drift of at most 128 dimensions, representable stage
 budgets, a conservative dimension/precision work estimate and an independent
-exact all-time dissipativity premise. `exact_hermitian_hamiltonian` groups proven
+exact all-time dissipativity premise. Only after the stiffness and cost checks
+pass does this solver request the shared certificate; preparing a generator or
+sampling a trajectory does not request it. `exact_hermitian_hamiltonian` groups proven
 real time envelopes and proves their complete constant actions Hermitian; it is
 separate from numerical `verified_hamiltonian`. Unknown callbacks and numerical
 near-Hermiticity cannot establish that stronger premise.
