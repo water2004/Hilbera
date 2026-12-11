@@ -20,6 +20,10 @@ using namespace nb::literals;
 namespace hb::bindings {
 using namespace algebra;
 namespace {
+bool density_role(const Expr& expr) {
+    return expr->endomorphism() && !expr->scalar() &&
+        (expr->facts.density || structure::expression_properties(expr).density);
+}
 BigInt integer_from(nb::handle value) {
     return nb::cast<BigInt>(value);
 }
@@ -191,7 +195,13 @@ void bind_algebra_expressions(nb::module_& module) {
         .def_ro("has_callback",&Expression::has_callback)
         .def_ro("owns_callback",&Expression::owns_callback)
         .def_ro("has_resident",&Expression::has_resident)
-        .def_prop_ro("density",[](const Expr& expr){return expr->endomorphism() && !expr->scalar() && (expr->facts.density || structure::expression_properties(expr).density);})
+        .def_prop_ro("density",&density_role)
+        .def_prop_ro("_wrapper_kind",[](const Expr& expr){
+            // One language dispatch query, using the same Native facts as the
+            // public inspection properties. This does not change linear_kind.
+            const auto kind=expr->linear_kind();
+            return kind==0 && density_role(expr) ? 4u : kind;
+        })
         .def_prop_ro("positive_established",[](const Expr& expr){return established(expr->facts.positive) || established(expr->facts.positive_definite) || established(expr->facts.projection) || established(structure::expression_properties(expr).positive);})
         .def_ro("has_piecewise",&Expression::has_piecewise)
         .def_ro("operand",&Expression::operand)

@@ -214,6 +214,9 @@ class Scalar(_Linear):
 
 
 _LINEAR_KINDS = (Operator, Ket, Bra, Scalar)
+# The final entry is loaded lazily to respect states.py's dependency on the
+# linear classes. Cache only the language class, never a mathematical result.
+_WRAPPER_KINDS = [*_LINEAR_KINDS, None]
 
 
 def from_expression(source, target, operation: str, args: tuple, *, scoped=False):
@@ -231,10 +234,10 @@ def from_native(native):
     known = reference() if reference is not None else None
     if known is not None:
         return known
-    cls = _LINEAR_KINDS[native.linear_kind]
-    if native.density:
+    cls = _WRAPPER_KINDS[native._wrapper_kind]
+    if cls is None:
         from .states import DensityOperator
-        cls = DensityOperator
+        _WRAPPER_KINDS[4] = cls = DensityOperator
     value = object.__new__(cls)
     object.__setattr__(value, "_node", native)
     # This weak language alias cannot retain the public wrapper or its model.
