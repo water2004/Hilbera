@@ -152,3 +152,15 @@ def test_state_space_does_not_gain_spectators_but_preparation_and_contraction_wo
     contracted = hb.kraus_map(hb.dag(B.basis[1])) @ prepared
     assert contracted.space == A and isinstance(contracted, hb.DensityOperator)
     assert_allclose(hb.matrix(contracted), hb.matrix(rho))
+
+
+def test_channel_identity_across_rounding_is_not_exact_adjoint_equality():
+    A = space(2)
+    imported = hb.operator([[1.234567891+.1987654321j, 0], [.333333333333+.111111111111j, 1]], source=A)
+    K = hb.apply(hb.operator_map(np.eye(4), source=A), imported, precision="fp64")
+    rounded = hb.transfer(K, precision="fp32")
+    cross = K @ hb.density(A.basis[0]) @ hb.dag(rounded)
+    assert type(cross) is hb.Operator
+    assert facts(cross)["positive"] == "unknown"
+    coordinates = hb.matrix(cross, precision="fp64")
+    assert np.max(np.abs(coordinates-coordinates.conj().T)) > 1e-9

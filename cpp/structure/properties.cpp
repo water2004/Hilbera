@@ -8,11 +8,16 @@ namespace hb::structure {
 using namespace algebra;
 namespace {
 using E=PropertyEvidence;
-bool same(const Expr& a,const Expr& b) {
+bool same(const Expr& a,const Expr& b,std::size_t depth=0) {
     if(a==b)return true;
-    // Placement retains the declared amplitude identity and exact occurrence.
-    return a->source==b->source && a->target==b->target && a->operand && b->operand &&
-           *a->operand==*b->operand;
+    // Channel identity survives rounded transfers, so it cannot certify exact
+    // adjoint equality. Shared leaves and identical DAG coefficients can.
+    if(depth>=256 || a->source!=b->source || a->target!=b->target ||
+       a->operation!=b->operation || a->leaf!=b->leaf || a->value!=b->value ||
+       a->integer!=b->integer || a->indices!=b->indices || a->frequency!=b->frequency ||
+       a->children.size()!=b->children.size())return false;
+    for(std::size_t i=0;i<a->children.size();++i)if(!same(a->children[i],b->children[i],depth+1))return false;
+    return true;
 }
 bool dual(const Expr& a,const Expr& b) {
     if(a->operation=="dag")return same(a->children[0],b);
