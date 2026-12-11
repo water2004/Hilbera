@@ -10,8 +10,6 @@ import struct
 import sys
 from zipfile import ZipFile
 
-import hilbera as hb
-
 
 def windows_threads():
     class ThreadEntry(ctypes.Structure):
@@ -57,11 +55,14 @@ def library_loaded(path):
 
 def verify(wheel):
     if sys.platform == "win32":
-        assert "hilbera._core" not in sys.modules
         startup_threads = windows_threads()
+    import hilbera as hb
+
+    if sys.platform == "win32":
+        assert windows_threads() <= startup_threads, "BLAS started its pool on import"
     hb.configure(cpu_threads=1)
     if sys.platform == "win32":
-        assert windows_threads() <= startup_threads, "BLAS started its pool before configure"
+        assert windows_threads() <= startup_threads, "BLAS started its pool during one-thread configuration"
     from hilbera import _core
 
     with ZipFile(wheel) as archive:

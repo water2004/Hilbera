@@ -24,14 +24,15 @@ struct SparseLU : Eigen::SparseLU<Sparse<Real>,Eigen::COLAMDOrdering<int>> {
     std::vector<double> magnitudes;
     std::size_t storage_bytes() const {
         const auto& g=this->m_glu;
+        constexpr auto scalar_bytes=sizeof(std::complex<Real>);
         const auto ints=g.xsup.size()+g.supno.size()+g.lsub.size()+g.xlusup.size()+
             g.xlsub.size()+g.usub.size()+g.xusub.size()+this->m_etree.size()+
             this->m_perm_c.indices().size()+this->m_perm_r.indices().size();
         return sizeof(*this)+std::size_t(ints)*sizeof(int)+
-            std::size_t(g.lusup.size()+g.ucol.size())*sizeof(Scalar<Real>)+
-            std::size_t(this->m_mat.data().allocatedSize())*(sizeof(Scalar<Real>)+sizeof(int))+
+            std::size_t(g.lusup.size()+g.ucol.size())*scalar_bytes+
+            std::size_t(this->m_mat.data().allocatedSize())*(scalar_bytes+sizeof(int))+
             std::size_t(this->m_mat.outerSize()+1)*sizeof(int)+
-            std::size_t(original.data().allocatedSize())*(sizeof(Scalar<Real>)+sizeof(int))+
+            std::size_t(original.data().allocatedSize())*(scalar_bytes+sizeof(int))+
             std::size_t(original.outerSize()+1)*sizeof(int)+magnitudes.capacity()*sizeof(double);
     }
 };
