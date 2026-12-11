@@ -5,6 +5,8 @@
 #include "algebra/placement.hpp"
 #include "operators/measurement.hpp"
 #include "structure/relations.hpp"
+#include "structure/sparse.hpp"
+#include "propagation/linear_solve.hpp"
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
@@ -40,8 +42,9 @@ std::vector<std::pair<double,double>> segments(const EvolutionOptions& options) 
     return options.segments.empty()&&options.duration?std::vector<std::pair<double,double>>{{options.start,options.duration}}:options.segments;
 }
 bool native(const MapPlan& plan) {return !plan.map->interval->adapter&&(plan.output->backend=="native"||plan.output->backend=="cuda");}
-Expr local_products(MapPlan& plan,const Expr& state) {
+Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false) {
     auto& child=*plan.children.front();const auto& map=*plan.map;
+    if(inverse&&child.map->source!=child.map->target)return {};
     auto natural=product_terms(state);
     if(child.map->source.is_unit()&&!natural)
         natural=std::make_shared<ProductView>(state->source,state->target,
@@ -65,6 +68,7 @@ Expr local_products(MapPlan& plan,const Expr& state) {
     partition.insert(partition.begin(),{source,source});
     auto view=align_products(*natural,partition);
     if(!view)return {};
+    if(inverse&&view->terms.empty())return {}; // Still test every local inverse for a zero RHS.
     std::shared_ptr<MapPlan> expanded;
     auto* local=&child;
     if(source!=child.map->source){
@@ -80,7 +84,7 @@ Expr local_products(MapPlan& plan,const Expr& state) {
     std::unordered_map<std::uint64_t,Expr> memo;std::vector<ProductTerm> rows;
     for(const auto& row:view->terms) {
         auto found=memo.find(row.parts[0]->id);
-        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,local->apply(row.parts[0])).first;
+        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,inverse?local->solve(row.parts[0]):local->apply(row.parts[0])).first;
         auto parts=row.parts;auto coefficient=row.coefficient;
         if(local->map->target.is_unit()){
             coefficient=product_coefficient(coefficient,found->second);
@@ -94,12 +98,96 @@ Expr local_products(MapPlan& plan,const Expr& state) {
     auto expr=product_expression(result);
     return plan.output->transfer(expr);
 }
+
+// Reuse the Hilbert-expression sparse reader, then form the complete map
+// action in column-stacked coordinates. Budgets limit preparation work, not
+// the mathematical domain. A failed analysis leaves the dense path intact.
+class SparseMapReader {
+    algebra::ProofBudget budget;
+    std::unordered_map<std::uint64_t,structure::SparseEntries> saved;
+    std::size_t retained=0;
+    structure::SparseEntries visit(MapPlan& plan) {
+        algebra::ProofFrame frame(budget);budget.spend();
+        if(plan.exported||!plan.homogeneous||plan.has_callback||plan.requires_adapter)
+            throw algebra::Unproved("map requires numerical stage semantics");
+        const auto& map=*plan.map;const auto& kind=map.kind;
+        const auto in=map.source.numeric_dim(),out=map.target.numeric_dim();
+        const auto rows=checked_area(out,out),cols=checked_area(in,in);
+        structure::SparseEntries result;
+        if(kind=="identity"||(kind=="evolution"&&!map.interval->duration)) {
+            budget.storage(rows);for(std::size_t i=0;i<rows;++i)result.emplace(algebra::Coordinate{i,i},1.);
+        } else if(kind=="coordinates") {
+            if(map.coordinates->values.size()>(128u<<20)/sizeof(Complex))throw algebra::Unproved("map coordinate scan budget exceeded");
+            for(std::size_t p=0;p<map.coordinates->values.size();++p)if(map.coordinates->values[p]!=Complex{}) {
+                result.emplace(algebra::Coordinate{p%rows,p/rows},map.coordinates->values[p]);budget.storage(result.size());
+            }
+        } else if(kind=="kraus") {
+            for(const auto& amplitude:map.amplitudes) {
+                auto entries=structure::sparse_coordinates(amplitude,[&](const Expr& e){return plan.output->scalar(e);},budget);
+                if(!entries)throw algebra::Unproved("opaque Kraus amplitude");
+                // Numerical cancellation cannot prove a missing edge. Use
+                // the existing conservative mathematical relation, retaining
+                // an explicit zero coefficient wherever that proof needs it.
+                const auto support=structure::expression_support(amplitude,budget.entries);
+                if(support->unknown)throw algebra::Unproved("Kraus support exceeds proof budget");
+                for(const auto& key:support->entries)entries->try_emplace(key,0.);
+                if(entries->size()&&entries->size()>budget.entries/entries->size())throw algebra::Unproved("Kraus map coordinates exceed budget");
+                budget.spend(entries->size()*entries->size());
+                for(const auto& [ij,a]:*entries)for(const auto& [kl,b]:*entries) {
+                    const algebra::Coordinate key{ij.first+out*kl.first,ij.second+in*kl.second};
+                    auto value=a*std::conj(b);auto found=result.find(key);
+                    if(found!=result.end())value+=found->second;
+                    result[key]=value;
+                }
+                budget.storage(result.size());
+            }
+        } else if(kind=="scale") {
+            result=read(*plan.children[0]);
+            if(map.coefficient==Complex{})result.clear();else for(auto& [key,value]:result)value*=map.coefficient;
+        } else if(kind=="add"||kind=="subtract") {
+            result=read(*plan.children[0]);auto other=read(*plan.children[1]);
+            for(const auto& [key,value]:other)result[key]+=(kind=="add"?1.:-1.)*value;
+        } else if(kind=="compose") {
+            auto left=read(*plan.children[0]),right=read(*plan.children[1]);
+            std::map<std::size_t,std::vector<std::pair<std::size_t,Complex>>> rows;
+            for(const auto& [ij,value]:right)rows[ij.first].emplace_back(ij.second,value);
+            for(const auto& [ik,a]:left) {
+                auto found=rows.find(ik.second);if(found==rows.end())continue;
+                budget.spend(found->second.size());
+                for(const auto& [j,b]:found->second)result[{ik.first,j}]+=a*b;
+                budget.storage(result.size());
+            }
+        } else if(kind=="local") {
+            auto child=read(*plan.children[0]);const auto& inner=*map.children[0];
+            const auto a=inner.source.numeric_dim(),b=inner.target.numeric_dim();
+            const auto rest=in/a;
+            if(rest&&rest>budget.entries/rest)throw algebra::Unproved("local map spectators exceed budget");
+            const auto copies=rest*rest;
+            if(copies&&child.size()>budget.entries/copies)throw algebra::Unproved("local map coordinates exceed budget");
+            auto input=density_permutation(map.source,map.input_axes),output=density_permutation(map.target,map.output_axes);
+            for(std::size_t spectator=0;spectator<copies;++spectator)for(const auto& [ij,value]:child)
+                result.emplace(algebra::Coordinate{std::size_t(output.gather[ij.first+b*b*spectator]),
+                    std::size_t(input.gather[ij.second+a*a*spectator])},value);
+        } else throw algebra::Unproved("map has no exact sparse action");
+        budget.storage(result.size());budget.spend(result.size());return result;
+    }
+public:
+    structure::SparseEntries read(MapPlan& plan) {
+        auto found=saved.find(plan.map->id);if(found!=saved.end())return found->second;
+        auto result=visit(plan);
+        if(result.size()<=32768-retained&&saved.size()<256){saved.emplace(plan.map->id,result);retained+=result.size();}
+        return result;
+    }
+};
 }
 struct MapStorage {
     struct Entry {
         std::string key;std::weak_ptr<const algebra::Map> map;
         std::vector<std::weak_ptr<Context>> environments;
         std::optional<Array> matrix;std::optional<Factorization> factor;
+        std::shared_ptr<SparseLinearSolve> structured;
+        algebra::MapPtr local_inverse;
+        bool local_inverse_checked=false;
         std::size_t bytes=0;
     };
     std::deque<Entry> entries;
@@ -161,13 +249,41 @@ void env_keys(const MapPlan& plan,std::ostringstream& key,std::vector<std::weak_
 MapStorage::Entry cache_entry(const MapPlan& plan) {
     MapStorage::Entry entry;std::ostringstream key;env_keys(plan,key,&entry.environments);entry.key=key.str();entry.map=plan.map;return entry;
 }
+std::shared_ptr<MapPlan> local_inverse_plan(MapPlan& plan) {
+    if(plan.exported||plan.has_callback||plan.map->kind!="kraus"||plan.map->source!=plan.map->target)return {};
+    algebra::MapPtr reduced;bool checked=false;
+    {
+        std::lock_guard lock(plan.output->runtime->mutex);
+        if(auto entry=cache(*plan.output).get(plan.key())){checked=entry->local_inverse_checked;reduced=entry->local_inverse;}
+    }
+    if(!checked) {
+        // The same tensor-support analysis used by evolution identifies a
+        // common spectator factor, including an already lifted amplitude.
+        if(auto local=structure::local_terms(plan.map->source,{},plan.map->amplitudes)) {
+            auto model=algebra::make_map("kraus",{},local->space,local->space,local->channels);
+            reduced=algebra::bind_map(model,plan.map->source);
+            if(reduced->kind!="local")reduced.reset();
+        }
+        std::lock_guard lock(plan.output->runtime->mutex);
+        auto& pool=cache(*plan.output);auto entry=cache_entry(plan);
+        if(auto previous=pool.get(plan.key()))entry=*previous;
+        entry.local_inverse_checked=true;entry.local_inverse=reduced;
+        entry.bytes+=sizeof(algebra::Map)+plan.map->amplitudes.size()*sizeof(Expr);
+        pool.put(std::move(entry));
+    }
+    if(!reduced)return {};
+    auto result=std::make_shared<MapPlan>();result->map=reduced;result->output=plan.output;
+    result->single_history=plan.single_history;
+    auto child=std::make_shared<MapPlan>();child->map=reduced->children[0];child->output=plan.output;child->single_history=plan.single_history;
+    result->children={std::move(child)};return result;
+}
 }
 MapCacheInfo map_cache_info(Context& context) {
     std::lock_guard lock(context.runtime->mutex);auto& pool=cache(context);pool.get("");
     MapCacheInfo out;out.bytes=pool.bytes;out.entries=pool.entries.size();
     out.byte_limit=pool.byte_limit;out.entry_limit=pool.entry_limit;
     out.factorizations=pool.factorizations;out.materializations=pool.materializations;
-    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor);}
+    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor)||bool(entry.structured);}
     return out;
 }
 void map_cache_limits(Context& context,std::size_t bytes,std::size_t entries) {
@@ -340,15 +456,63 @@ Array MapPlan::matrix(bool retain) {
 Expr MapPlan::solve(const Expr& rhs) {
     const auto from=checked_area(map->source.numeric_dim(),map->source.numeric_dim()),to=checked_area(map->target.numeric_dim(),map->target.numeric_dim());
     if(from!=to)throw std::invalid_argument("solve requires a square operator map");
-    auto value=output->dense(rhs).view(to,1);auto& rt=*output->runtime;std::optional<Factorization> factor;
-    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key()))factor=entry->factor;}
+    if(map->kind=="identity"&&!exported)return output->transfer(rhs);
+    if(auto local=local_inverse_plan(*this))return local->solve(rhs);
+    if(map->kind=="local"&&!exported)if(auto result=local_products(*this,rhs,true))return result;
+    auto value=output->dense(rhs).view(to,1);auto result=solve_columns(value,output);auto n=map->source.numeric_dim();
+    return output->buffer(Resident(result.view(n,n)),map->source,map->source,false,false,single_history||storage_info(rhs).single_history);
+}
+Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner) {
+    const auto from=checked_area(map->source.numeric_dim(),map->source.numeric_dim()),to=checked_area(map->target.numeric_dim(),map->target.numeric_dim());
+    if(from!=to||input.rows!=to)throw std::invalid_argument("solve requires a square operator map and matching rhs");
+    if(exported)return import_array(output,children[0]->output,children[0]->solve_columns(input,std::move(owner)));
+    auto value=import_array(output,owner,input);auto& rt=*output->runtime;
+    if(map->kind=="identity")return value;
+    if(auto local=local_inverse_plan(*this))return local->solve_columns(value,output);
+    if(map->kind=="compose"&&children[0]->map->source.dim()==children[0]->map->target.dim()
+       &&children[1]->map->source.dim()==children[1]->map->target.dim()) {
+        // Invert the factors in reverse composition order. Both factors
+        // must be square: a rectangular preparation/contraction pair can
+        // have an invertible product without either factor being invertible.
+        auto intermediate=children[0]->solve_columns(value,output);
+        return import_array(output,children[1]->output,
+            children[1]->solve_columns(intermediate,children[0]->output));
+    }
+    if(map->kind=="local") {
+        std::lock_guard lock(rt.mutex);
+        // L_local tensor identity is invertible exactly when L_local is.
+        // Every spectator matrix coordinate becomes an ordinary RHS column.
+        auto grouped=grouped_density(output->runtime,value,map->target,map->output_axes);
+        auto solved=children[0]->solve_columns(grouped,output);
+        return ungrouped_density(output->runtime,solved,map->source,map->input_axes,value.cols);
+    }
+    std::optional<Factorization> factor;std::shared_ptr<SparseLinearSolve> structured;
+    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;structured=entry->structured;}}
+    if(structured){std::lock_guard lock(rt.mutex);return structured->solve(rt,value);}
+    if(!factor&&from>=64&&homogeneous&&!has_callback&&!requires_adapter) {
+        try {
+            ContextTransaction transaction(*output,map->amplitudes);
+            auto entries=SparseMapReader().read(*this);auto csr=structure::csr_entries(to,entries);
+            structured=SparseLinearSolve::prepare(rt,from,csr.offsets,csr.columns,csr.values);
+            if(structured) {
+                auto& pool=cache(*output);++pool.factorizations;
+                auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
+                entry.structured=structured;entry.bytes+=structured->storage_bytes();pool.put(std::move(entry));
+                return structured->solve(rt,value);
+            }
+        } catch(const algebra::Unproved&) { /* A bounded analysis can decline. */ }
+    }
+    // A dense fallback is useful only while it fits a bounded complete
+    // factorization. Never silently allocate d^4 storage for a large map.
+    constexpr std::size_t dense_budget=256u<<20;
+    if(!factor&&from&&from>dense_budget/(rt.fp32?8:16)/from)
+        throw std::runtime_error("complete operator map exceeds the dense solve budget; no certified structured inverse is available");
     if(!factor){auto dense=matrix(false);std::lock_guard lock(rt.mutex);factor=rt.factor(dense);
         auto& pool=cache(*output);++pool.factorizations;
         if(!has_callback){auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
             if(!entry.factor)entry.bytes+=dense.size()*(rt.fp32?8:16)+16*from;
             entry.factor=factor;pool.put(std::move(entry));}}
-    std::lock_guard lock(rt.mutex);auto result=rt.solve(*factor,value);auto n=map->source.numeric_dim();
-    return output->buffer(Resident(result.view(n,n)),map->source,map->source,false,false,single_history||storage_info(rhs).single_history);
+    std::lock_guard lock(rt.mutex);return rt.solve(*factor,value);
 }
 Expr apply_map(const MapPtr& mapping,const Expr& input,const EnvironmentResolver& resolve,
                const ExternalEvolution& external,bool export_selected) {

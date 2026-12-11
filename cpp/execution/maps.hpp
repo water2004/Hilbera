@@ -26,6 +26,7 @@ public:
     bool exported=false,homogeneous=true,has_callback=false,contains_evolution=false,single_history=false,requires_adapter=false;
     algebra::Expr apply(const algebra::Expr& state);
     Array columns(const Array& value,std::shared_ptr<Context> owner);
+    Array solve_columns(const Array& value,std::shared_ptr<Context> owner);
     Array matrix(bool retain=true);
     algebra::Expr solve(const algebra::Expr& rhs);
     const std::string& key()const;
