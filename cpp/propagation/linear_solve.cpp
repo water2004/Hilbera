@@ -1,5 +1,6 @@
 #include "propagation/linear_solve.hpp"
 #include "runtime/runtime_ops.hpp"
+#include "runtime/orthogonalization.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -245,50 +246,83 @@ std::vector<Index> SparseLinearSolve::solution_support(const std::vector<Index>&
     std::sort(pending.begin(),pending.end());return pending;
 }
 
-Array certified_linear_solve(Runtime& rt,const std::function<Array(const Array&)>& action,
-    const Array& rhs,Size dimension,double contraction,double rtol,double atol) {
-    if(!(contraction>=0&&contraction<1))throw std::invalid_argument("missing complete-domain contraction certificate");
+Array flexible_linear_solve(Runtime& rt,const LinearSolveAction& action,
+    const LinearSolveAction& precondition,const Array& rhs,double inverse_bound,
+    double rtol,double atol,IterativeSolveStats* statistics,const Array* initial) {
+    if(!action||!std::isfinite(inverse_bound)||inverse_bound<=0)
+        throw std::invalid_argument("iterative solve requires a finite positive complete-domain inverse bound");
+    if(!std::isfinite(rtol)||!std::isfinite(atol)||rtol<0||atol<0||(!rtol&&!atol))
+        throw std::invalid_argument("iterative solve requires a positive error budget");
+    if(initial&&(initial->rows!=rhs.rows||initial->cols!=rhs.cols))
+        throw std::invalid_argument("iterative initial value shape mismatch");
+    IterativeSolveStats local;
+    auto& stats=statistics?*statistics:local;
     const auto n=rhs.rows;const auto item=rt.fp32?8u:16u;
-    const auto restart=std::min<Size>({48,n,std::max<Size>(4,(96u<<20)/(n*item))});
+    if(!n)return rt.empty(rhs.rows,rhs.cols);
+    constexpr Size budget=96u<<20;
+    const auto columns=budget/item/n;
+    const auto factor=precondition?2u:1u;
+    if(columns<=10+factor)throw std::length_error("iterative solve exceeds its resident workspace budget");
+    const auto restart=std::min<Size>({48,n,(columns-10)/factor});
     const auto epsilon=runtime_ops::storage_epsilon(rt);
-    // ||E||_1 <= ||residual||_1/(1-q) <= sqrt(d)||residual||_F/(1-q).
-    // This amplification is kept separate from the raw residual test.
-    const auto amplification=std::sqrt(double(dimension))/(1-contraction);
     auto result=rt.empty(n,rhs.cols);
-    const auto norm=[&](const Array& value){return std::sqrt(std::max(0.,rt.dot(value,value).real()));};
+    auto basis=rt.empty(n,restart+1);
+    auto images=precondition?rt.empty(n,restart):Array{};
+    auto projection=rt.empty(restart,1),correction=rt.empty(restart,1);
+    Array scaled;
+    stats.workspace_bytes=std::max(stats.workspace_bytes,
+        (n*(factor*restart+10)+2*restart)*item);
+    const auto norm=[&](const Array& value){return runtime_ops::balanced_norm(rt,value,scaled);};
+    const auto apply=[&](const Array& value){++stats.action_calls;return action(value);};
+    const auto divide=[&](const Array& value,double divisor) {
+        int exponent=0;const auto mantissa=std::frexp(divisor,&exponent);
+        auto out=rt.copy(value);const auto chunk=rt.fp32?100:900;
+        while(exponent>chunk){rt.linear(out,{out},{std::ldexp(1.,-chunk)});exponent-=chunk;}
+        while(exponent<-chunk){rt.linear(out,{out},{std::ldexp(1.,chunk)});exponent+=chunk;}
+        rt.linear(out,{out},{std::ldexp(1.,-exponent)/mantissa});return out;
+    };
     for(Size column=0;column<rhs.cols;++column) {
-        auto original=rhs.view(n,1,column*n);const auto scale=rt.max_abs(original);
-        if(!std::isfinite(scale))throw std::runtime_error("nonfinite rhs for certified linear solve");
+        const auto original=rhs.view(n,1,column*n);const auto scale=rt.max_abs(original);
+        if(!std::isfinite(scale))throw std::runtime_error("nonfinite rhs for iterative linear solve");
         auto answer=result.view(n,1,column*n);
         if(scale==0){rt.fill(answer,0.);continue;}
-        // Divide in bounded powers of two: 1/scale can overflow (or cast to
-        // infinity in FP32) even when the normalized RHS is entirely finite.
-        int exponent=0;const auto mantissa=std::frexp(scale,&exponent);
-        auto b=rt.copy(original);const auto chunk=rt.fp32?100:900;
-        while(exponent>chunk){rt.linear(b,{b},{std::ldexp(1.,-chunk)});exponent-=chunk;}
-        while(exponent<-chunk){rt.linear(b,{b},{std::ldexp(1.,chunk)});exponent+=chunk;}
-        rt.linear(b,{b},{std::ldexp(1.,-exponent)/mantissa});
-        auto x=rt.zeros(n,1);bool converged=false;
-        const auto absolute=atol/scale;
-        const auto residual_tolerance=absolute+rtol*norm(b);
-        for(Size cycle=0;cycle<32;++cycle) {
-            auto residual=runtime_ops::combination(rt,{b,action(x)},{1.,-1.});
-            auto beta=norm(residual),xnorm=norm(x);
-            if(!std::isfinite(beta)||!std::isfinite(xnorm))throw std::runtime_error("nonfinite certified linear iterate");
-            if((beta<=residual_tolerance&&amplification*beta<=absolute+rtol*xnorm)||beta==0){converged=true;break;}
-            std::vector<Array> basis;basis.reserve(restart+1);
-            basis.push_back(runtime_ops::combination(rt,{residual},{1/beta}));
+        // The solution's physical/probability weight is restored only once.
+        // Bounded binary rescaling also handles subnormal RHS values.
+        auto b=divide(original,scale);
+        auto x=initial?divide(initial->view(n,1,column*n),scale):rt.zeros(n,1);
+        const long double absolute=static_cast<long double>(atol)/scale;
+        const auto bnorm=norm(b);
+        const long double residual_tolerance=absolute+static_cast<long double>(rtol)*bnorm;
+        auto residual=initial?runtime_ops::combination(rt,{b,apply(x)},{1.,-1.}):rt.copy(b);
+        bool converged=false;
+        for(Size cycle=0;cycle<=32;++cycle) {
+            const auto beta=norm(residual),xnorm=norm(x);
+            if(!std::isfinite(beta)||!std::isfinite(xnorm))throw std::runtime_error("nonfinite iterative linear solution");
+            if((beta<=residual_tolerance&&static_cast<long double>(inverse_bound)*beta<=absolute+static_cast<long double>(rtol)*xnorm)||beta==0) {
+                stats.residual_norm=std::max(stats.residual_norm,beta*scale);
+                stats.amplified_residual=std::max(stats.amplified_residual,beta*scale*inverse_bound);
+                converged=true;break;
+            }
+            if(cycle==32)break;
+            if(cycle)++stats.restarts;
+            auto first=basis.view(n,1);rt.linear(first,{residual},{1/beta});
             std::vector<std::vector<Complex>> h(restart+1,std::vector<Complex>(restart));
             std::vector<Complex> s(restart),g(restart+1);std::vector<double> c(restart);g[0]=beta;
             Size count=0;
             for(Size j=0;j<restart;++j) {
-                auto v=action(basis[j]);const auto initial=norm(v);
-                // Two orthogonalization passes are necessary near a solved
-                // invariant subspace, especially for non-normal maps.
-                for(unsigned pass=0;pass<2;++pass)for(Size i=0;i<=j;++i) {
-                    auto coefficient=rt.dot(basis[i],v);h[i][j]+=coefficient;
-                    rt.linear(v,{v,basis[i]},{1.,-coefficient});
+                ++stats.iterations;
+                auto z=basis.view(n,1,j*n);
+                if(precondition) {
+                    ++stats.preconditioner_calls;
+                    auto prepared=precondition(z);
+                    if(prepared.rows!=n||prepared.cols!=1)throw std::invalid_argument("preconditioner changed the complete vector domain");
+                    z=images.view(n,1,j*n);runtime_ops::copy_to(rt,z,prepared);
                 }
+                auto v=apply(z);if(v.storage==z.storage)v=rt.copy(v);const auto original_norm=norm(v);
+                auto hcol=projection.view(j+1,1),corr=correction.view(j+1,1);
+                runtime_ops::orthogonalize_twice(rt,v,basis.view(n,j+1),hcol,corr);
+                const auto coefficients=rt.download(hcol);
+                for(Size i=0;i<=j;++i)h[i][j]=coefficients[i];
                 const auto next=norm(v);h[j+1][j]=next;
                 for(Size i=0;i<j;++i) {
                     auto upper=c[i]*h[i][j]+s[i]*h[i+1][j];
@@ -301,28 +335,48 @@ Array certified_linear_solve(Runtime& rt,const std::function<Array(const Array&)
                 h[j][j]=c[j]*a+s[j]*bnext;h[j+1][j]=0.;
                 auto upper=c[j]*g[j]+s[j]*g[j+1];g[j+1]=-std::conj(s[j])*g[j]+c[j]*g[j+1];g[j]=upper;
                 count=j+1;
-                if(next<=8*epsilon*initial||next==0||amplification*std::abs(g[j+1])<=absolute+rtol*std::max(xnorm,1.))break;
-                basis.push_back(runtime_ops::combination(rt,{v},{1/next}));
+                // A Hessenberg estimate only ends this cycle. Acceptance
+                // below always recomputes the original equation residual.
+                if(next<=8*epsilon*original_norm||next==0||
+                   static_cast<long double>(inverse_bound)*std::abs(g[j+1])<=absolute+rtol*std::max(xnorm,1.))break;
+                auto next_basis=basis.view(n,1,(j+1)*n);rt.linear(next_basis,{v},{1/next});
             }
             std::vector<Complex> y(count);
             for(Size i=count;i;--i) {
                 const auto k=i-1;auto value=g[k];
                 for(Size j=k+1;j<count;++j)value-=h[k][j]*y[j];
-                if(h[k][k]==Complex{})throw std::runtime_error("certified linear iteration suffered numerical breakdown");
+                if(h[k][k]==Complex{})throw std::runtime_error("iterative linear solve suffered numerical breakdown");
                 y[k]=value/h[k][k];
             }
-            std::vector<Array> terms{x};std::vector<Complex> weights{1.};
-            for(Size j=0;j<count;++j){terms.push_back(basis[j]);weights.push_back(y[j]);}
-            rt.linear(x,terms,weights);
+            auto weights=rt.upload(count,1,y.data());
+            rt.gemm(x,(precondition?images:basis).view(n,count),weights,false,false,1.,1.);
+            residual=runtime_ops::combination(rt,{b,apply(x)},{1.,-1.});
         }
-        if(!converged) {
-            auto residual=runtime_ops::combination(rt,{b,action(x)},{1.,-1.});
-            const auto magnitude=norm(residual);
-            converged=magnitude<=residual_tolerance&&amplification*magnitude<=absolute+rtol*norm(x);
-        }
-        if(!converged)throw std::runtime_error("certified linear solve did not meet its residual amplification bound at the selected precision");
+        if(!converged)throw std::runtime_error("certified linear solve did not meet its original residual amplification bound at the selected precision");
         rt.linear(answer,{x},{scale});runtime_ops::check_finite(rt,answer);
+        if(scale!=1.) {
+            // Restoring a physical/probability weight can underflow only
+            // some solution components. A finite result (or a nonzero
+            // largest component) cannot establish that those losses are
+            // harmless after the original operator amplifies them.
+            auto restored=runtime_ops::combination(rt,{original,apply(answer)},{1.,-1.});
+            const auto error=norm(restored),bnorm_original=norm(original),xnorm=norm(answer);
+            if(!std::isfinite(error)||error>static_cast<long double>(atol)+static_cast<long double>(rtol)*bnorm_original||
+               static_cast<long double>(inverse_bound)*error>static_cast<long double>(atol)+static_cast<long double>(rtol)*xnorm)
+                throw std::runtime_error("certified linear solve cannot preserve the original residual tolerance after restoring its weight in the selected precision");
+            stats.residual_norm=std::max(stats.residual_norm,error);
+            stats.amplified_residual=std::max(stats.amplified_residual,error*inverse_bound);
+        }
     }
     return result;
+}
+
+Array certified_linear_solve(Runtime& rt,const std::function<Array(const Array&)>& action,
+    const Array& rhs,Size dimension,double contraction,double rtol,double atol) {
+    if(!(contraction>=0&&contraction<1))throw std::invalid_argument("missing complete-domain contraction certificate");
+    // ||E||_1 <= ||residual||_1/(1-q) <= sqrt(d)||residual||_F/(1-q).
+    // This amplification is kept separate from the raw residual test.
+    const auto amplification=std::sqrt(double(dimension))/(1-contraction);
+    return flexible_linear_solve(rt,action,{},rhs,amplification,rtol,atol);
 }
 } // namespace hb

@@ -16,8 +16,8 @@ struct SolveOptions {
     bool verify_original = true;
 };
 struct MapCacheInfo {
-    std::size_t bytes=0,entries=0,matrices=0,factors=0,sylvester_factors=0,byte_limit=0,entry_limit=0;
-    std::uint64_t factorizations=0;
+    std::size_t bytes=0,entries=0,matrices=0,factors=0,sylvester_factors=0,preconditioners=0,byte_limit=0,entry_limit=0;
+    std::uint64_t factorizations=0,iterations=0,preconditioner_calls=0,iterative_actions=0;
     std::map<std::string,std::uint64_t> materializations;
 };
 MapCacheInfo map_cache_info(Context& context);

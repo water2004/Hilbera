@@ -28,7 +28,22 @@ struct BilateralView {
     std::vector<BilateralTerm> terms;
 };
 struct SylvesterForm { algebra::Expr left, right; };
+// Exact decomposition L(X)=AX+XB+sum c_j C_j X D_j. A numerical
+// preconditioner may use the principal part, but the remainder is never
+// removed from the mathematical action or full-domain inverse analysis.
+struct SylvesterSplit {
+    SylvesterForm principal;
+    std::vector<BilateralTerm> remainder;
+};
+struct SylvesterInverseBound {
+    std::shared_ptr<const SylvesterSplit> split;
+    // Outward-rounded consequences of exact rational complete-domain bounds:
+    // Hermitian(M)>=alpha*I, ||R||_F<=rho<alpha, q=rho/alpha.
+    double contraction=0., inverse_norm=0.;
+};
+std::shared_ptr<const SylvesterInverseBound> map_sylvester_inverse_bound(const algebra::MapPtr&);
 std::shared_ptr<const BilateralView> map_bilateral_action(const algebra::MapPtr&);
 std::shared_ptr<const SylvesterForm> map_sylvester_form(const algebra::MapPtr&);
+std::shared_ptr<const SylvesterSplit> map_sylvester_split(const algebra::MapPtr&);
 
 } // namespace hb::structure

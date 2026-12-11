@@ -142,8 +142,8 @@ Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false,const Sol
     }
     if(verify) {
         const auto residual=product_expression({view->source,view->target,view->groups,std::move(residual_rows)});
-        const auto error=log_frobenius_norm(*plan.output,residual);
-        const auto scale=log_frobenius_norm(*plan.output,state);
+        const auto error=log_frobenius_norm(*plan.output,residual,8u<<20,NormBound::upper);
+        const auto scale=log_frobenius_norm(*plan.output,state,8u<<20,NormBound::lower);
         const auto rtol=*local_options.rtol,atol=*local_options.atol;
         const auto absolute=atol>0 ? std::log(atol) : -std::numeric_limits<double>::infinity();
         const auto relative=rtol>0 ? std::log(rtol)+scale : -std::numeric_limits<double>::infinity();
@@ -349,7 +349,8 @@ struct MapStorage {
         std::string key;std::weak_ptr<const algebra::Map> map;
         std::vector<std::weak_ptr<Context>> environments;
         std::optional<Array> matrix;std::optional<Factorization> factor;
-        std::optional<SylvesterFactorization> sylvester;
+        std::optional<SylvesterFactorization> sylvester,preconditioner;
+        std::shared_ptr<const structure::SylvesterInverseBound> precondition_proof;
         std::shared_ptr<SparseLinearSolve> structured;
         std::shared_ptr<const MapInverseCertificate> certificate;
         bool certificate_checked=false,iterative=false;
@@ -358,7 +359,7 @@ struct MapStorage {
     std::deque<Entry> entries;
     std::size_t bytes=0;
     std::size_t byte_limit=256u*1024*1024,entry_limit=64;
-    std::uint64_t factorizations=0;
+    std::uint64_t factorizations=0,iterations=0,preconditioner_calls=0,iterative_actions=0;
     std::map<std::string,std::uint64_t> materializations;
     Entry* get(const std::string& key) {
         for(auto it=entries.begin();it!=entries.end();) {
@@ -458,19 +459,33 @@ Array solve_certified(MapPlan& plan,const MapInverseCertificate& certificate,con
     if(auto entry=cache(*plan.output).get(plan.key()))entry->iterative=true;
     return result;
 }
+Array solve_preconditioned(MapPlan& plan,const SylvesterFactorization& factor,
+    const structure::SylvesterInverseBound& proof,const Array& rhs,double rtol,double atol) {
+    ContextTransaction transaction(*plan.output,map_expressions(plan.map));
+    auto& rt=*plan.output->runtime;
+    const LinearSolveAction action=[&](const Array& x){return plan.columns(x,plan.output);};
+    const LinearSolveAction inverse=[&](const Array& x){return rt.sylvester_solve(factor,x);};
+    IterativeSolveStats stats;
+    auto result=flexible_linear_solve(rt,action,inverse,rhs,proof.inverse_norm,rtol,atol,&stats);
+    auto& pool=cache(*plan.output);pool.iterations+=stats.iterations;
+    pool.preconditioner_calls+=stats.preconditioner_calls;pool.iterative_actions+=stats.action_calls;
+    return result;
+}
+
 }
 MapCacheInfo map_cache_info(Context& context) {
     std::lock_guard lock(context.runtime->mutex);auto& pool=cache(context);pool.get("");
     MapCacheInfo out;out.bytes=pool.bytes;out.entries=pool.entries.size();
     out.byte_limit=pool.byte_limit;out.entry_limit=pool.entry_limit;
     out.factorizations=pool.factorizations;out.materializations=pool.materializations;
-    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor)||bool(entry.structured)||bool(entry.sylvester);out.sylvester_factors+=bool(entry.sylvester);}
+    out.iterations=pool.iterations;out.preconditioner_calls=pool.preconditioner_calls;out.iterative_actions=pool.iterative_actions;
+    for(const auto& entry:pool.entries){out.matrices+=bool(entry.matrix);out.factors+=bool(entry.factor)||bool(entry.structured)||bool(entry.sylvester)||bool(entry.preconditioner);out.sylvester_factors+=bool(entry.sylvester);out.preconditioners+=bool(entry.preconditioner);}
     return out;
 }
 void map_cache_limits(Context& context,std::size_t bytes,std::size_t entries) {
     std::lock_guard lock(context.runtime->mutex);auto& pool=cache(context);
     pool.entries.clear();pool.bytes=0;pool.byte_limit=bytes;pool.entry_limit=entries;
-    pool.materializations.clear();pool.factorizations=0;
+    pool.materializations.clear();pool.factorizations=0;pool.iterations=0;pool.preconditioner_calls=0;pool.iterative_actions=0;
 }
 const std::string& MapPlan::key()const {
     std::lock_guard lock(output->runtime->mutex);
@@ -727,22 +742,16 @@ Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,c
         auto& rt=*output->runtime;std::lock_guard lock(rt.mutex);
         auto residual=runtime_ops::combination(rt,{value,evaluated},{1.,-1.});
         const auto rtol=options.rtol.value_or(rt.fp32?3e-5:1e-9),atol=options.atol.value_or(0.);
-        if(homogeneous&&!has_callback&&!requires_adapter&&structure::map_sylvester_form(map)) {
-            // Matrix-equation error is Frobenius error. Check every independent
-            // RHS, so a large column cannot mask a tiny column's failure.
-            Array scratch;
-            for(std::size_t j=0;j<value.cols;++j) {
-                const auto error=runtime_ops::balanced_norm(rt,residual.view(residual.rows,1,j*residual.rows),scratch);
-                const auto scale=runtime_ops::balanced_norm(rt,value.view(value.rows,1,j*value.rows),scratch);
-                if(!std::isfinite(error)||!std::isfinite(scale)||error>static_cast<long double>(rtol)*scale+atol)
-                    throw std::runtime_error("linear solve cannot meet the original Sylvester equation Frobenius residual tolerance in the selected precision");
-            }
-            return result;
+        // Every independent input column is one complete matrix equation.
+        // A maximum-entry test would permit sqrt(dimension) more absolute
+        // error after spectator grouping or a generic preconditioned solve.
+        Array scratch;
+        for(std::size_t j=0;j<value.cols;++j) {
+            const auto error=runtime_ops::balanced_norm(rt,residual.view(residual.rows,1,j*residual.rows),scratch);
+            const auto scale=runtime_ops::balanced_norm(rt,value.view(value.rows,1,j*value.rows),scratch);
+            if(!std::isfinite(error)||!std::isfinite(scale)||error>static_cast<long double>(rtol)*scale+atol)
+                throw std::runtime_error("linear solve cannot meet the original map residual Frobenius tolerance in the selected precision; use higher precision or a better-conditioned map");
         }
-        const auto error=rt.max_abs(residual),scale=rt.max_abs(value);
-        if(!std::isfinite(error)||!std::isfinite(scale)||
-           error>static_cast<long double>(rtol)*scale+atol)
-            throw std::runtime_error("linear solve cannot meet the original map residual tolerance in the selected precision; use higher precision or a better-conditioned map");
     }
     return result;
 }
@@ -768,14 +777,22 @@ Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner
         verify=true;
         Array grouped;
         {std::lock_guard lock(rt.mutex);grouped=grouped_density(output->runtime,value,map->target,map->output_axes);}
-        auto solved=children[0]->inverse_columns(grouped,output,options,verify);
+        auto local_options=options;
+        // One original matrix RHS becomes spectator_dimension^2 local
+        // columns. Allocate its absolute Frobenius budget across that group;
+        // relative budgets already combine by the Euclidean triangle bound.
+        const auto spectators=map->source.numeric_dim()/children[0]->map->source.numeric_dim();
+        if(atol)local_options.atol=atol/static_cast<double>(spectators);
+        auto solved=children[0]->inverse_columns(grouped,output,local_options,verify);
         std::lock_guard lock(rt.mutex);
         return ungrouped_density(output->runtime,solved,map->source,map->input_axes,value.cols);
     }
-    std::optional<Factorization> factor;std::optional<SylvesterFactorization> sylvester;
+    std::optional<Factorization> factor;std::optional<SylvesterFactorization> sylvester,preconditioner;
+    std::shared_ptr<const structure::SylvesterInverseBound> precondition_proof;
     std::shared_ptr<SparseLinearSolve> structured;bool iterative=false;
-    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;sylvester=entry->sylvester;structured=entry->structured;iterative=entry->iterative;}}
+    if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;sylvester=entry->sylvester;structured=entry->structured;iterative=entry->iterative;preconditioner=entry->preconditioner;precondition_proof=entry->precondition_proof;}}
     if(sylvester){verify=true;std::lock_guard lock(rt.mutex);return rt.sylvester_solve(*sylvester,value);}
+    if(preconditioner&&precondition_proof){verify=true;return solve_preconditioned(*this,*preconditioner,*precondition_proof,value,rtol,atol);}
     if(structured){verify=true;std::lock_guard lock(rt.mutex);return structured->solve(rt,value,rtol,atol);}
     if(iterative)if(auto certificate=inverse_certificate(*this)) {
         verify=true;
@@ -798,6 +815,27 @@ Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner
             auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
             entry.sylvester=sylvester;entry.bytes+=sylvester->bytes;pool.put(std::move(entry));
             return rt.sylvester_solve(*sylvester,value);
+        }
+    }
+    // A useful principal Sylvester operator can remain even when genuine
+    // bilateral/recycling terms prevent an exact direct decomposition. The
+    // complete-domain coercivity and perturbation proof precedes the first
+    // RHS, including a zero RHS. It is never inferred from Krylov convergence.
+    // Small maps retain their established direct route; q<=0.8 is a numerical
+    // cost choice, stricter than the mathematical q<1 proof.
+    if(!factor&&dimension>=16&&homogeneous&&!has_callback&&!requires_adapter&&
+       rt.supports_sylvester()&&from<=sylvester_budget/(8u*scalar_bytes)) {
+        precondition_proof=structure::map_sylvester_inverse_bound(map);
+        if(precondition_proof&&precondition_proof->contraction<=.8) {
+            const auto& principal=precondition_proof->split->principal;
+            ContextTransaction transaction(*output,{principal.left,principal.right});
+            preconditioner=rt.sylvester_factor(output->dense(principal.left),output->dense(principal.right));
+            auto& pool=cache(*output);++pool.factorizations;
+            auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
+            entry.preconditioner=preconditioner;entry.precondition_proof=precondition_proof;
+            entry.bytes+=preconditioner->bytes+sizeof(structure::SylvesterInverseBound);pool.put(std::move(entry));
+            verify=true;
+            return solve_preconditioned(*this,*preconditioner,*precondition_proof,value,rtol,atol);
         }
     }
     if(!factor&&from>=64&&homogeneous&&!has_callback&&!requires_adapter) {
