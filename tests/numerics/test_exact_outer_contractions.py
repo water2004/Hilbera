@@ -68,13 +68,22 @@ def test_trace_and_mixed_dense_inner_do_not_construct_outer_matrix(numerical):
     assert context.materializations.get((67, 67), 0) <= 2
 
 
-def test_local_outer_spectator_solve_keeps_complete_residual_without_density_arrays(numerical):
+@pytest.mark.parametrize("outer_terms", [2, 16])
+def test_local_outer_spectator_solve_keeps_complete_residual_without_density_arrays(numerical, outer_terms):
     precision, context, tolerance = numerical
     a, b = space(3), space(128)
     vector = np.exp(.13j*np.arange(128))/np.sqrt(128)
     other = np.exp(.21j*np.arange(128))/np.sqrt(128)
-    rho = hb.joint(hb.density(a.basis[0]),
-                   .7*hb.density(hb.ket(vector, space=b))+.3*hb.density(hb.ket(other, space=b)))
+    mixture = .7*hb.density(hb.ket(vector, space=b))+.3*hb.density(hb.ket(other, space=b))
+    if outer_terms != 2:
+        rng = np.random.default_rng(941)
+        factors = rng.normal(size=(128, outer_terms))+1j*rng.normal(size=(128, outer_terms))
+        factors /= np.linalg.norm(factors, axis=0)
+        weights = np.arange(1, outer_terms+1, dtype=float)
+        weights /= weights.sum()
+        components = [p*hb.density(hb.ket(u, space=b)) for p, u in zip(weights, factors.T, strict=True)]
+        mixture = sum(components[1:], components[0])
+    rho = hb.joint(hb.density(a.basis[0]), mixture)
     k = np.array([[.7, .1j, .05], [.2, .8, 0], [.1j, .05, .6]])
     mapping = hb.identity_map(a & b)-.2*hb.kraus_map(hb.operator(k, source=a))
     for _ in range(3):
@@ -171,17 +180,18 @@ def test_strong_outer_cancellation_uses_stable_coordinate_fallback(numerical):
     assert_allclose(actual, np.vdot(expected, expected), rtol=3e-4 if precision == "fp32" else 2e-7)
 
 
-def test_gram_batch_preserves_all_complex_cross_terms(numerical):
+@pytest.mark.parametrize("dimension", [128, 257])
+def test_gram_batch_preserves_all_complex_cross_terms(numerical, dimension):
     _, context, tolerance = numerical
-    system = space(257)
+    system = space(dimension)
     rng = np.random.default_rng(95)
-    u = rng.normal(size=(257, 16))+1j*rng.normal(size=(257, 16))
-    v = rng.normal(size=(257, 16))+1j*rng.normal(size=(257, 16))
+    u = rng.normal(size=(dimension, 16))+1j*rng.normal(size=(dimension, 16))
+    v = rng.normal(size=(dimension, 16))+1j*rng.normal(size=(dimension, 16))
     coefficients = rng.normal(size=16)+1j*rng.normal(size=16)
     x = outer_sum(system, system, u, v, coefficients)
     expected = (u*coefficients) @ v.conj().T
     assert_allclose(raw_inner(context, x, x), np.vdot(expected, expected), rtol=tolerance)
-    assert context.materializations.get((257, 257), 0) == 0
+    assert context.materializations.get((dimension, dimension), 0) == 0
 
 
 def test_coherent_evolution_uses_existing_amplitude_flow_for_outer_factors(numerical):

@@ -154,7 +154,13 @@ BigInt OuterView::elements() const {
 BigInt OuterView::gram_work() const {return BigInt(terms.size())*terms.size()*(source.dim()+target.dim());}
 bool OuterView::profitable(bool gram) const {
     const BigInt area=source.dim()*target.dim();
-    return terms.size()<=1 || (elements()<area && (!gram || gram_work()<2*area));
+    // The input is an outer-sum DAG, not an already assembled dense matrix.
+    // Its alternative pays r outer products, r-1 matrix additions and one
+    // matrix reduction. Comparing Gram work with only a dense reduction
+    // discards economical factors at r~sqrt(d), then repeatedly assembles
+    // those very matrices during balancing and residual validation.
+    const BigInt assembled_reduction=2*BigInt(terms.size())*area;
+    return terms.size()<=1 || (elements()<area && (!gram || gram_work()<assembled_reduction));
 }
 OuterPtr outer_products(const Expr& input) {
     const auto expr=resolve_ambient(input);
