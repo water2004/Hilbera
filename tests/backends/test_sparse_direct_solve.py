@@ -7,6 +7,7 @@ from scipy import sparse
 
 import hilbera as hb
 from hilbera.numerics.execution import execution
+from hilbera import _core
 
 
 @pytest.fixture(params=["fp64", "fp32"])
@@ -109,3 +110,70 @@ def test_sparse_factor_reused_for_complex_spectator_columns(precision):
     # The original action check reuses the caller-supplied local coordinate
     # matrix. No joint spectator superoperator is materialized.
     assert context.map_cache_info["materializations"] == {"coordinates": 1}
+
+
+def upload(runtime, values):
+    values = np.asarray(values, dtype=np.complex128)
+    return runtime.upload(*values.shape, values.tobytes(order="F"))
+
+
+def download(runtime, values):
+    dtype = np.complex64 if runtime.fp32 else np.complex128
+    return np.frombuffer(runtime.download(values), dtype=dtype).reshape((values.rows, values.cols), order="F")
+
+
+def sparse_factor(runtime, matrix, budget=256 * 1024**2):
+    csr = sparse.csr_matrix(matrix)
+    return runtime.sparse_factor(csr.shape[0], csr.indptr.tolist(), csr.indices.tolist(), csr.data.tolist(), budget)
+
+
+def test_sparse_runtime_independently_scales_rhs_columns(precision):
+    dtype, _ = precision
+    runtime = _core.cpu_runtime(dtype == "fp32", 17)
+    matrix = np.array([[1., .125j], [.25, 2.]])
+    factor = sparse_factor(runtime, matrix)
+    exponent = 100 if dtype == "fp32" else 900
+    scales = np.array([2.**-exponent, 1., 2.**exponent])
+    expected = np.array([[.25 + .125j], [-.125 + .25j]]) * scales
+    result = download(runtime, runtime.sparse_solve(factor, upload(runtime, matrix @ expected)))
+    assert_allclose(result / scales, expected / scales,
+                    rtol=2e-6 if dtype == "fp32" else 3e-14, atol=0)
+    assert factor.dimension == 2
+    assert 0 < factor.reciprocal_condition_estimate <= 1
+    assert factor.bytes > 0
+
+
+@pytest.mark.parametrize("large_coefficients", [False, True])
+def test_sparse_runtime_finite_complex_components_do_not_need_finite_modulus(precision, large_coefficients):
+    dtype, _ = precision
+    runtime = _core.cpu_runtime(dtype == "fp32", 17)
+    maximum = float(np.finfo(np.float32 if dtype == "fp32" else np.float64).max)
+    if large_coefficients:
+        matrix = np.array([[(.8 + .8j) * maximum]])
+        rhs = np.array([[(.4 + .4j) * maximum]])
+        expected = np.array([[.5]])
+    else:
+        matrix = np.array([[.5]])
+        rhs = np.array([[(.4 + .4j) * maximum]])
+        expected = np.array([[.8 + .8j]])
+    factor = sparse_factor(runtime, matrix)
+    result = download(runtime, runtime.sparse_solve(factor, upload(runtime, rhs)))
+    if not large_coefficients:
+        result = result / maximum
+    assert_allclose(result, expected, rtol=3e-6 if dtype == "fp32" else 4e-14)
+
+
+def test_sparse_runtime_rejects_factor_from_another_precision(precision):
+    dtype, _ = precision
+    runtime = _core.cpu_runtime(dtype == "fp32", 17)
+    other = _core.cpu_runtime(dtype != "fp32", 17)
+    factor = sparse_factor(runtime, np.eye(3))
+    with pytest.raises(ValueError, match="another Runtime precision or provider"):
+        other.sparse_solve(factor, upload(other, np.ones((3, 1))))
+
+
+def test_sparse_runtime_declines_insufficient_admission_budget(precision):
+    dtype, _ = precision
+    runtime = _core.cpu_runtime(dtype == "fp32", 17)
+    factor = sparse_factor(runtime, np.eye(3), budget=16)
+    assert factor.dimension == factor.bytes == 0

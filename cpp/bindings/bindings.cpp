@@ -58,6 +58,10 @@ NB_MODULE(_core, module) {
         .def_ro("dimension", &Factorization::dimension)
         .def_ro("bytes", &Factorization::bytes)
         .def_ro("reciprocal_condition_estimate", &Factorization::reciprocal_condition_estimate);
+    nb::class_<SparseFactorization>(module, "SparseFactorization")
+        .def_ro("dimension", &SparseFactorization::dimension)
+        .def_ro("bytes", &SparseFactorization::bytes)
+        .def_ro("reciprocal_condition_estimate", &SparseFactorization::reciprocal_condition_estimate);
     nb::class_<SparseArray>(module, "SparseArray");
     nb::enum_<Op>(module, "ScalarOp")
         .value("const", Op::constant)
@@ -221,6 +225,15 @@ NB_MODULE(_core, module) {
         }, nogil())
         .def("solve", [](Runtime& r, const Factorization& lu, const Array& b) {
             std::lock_guard lock(r.mutex); return r.solve(lu, b);
+        }, nogil())
+        .def_prop_ro("supports_sparse_factor", &Runtime::supports_sparse_factor)
+        .def("sparse_factor", [](Runtime& r, std::size_t rows, const std::vector<Index>& offsets,
+                                  const std::vector<Index>& columns, const std::vector<Complex>& values,
+                                  std::size_t byte_budget) {
+            std::lock_guard lock(r.mutex);return r.sparse_factor(rows,offsets,columns,values,byte_budget);
+        }, "rows"_a, "offsets"_a, "columns"_a, "values"_a, "byte_budget"_a=256u<<20, nogil())
+        .def("sparse_solve", [](Runtime& r, const SparseFactorization& lu, const Array& b) {
+            std::lock_guard lock(r.mutex);return r.sparse_solve(lu,b);
         }, nogil())
         .def("expm", [](Runtime& r, const Array& a, double scale) {
             std::lock_guard lock(r.mutex); return exponential(r, a, scale);

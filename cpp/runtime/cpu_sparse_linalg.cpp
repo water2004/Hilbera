@@ -39,6 +39,10 @@ template<class Real> bool finite(Scalar<Real> z) {
     return std::isfinite(z.real())&&std::isfinite(z.imag());
 }
 
+template<class Real> double component_max(Scalar<Real> z) {
+    return std::max(std::abs(double(z.real())),std::abs(double(z.imag())));
+}
+
 template<class Real>
 double inverse_norm(SparseLU<Real>& factor,int n) {
     using C=Scalar<Real>;
@@ -100,7 +104,7 @@ SparseFactorization factor_sparse_lu(std::size_t rows,const std::vector<Index>& 
             if(!finite(z))throw std::runtime_error("nonfinite sparse factor matrix in selected precision");
             if(values[p]!=Complex{}&&z==C{})
                 throw std::runtime_error("sparse coefficient underflows selected precision");
-            maximum=std::max(maximum,std::abs(static_cast<Complex>(z)));
+            maximum=std::max(maximum,component_max(z));
         }
     }
     if(maximum==0)throw std::runtime_error("sparse matrix is numerically singular");
@@ -122,7 +126,10 @@ SparseFactorization factor_sparse_lu(std::size_t rows,const std::vector<Index>& 
         anorm=std::max(anorm,sum);
     }
     Eigen::Map<const Sparse<Real>> mapped(n,n,static_cast<int>(nnz),outer.data(),inner.data(),coefficients.data());
-    auto factor=std::make_shared<SparseLU<Real>>();factor->scale_exponent=exponent;
+    // A typed deleter survives type erasure and lets every consumer reject
+    // factors from another precision/provider before accessing their storage.
+    auto factor=std::shared_ptr<SparseLU<Real>>(new SparseLU<Real>,std::default_delete<SparseLU<Real>>{});
+    factor->scale_exponent=exponent;
     factor->original=mapped;
     factor->analyzePattern(factor->original);
     factor->factorize(factor->original);
@@ -143,19 +150,33 @@ void solve_sparse_lu(const SparseFactorization& prepared,Values<Real> rhs,
     using C=Scalar<Real>;
     if(!prepared.storage||rows!=prepared.dimension)
         throw std::invalid_argument("sparse solve dimension or factorization mismatch");
+    if(!std::get_deleter<std::default_delete<SparseLU<Real>>>(prepared.storage))
+        throw std::invalid_argument("sparse factorization belongs to another Runtime precision or provider");
     const auto& factor=*static_cast<const SparseLU<Real>*>(prepared.storage.get());
-    // Bound extra RHS packing independently of the user's batch size. The
-    // factors are reused across every chunk; no fresh analysis is performed.
+    // Bound each packed/residual dense slab independently of batch size.
+    // There are two such slabs plus a temporary correction and O(rows) wide
+    // accumulation vectors. Output storage belongs to the requesting batch.
+    // Factors are reused across every chunk; analysis is never repeated.
     const std::size_t chunk=std::max<std::size_t>(1,(8u<<20)/(sizeof(C)*rows));
     for(std::size_t begin=0;begin<columns;begin+=chunk) {
         const auto count=std::min(chunk,columns-begin);
         Dense<Real> packed(rows,count);
-        for(std::size_t j=0;j<count;++j)for(std::size_t i=0;i<rows;++i) {
-            const C z=rhs.template get<C>(i+(begin+j)*rows);
-            packed(i,j)=C(std::ldexp(double(z.real()),-factor.scale_exponent),
-                          std::ldexp(double(z.imag()),-factor.scale_exponent));
-            if(z!=C{}&&packed(i,j)==C{})
-                throw std::runtime_error("sparse RHS scaling underflows selected precision");
+        std::vector<int> rhs_exponents(count);
+        for(std::size_t j=0;j<count;++j) {
+            double maximum=0;
+            for(std::size_t i=0;i<rows;++i) {
+                const C z=rhs.template get<C>(i+(begin+j)*rows);
+                if(!finite(z))throw std::runtime_error("nonfinite sparse RHS");
+                maximum=std::max(maximum,component_max(z));
+            }
+            if(maximum)std::frexp(maximum,&rhs_exponents[j]);
+            for(std::size_t i=0;i<rows;++i) {
+                const C z=rhs.template get<C>(i+(begin+j)*rows);
+                packed(i,j)=C(std::ldexp(double(z.real()),-rhs_exponents[j]),
+                              std::ldexp(double(z.imag()),-rhs_exponents[j]));
+                if(z!=C{}&&packed(i,j)==C{})
+                    throw std::runtime_error("sparse RHS scaling underflows selected precision");
+            }
         }
         if(!packed.allFinite())throw std::runtime_error("sparse RHS scaling exceeds selected precision");
         Eigen::Map<Dense<Real>> dest(output+begin*rows,rows,count);
@@ -194,6 +215,14 @@ void solve_sparse_lu(const SparseFactorization& prepared,Values<Real> rhs,
         }
         if(!accepted||!dest.allFinite())
             throw std::runtime_error("sparse LU failed componentwise backward-error refinement in the selected precision");
+        // A'=2^-a A and B'_j=2^-b_j B_j. Restore X_j=2^(b_j-a)Y_j
+        // after checking the componentwise residual in the scaled frame.
+        for(std::size_t j=0;j<count;++j)for(std::size_t i=0;i<rows;++i) {
+            const auto z=dest(i,j);const auto exponent=rhs_exponents[j]-factor.scale_exponent;
+            dest(i,j)=C(std::ldexp(double(z.real()),exponent),std::ldexp(double(z.imag()),exponent));
+            if(!finite(dest(i,j)))throw std::runtime_error("nonfinite sparse LU solution");
+            if(z!=C{}&&dest(i,j)==C{})throw std::runtime_error("sparse LU solution underflows selected precision");
+        }
     }
 }
 
