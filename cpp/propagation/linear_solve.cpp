@@ -69,6 +69,7 @@ struct SparseLinearSolve::Impl {
         IndexPlanPtr rows;
         SparseArray coupling{},inverse_diagonal{};
         std::optional<Factorization> factor;
+        std::optional<SparseFactorization> sparse_factor;
     };
     Size dimension=0,bytes=0,blocks=0;
     SparseArray matrix{};
@@ -81,7 +82,8 @@ struct SparseLinearSolve::Impl {
             auto indices=rhs.cols==1?rt.prepared_indices(step.rows):rt.indices(batch_indices(step.rows->positions,dimension,rhs.cols));
             auto local=runtime_ops::gather(rt,rhs,indices,count,rhs.cols);
             if(step.coupling.storage)rt.spmm(local,step.coupling,result,-1.,1.);
-            auto solved=step.factor?rt.solve(*step.factor,local):runtime_ops::spmm(rt,step.inverse_diagonal,local);
+            auto solved=step.sparse_factor?rt.sparse_solve(*step.sparse_factor,local):
+                step.factor?rt.solve(*step.factor,local):runtime_ops::spmm(rt,step.inverse_diagonal,local);
             rt.scatter(result,solved,indices);
         }
         return result;
@@ -90,19 +92,32 @@ struct SparseLinearSolve::Impl {
 
 std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n,
     const std::vector<Index>& offsets,const std::vector<Index>& columns,const std::vector<Complex>& values,Size budget) {
-    if(offsets.size()!=n+1||columns.size()!=values.size()||offsets.back()!=Index(values.size()))
+    if(offsets.size()!=n+1||columns.size()!=values.size()||offsets.front()!=0||
+       offsets.back()!=Index(values.size())||!std::is_sorted(offsets.begin(),offsets.end())||
+       std::any_of(columns.begin(),columns.end(),[&](Index j){return j<0||Size(j)>=n;}))
         throw std::invalid_argument("invalid sparse linear-system coordinates");
     auto structure=components(n,offsets,columns);
     const auto item=rt.fp32?8u:16u;
     Size estimate=2*(n+1)*sizeof(Index)+values.size()*(item+2*sizeof(Index))+n*sizeof(Index)*4;
-    for(const auto& block:structure.rows)if(block.size()>1) {
+    std::vector<Size> entries(structure.rows.size());
+    for(Size i=0;i<n;++i)for(Index p=offsets[i];p<offsets[i+1];++p)
+        if(structure.owner[i]==structure.owner[columns[p]])++entries[structure.owner[i]];
+    std::vector<bool> sparse_blocks(structure.rows.size());
+    for(Size k=0;k<structure.rows.size();++k) {
+        const auto& block=structure.rows[k];if(block.size()<=1)continue;
+        // Small/dense components retain the established dense kernel. Large
+        // irreducible sparse components now use a reusable provider factor;
+        // graph analysis still includes every coordinate of every block.
+        sparse_blocks[k]=rt.supports_sparse_factor()&&block.size()>64&&
+            static_cast<long double>(entries[k])*4<static_cast<long double>(block.size())*block.size();
+        if(sparse_blocks[k])continue;
         if(block.size()>budget/item/block.size())return {};
         const auto cost=block.size()*block.size()*item+16*block.size();
         if(estimate>budget||cost>budget-estimate)return {};
         estimate+=cost;
     }
     // A sparse graph which becomes one dense block has no storage advantage.
-    if(structure.rows.size()==1&&n>64)return {};
+    if(structure.rows.size()==1&&n>64&&!sparse_blocks[0])return {};
     if(estimate>budget)return {};
     auto impl=std::make_shared<Impl>();impl->dimension=n;impl->blocks=structure.rows.size();
     impl->bytes=sizeof(Impl)+estimate;
@@ -129,20 +144,23 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
             for(Index p=offsets[i];p<offsets[i+1];++p)if(columns[p]!=i&&structure.owner[columns[p]]==structure.owner[i])return false;
             return true;
         });
+        const bool sparse=!batch&&sparse_blocks[structure.owner[rows.front()]];
         for(Size i=0;i<count;++i)local[rows[i]]=Index(i);
         std::vector<Index> coupling_offsets(count+1),coupling_columns,diagonal_offsets(count+1),diagonal_columns;
         std::vector<Complex> coupling_values,diagonal_values,dense;
-        if(batch)diagonal_values.resize(count);else dense.assign(count*count,{});
+        if(batch)diagonal_values.resize(count);else if(!sparse)dense.assign(count*count,{});
         for(Size i=0;i<count;++i) {
             const auto row=Size(rows[i]);
             for(Index p=offsets[row];p<offsets[row+1];++p) {
                 auto col=Size(columns[p]);
                 if(structure.owner[row]==structure.owner[col]) {
                     if(batch)diagonal_values[i]=values[p];
+                    else if(sparse){diagonal_columns.push_back(local[col]);diagonal_values.push_back(values[p]);}
                     else dense[i+count*Size(local[col])]=values[p];
                 } else {coupling_columns.push_back(Index(col));coupling_values.push_back(values[p]);}
             }
             coupling_offsets[i+1]=Index(coupling_columns.size());
+            if(sparse)diagonal_offsets[i+1]=Index(diagonal_columns.size());
         }
         Impl::Step step;step.rows=std::make_shared<IndexPlan>(std::move(rows));
         if(!coupling_values.empty())step.coupling=rt.sparse(count,n,coupling_offsets,coupling_columns,coupling_values);
@@ -157,6 +175,11 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
                 diagonal_offsets[i+1]=Index(i+1);diagonal_columns.push_back(Index(i));
             }
             step.inverse_diagonal=rt.sparse(count,count,diagonal_offsets,diagonal_columns,diagonal_values);
+        } else if(sparse) {
+            if(impl->bytes>=budget)return {};
+            auto prepared=rt.sparse_factor(count,diagonal_offsets,diagonal_columns,diagonal_values,budget-impl->bytes);
+            if(!prepared.storage)return {};
+            impl->bytes+=prepared.bytes;step.sparse_factor=std::move(prepared);
         } else step.factor=rt.factor(rt.upload(count,count,dense.data()));
         impl->bytes+=sizeof(Impl::Step)+(coupling_values.size()+diagonal_values.size())*(item+sizeof(Index))+(2*count+2)*sizeof(Index);
         impl->steps.push_back(std::move(step));
@@ -168,15 +191,21 @@ std::shared_ptr<SparseLinearSolve> SparseLinearSolve::prepare(Runtime& rt,Size n
 Array SparseLinearSolve::solve(Runtime& rt,const Array& rhs,double rtol,double atol) const {
     if(rhs.rows!=impl_->dimension)throw std::invalid_argument("linear solve dimension mismatch");
     auto result=impl_->triangular(rt,rhs);
-    const auto bnorm=rt.max_abs(rhs);
+    std::vector<double> bnorm(rhs.cols);
+    for(Size j=0;j<rhs.cols;++j)bnorm[j]=rt.max_abs(rhs.view(rhs.rows,1,j*rhs.rows));
     for(unsigned iteration=0;iteration<3;++iteration) {
         auto residual=rt.copy(rhs);rt.spmm(residual,impl_->matrix,result,-1.,1.);
-        const auto rnorm=rt.max_abs(residual),xnorm=rt.max_abs(result);
-        if(!std::isfinite(rnorm)||!std::isfinite(xnorm))throw std::runtime_error("nonfinite structured linear solution");
+        bool accepted=true;
+        if(!std::isfinite(rt.max_abs(result)))throw std::runtime_error("nonfinite structured linear solution");
         // This is a complete-equation residual, not a state error or a
         // probability-tail bound. Conditioning remains a separate issue.
-        const long double tolerance=static_cast<long double>(rtol)*bnorm+atol;
-        if(rnorm<=tolerance||rnorm==0)return result;
+        for(Size j=0;j<rhs.cols;++j) {
+            const auto rnorm=rt.max_abs(residual.view(rhs.rows,1,j*rhs.rows));
+            if(!std::isfinite(rnorm)||!std::isfinite(bnorm[j]))throw std::runtime_error("nonfinite structured linear solution");
+            const long double tolerance=static_cast<long double>(rtol)*bnorm[j]+atol;
+            accepted=accepted&&(rnorm<=tolerance||rnorm==0);
+        }
+        if(accepted)return result;
         if(iteration==2)break;
         auto correction=impl_->triangular(rt,residual);rt.linear(result,{result,correction},{1.,1.});
     }

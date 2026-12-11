@@ -48,6 +48,8 @@ extern "C" void zheevd_(const char*, const char*, const int*, Complex*, const in
 extern "C" void cheevd_(const char*, const char*, const int*, std::complex<float>*, const int*, float*,
                         std::complex<float>*, const int*, float*, const int*, int*, const int*, int*,
                         std::size_t, std::size_t);
+extern "C" void zlacn2_(const int*, Complex*, Complex*, double*, int*, int*);
+extern "C" void clacn2_(const int*, std::complex<float>*, std::complex<float>*, float*, int*, int*);
 
 namespace hb::host_blas {
 
@@ -134,6 +136,8 @@ void initialize_mkl(const std::filesystem::path& path, int requested) {
     HB_LOOKUP_BLAS(cgeev)
     HB_LOOKUP_BLAS(zheevd)
     HB_LOOKUP_BLAS(cheevd)
+    HB_LOOKUP_BLAS(zlacn2)
+    HB_LOOKUP_BLAS(clacn2)
 #undef HB_LOOKUP_BLAS
     const auto set_local = reinterpret_cast<SetMklThreads>(symbol("MKL_Set_Num_Threads_Local"));
     const auto max_threads = reinterpret_cast<int (*)()>(symbol("MKL_Get_Max_Threads"));
@@ -242,6 +246,21 @@ void heevd_single(const char* jobz, const char* uplo, const int* n, std::complex
         reinterpret_cast<decltype(&heevd_single)>(mkl)(jobz, uplo, n, a, lda, w, work, lwork,
                                                       rwork, lrwork, iwork, liwork, info);
     } else cheevd_(jobz, uplo, n, a, lda, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1, 1);
+}
+
+void lacn2(const int* n, Complex* v, Complex* x, double* estimate, int* kase, int* isave) {
+    if (const auto mkl=mkl_routines[static_cast<std::size_t>(Routine::zlacn2)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&lacn2)>(mkl)(n,v,x,estimate,kase,isave);
+    } else zlacn2_(n,v,x,estimate,kase,isave);
+}
+
+void lacn2_single(const int* n, std::complex<float>* v, std::complex<float>* x,
+                  float* estimate, int* kase, int* isave) {
+    if (const auto mkl=mkl_routines[static_cast<std::size_t>(Routine::clacn2)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&lacn2_single)>(mkl)(n,v,x,estimate,kase,isave);
+    } else clacn2_(n,v,x,estimate,kase,isave);
 }
 
 } // namespace hb::host_blas

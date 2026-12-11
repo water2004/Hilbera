@@ -1,5 +1,6 @@
 #include "csr_bound.hpp"
 #include "cpu_linalg.hpp"
+#include "cpu_sparse_linalg.hpp"
 #include "host_blas.hpp"
 #include "scalar.hpp"
 
@@ -744,6 +745,22 @@ public:
         const std::shared_lock lock(host_blas::thread_limit);
         cpu_detail::solve_lu(factorization, input(rhs), rhs.rows, rhs.cols,
                              complex ? nullptr : data<Real>(out), complex ? data<C>(out) : nullptr);
+        return out;
+    }
+
+    bool supports_sparse_factor() const noexcept override { return true; }
+
+    SparseFactorization sparse_factor(std::size_t rows, const std::vector<Index>& offsets,
+        const std::vector<Index>& columns, const std::vector<Complex>& values,
+        std::size_t byte_budget) override {
+        const std::shared_lock lock(host_blas::thread_limit);
+        return cpu_detail::factor_sparse_lu<Real>(rows, offsets, columns, values, byte_budget);
+    }
+
+    Array sparse_solve(const SparseFactorization& factorization, const Array& rhs) override {
+        auto out=empty(rhs.rows,rhs.cols);promote(out);
+        const std::shared_lock lock(host_blas::thread_limit);
+        cpu_detail::solve_sparse_lu<Real>(factorization,input(rhs),rhs.rows,rhs.cols,data<C>(out));
         return out;
     }
 

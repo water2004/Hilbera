@@ -33,7 +33,7 @@ void set_threads(int requested);
     X(sgetrs) X(dgetrs) X(cgetrs) X(zgetrs) \
     X(sgecon) X(dgecon) X(cgecon) X(zgecon)
 enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) HB_LAPACK_LU_ROUTINES(HB_BLAS_ENUM)
-                     zgeev, cgeev, zheevd, cheevd, count };
+                     zgeev, cgeev, zheevd, cheevd, zlacn2, clacn2, count };
 #undef HB_BLAS_ENUM
 
 using Symbol = void (*)();
@@ -76,5 +76,10 @@ HB_DECLARE_LU(double)
 HB_DECLARE_LU(std::complex<float>)
 HB_DECLARE_LU(std::complex<double>)
 #undef HB_DECLARE_LU
+
+void lacn2(const int* n, std::complex<double>* v, std::complex<double>* x,
+           double* estimate, int* kase, int* isave);
+void lacn2_single(const int* n, std::complex<float>* v, std::complex<float>* x,
+                  float* estimate, int* kase, int* isave);
 
 } // namespace hb::host_blas

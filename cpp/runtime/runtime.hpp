@@ -81,6 +81,15 @@ struct Factorization {
     double reciprocal_condition_estimate = 0;
 };
 
+// A numerical, complete-domain sparse factorization. Its condition estimate
+// is diagnostic evidence in this Runtime's precision, never an exact rank
+// proof. The opaque owner retains the provider's symbolic and numeric factors.
+struct SparseFactorization {
+    std::shared_ptr<void> storage;
+    std::size_t dimension = 0, bytes = 0;
+    double reciprocal_condition_estimate = 0;
+};
+
 struct SparseArray {
     std::shared_ptr<void> storage;
     std::size_t rows, cols, entries;
@@ -211,6 +220,17 @@ public:
     }
     virtual Factorization factor(const Array& a) = 0;
     virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
+    virtual bool supports_sparse_factor() const noexcept { return false; }
+    // Input is canonical host CSR, as supplied by the existing exact support
+    // assembly. Providers may convert to CSC internally. A declined resource
+    // estimate returns an empty handle; numerical singularity is an error.
+    virtual SparseFactorization sparse_factor(std::size_t, const std::vector<Index>&,
+        const std::vector<Index>&, const std::vector<Complex>&, std::size_t) {
+        throw std::runtime_error("sparse direct factorization is unavailable on this Runtime");
+    }
+    virtual Array sparse_solve(const SparseFactorization&, const Array&) {
+        throw std::runtime_error("sparse direct solve is unavailable on this Runtime");
+    }
     // An empty basis means that general eigenvectors are not available from
     // this library or that the decomposition failed to converge.
     virtual std::size_t eigenbasis_limit() const noexcept { return 0; }
