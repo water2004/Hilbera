@@ -74,6 +74,8 @@ def test_invalid_joint_density_inputs_cannot_cancel_their_trace_signs(precision,
         lambda: hb.evolve(rho, hb.coherent(hb.zero(A & B)), 0, precision=precision),
         lambda: hb.measurement_outcomes(rho, hb.Instrument({0: hb.identity(A & B)}), precision=precision),
         lambda: hb.partial_trace(rho, over=B, precision=precision),
+        lambda: hb.apply(hb.kraus_map(hb.identity(A & B)), rho, precision=precision),
+        lambda: hb.solve(.5*hb.identity_map(A & B), rho, precision=precision),
     ):
         with pytest.raises(ValueError, match="positive real trace"):
             operation()

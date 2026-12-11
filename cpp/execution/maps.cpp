@@ -2,6 +2,7 @@
 #include "structure/properties.hpp"
 #include "execution/density_plan.hpp"
 #include "execution/products.hpp"
+#include "execution/operations.hpp"
 #include "algebra/placement.hpp"
 #include "operators/measurement.hpp"
 #include "structure/relations.hpp"
@@ -729,6 +730,7 @@ Expr apply_map(const MapPtr& mapping,const Expr& input,const EnvironmentResolver
     if(bound->kind=="identity"&&!export_selected)return state;
     auto plan=prepare_map(bound,storage_info(state).owners,resolve,external);
     if(export_selected)plan=export_map(plan,resolve({plan->output},{}));
+    if(structure::expression_properties(state).density)validate_density_factors(*plan->output,state);
     return structure::map_result_properties(plan->apply(state),bound,state);
 }
 Expr solve_map(const MapPtr& mapping,const Expr& input,const Space& requested,
@@ -747,6 +749,7 @@ Expr solve_map(const MapPtr& mapping,const Expr& input,const Space& requested,
     if(state->source!=bound->target||state->target!=bound->target)throw algebra::AlgebraError("rhs must act on the map's declared target space");
     auto plan=prepare_map(bound,storage_info(state).owners,resolve,external);
     if(export_selected)plan=export_map(plan,resolve({plan->output},{}));
+    if(structure::expression_properties(state).density)validate_density_factors(*plan->output,state);
     return plan->solve(state,options);
 }
 } // namespace hb::execution
