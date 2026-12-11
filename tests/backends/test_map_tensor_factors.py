@@ -1,6 +1,7 @@
 """Exact tensor identities belong to the map, independent of a consuming RHS."""
 
 from concurrent.futures import ThreadPoolExecutor
+import gc
 
 import numpy as np
 import pytest
@@ -152,6 +153,26 @@ def test_shared_map_proof_is_cached_and_works_concurrently():
         values = list(workers.map(lambda _: hb._core.map_tensor_factor(bound), range(2)))
     assert values[0] is values[1]
     assert values[0].source == values[0].target == (a & b)._native
+
+
+def test_common_spectator_certificate_releases_its_reduced_map_graph(numerical):
+    _, context, tolerance = numerical
+    a, b = space(2), space(7)
+    rhs = hb.joint(hb.density(a.basis[0]), hb.density(b.basis[1]))
+    mapping = hb.identity_map(a & b) - .3*hb.kraus_map(
+        hb.operator([[.7, .1j], [.2, .9]], source=a)
+    )
+    solved = hb.solve(mapping, rhs)
+    assert context.map_cache_info["factors"] == 1
+    assert_allclose(hb.matrix(mapping @ solved), hb.matrix(rhs), atol=tolerance)
+
+    # Keep the solved state alive. Its local buffers may own the Runtime,
+    # but the cached exact factor graph must not keep the original map alive.
+    del mapping
+    gc.collect()
+    remaining = context.map_cache_info
+    assert remaining["entries"] == remaining["bytes"] == 0
+    assert np.all(np.isfinite(hb.matrix(solved)))
 
 
 @pytest.mark.parametrize("precision", ["fp64", "fp32"])
