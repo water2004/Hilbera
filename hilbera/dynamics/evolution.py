@@ -123,8 +123,8 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     # callbacks and solver methods are the language boundary, not a duplicate
     # Hilbera mathematical representation or native planning engine.
     segments, piecewise = _core.dynamics_time_segments(model._native, start, duration, segments)
-    if piecewise and sample and model._native.collapse:
-        raise NotImplementedError("piecewise sampled evolution requires the native or CUDA backend "
+    if sample and model._native.collapse and (piecewise or len(segments) > 1):
+        raise NotImplementedError("segmented sampled evolution requires the native or CUDA backend "
                                   "to preserve one survival threshold across time intervals")
     options.update(rtol=rtol, atol=atol)
     space = state.space
