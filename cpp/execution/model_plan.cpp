@@ -432,7 +432,11 @@ Array Kernel::coherent_state(const Array& state,const Options& requested) {
     // reuse finite harmonics and proven periods for arbitrary ket columns.
     if(channels.empty()&&analysis->timed&&requested.duration>0&&verified_hamiltonian()){
         check_options(requested);
-        if(auto flow=waiting(requested.duration);flow&&flow->useful())return flow->propagate(state,requested);
+        if(auto flow=waiting(requested.duration);flow&&flow->useful()){
+            std::lock_guard lock(context->runtime->mutex);
+            runtime_ops::check_finite(*context->runtime,state);
+            return flow->propagate(state,requested);
+        }
     }
     return core()->coherent(state,options(requested));
 }
