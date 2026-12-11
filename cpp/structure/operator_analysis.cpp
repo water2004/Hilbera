@@ -60,7 +60,17 @@ class TermReader {
     OperatorTerms visit(const Expr&node){
         budget.spend();const auto&op=node->operation;const auto&args=node->children;
         if(op=="zero")return {};
-        if(op=="scale"){auto terms=read(args[1]);for(auto&term:terms)term.coefficient=scalar_product(args[0],term.coefficient);return terms;}
+        if(op=="scale"){
+            // Support already treats a strictly zero coefficient as an
+            // annihilator. Keep the operator-term program consistent, so an
+            // inactive action cannot later reject an invariant coordinate set.
+            if(!args[0]->timed){
+                try{if(!exact_constant(args[0],budget))return {};}
+                catch(const Unproved&){}
+                catch(const std::domain_error&){}
+            }
+            auto terms=read(args[1]);for(auto&term:terms)term.coefficient=scalar_product(args[0],term.coefficient);return terms;
+        }
         bool separate=split&&(op=="add"||op=="dag"||op=="lift");
         if(!separate&&(!time||!node->timed))return {{one,node}};
         if(op=="add"){

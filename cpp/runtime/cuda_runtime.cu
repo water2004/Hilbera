@@ -1065,7 +1065,7 @@ public:
             switch (op.op) {
             case Op::constant: case Op::time: break;
             case Op::callback: throw std::invalid_argument("CUDA scalar programs do not support callbacks");
-            case Op::add: case Op::multiply: case Op::divide: case Op::power:
+            case Op::add: case Op::multiply: case Op::divide: case Op::power: case Op::select_interval:
                 operand(op.b);
                 [[fallthrough]];
             case Op::negate: case Op::conjugate: case Op::exp: case Op::sin: case Op::cos:

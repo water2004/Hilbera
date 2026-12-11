@@ -71,7 +71,8 @@ NB_MODULE(_core, module) {
         .value("cos", Op::cos)
         .value("sqrt", Op::sqrt)
         .value("log", Op::log)
-        .value("abs", Op::abs);
+        .value("abs", Op::abs)
+        .value("select_interval", Op::select_interval);
     nb::class_<Instruction>(module, "Instruction")
         .def(nb::new_([](Op op, std::int32_t a, std::int32_t b, Complex c) {
             return Instruction{op, a, b, c.real(), c.imag()};

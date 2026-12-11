@@ -4,6 +4,7 @@
 #include "execution/operations.hpp"
 #include "structure/relations.hpp"
 #include "runtime/runtime_ops.hpp"
+#include "algebra/time.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +24,28 @@ std::vector<std::pair<double,double>> intervals(const EvolutionOptions& options)
                             std::vector<std::pair<double,double>>{};
 }
 Options solver(const EvolutionOptions& options,double start,double duration) {
-    return {start,duration,options.rtol,options.atol,options.max_step};
+    return {start,duration,options.rtol,options.atol,options.max_step,options.trajectory};
+}
+bool piecewise(const std::vector<Expr>& h,const std::vector<Expr>& l){
+    for(const auto* group:{&h,&l})for(const auto& expr:*group)if(expr->has_piecewise)return true;
+    return false;
+}
+std::vector<std::pair<double,double>> time_intervals(const EvolutionOptions& options,
+    const std::vector<Expr>& h,const std::vector<Expr>& l){
+    auto roots=h;roots.insert(roots.end(),l.begin(),l.end());
+    auto points=algebra::time_breakpoints(roots,options.start,options.duration);
+    for(const auto& stage:intervals(options))if(stage.first>options.start&&stage.first-options.start<options.duration)
+        points.push_back(stage.first);
+    std::sort(points.begin(),points.end());points.erase(std::unique(points.begin(),points.end()),points.end());
+    std::vector<std::pair<double,double>> result;auto left=options.start;
+    for(auto right:points){result.emplace_back(left,right-left);left=right;}
+    if(options.duration)result.emplace_back(left,options.duration-(left-options.start));
+    return result;
+}
+std::vector<Expr> time_branch(const std::vector<Expr>& roots,double start){
+    std::vector<Expr> result;result.reserve(roots.size());
+    for(const auto& root:roots)result.push_back(algebra::time_branch(root,start));
+    return result;
 }
 double normalization_budget(Context& context,const Space& space,bool single,std::size_t size,const EvolutionOptions& options) {
     const auto epsilon=std::ldexp(1.,single||context.runtime->fp32?-23:-52);
@@ -58,10 +80,31 @@ std::size_t compact_budget(PreparedModel& model) {
     return *model.compact_storage_budget;
 }
 }
+std::pair<std::vector<std::pair<double,double>>,bool> evolution_time_segments(
+    const std::vector<Expr>& h,const std::vector<Expr>& l,const EvolutionOptions& options){
+    const auto segmented=piecewise(h,l);
+    return {segmented?time_intervals(options,h,l):intervals(options),segmented};
+}
 Expr evolve(std::shared_ptr<Context> context,const Expr& state,bool pure,bool positive,const Space& space,
             const std::vector<Expr>& h,const std::vector<Expr>& l,const EvolutionOptions& options,
             bool sampled,UniformCallback uniform,JumpObserver observe) {
+    const bool segmented=piecewise(h,l);
+    if(sampled&&!l.empty()&&!options.trajectory&&(segmented||options.segments.size()>1)){
+        auto continuing=options;continuing.trajectory=std::make_shared<TrajectoryContinuation>();
+        return evolve(context,state,pure,positive,space,h,l,continuing,sampled,std::move(uniform),std::move(observe));
+    }
     ContextTransaction transaction(*context,h,l,state);
+    if(segmented&&options.duration){
+        auto current=state;
+        for(const auto& [start,duration]:time_intervals(options,h,l)){
+            auto local=options;local.start=start;local.duration=duration;local.segments={{start,duration}};
+            current=evolve(context,current,pure,positive,space,time_branch(h,start),time_branch(l,start),
+                           local,sampled,uniform,observe);
+            if(!sampled&&!l.empty())pure=false;
+            positive=!pure;
+        }
+        return current;
+    }
     auto model=prepare_model(context,space,h,l);
     const auto& bound_h=model->full->coherent;const auto& bound_l=model->full->channels;
     // Local Fourier waiting treats the joint ket as multiple columns of the
@@ -143,6 +186,14 @@ Expr evolve_linear(std::shared_ptr<Context> context,const Expr& state,const Spac
     const auto stages=intervals(options);
     if(stages.empty()) return context->transfer(state);
     ContextTransaction transaction(*context,h,l,state);
+    if(piecewise(h,l)){
+        auto current=state;
+        for(const auto& [start,duration]:time_intervals(options,h,l)){
+            auto local=options;local.start=start;local.duration=duration;local.segments={{start,duration}};
+            current=evolve_linear(context,current,space,time_branch(h,start),time_branch(l,start),local,silent);
+        }
+        return current;
+    }
     auto model=prepare_model(context,space,h,l);
     if(auto result=try_product_evolution(context,state,false,false,space,model->full->coherent,model->full->channels,options,false,silent,{},{},false,model)) return result;
     auto proof=structure::expression_support(state);
@@ -154,5 +205,27 @@ Expr evolve_linear(std::shared_ptr<Context> context,const Expr& state,const Spac
     data=retained(rt,values,coordinates->selection,space.numeric_dim(),space.numeric_dim(),
                   !plan->retains_coordinates());
     return context->buffer(data,space,space,false,false,storage_info(state).single_history,coordinates->support());
+}
+Array evolve_columns(std::shared_ptr<Context> context,const Array& columns,const Space& space,
+    const std::vector<Expr>& h,const std::vector<Expr>& l,const EvolutionOptions& options,const std::vector<Index>& silent){
+    ContextTransaction transaction(*context,h,l);
+    auto values=columns;
+    const bool segmented=piecewise(h,l);
+    if(!segmented){
+        auto model=prepare_model(context,space,h,l);
+        auto plan=prepare_density(model,density_coordinates(space),silent);
+        for(const auto& [start,duration]:intervals(options)){
+            const auto local=solver(options,start,duration);
+            values=values.storage?plan->apply(values,local):plan->matrix(local);
+        }
+        return values;
+    }
+    for(const auto& [start,duration]:time_intervals(options,h,l)){
+        auto model=prepare_model(context,space,time_branch(h,start),time_branch(l,start));
+        auto plan=prepare_density(model,density_coordinates(space),silent);
+        const auto local=solver(options,start,duration);
+        values=values.storage?plan->apply(values,local):plan->matrix(local);
+    }
+    return values;
 }
 } // namespace hb::execution

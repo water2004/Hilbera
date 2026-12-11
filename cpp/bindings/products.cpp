@@ -64,6 +64,7 @@ void bind_products(nb::module_& module){
         double rtol,double atol,double max_step,bool sampled,const std::vector<Index>& silent,UniformCallback uniform,JumpObserver observe,bool normalize){
         EvolutionOptions options;
         options.segments=segments;options.rtol=rtol;options.atol=atol;options.max_step=max_step;
+        if(sampled&&segments.size()>1)options.trajectory=std::make_shared<TrajectoryContinuation>();
         if(!segments.empty()){options.start=segments.front().first;options.duration=segments.back().first+segments.back().second-options.start;}
         const auto space=model->space.is_empty()?state->target:model->space;
         const auto bound=bind_dynamics(model,space);

@@ -353,6 +353,34 @@ def harmonic(omega: Real) -> Scalar:
     return _scalar(1) if omega == 0 else from_expression(UNIT, UNIT, "harmonic", (omega,))
 
 
+def piecewise(*intervals, default=0) -> Scalar:
+    """A scalar on disjoint half-open absolute-time intervals.
+
+    Each positional argument is ``(start, end, value)`` in microseconds.
+    ``value`` and ``default`` are numbers or symbolic Scalars; outside the
+    supplied intervals the default applies. Adjacent intervals are allowed,
+    overlapping or nonfinite endpoints are rejected. Native evolution discovers
+    the boundaries and retains each local expression's time dependence.
+    """
+    bounds, values = [], []
+    for interval in intervals:
+        if isinstance(interval, (str, bytes)):
+            raise TypeError("piecewise intervals must be (start, end, value)")
+        try:
+            start, end, value = interval
+        except (ValueError, TypeError) as error:
+            raise TypeError("piecewise intervals must be (start, end, value)") from error
+        bounds.append((real(start, "interval start"), real(end, "interval end")))
+        coefficient = _coefficient(value)
+        if coefficient is NotImplemented:
+            raise TypeError("piecewise values must be numbers or scalar expressions")
+        values.append(coefficient)
+    fallback = _coefficient(default)
+    if fallback is NotImplemented:
+        raise TypeError("piecewise default must be a number or scalar expression")
+    return from_native(_core.expression_piecewise(bounds, tuple(values), fallback))
+
+
 def dag(value: _Linear) -> _Linear:
     if not isinstance(value, _Linear):
         raise TypeError("dag requires a quantum expression")

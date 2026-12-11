@@ -1,5 +1,6 @@
 #include "algebra/expression.hpp"
 #include "algebra/placement.hpp"
+#include "algebra/time.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -118,11 +119,13 @@ Expr make_expression(std::string operation, std::vector<Expr> children,
     }
     const bool erased = out->operation == "zero" || (out->operation == "power" && out->integer == 0);
     if (!erased) {
-        out->timed = out->operation == "time" || out->operation == "harmonic";
+        out->has_piecewise = out->operation == "piecewise";
+        out->timed = out->operation == "time" || out->operation == "harmonic" || out->has_piecewise;
         out->has_callback = out->operation == "time" && bool(out->leaf);
         for (const auto& child : out->children) {
             out->timed = out->timed || child->timed;
             out->has_callback = out->has_callback || child->has_callback;
+            out->has_piecewise = out->has_piecewise || child->has_piecewise;
         }
     }
     return out;
@@ -243,7 +246,7 @@ ScalarProgram scalar_programs(const std::vector<Expr>& expressions, const Scalar
     auto emit = [&](std::string op, std::vector<std::size_t> operands, ScalarValue value = {}, Expr callback = {}) {
         std::string key = op;
         for (auto index : operands) { key += ':'; key += std::to_string(index); }
-        if (op == "const") {
+        if (op == "const" || op == "select_interval") {
             const double re = value.real(), im = value.imag();
             key.append(reinterpret_cast<const char*>(&re), sizeof re);
             key.append(reinterpret_cast<const char*>(&im), sizeof im);
@@ -268,6 +271,14 @@ ScalarProgram scalar_programs(const std::vector<Expr>& expressions, const Scalar
         else if (op == "harmonic") {
             auto coefficient = emit("const", {}, ScalarValue(0, expr->frequency.real64()));
             result = emit("exp", {emit("mul", {coefficient, emit("time", {})})});
+        } else if (op == "piecewise") {
+            const auto leaf=std::dynamic_pointer_cast<const PiecewiseIntervals>(expr->leaf);
+            if(!leaf)throw UnsupportedScalar("piecewise expression has no intervals");
+            result=visit(args.at(0));
+            for(std::size_t i=0;i<leaf->intervals.size();++i){
+                const auto [start,end]=leaf->intervals[i];
+                result=emit("select_interval",{visit(args.at(i+1)),result},{start,end});
+            }
         } else if (op == "reciprocal") result = emit("div", {emit("const", {}, 1.), visit(args.at(0))});
         else if (op == "scale" || op == "mul") result = emit("mul", {visit(args.at(0)), visit(args.at(1))});
         else if (op == "dag" || op == "conj") result = emit("conj", {visit(args.at(0))});
@@ -288,6 +299,10 @@ ScalarProgram scalar_programs(const std::vector<Expr>& expressions, const Scalar
 }
 ScalarValue evaluate_scalar(const Expr& expr, std::optional<double> time, const ScalarResolver& resolve) {
     if (time && !std::isfinite(*time)) throw std::invalid_argument("time must be finite");
+    if(expr->has_piecewise){
+        if(!time)throw std::invalid_argument("supply time to evaluate a time-dependent expression");
+        return evaluate_scalar(time_branch(expr,*time),time,resolve);
+    }
     if (expr->operation == "scalar" || expr->operation == "numeric_scalar") {
         if (!finite(expr->value)) throw std::invalid_argument("non-finite expression");
         return expr->value;
@@ -321,6 +336,7 @@ bool scalar_is_real(const Expr& expr) {
         const auto& op = node->operation;
         bool result = false;
         if (op == "scalar") result = node->value.imag() == 0.;
+        else if(op=="piecewise")result=std::all_of(node->children.begin(),node->children.end(),real);
         else if ((op == "time" && !node->leaf) || op == "abs") result = true;
         else if (op == "dag" || op == "conj" || op == "neg" || op == "reciprocal" || op == "exp" || op == "sin" || op == "cos")
             result = real(node->children.at(0));
@@ -349,7 +365,9 @@ Expr freeze_expression(const Expr& expr, double time, const ScalarResolver& reso
         // mathematical children, just like an explicitly frozen operator.
         Expr result;
         const auto& op = node->operation;
-        if (op == "time") {
+        if (op == "piecewise") {
+            result=visit(node->children.at(piecewise_child(node,time)));
+        } else if (op == "time") {
             result = node->leaf ? numeric_scalar(evaluate_scalar(node, time, resolve)) : literal(time);
         } else if (op == "harmonic") {
             // A rounded phase is a numerical value, not an exact rational

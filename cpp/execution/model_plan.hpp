@@ -26,6 +26,7 @@ struct EvolutionOptions {
     double start=0, duration=0, rtol=1e-9, atol=1e-11;
     double max_step=std::numeric_limits<double>::infinity();
     std::vector<std::pair<double,double>> segments;
+    std::shared_ptr<TrajectoryContinuation> trajectory;
 };
 
 // Numerical realization of the unchanged mathematical model. The full core
@@ -131,6 +132,9 @@ std::shared_ptr<Kernel> prepare_kernel(std::shared_ptr<Context> context,const al
                   const std::vector<algebra::Expr>& coherent,const std::vector<algebra::Expr>& channels,
                   const std::optional<std::vector<Index>>& positions = {});
 std::pair<std::size_t,std::size_t> model_cache_info(const std::shared_ptr<Context>& context);
+std::pair<std::vector<std::pair<double,double>>,bool> evolution_time_segments(
+                    const std::vector<algebra::Expr>& coherent,const std::vector<algebra::Expr>& channels,
+                    const EvolutionOptions& options);
 
 algebra::Expr evolve(std::shared_ptr<Context> context,const algebra::Expr& state,bool pure,bool positive,
                     const algebra::Space& space,const std::vector<algebra::Expr>& coherent,
@@ -138,6 +142,12 @@ algebra::Expr evolve(std::shared_ptr<Context> context,const algebra::Expr& state
                     bool sampled=false,UniformCallback uniform={},JumpObserver observe={});
 // Linear operator evolution preserves trace weights and arbitrary complex RHS.
 algebra::Expr evolve_linear(std::shared_ptr<Context> context,const algebra::Expr& state,
+                    const algebra::Space& space,const std::vector<algebra::Expr>& coherent,
+                    const std::vector<algebra::Expr>& channels,const EvolutionOptions& options,
+                    const std::vector<Index>& silent={});
+// Full operator-space column batches use the same symbolic time partition as
+// state evolution. Empty input requests the map's full coordinate matrix.
+Array evolve_columns(std::shared_ptr<Context> context,const Array& columns,
                     const algebra::Space& space,const std::vector<algebra::Expr>& coherent,
                     const std::vector<algebra::Expr>& channels,const EvolutionOptions& options,
                     const std::vector<Index>& silent={});

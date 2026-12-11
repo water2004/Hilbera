@@ -351,6 +351,7 @@ __global__ void evaluate_kernel(const Instruction* code, std::size_t n, double t
         case Op::sqrt: z = sqrt(scalar(regs, op.a)); break;
         case Op::log: z = log(scalar(regs, op.a)); break;
         case Op::abs: z = abs(scalar(regs, op.a)); break;
+        case Op::select_interval: z = scalar(regs,op.re <= time && time < op.im ? op.a : op.b); break;
         default: z = {CUDART_NAN, CUDART_NAN}; break; // Rejected at upload.
         }
         regs[i] = {z.real(), z.imag()};

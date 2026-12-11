@@ -53,7 +53,7 @@ using IndexPlanPtr=std::shared_ptr<const IndexPlan>;
 
 enum class Op : std::int32_t {
     constant, time, callback, add, multiply, divide, negate, power, conjugate,
-    exp, sin, cos, sqrt, log, abs
+    exp, sin, cos, sqrt, log, abs, select_interval
 };
 
 struct Instruction {

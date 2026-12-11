@@ -76,6 +76,8 @@ def evolution_map(model: Dynamics, duration: float, *, start: float = 0,
     """
     start, duration, segments, options = _time_options(duration, start, breakpoints, max_step, rtol, atol)
     require_dynamics(model)
+    segments, _ = _core.dynamics_time_segments(model._native, start, duration, segments)
+    segments = tuple(segments)
     space = target_space(space)
     adapter, name = adapter_and_backend(backend)
     name = validate_selection(name, device, precision)
@@ -120,6 +122,10 @@ def _solve(state, model, duration, start, breakpoints, max_step, rtol, atol, bac
     # External Python backends receive complete canonical arrays. Their own
     # callbacks and solver methods are the language boundary, not a duplicate
     # Hilbera mathematical representation or native planning engine.
+    segments, piecewise = _core.dynamics_time_segments(model._native, start, duration, segments)
+    if piecewise and sample and model._native.collapse:
+        raise NotImplementedError("piecewise sampled evolution requires the native or CUDA backend "
+                                  "to preserve one survival threshold across time intervals")
     options.update(rtol=rtol, atol=atol)
     space = state.space
     prepared = prepare_dynamics(model, space, exe, adapter)

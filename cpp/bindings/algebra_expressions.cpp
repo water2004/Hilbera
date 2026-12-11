@@ -3,6 +3,7 @@
 #include "bindings/execution_leaf.hpp"
 #include "algebra/placement.hpp"
 #include "structure/properties.hpp"
+#include "algebra/time.hpp"
 
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/function.h>
@@ -66,6 +67,15 @@ Rational rational_from(nb::handle value) {
 }
 Expr expression_new(const std::string& operation,nb::tuple args,Space source,Space target,bool scoped) {
     if(operation=="buffer")return parse_resident_leaf(args,source,target,scoped);
+    if(operation=="piecewise"){
+        auto intervals=nb::cast<std::vector<std::pair<double,double>>>(args[0]);
+        std::vector<Expr> values;
+        for(std::size_t i=2;i<args.size();++i)values.push_back(as_expression(args[i]));
+        auto otherwise=as_expression(args[1]);
+        nb::gil_scoped_release release;
+        auto result=piecewise_expression(std::move(intervals),std::move(values),std::move(otherwise));
+        return scoped?with_scope(result):result;
+    }
     std::vector<Expr> children;
     ScalarValue value{};
     BigInt integer=0;
@@ -120,6 +130,12 @@ nb::tuple expression_args(const Expr& expr) {
     if(op=="buffer")return resident_arguments(expr);
     if(op=="scalar"||op=="numeric_scalar")return nb::make_tuple(expr->value);
     if(op=="time")return expr->leaf ? nb::make_tuple(callback_object(expr)) : nb::tuple();
+    if(op=="piecewise"){
+        const auto leaf=std::dynamic_pointer_cast<const PiecewiseIntervals>(expr->leaf);
+        nb::list args;args.append(nb::cast(leaf->intervals));
+        for(const auto& child:expr->children)args.append(nb::cast(child));
+        return nb::tuple(args);
+    }
     if(op=="harmonic") {
         const auto fraction=nb::module_::import_("fractions").attr("Fraction");
         return nb::make_tuple(fraction(integer_to(expr->frequency.numerator()),integer_to(expr->frequency.denominator())));
@@ -177,6 +193,7 @@ void bind_algebra_expressions(nb::module_& module) {
         .def_ro("has_resident",&Expression::has_resident)
         .def_prop_ro("density",[](const Expr& expr){return expr->endomorphism() && !expr->scalar() && structure::expression_properties(expr).density;})
         .def_prop_ro("positive_established",[](const Expr& expr){return established(structure::expression_properties(expr).positive);})
+        .def_ro("has_piecewise",&Expression::has_piecewise)
         .def_ro("operand",&Expression::operand)
         .def_prop_ro("linear_kind",&Expression::linear_kind)
         .def_prop_ro("open",&Expression::open)
@@ -233,6 +250,13 @@ void bind_algebra_expressions(nb::module_& module) {
         result["unitary"]=names[unsigned(p.unitary)];result["projection"]=names[unsigned(p.projection)];
         result["normalized"]=names[unsigned(p.normalized)];return result;
     });
+    module.def("expression_piecewise",[](std::vector<std::pair<double,double>> intervals,nb::tuple values,nb::handle otherwise){
+        std::vector<Expr> children;for(auto value:values)children.push_back(scalar_argument(value));
+        auto fallback=scalar_argument(otherwise);nb::gil_scoped_release release;
+        return piecewise_expression(std::move(intervals),std::move(children),std::move(fallback));
+    });
+    module.def("expression_time_branch",&time_branch,nogil());
+    module.def("expression_time_breakpoints",&time_breakpoints,nogil());
     module.def("expression_adjoint",&adjoint_expression,nogil());
     module.def("expression_power",[](const Expr& expr,nb::handle exponent){auto n=integer_from(exponent);nb::gil_scoped_release release;return power_expression(expr,n);});
     module.def("expression_freeze",[](const Expr& expr,double time,nb::object resolve){auto resolver=scalar_resolver(resolve);nb::gil_scoped_release release;return freeze_expression(expr,time,resolver);},"expr"_a,"time"_a,"resolve"_a.none()=nb::none());

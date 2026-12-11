@@ -16,20 +16,27 @@ template<class State, class Wait, class Weight, class Normalize, class Jump, cla
 State sample_trajectory(State initial, const Clock& clock, std::size_t channels,
                         double probability_tolerance, Wait wait, Weight weight,
                         Normalize normalize, Jump apply_jump, Draw draw,
-                        const JumpObserver& observe = {}) {
+                        const JumpObserver& observe = {},
+                        const std::shared_ptr<TrajectoryContinuation>& continuation = {}) {
     std::vector<double> probabilities(channels);
     double elapsed = 0;
     for (std::size_t jump = 0; jump < 1000000; ++jump) {
         const double initial_weight = weight(initial);
         if (!(initial_weight > 0))
             throw std::runtime_error("nonpositive initial trajectory weight");
+        const double fraction = channels
+            ? (continuation && continuation->survival ? *continuation->survival : draw()) : -1;
+        if(continuation)continuation->survival.reset();
         const double threshold = channels
-            ? std::min(std::max(draw(), std::numeric_limits<double>::min()) * initial_weight,
+            ? std::min(std::max(fraction, std::numeric_limits<double>::min()) * initial_weight,
                        std::nextafter(initial_weight, 0.0))
             : -1;
         auto end = wait(initial, elapsed, initial_weight, threshold);
-        if (!end.event)
-            return normalize(end.state, weight(end.state));
+        if (!end.event) {
+            const auto remaining=weight(end.state);
+            if(continuation && channels)continuation->survival=std::min(threshold/remaining,std::nextafter(1.,0.));
+            return normalize(end.state, remaining);
+        }
         if (!(end.time > elapsed))
             throw std::runtime_error("jump time could not be resolved at this precision");
 

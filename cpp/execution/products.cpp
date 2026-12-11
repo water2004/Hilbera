@@ -651,7 +651,7 @@ std::vector<LocalModel> coarsened_models(const std::vector<LocalModel>& models,c
 std::vector<std::pair<double,double>> intervals(const EvolutionOptions& options){
     return options.segments.empty() ? std::vector<std::pair<double,double>>{{options.start,options.duration}} : options.segments;
 }
-Options solver_options(const EvolutionOptions& options,double start,double duration){return {start,duration,options.rtol,options.atol,options.max_step};}
+Options solver_options(const EvolutionOptions& options,double start,double duration){return {start,duration,options.rtol,options.atol,options.max_step,options.trajectory};}
 Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const LocalModel& model,
                      const EvolutionOptions& options,bool pure,const std::vector<Index>& silent){
     if(model.coherent.empty()&&model.channels.empty())return context->transfer(state);

@@ -334,12 +334,24 @@ std::shared_ptr<NoJumpFlow> Kernel::waiting(double duration,bool mixed) {
     if(wait_ready_) return wait_;
     AccountAnalysis account{*this};
     if(auto prepared=provided_waiting_.lock())return prepared;
-    if(positions)return {};
-    const auto n=space.numeric_dim();
+    const auto n=positions?positions->size():space.numeric_dim();
     auto& rt=*context->runtime;
     const auto remember=[&](std::shared_ptr<NoJumpFlow> flow){
         wait_=std::move(flow);wait_ready_=true;observe_waiting();storage_changed();return wait_;
     };
+    if(positions){
+        // A proved invariant amplitude selection is equally valid for the
+        // complete coherent Fourier drift. Reuse the same harmonic/periodic
+        // propagator without first expanding it back to the ambient space.
+        // Stochastic restrictions keep their existing selection policy.
+        if(!channels.empty()||!analysis->timed||!verified_hamiltonian())return {};
+        auto modes=analysis->sparse_modes([&](const Expr& e){return context->scalar(e);});
+        if(!modes||modes->empty()||!NoJumpFlow::fits(n,(*modes)[0].size()))return remember({});
+        SparseModes selected;
+        for(const auto& [frequency,entries]:(*modes)[0])selected.emplace(frequency,select_entries(entries,*positions,true));
+        auto flow=std::make_shared<NoJumpFlow>(context->runtime,upload_modes(*context.lock(),selected,n),mode_period(selected));
+        return remember(flow->useful()?std::move(flow):std::shared_ptr<NoJumpFlow>{});
+    }
     if(analysis->timed&&NoJumpFlow::fits(n,1)) {
         // A small finite-mode drift can be assembled without proving sparse
         // coordinates for every collapse mode or searching for tensor factors.
@@ -414,7 +426,16 @@ Options Kernel::options(const Options& requested,bool waiting) {
     if(frequency>0) out.max_step=std::min(out.max_step,(tau/8)/frequency);
     return out;
 }
-Array Kernel::coherent_state(const Array& state,const Options& requested) {return core()->coherent(state,options(requested));}
+Array Kernel::coherent_state(const Array& state,const Options& requested) {
+    // With no collapse channels the no-jump amplitude flow is exactly the
+    // coherent propagator. Its linear action preserves input weights and can
+    // reuse finite harmonics and proven periods for arbitrary ket columns.
+    if(channels.empty()&&analysis->timed&&requested.duration>0&&verified_hamiltonian()){
+        check_options(requested);
+        if(auto flow=waiting(requested.duration);flow&&flow->useful())return flow->propagate(state,requested);
+    }
+    return core()->coherent(state,options(requested));
+}
 Array Kernel::sampled_state(const Array& state,const Options& requested,bool mixed,UniformCallback uniform,JumpObserver observe) {
     auto flow=waiting(requested.duration,mixed);
     if(flow)check_options(requested);

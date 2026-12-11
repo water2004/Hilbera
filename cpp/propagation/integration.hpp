@@ -6,9 +6,15 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace hb {
+
+// A single sampled evolution may cross numerical or symbolic time boundaries.
+// After a no-event segment, the threshold is conditional on its surviving
+// weight. Sharing this continuation preserves the original draw exactly.
+struct TrajectoryContinuation { std::optional<double> survival; };
 
 struct Options {
     double start = 0;
@@ -16,6 +22,7 @@ struct Options {
     double rtol = 1e-9;
     double atol = 1e-11;
     double max_step = std::numeric_limits<double>::infinity();
+    std::shared_ptr<TrajectoryContinuation> trajectory;
 };
 
 struct Clock {

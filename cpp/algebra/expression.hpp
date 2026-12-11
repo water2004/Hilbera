@@ -67,7 +67,7 @@ struct Expression : std::enable_shared_from_this<Expression> {
     std::shared_ptr<const LeafData> leaf;
     std::shared_ptr<const Operand> operand;
     std::uint64_t id = 0;             // process-local cache identity, never physical identity
-    bool timed = false, has_callback = false, has_resident = false;
+    bool timed = false, has_callback = false, has_resident = false, has_piecewise = false;
     // Mathematical annihilation can remove evaluation without removing an
     // owned child (for example A**0). Lifecycle management still sees that
     // child's callback declaration even though it must never be executed.

@@ -390,9 +390,8 @@ Array MapPlan::columns(const Array& input,std::shared_ptr<Context> owner) {
         if(!map->interval->duration)return values;
         auto silent=std::vector<Index>(map->silent.begin(),map->silent.end());
         if(!native(*this)){if(!external)throw std::runtime_error("external evolution adapter is unavailable");return external(map->interval,map->source,silent,output,values,false);}
-        auto model=prepare_model(output,map->source,map->interval->model->coherent,map->interval->model->collapse);
-        auto flow=prepare_density(model,density_coordinates(map->source),silent);auto opts=interval_options(map->interval,*output);
-        for(const auto& stage:segments(opts))values=flow->apply(values,segment_options(opts,stage));return values;
+        return evolve_columns(output,values,map->source,map->interval->model->coherent,map->interval->model->collapse,
+                              interval_options(map->interval,*output),silent);
     }
     ContextTransaction lock(*output,map->amplitudes);
     if(kind=="coordinates") {
@@ -415,9 +414,8 @@ Array MapPlan::materialize() {
         if(!map->interval->duration){std::lock_guard lock(rt.mutex);return runtime_ops::identity(rt,from);}
         auto silent=std::vector<Index>(map->silent.begin(),map->silent.end());
         if(!native(*this)){if(!external)throw std::runtime_error("external evolution adapter is unavailable");return external(map->interval,map->source,silent,output,Array{},true);}
-        auto model=prepare_model(output,map->source,map->interval->model->coherent,map->interval->model->collapse);
-        auto flow=prepare_density(model,density_coordinates(map->source),silent);auto opts=interval_options(map->interval,*output);auto stages=segments(opts);
-        auto out=flow->matrix(segment_options(opts,stages.front()));for(std::size_t i=1;i<stages.size();++i)out=flow->apply(out,segment_options(opts,stages[i]));return out;
+        return evolve_columns(output,{},map->source,map->interval->model->coherent,map->interval->model->collapse,
+                              interval_options(map->interval,*output),silent);
     }
     if(homogeneous&&(kind=="compose"||kind=="add"||kind=="subtract")) {
         auto left=children[0]->matrix();auto right=children[0]->map==children[1]->map&&!has_callback?left:children[1]->matrix();

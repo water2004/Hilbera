@@ -136,7 +136,7 @@ Array Generator::once(const Array& state, const Options& options, bool mixed, Un
         return coords;
     };
     return shaped(sample_trajectory(flat, clock, kernel.channel_count(),
-        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalized, apply_jump, draw, observe));
+        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalized, apply_jump, draw, observe,options.trajectory));
 
 }
 
@@ -466,7 +466,7 @@ Generator::ProductResult Generator::once_factored(
         return out;
     };
     auto result = sample_trajectory(std::move(initial), clock, kernel.channel_count(),
-        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalize, apply_jump, draw, observe);
+        std::max(1e-12, 16 * storage_epsilon(rt)), wait, weight, normalize, apply_jump, draw, observe,options.trajectory);
     return {std::move(result.coefficients), std::move(result.terms),
         result.dense.storage ? std::optional<Array>(result.dense) : std::nullopt};
 }

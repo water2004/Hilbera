@@ -43,6 +43,7 @@ inline void evaluate_scalar(const Instruction* code, std::size_t size, double ti
         case Op::sqrt: out = std::sqrt(operand(instr.a)); break;
         case Op::log: out = std::log(operand(instr.a)); break;
         case Op::abs: out = std::abs(operand(instr.a)); break;
+        case Op::select_interval: out = operand(instr.re <= time && time < instr.im ? instr.a : instr.b); break;
         default: throw std::invalid_argument("unknown scalar instruction");
         }
     }

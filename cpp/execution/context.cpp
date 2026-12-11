@@ -697,7 +697,8 @@ CompiledScalars compile_scalars(Context& context,const std::vector<Expr>& expres
     auto program=algebra::scalar_programs(expressions,[&](const Expr& x){return algebra::literal(context.scalar(x));});
     static const std::map<std::string,Op> operations={{"const",Op::constant},{"time",Op::time},{"callback",Op::callback},
         {"add",Op::add},{"mul",Op::multiply},{"div",Op::divide},{"neg",Op::negate},{"pow",Op::power},
-        {"conj",Op::conjugate},{"exp",Op::exp},{"sin",Op::sin},{"cos",Op::cos},{"sqrt",Op::sqrt},{"log",Op::log},{"abs",Op::abs}};
+        {"conj",Op::conjugate},{"exp",Op::exp},{"sin",Op::sin},{"cos",Op::cos},{"sqrt",Op::sqrt},{"log",Op::log},{"abs",Op::abs},
+        {"select_interval",Op::select_interval}};
     CompiledScalars out;
     for(const auto& ins:program.instructions) {
         Instruction instruction{operations.at(ins.operation),0,0,ins.value.real(),ins.value.imag()};

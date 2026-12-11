@@ -1,7 +1,7 @@
 """Finite-dimensional quantum algebra, evolution, and measurement."""
 
 from .algebra.linear import (
-    Bra, Ket, Operator, Scalar, SpaceError, cos, dag, exp, harmonic, log, sin, sqrt, t, time_coefficient,
+    Bra, Ket, Operator, Scalar, SpaceError, cos, dag, exp, harmonic, log, piecewise, sin, sqrt, t, time_coefficient,
 )
 from .algebra.spaces import Basis, HilbertSpace, Space, identity, zero
 from .algebra.states import DensityOperator, density, joint
@@ -23,6 +23,6 @@ __all__ = [
     "apply", "at_time", "coherent", "configure", "cos", "cpu_threads", "dag", "density", "density_diagnostics",
     "dissipator", "eig", "eigh", "evolution_map", "evolve", "exp", "expectation", "harmonic", "identity", "identity_map",
     "instrument_map", "joint", "ket", "kraus_map", "log", "matrix", "measure", "measurement_outcomes", "norm", "normalize", "ns",
-    "operator", "operator_map", "partial_trace", "sample_evolution", "scalar_value", "sin",
+    "operator", "operator_map", "partial_trace", "piecewise", "sample_evolution", "scalar_value", "sin",
     "solve", "sqrt", "synchronize", "t", "time_coefficient", "trace", "transfer", "zero",
 ]
