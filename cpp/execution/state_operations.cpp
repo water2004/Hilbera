@@ -308,6 +308,7 @@ Expr normalized_value(Context& context,const Expr& expression,bool pure,std::opt
 
 void validate_density_factors(Context& context,const Expr& original) {
     ContextTransaction transaction(context,original);
+    if(known_valid_density_factors(context,original))return;
     std::unordered_set<std::uint64_t> visited,validated;
     std::vector<Expr> pending{original};
     while(!pending.empty()) {
@@ -324,6 +325,10 @@ void validate_density_factors(Context& context,const Expr& original) {
             validate_expression(context,normalized,false,false);
         }
     }
+    // The expression and all of its numerical leaves are immutable. Retain
+    // this successful obligation check only in this Runtime/precision Context;
+    // a failure, callback, changed expression or changed precision is not reused.
+    remember_valid_density_factors(context,original);
 }
 double norm_expression(Context& context,const Expr& original) {
     auto expression=resolve_ambient(original);

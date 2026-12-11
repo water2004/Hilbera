@@ -32,7 +32,7 @@ private:
 using ProductPtr = std::shared_ptr<const ProductView>;
 ProductPtr product_terms(const algebra::Expr&,const ProductPartition& partition = {});
 ProductPtr align_products(const ProductView&,const ProductPartition&);
-algebra::Expr product_expression(const ProductView&);
+algebra::Expr product_expression(const ProductView&, algebra::MathematicalProperties properties = {});
 algebra::Expr product_coefficient(const algebra::Expr&,const algebra::Expr&);
 algebra::Expr resident_products(Context&,const ProductView&);
 struct ProductInnerResult { Complex value; bool reliable; };

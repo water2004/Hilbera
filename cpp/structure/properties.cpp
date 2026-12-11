@@ -98,13 +98,6 @@ MathematicalProperties congruence(const Expr& node) {
 E all(const std::vector<MathematicalProperties>& parts,E MathematicalProperties::*field) {
     E result=E::proved;for(const auto& p:parts)result=conjunction(result,p.*field);return result;
 }
-void implications(MathematicalProperties& p) {
-    p.positive=std::max(p.positive,p.positive_definite);
-    p.hermitian=std::max(p.hermitian,p.positive);
-    p.positive=std::max(p.positive,p.projection);
-    p.hermitian=std::max(p.hermitian,p.projection);
-    p.isometry=std::max(p.isometry,p.unitary);
-}
 MathematicalProperties infer(const Expr& node) {
     MathematicalProperties p=node->facts;
     const auto& op=node->operation;
@@ -144,7 +137,11 @@ MathematicalProperties infer(const Expr& node) {
         if(dual(args[0],args[1]))p.hermitian=E::proved;
     } else if(op=="scale") {
         const auto child=expression_properties(args[1]);
-        try {
+        // A computed scalar deliberately has no exact coefficient certificate.
+        // Do not enter an exception-driven rational proof for every newly
+        // normalized product. This preserves the same unknown conclusion;
+        // numerical validation is attached by the operation that checked it.
+        if(args[0]->operation!="numeric_scalar")try {
             const auto coefficient=exact_constant(args[0]);
             if(!coefficient.imag) {
                 p.hermitian=child.hermitian;
@@ -194,24 +191,15 @@ MathematicalProperties infer(const Expr& node) {
             if(hermitian&&diagonal&&positive)p.positive_definite=E::proved;
         }
     }
-    p=merge_properties(p,node->facts);implications(p);return p;
+    return property_implications(merge_properties(p,node->facts));
 }
 }
 MathematicalProperties expression_properties(const Expr& expression) {
     if(!expression)return {};
     auto known=expression->property_proof.bits.load(std::memory_order_acquire);
-    E MathematicalProperties::*fields[]={&MathematicalProperties::hermitian,&MathematicalProperties::positive,
-        &MathematicalProperties::positive_definite,&MathematicalProperties::isometry,&MathematicalProperties::unitary,
-        &MathematicalProperties::projection,&MathematicalProperties::normalized};
-    MathematicalProperties result;
-    if(known) {
-        result.density=bool(known&1);
-        for(unsigned i=0;i<7;++i)result.*fields[i]=E((known>>(1+2*i))&3);
-        return result;
-    }
-    result=infer(expression);std::uint32_t bits=(1u<<31)|unsigned(result.density);
-    for(unsigned i=0;i<7;++i)bits|=unsigned(result.*fields[i])<<(1+2*i);
-    expression->property_proof.bits.store(bits,std::memory_order_release);
+    if(known)return properties_from_bits(known);
+    const auto result=infer(expression);
+    expression->property_proof.bits.store(property_bits(result),std::memory_order_release);
     return result;
 }
 MapProperties map_properties(const MapPtr& map) {

@@ -14,7 +14,9 @@ namespace hb::execution {
 using namespace algebra;
 
 struct OperationCache {
-    struct Validation { std::weak_ptr<const Expression> expression; bool pure; };
+    // Kinds distinguish full state validation from the narrower obligation
+    // that each declared input of a joint density is physical.
+    struct Validation { std::weak_ptr<const Expression> expression; std::uint64_t id; unsigned kind; };
     struct InstrumentPlan {
         std::weak_ptr<const Instrument> instrument;
         Space source;
@@ -35,19 +37,19 @@ bool changed_precision(const Context& context,const Expr& expression) {
         if(owner->runtime->fp32!=context.runtime->fp32)return true;
     return false;
 }
-void remember_validation(Context& context,const Expr& expression,bool pure) {
+void remember_validation(Context& context,const Expr& expression,unsigned kind) {
     if(expression->has_callback || expression->timed)return;
     auto& entries=cache(context).validated;
     entries.erase(std::remove_if(entries.begin(),entries.end(),[](const auto& item) {
         return item.expression.expired();
     }),entries.end());
-    entries.push_back({expression,pure});
+    entries.push_back({expression,expression->id,kind});
     while(entries.size()>128)entries.pop_front();
 }
-bool remembered_validation(Context& context,const Expr& expression,bool pure) {
+bool remembered_validation(Context& context,const Expr& expression,unsigned kind) {
     if(expression->has_callback || expression->timed)return false;
     for(const auto& item:cache(context).validated)
-        if(item.pure==pure && item.expression.lock()==expression)return true;
+        if(item.kind==kind && item.id==expression->id && item.expression.lock()==expression)return true;
     return false;
 }
 double sum_weights(const std::vector<double>& values) {
@@ -266,6 +268,14 @@ bool known_valid_state(Context& context,const Expr& expression,bool pure) {
 void remember_valid_state(Context& context,const Expr& expression,bool pure) {
     std::lock_guard lock(context.runtime->mutex);
     remember_validation(context,expression,pure);
+}
+bool known_valid_density_factors(Context& context,const Expr& expression) {
+    std::lock_guard lock(context.runtime->mutex);
+    return remembered_validation(context,expression,2);
+}
+void remember_valid_density_factors(Context& context,const Expr& expression) {
+    std::lock_guard lock(context.runtime->mutex);
+    remember_validation(context,expression,2);
 }
 void validate_expression(Context& context,const Expr& original,bool pure,bool positive) {
     const auto expression=resolve_ambient(original);

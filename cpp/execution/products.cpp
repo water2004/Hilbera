@@ -377,10 +377,13 @@ ProductPtr product_terms(const Expr& input,const ProductPartition& partition){
     product_cache().put(expr,partition,result);return result;
 }
 ProductPtr align_products(const ProductView& view,const ProductPartition& partition){try{return aligned(view.source,view.target,view.terms,partition);}catch(const Unfactored&){return {};}}
-Expr product_expression(const ProductView& view){
+Expr product_expression(const ProductView& view,MathematicalProperties properties){
     Expr result;
     for(const auto& row:view.terms){auto term=product(row.parts);if(row.coefficient!=one())term=make_expression("scale",{row.coefficient,term},term->source,term->target);result=result ? make_expression("add",{result,term},view.source,view.target) : term;}
     auto output=with_scope(result ? result : make_expression("zero",{},view.source,view.target));
+    // Attach the operation's evidence before publishing this immutable root.
+    // Later language wrapping must keep the same product/validation cache key.
+    output=with_properties(output,properties);
     product_cache().put(output,{},std::make_shared<ProductView>(view));
     return output;
 }
@@ -614,6 +617,12 @@ bool validate_products(Context& context,const ProductView& view,const Expr& orig
 
 namespace hb::execution {
 namespace {
+MathematicalProperties normalized_properties(bool pure) {
+    MathematicalProperties p;p.normalized=PropertyEvidence::validated;
+    if(pure)p.isometry=PropertyEvidence::validated;
+    else {p.density=true;p.positive=p.hermitian=PropertyEvidence::validated;}
+    return p;
+}
 struct LocalModel{
     Space space;
     std::vector<Expr> coherent,channels;
@@ -781,7 +790,7 @@ Expr local_sample(std::shared_ptr<Context> context,const Expr& state,bool pure,b
     const auto total=unit_weight(pure ? inner_products(*context,output,output,true) : trace_products(*context,output),
         std::min(.05,std::max(state_tolerance(view->target,runtime.fp32||storage_info(state).single_history),
             32*(options.rtol+std::sqrt(output.elements().convert_to<double>())*options.atol))),pure);
-    auto expression=product_expression(*scaled_products(output,pure ? 1/std::sqrt(total) : 1/total));
+    auto expression=product_expression(*scaled_products(output,pure ? 1/std::sqrt(total) : 1/total),normalized_properties(pure));
     remember_valid_state(*context,expression,pure);
     return expression;
 }
@@ -1299,7 +1308,7 @@ Expr ProductTrajectory::apply(const Expr& state,const EvolutionOptions& options,
         for(std::size_t k=0;k<terms[i].size();++k){std::lock_guard lock(runtime.mutex);auto data=retained(runtime,terms[i][k],selection->positions[k],plan.partition[k].numeric_dim(),1);local.push_back(context.buffer(data,Space::unit(),plan.partition[k],false,false,storage_info(state).single_history,data.support()));}
         rows.push_back({numeric_scalar(coefficients[i]),std::move(local)});
     }
-    auto output=product_expression({Space::unit(),state->target,partition,std::move(rows)});
+    auto output=product_expression({Space::unit(),state->target,partition,std::move(rows)},normalized_properties(true));
     remember_valid_state(context,output,true);
     return output;
 }
@@ -1373,7 +1382,7 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         const double size=std::sqrt(result.full_elements().convert_to<double>());
         const double tolerance=std::min(.05,std::max(state_budget,32*(options.rtol+size*options.atol)));
         const auto weight=unit_weight(density_output ? trace_products(*context,result) : inner_products(*context,result,result,true),tolerance,!density_output);
-        auto output=product_expression(*scaled_products(result,density_output ? 1/weight : 1/std::sqrt(weight)));
+        auto output=product_expression(*scaled_products(result,density_output ? 1/weight : 1/std::sqrt(weight)),normalized_properties(!density_output));
         remember_valid_state(*context,output,!density_output);
         return output;
     }

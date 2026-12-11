@@ -46,4 +46,27 @@ inline MathematicalProperties merge_properties(MathematicalProperties a,const Ma
     return a;
 }
 
+// A metadata-only refinement does not change endpoints, coefficients or
+// children. Its cached conclusions can therefore be joined with the added
+// evidence instead of traversing and proving the immutable DAG again.
+inline MathematicalProperties property_implications(MathematicalProperties p) {
+    p.positive=std::max(p.positive,p.positive_definite);
+    p.positive=std::max(p.positive,p.projection);
+    p.hermitian=std::max(p.hermitian,p.positive);
+    p.isometry=std::max(p.isometry,p.unitary);
+    return p;
+}
+inline std::uint32_t property_bits(const MathematicalProperties& p) {
+    return (1u<<31) | unsigned(p.density) | (unsigned(p.hermitian)<<1)
+        | (unsigned(p.positive)<<3) | (unsigned(p.positive_definite)<<5)
+        | (unsigned(p.isometry)<<7) | (unsigned(p.unitary)<<9)
+        | (unsigned(p.projection)<<11) | (unsigned(p.normalized)<<13);
+}
+inline MathematicalProperties properties_from_bits(std::uint32_t bits) {
+    return {bool(bits&1),PropertyEvidence((bits>>1)&3),PropertyEvidence((bits>>3)&3),
+        PropertyEvidence((bits>>5)&3),PropertyEvidence((bits>>7)&3),
+        PropertyEvidence((bits>>9)&3),PropertyEvidence((bits>>11)&3),
+        PropertyEvidence((bits>>13)&3)};
+}
+
 } // namespace hb::algebra

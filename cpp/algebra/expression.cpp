@@ -138,9 +138,13 @@ Expr with_scope(const Expr& expr) {
     return out;
 }
 Expr with_properties(const Expr& expr, MathematicalProperties properties) {
+    const auto facts = merge_properties(expr->facts,properties);
+    if(property_bits(facts)==property_bits(expr->facts))return expr;
     auto out = std::make_shared<Expression>(*expr);
-    out->facts = merge_properties(out->facts,properties);
-    out->property_proof.reset();
+    out->facts = facts;
+    const auto known=out->property_proof.bits.load(std::memory_order_acquire);
+    if(known)out->property_proof.bits.store(property_bits(property_implications(
+        merge_properties(properties_from_bits(known),facts))),std::memory_order_release);
     out->id = next_node.fetch_add(1, std::memory_order_relaxed);
     return out;
 }
