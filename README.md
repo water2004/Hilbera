@@ -8,6 +8,8 @@ Hilbera describes finite-dimensional quantum systems with states, operators, gen
 
 [Shared mathematical structures (中文)](docs/systematic-structure-study.cn.md) · [Numerical core study (中文)](docs/numerical-core-study.cn.md) · [Measured performance](docs/performance.md)
 
+[Exact low rank (中文)](docs/exact-low-rank-study.cn.md) · [Advanced numerics (中文)](docs/advanced-numerics-study.cn.md) · [Runnable example](examples/advanced_numerics.py)
+
 ## Install and configure
 
 The CPU wheels for Windows and manylinux x86-64 include LP64 OpenBLAS and
@@ -241,9 +243,19 @@ the caller's responsibility; close numerical eigenvalues are not merged into an
 exact degeneracy. `eig()` returns complex values ordered by real then imaginary
 part, with normalized right eigenvectors. They need not be orthogonal or linearly
 independent for nonnormal or defective matrices. A small backward residual is
-not a forward-error guarantee for a poorly conditioned eigenproblem. Full
-spectra are supported; there is no partial-spectrum or generalized-eigenproblem
-interface, and large opaque dense problems can exceed the preparation budget.
+not a forward-error guarantee for a poorly conditioned eigenproblem.
+
+Use `hb.eigh(H, k=4, which="lowest")` for the four lowest Hermitian eigenpairs,
+or `which="highest"` for the highest; either result is sorted in ascending order.
+Omitting `k` preserves the complete-spectrum call. Native sparse subspaces check
+the true residual, orthogonality and a full-domain numerical count before
+accepting global extrema. Independent tensor sums generate only needed state
+combinations. A boundary degeneracy returns an orthonormal subset of the requested
+size, not its entire eigenspace. Unconverged requests fail instead of returning
+unmarked partial results. Interior targets, non-Hermitian partial spectra and
+generalized eigenproblems remain unsupported; dense fallbacks have finite budgets.
+See [the advanced numerics study](docs/advanced-numerics-study.cn.md) for accuracy
+semantics and the supported global-count checks.
 
 ## Independent decay channels
 
@@ -408,7 +420,7 @@ accepted_weight = hb.trace(accepted).real  # 0.2; the input weight is retained
 
 Here retry is one quarter of a unitary channel, so its series converges on the
 complete operator space. Native `solve` selects shared local tensor factors,
-sparse blocks including one-way coupling, complete sparse LU, certified
+sparse blocks including one-way coupling, proved Sylvester equations, complete sparse LU, certified
 matrix-free iteration, or a bounded dense factorization, reusing preparations.
 CPU dense and sparse factors include numerical conditioning and residual checks;
 an exact symbolic inverse proof is not required for general direct solving.
@@ -424,7 +436,8 @@ have a factored inverse.
 FP32 and `atol=0`, so small branch weights are not hidden by a default absolute
 tolerance. These controls concern numerical residual and iteration checks.
 Retained product sums check the complete original-map residual in the Frobenius
-norm, including all cross terms; array paths use maximum-magnitude residuals.
+norm, including all cross terms. The Sylvester path also checks the original
+equation in Frobenius norm; general array paths use maximum-magnitude residuals.
 Residual, solution error and remaining retry probability are different quantities;
 conditioning or a proved contraction bound is needed to relate them. `solve`
 does not normalize its result or generally assert positivity. When a positive

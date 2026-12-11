@@ -49,6 +49,13 @@ exports host coordinates and `scalar_value` evaluates scalars. Numerical
 coordinate compression is private; no public OperatorSpace or layout parameter
 is required or accepted.
 
+The same `operator_map` constructor also accepts `left=A, right=B` for the
+mathematical action `X -> A X B`. Either omitted factor is the identity; the
+written right factor is not implicitly adjointed. This represents a general
+bilateral map through the existing Native map DAG, including genuine rectangular
+Hilbert endpoints. It is not a solver or storage selection. Ordinary map algebra
+can now express Sylvester and Lyapunov equations without expanding coordinates.
+
 `coherent(H) + dissipator(L)` builds a generator. `evolve` returns an ensemble
 endpoint, `sample_evolution` returns one sampled endpoint, and `evolution_map`
 retains the full linear operator action and branch weights. Symbolic absolute
@@ -75,7 +82,7 @@ objects, a device, or a solver. Foreign callback owners are binding adapters.
 | `cpp/algebra/time.*`, `properties.hpp` | Native piecewise branches and property evidence on the same immutable mathematical nodes | Scalar interval tuples and existing typed views |
 | `cpp/algebra/models.*` | Dynamics, ordered channels, finite intervals, OperatorMap algebra, Instrument amplitude groups | Parameter conversion, arbitrary hashable outcome labels, external Backend selection |
 | `cpp/structure/` | Conservative relations, exact coefficient proofs, local drift cancellation, reachable coordinates and tensor factorization | Read-only internal diagnostics and explicit coordinate export |
-| `cpp/execution/coordinates.*`, `products.*` | Full/compact arrays, exact finite product sums, Gram contractions, representation fallback | Import/export and thin internal protocol views |
+| `cpp/execution/coordinates.*`, `products.*`, `contractions.*` | Full/compact arrays, exact finite product sums and outer-factor contractions, representation fallback | Import/export and thin internal protocol views |
 | `cpp/execution/context.*`, `model_plan.*`, `density_plan.*` | Native preparation, shared actions, automatic execution choice, bounded Runtime-dependent caches | Backend/device/precision selection |
 | `cpp/execution/maps.*`, `operations.*`, `evolution.cpp` | Ordinary map application/solve, state validation, measurement, partial trace, deterministic and sampled entry points | Python callbacks, RNG adapters, labels, external solver adapters |
 | `cpp/execution/state_operations.cpp`, `spectral.*` | Scale-balanced state reductions and eigenplans retaining physical state structure | `norm`, `normalize`, `eig`, `eigh` |
@@ -514,6 +521,85 @@ checks and storage/condition diagnostics. The CPU provider uses the existing
 Eigen and LP64 BLAS/LAPACK dependencies; no new numerical-library dependency
 or public solver manager is introduced. Matrix-free and propagation policies
 remain in shared execution/propagation code.
+
+## Exact outer factors and shared contractions
+
+`structure/outer_products.*` proves `X = sum c_i u_i v_i†` on the original
+rectangular endpoints. `OuterView` references existing expression nodes; it is
+neither a second state class nor a new numerical owner. Products, sums, adjoints,
+composition and common left/right factors share this proof. The term count is
+an upper bound on matrix rank, not a Schmidt rank or a numerical rank estimate.
+Identical expression factors can merge and exact coefficient cancellation can
+remove terms; no numerical singular value is silently discarded.
+
+`execution/contractions.*` evaluates trace and Hilbert--Schmidt products through
+vector dots or bounded batched Gram GEMMs on the selected Runtime. ProductView
+uses these contractions inside each local factor, retaining every cross term
+of a finite product sum. Scale-balanced state operations, complete solve
+residuals, normalization, Kraus branches, partial trace and suitable coherent
+propagation consume the same capability. Dense/low-rank mixed contractions use
+the ordinary operator action on vectors. A general Lindblad action can grow
+rank; it retains the existing density execution when no exact factor rule applies.
+
+Compensated sums carry numerical rounding allowances. CPU widened scalar dot
+and storage-precision Gram GEMM have different error estimates. Cancellation
+that cannot be resolved uses the existing exact coordinate recovery or bounded
+full-coordinate fallback, then fails if validation remains inconclusive. These
+are numerical checks, not proofs of zero. An entangled pure state's partial
+trace generates the actual outer sum over discarded coordinates; it is not
+declared rank one. Shared resident column views retain and are charged for their
+complete backing allocation, once per owner even when only its first column is
+returned. The outer proof cache excludes opaque resident ownership
+and is bounded by 256 weak roots, 16 MiB estimated storage and 16384 references.
+
+## Schur equations and partial Hermitian spectra
+
+`structure/bilateral.cpp` proves complete bilateral sums from the existing map
+DAG, including Kraus cross terms, noncommuting composition and local extension.
+Only a complete sum with an identity on at least one side of every surviving
+term yields `AX+XB`. A shared exact expression comparison and exact coefficients
+perform cancellation; dimension equality or the support of one RHS does not
+establish the equation. The proof is scoped to the immutable bound map.
+
+CPU Runtime provides reusable `SchurDecomposition` and `SylvesterFactorization`
+through optional capabilities. LP64 complex GEES handles both real and complex
+FP32/FP64 inputs, verifies `AQ-QT` and `Q†Q-I`, and does not require diagonalizable
+matrices. The Sylvester provider shares those Schur objects, uses TRSYL with
+explicit scale recovery, estimates conditioning of the full inverse/adjoint
+inverse through LACN2, and refines against original coefficients. Perturbed
+singular TRSYL equations are rejected. Numerical factors are charged to the
+existing map cache, and public solve still checks the original staged action
+in Frobenius norm for every RHS. Low-rank right sides do not imply low-rank
+solutions. Runtime supports rectangular unknowns; public OperatorMap still uses
+End(H), so a public rectangular-Hom equation is not introduced here.
+
+`eigh(..., k=..., which=...)` describes the requested mathematical spectrum.
+Omitting k preserves complete-spectrum behavior. Shared two-pass orthogonalization
+and balanced norms in `runtime/orthogonalization.hpp` serve partial Hermitian
+subspaces and the existing Arnoldi exponential action. Thick restart, independent
+probe directions, true residuals and orthogonality checks remain algorithm-specific.
+Probes use a private deterministic stream, never the quantum trajectory RNG.
+
+Sparse global extrema additionally require numerical full-domain inertia checks.
+An Eigen LDL candidate is independently validated through its full congruence
+residual and an inverse perturbation bound; an unsupported or unstable candidate
+is declined. Ritz convergence alone never certifies global ordering. Existing
+SparseLU may accelerate the search through an inverse shift outside Gershgorin
+bounds. Dense/high-count problems retain complete local decomposition. Exact
+reducing blocks use conservative bounds to avoid unnecessary decompositions;
+independent tensor sums generate only needed combinations. Centered local energy
+shifts and full structured residuals protect joint accuracy under cancellation.
+Interior targets and general non-Hermitian partial spectra remain unsupported.
+
+The new capabilities have default unsupported Runtime methods. CUDA never
+silently downloads to the CPU provider; actual Windows and CUDA validation is
+outside this Linux CPU study. Schur is used for structured equations. A generic
+Schur exponential wrapper did not justify replacing the existing propagation
+paths and remains a research comparison, not a production selector. No JIT is involved.
+
+Detailed definitions, operation boundaries, performance and research decisions
+are in [exact low rank](exact-low-rank-study.cn.md) and
+[advanced numerics](advanced-numerics-study.cn.md).
 
 The complete capability atlases, mathematical conditions, source references,
 measured tradeoffs and deferred directions are in

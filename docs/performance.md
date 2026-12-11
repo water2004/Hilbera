@@ -1,5 +1,182 @@
 # Native performance
 
+## Exact low rank and advanced numerics: actual 0d82d96 baseline
+
+The current implementation and support boundaries are documented in
+[exact outer contractions](exact-low-rank-study.cn.md) and
+[advanced numerical algorithms](advanced-numerics-study.cn.md). This section
+supersedes older capability limits below, without rewriting their historical
+measurements. The unmerged development branch is `refactor/math-completeness`;
+final numerical source is `2be6f4a`, including partial spectra at `51fbc00`.
+No CI, CUDA build, tag, release, JIT or merge to main was performed.
+
+Measurements used Linux, AMD EPYC 9V74, CPU 8, one Runtime thread and one LP64
+OpenBLAS thread. The true baseline is `0d82d96`, not the older pre-spectator
+implementation. The final extension SHA256 is
+`933c9eb2b7fdafe2591a75f9d61815116498e4cb644bc213de734ee6089666db`;
+the baseline is
+`834f7032dd637671dc097e4dc6c23411530ff8819b8dc2e9d65c25ce19646f49`.
+Partial-spectrum timing used the earlier integrated binary
+`9efcb834581d0b62fac70730c78b6a90cf75df0a04717591170398a647cfb51d` with the same
+partial-spectrum implementation; final integration changed outer-sum cost
+selection and passed the full suite again. Provider-level and whole-operation
+measurements below have different scopes and must not be conflated.
+
+### Complete structured solve: local density combinations removed
+
+The 3×B equation and independent reference are defined in the low-rank study.
+Every solve still checks the original complete equation, including all product
+cross terms. The principal 3×128 results use two alternating fresh-process pairs;
+each warm value is the median of 15 calls, then the median across processes.
+
+| Precision | First call, old → new (ms) | Warm solve, old → new (ms) | Warm speedup | New independent relative residual |
+|---|---:|---:|---:|---:|
+| FP64 | 2.6864 → 0.9224 | 1.4410 → 0.2280 | 6.32× | 1.95e-16 |
+| FP32 | 2.2513 → 1.0077 | 1.2846 → 0.2353 | 5.46× | 2.25e-7 |
+
+Warm local B×B density combinations fell from **10 to zero**. Both versions
+already avoided the full 384×384 matrix. FP64 returned payload remains 4240 B,
+and numerical map-cache occupancy remains 6628 B: the change removes temporary
+validation matrices rather than caching them or changing the returned state.
+Peak process RSS at B=128 is 56.04→56.53 MiB, so there is no measured peak-memory
+benefit at this small size. At B=512, RSS is 82.35→56.89 MiB and warm solve
+30.4576→0.2472 ms in the independent scale scan.
+
+![Whole structured solve: dimension, memory and errors](figures/exact-low-rank-dimensions.png)
+
+At B=128 with 16 outer terms, the warm solve changes from 17.9358 to 1.7197 ms;
+at 64 terms it changes from 85.0812 to 18.8864 ms. There are zero B×B combinations
+throughout the final scan, but Gram cross work still grows quadratically with
+the number of terms. The new cost comparison includes r outer constructions
+and r−1 matrix additions in the alternative dense path. It does not truncate
+terms, replace full residuals with local checks or promise an arbitrary-r win.
+Scalar dots, packed Gram arrays and small active matrices still allocate.
+
+![Term count, matrix combinations and retained payload](figures/exact-low-rank-terms.png)
+
+### Dense LU warm-call work
+
+Repeated reductions were reduced without removing scale handling, conditioning,
+original-coefficient residuals or refinement. Measurements are paired fresh
+processes; see the advanced study for ranges and FP32 cases.
+
+| Complex FP64 coefficient / RHS columns | Warm solve, baseline → current (ms) | Reduction |
+|---|---:|---:|
+| 64 / 16 | 0.074823 → 0.061163 | 18.3% |
+| 256 / 16 | 0.750626 → 0.637966 | 15.0% |
+| 1024 / 16 | 9.329990 → 9.013761 | 3.4% |
+
+The 256 case retains the same 2,098,288 B factor, the same reciprocal condition
+estimate 0.0244911, and approximately 5.02e-16 relative solution error. FP32
+256×16 gains are small with overlapping timing ranges. This does not restore
+the historically cheaper path that omitted the current checks.
+
+![Dense LU retained checks and warm work](figures/advanced-numerics-dense.png)
+
+### Sylvester: factor kernel versus the complete public operation
+
+CPU GEES/TRSYL now solves a proved `AX+XB=C` through the ordinary `solve()`.
+The numerical provider reuses Schur factors, estimates the condition of the
+complete inverse, handles TRSYL scaling and refines the original equation.
+It never assembles the n²×n² coefficient solely for this structure.
+
+The following compares two providers in the same implementation, with the same
+FP64 equation and one matrix RHS. It is not an old/new whole-API benchmark.
+
+| A/B dimension | Preparation: expanded LU → Schur (ms) | Warm solve: expanded LU → Schur (ms) |
+|---|---:|---:|
+| 4 | 0.109 → 0.194 | 0.001553 → 0.004096 |
+| 8 | 0.269 → 0.365 | 0.007422 → 0.008863 |
+| 16 | 2.261 → 0.661 | 0.085169 → 0.035594 |
+| 32 | 77.796 → 2.130 | 2.067 → 0.168 |
+
+At n=32, expanded LU retains 33,558,640 B plus a separate 16,777,216 B coefficient;
+the measured Schur factor held 98,704 B. Final full-owner metadata adds 48 B,
+verified as **98,752 B** in the final build, without changing numerical arrays.
+For 16 matrix RHS at n=32, warm solve is 8.729→3.505 ms. Small factors can be
+slower, and the current implementation transforms each matrix RHS separately.
+
+![Structured equation preparation, warm cost, payload and error](figures/advanced-numerics-sylvester.png)
+
+A separate whole-public-operation comparison expresses the same equation with
+Kraus polarization identities supported by the baseline. This exercises generic
+proof recognition and original staged residuals, rather than using only the new
+bilateral constructor. One fresh process per point, 11 warm repetitions:
+
+| FP64 A/B dimension | First public solve, old → new (ms) | Warm public solve, old → new (ms) |
+|---|---:|---:|
+| 8 | 11.973 → 6.905 | 0.0634 → 0.0759 |
+| 16 | 118.425 → 49.651 | 0.1585 → 0.2083 |
+| 24 | 505.956 → 163.618 | 0.5063 → 0.2262 |
+
+The n=8 and n=16 public warm regressions are real observations. Native property
+preparation, staged action and full residual work are not equivalent to raw
+TRSYL cost. Final map caches hold one Sylvester factor and zero expanded map
+matrices, with original-equation relative residuals below 3e-15 in these FP64
+cases. A new constructor is not required for existing equivalent DAGs to benefit.
+
+### Partial Hermitian spectra: same request, fewer computed/returned pairs
+
+The task is to obtain four lowest eigenpairs. Baseline computes the full spectrum
+then the caller selects four; new code calls `eigh(..., k=4)`. This compares the
+same mathematical need, not identical complete-spectrum outputs. Sparse 384
+and tensor cases use two alternating fresh-process pairs; other points are
+single-process scale/boundary studies. Warm calls include cache lookup and Ket
+wrapping, not repeated eigensolving.
+
+| FP64 problem | First, baseline → partial (ms) | Warm, baseline → partial (ms) | Retained numerical payload, old → new (B) |
+|---|---:|---:|---:|
+| Sparse chain, n=384 | 56.473 → 10.686 | 0.43476 → 0.00854 | 2,359,296 → 24,576 |
+| Sparse chain, n=768 | 448.584 → 11.812 | 1.00562 → 0.00682 | 9,437,184 → 49,152 |
+| Independent 16×17×18 tensor sum | 45.317 → 1.039 | 47.69954 → 0.03941 | 13,904 → 13,904 |
+| Dense fallback, n=192 | 12.310 → 22.314 | 0.18574 → 0.00744 | 589,824 → 589,824 |
+
+The tensor result preserves shared local bases: its numerical payload does not
+shrink, but only four joint state objects are generated instead of 4896. The
+dense fallback first call is 1.81× slower; its cached result is cheaper because
+it wraps four states. Sparse n=384 peak RSS is 62.28→52.17 MiB and new maximum
+true eigen-residual 1.49e-15. For n=768 these are 96.72→52.97 MiB and 2.79e-14.
+Full-domain numerical inertia acceptance accompanies Ritz convergence; opaque
+matvec-only, interior and general non-Hermitian partial problems remain outside
+this implementation's supported certificate domain.
+
+![Partial-spectrum first, warm, memory, scaling and error comparisons](figures/advanced-numerics-partial-spectrum.png)
+
+### Measured alternatives that were not made default
+
+Applying a generic exponential to a Schur triangle does not by itself optimize
+matrix functions. In the measured families, a few 10–20% recomputation gains do
+not offset preparation consistently; a fixed-time cached propagator is faster
+than three Schur-basis matrix products. The FP32 stiff 64-dimensional case has
+relative error 1.54e-5 for direct exponential versus 3.67e-5 for the wrapper.
+The established dense exponential, Taylor, Chebyshev, Arnoldi and spectral
+selectors therefore remain intact.
+
+![Schur propagation boundary](figures/advanced-numerics-schur.png)
+
+The time-dependent study uses noncommuting chirp and Gaussian drives, real
+absolute time, existing Runtime LU, and an independent high-accuracy Radau
+reference. TR-BDF2/frozen-factor variants are research controllers outside the
+library, not another shipped evolution engine. At n=16 and stiffness 1e6,
+native DOPRI is 3.353 s (error 3.13e-9), a fresh-factor prototype 2.894 s
+(8.13e-9), and budgeted frozen-factor correction 2.524 s (8.13e-9). At lower
+stiffness the prototype loses. A fixed stage-error policy performed worse and
+was corrected by tying stage solve errors to the integration budget. Production
+adoption still requires native adaptivity, dense output, jump-event localization
+and the existing probability/positivity contracts; stability alone is not CP.
+
+![Stiff time-dependent study](figures/advanced-numerics-stiff.png)
+
+### Validation and delivery boundaries
+
+Final local suite: **901 passed, 120 skipped**. The new
+[`examples/advanced_numerics.py`](../examples/advanced_numerics.py) runs and checks
+mixture purity, automatic Sylvester inversion and four low energies. Windows
+and CUDA behavior was not validated on hardware. LP64 and nanobind ABI3 remain;
+no new numerical library dependency was added. The advanced study records why
+general QR/SVD factor objects, new CG/MINRES/ILUT policies, SuperLU/PARDISO,
+interior spectra and production implicit propagation remain future work.
+
 ## Systematic structure and numerical core: actual 89c65fa baseline
 
 The current capability atlases are in [shared mathematical structures](systematic-structure-study.cn.md)

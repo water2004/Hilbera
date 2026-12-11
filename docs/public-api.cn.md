@@ -4,7 +4,8 @@ Hilbera 用具有独立身份的物理空间、线性映射、生成元和测量
 数学对象由 Native 核心持有，数值计算自动准备。公共导出集中于 `hilbera.__all__`，普通演化
 自动选择有效坐标，不提供公共布局对象或优化开关。当前六项通用数学能力见
 [数学完整性研究](mathematical-completeness-study.cn.md)，最新共享结构与数值能力见
-[系统性结构研究](systematic-structure-study.cn.md)和[数值核心研究](numerical-core-study.cn.md)，核心所有权见
+[系统性结构研究](systematic-structure-study.cn.md)、[数值核心研究](numerical-core-study.cn.md)、
+[精确外积与收缩](exact-low-rank-study.cn.md)和[高级数值研究](advanced-numerics-study.cn.md)，核心所有权见
 [完整 Native 核心研究](native-core-study.cn.md)。更早的公共接口迁移见
 [旧手动布局接口迁移](#旧手动布局接口迁移)，此前的数学依据和测量保留在
 [统一结构化执行研究](structured-execution-study.cn.md)。空间表示
@@ -221,6 +222,7 @@ A 扇区投影；整体算符取零次幂得到 `identity(S)`。
 | `ket(entries, space=H, basis=None)` | 导入 `(n,)` 或 `(n,1)` 幅度，保留范数 |
 | `operator(entries, source=H, target=K, source_basis=None, target_basis=None)` | 导入矩形密集或稀疏坐标；省略 K 使用 H |
 | `operator_map(entries, source=H, target=K)` | 导入完整列堆叠超算符坐标，形状为 `(K.dim**2, H.dim**2)` |
+| `operator_map(left=A, right=B, source=None, target=None)` | 构造双边线性作用 `X -> A @ X @ B`；省略的一侧为恒等作用 |
 | `matrix(psi/bra/X)` | 导出独立二维 NumPy 数组，行对应输出、列对应输入 |
 | `matrix(E)` | 导出完整定义域上的 OperatorMap 矩阵，与先前输入支撑无关 |
 | `scalar_value(z, time=...)` | 返回 Python complex，支持普通有限数值和 Scalar |
@@ -270,7 +272,7 @@ H_rot = H - 2.0*Q
 
 | 调用 | 返回 |
 | --- | --- |
-| `eigh(H, *, space=None, backend=None, device=None, precision=None)` | `(values, states)`；values 为升序实数元组，states 为对应归一化 Ket 元组 |
+| `eigh(H, *, k=None, which="lowest", rtol=None, atol=0., space=None, backend=None, device=None, precision=None)` | `(values, states)`；values 为升序实数元组，states 为对应归一化 Ket 元组 |
 | `eig(H, *, space=None, backend=None, device=None, precision=None)` | `(values, states)`；values 为按实部、虚部排序的复数元组，states 为对应归一化右本征 Ket 元组 |
 
 输入必须是 Operator，并在真实物理空间上构成自映射。有明确端点时直接计算；
@@ -290,11 +292,45 @@ H_rot = H - 2.0*Q
 
 独立张量和复用局域谱，严格支撑证明得到的不变分块分别分解；本征 Ket 保留
 乘积结构、局域关联或紧凑坐标，并可直接进入后续代数、`joint`、测量及演化。
-一般相互作用算符在无法证明这些结构时采用稠密数值分解。当前返回完整谱，不提供
-部分谱、广义本征问题或 Schur 接口。完整返回对象数仍随 Hilbert 维数增长。
+省略 `k` 仍返回完整谱，完整返回对象数随 Hilbert 维数增长。一般相互作用算符在
+无法证明更小结构时采用稠密数值分解。`eig` 仍只提供完整一般谱，没有新增广义
+本征问题或公开 Schur 接口。
 稠密回退的一份矩阵限 256 MiB，分解工作区另计；不能证明更小问题且超出预算时
 明确报错。CPU 支持 FP32/FP64；CUDA 依赖相应 cuSOLVER 能力，不支持时明确拒绝，
 不隐式下载到 CPU 代算。该轮 Linux CPU 验证没有 CUDA 实机结论。
+
+### 部分厄米谱
+
+```python
+energies, states = hb.eigh(H, k=4, which="lowest", rtol=1e-10, atol=0)
+upper_energies, upper_states = hb.eigh(H, k=3, which="highest")
+```
+
+`k` 是本征对数量，必须为正整数且不超过实际空间维数；`which` 选择最低端或
+最高端，返回值始终升序。`k=None` 时不接受 `which="highest"`、显式 `rtol`
+或非零 `atol`，避免把部分谱误差参数解释成原完整谱调用的参数。
+
+每个归一化本征向量的部分谱验收为
+
+\[
+\|H\psi-E\psi\|_2\leq\mathrm{atol}+\mathrm{rtol}\|H\|_1
+\]
+
+默认 `rtol` 为 FP64 的 `64*eps`、FP32 的 `8*eps`，默认 `atol=0`。
+局域恒等能量偏移会先中心化；独立张量和再对完整作用和全部交叉项验收，不能
+因为分别解了局域问题就忽略联合误差。过严的容差可以明确失败。
+
+CPU 的一般稀疏部分谱使用重启厄米子空间、再正交化、原始作用残差与全域本征值
+计数验证；适合时由现有 SparseLU 提供谱界外的移位逆作用。没有计数依据的几个
+Ritz 值不会作为全局最低本征值返回。独立张量和只组合需要的局域本征态，严格
+不变分块用谱界排除不会进入所求范围的块。小问题、高密度问题或请求比例较大时
+仍可采用完整局域分解，然后选取所需结果。
+
+若请求边界穿过简并簇，只取补足 k 个结果所需的正交子集，不保证包含该简并能级的
+全部重数。迭代未收敛或计数验证不成立时报错，不返回一个未标明的部分成功结果。
+计数属于数值验证，不是符号谱证明；一般非正规谱对扰动的敏感性也不能由一个
+小残差排除。当前不提供内部目标、一般非厄米部分谱、广义本征问题或缺乏全域
+依据的任意矩阵无关极值谱。CUDA 未提供新稀疏惯性验证能力时明确拒绝该路径。
 
 ## 自动有效演化空间
 
@@ -470,6 +506,31 @@ Ket 或 DensityOperator，不提供空系统动力学入口。
 
 ### 结构化线性方程
 
+双边作用可直接表达 Sylvester 和 Lyapunov 方程：
+
+```python
+# A、B、C 是在同一实际物理空间上的普通算符
+equation = hb.operator_map(left=A) + hb.operator_map(right=B)
+X = hb.solve(equation, C, rtol=1e-10, atol=0)  # A @ X + X @ B == C
+lyapunov = hb.operator_map(left=A) + hb.operator_map(right=hb.dag(A))
+Y = hb.solve(lyapunov, C)                      # A @ Y + Y @ dag(A) == C
+```
+
+`right=B` 表示直接右乘 B，不隐含伴随。一般 `operator_map(left=A, right=B)`
+也可作用于矩形 A/B：若输入为 End(H)、输出为 End(K)，A 的端点是 H→K，B
+的端点是 K→H。系数映射的端点必须在数学上相容，不能用维数相等替代物理身份。
+它不能与坐标 `entries` 同时提供。一般双边映射不自动具有完全正性。
+
+Native 分析共享加法、复数倍、复合、局域扩展和 Kraus 展开的双边作用证明；仅当
+完整方程确实等于 `AX+XB` 时，`solve` 才自动使用 CPU 的 Schur/TRSYL 路径。
+不构造 n⁴ 个 Kronecker 系数，原方程仍按完整 Frobenius 残差验收。谱相交、数值
+奇异、无法可靠恢复 TRSYL 缩放或容差不满足时明确报错，不用一个 RHS 的收敛
+推断全域可逆。分解缓存与原有映射缓存共用生命周期和字节预算。
+
+公共 `OperatorMap` 仍连接 End(H) 与 End(K)；上述 `solve` 解的是方形密度/算符
+未知量。底层数值原语支持 m×n 的 Sylvester 未知量，但本轮没有增加公共 Hom(H,K)
+上的矩形未知量接口。低秩 C 不保证 X 同秩，常规 Sylvester 解保留一般矩阵。
+
 ```python
 retry_channel = hb.kraus_map(Xa, source=A & B, target=A & B)
 R = .25 * retry_channel
@@ -513,7 +574,8 @@ CPU 还支持一般不可约稀疏块的 CSC/SparseLU 分解、条件估计和�
 
 保留有限乘积和的解通过完整原映射残差的 Frobenius 范数验收
 `||B-L(X)||F <= atol + rtol*||B||F`，包含 Gram 交叉项。该路径不只检查局域因子。
-数组路径继续采用最大模残差；数值分解的多右端检查逐列进行。两种表示的原作用
+Sylvester 路径也验收原方程的 Frobenius 残差；其他一般数组路径继续采用最大模
+残差。数值分解的多右端检查逐列进行。两种表示的原作用
 残差度量不同。相消不可靠时，结构
 范数的直接坐标回退限制为 8 MiB，无法在预算内判断则明确失败，不无条件展开联合态。
 这些仍是残差条件，不是一般前向误差保证。细节、实测规模与支持边界见
