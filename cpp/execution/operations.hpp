@@ -29,6 +29,11 @@ struct DensityDiagnostics {
 DensityDiagnostics density_diagnostics(Context&, const algebra::Expr&);
 Complex trace_expression(Context&, const algebra::Expr&, const algebra::Space& space = {});
 double norm_expression(Context&, const algebra::Expr&);
+// Internal Hilbert-Schmidt reduction, including all product-sum Gram terms.
+// The logarithm avoids overflow/underflow; numerical zero returns -infinity.
+// An unresolved cancellation may materialize at most fallback_bytes of joint
+// coefficients, and otherwise reports failure. This does not prove exact zero.
+double log_frobenius_norm(Context&, const algebra::Expr&, std::size_t fallback_bytes = 8u << 20);
 algebra::Expr normalize_expression(Context&, const algebra::Expr&);
 Complex expectation_expression(Context&, const algebra::Expr& state, const algebra::Expr& operation,
                                bool pure, bool positive = false);

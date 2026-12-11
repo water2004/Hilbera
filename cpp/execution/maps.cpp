@@ -97,24 +97,56 @@ Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false,const Sol
         expanded->requires_adapter=child.requires_adapter;
         local=expanded.get();
     }
-    // Retained product terms have no joint buffer to check. Verify each
-    // active local equation against its original map, also when its small
-    // inverse uses the ordinary dense Runtime path.
+    // Solve every active full-domain problem, then check the combined original
+    // equation. Individual factor residuals do not control a cancelling sum.
+    // Suppress only redundant original-action checks inside those solves;
+    // their complete-domain factorization/rank/condition checks are unchanged.
     auto local_options=options;
     if(inverse) {
         local_options.rtol=options.rtol.value_or(plan.output->runtime->fp32?3e-5:1e-9);
         local_options.atol=options.atol.value_or(0.);
+        local_options.verify_original=false;
     }
-    std::unordered_map<std::uint64_t,Expr> memo;std::vector<ProductTerm> rows;
+    const bool verify=inverse && options.verify_original;
+    std::unordered_map<std::uint64_t,Expr> memo,residual_memo;
+    std::vector<ProductTerm> rows,residual_rows;
     for(const auto& row:view->terms) {
         auto found=memo.find(row.parts[0]->id);
         if(found==memo.end()) found=memo.emplace(row.parts[0]->id,inverse?local->solve(row.parts[0],local_options):local->apply(row.parts[0])).first;
+        if(verify) {
+            auto defect=residual_memo.find(row.parts[0]->id);
+            if(defect==residual_memo.end()) {
+                // Subtract the local numerical arrays before forming Gram
+                // products. Subtracting two nearly equal global norms would
+                // lose the small residual that the check is meant to measure.
+                auto applied=local->apply(found->second);
+                const auto left=plan.output->resident(row.parts[0]);
+                const auto right=plan.output->resident(applied);
+                auto difference=linear(*plan.output->runtime,{left,right},{1.,-1.});
+                defect=residual_memo.emplace(row.parts[0]->id,plan.output->buffer(difference,
+                    row.parts[0]->source,row.parts[0]->target)).first;
+            }
+            auto residual_parts=row.parts;residual_parts[0]=defect->second;
+            residual_rows.push_back({row.coefficient,std::move(residual_parts)});
+        }
         auto parts=row.parts;auto coefficient=row.coefficient;
         if(local->map->target.is_unit()){
             coefficient=product_coefficient(coefficient,found->second);
             parts.erase(parts.begin());
         }else parts[0]=found->second;
         rows.push_back({std::move(coefficient),std::move(parts)});
+    }
+    if(verify) {
+        const auto residual=product_expression({view->source,view->target,view->groups,std::move(residual_rows)});
+        const auto error=log_frobenius_norm(*plan.output,residual);
+        const auto scale=log_frobenius_norm(*plan.output,state);
+        const auto rtol=*local_options.rtol,atol=*local_options.atol;
+        const auto absolute=atol>0 ? std::log(atol) : -std::numeric_limits<double>::infinity();
+        const auto relative=rtol>0 ? std::log(rtol)+scale : -std::numeric_limits<double>::infinity();
+        const auto largest=std::max(absolute,relative);
+        const auto limit=std::isfinite(largest) ? largest+std::log1p(std::exp(std::min(absolute,relative)-largest)) : largest;
+        if(error>limit)
+            throw std::runtime_error("linear solve cannot meet the complete product original map residual Frobenius tolerance in the selected precision; use higher precision or a better-conditioned representation");
     }
     if(local->map->target.is_unit())partition.erase(partition.begin());
     else partition[0]={local->map->target,local->map->target};
@@ -655,7 +687,7 @@ Expr MapPlan::solve(const Expr& rhs,const SolveOptions& options) {
 Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,const SolveOptions& options) {
     bool verify=bool(options.rtol)||bool(options.atol);
     auto result=inverse_columns(input,owner,options,verify);
-    if(verify) {
+    if(verify && options.verify_original) {
         // Verify the original staged action, not its assembled coefficients.
         // Their arithmetic can differ in the selected precision (notably
         // I - q I when q rounds to one). One outer check also captures error

@@ -9,7 +9,12 @@ using EnvironmentResolver=std::function<std::shared_ptr<Context>(const Contexts&
 using ExternalEvolution=std::function<Array(const algebra::IntervalPtr&,const algebra::Space&,const std::vector<Index>&,
                                             std::shared_ptr<Context>,const Array&,bool)>;
 struct MapStorage;
-struct SolveOptions { std::optional<double> rtol,atol; };
+struct SolveOptions {
+    std::optional<double> rtol,atol;
+    // Internal composition control. The enclosing operation performs one
+    // original-equation check; rank/condition checks remain mandatory below.
+    bool verify_original = true;
+};
 struct MapCacheInfo {
     std::size_t bytes=0,entries=0,matrices=0,factors=0,byte_limit=0,entry_limit=0;
     std::uint64_t factorizations=0;

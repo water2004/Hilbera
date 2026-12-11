@@ -260,7 +260,8 @@ public:
         if(auto found=expressions_.find(expression->id);found!=expressions_.end())return found->second;
         auto result=visit(expression);expressions_.emplace(expression->id,result);return result;
     }
-    Balanced stable(const Expr& original,bool pure) {
+    Balanced stable(const Expr& original,bool pure,
+                    std::size_t fallback_bytes=std::numeric_limits<std::size_t>::max()) {
         auto result=read(original);if(result.zero)return result;
         const auto view=product_terms(result.expression);if(!view)return result;
         bool reliable;
@@ -276,6 +277,13 @@ public:
         if(reliable)return result;
         if(auto recovered=exact(original))return *recovered;
         // A poorly conditioned Gram reduction may need complete coordinates.
+        // Diagnostics may explicitly bound that fallback: exact recovery above
+        // still has its own proof budget, but a large joint array is not an
+        // acceptable hidden cost of checking a structured linear solve.
+        const BigInt required=result.expression->source.dim()*result.expression->target.dim()
+            *(context_.runtime->fp32 ? 8 : 16);
+        if(required>fallback_bytes)
+            throw std::length_error("structured Frobenius norm is numerically unresolved within the materialization budget");
         // Rebalance the residual before squaring it. A rounded zero has no
         // authority to certify exact cancellation of unrelated resident leaves.
         auto recovered=leaf(result.expression);
@@ -345,6 +353,20 @@ double norm_expression(Context& context,const Expr& original) {
     if(logarithm>std::log(std::numeric_limits<double>::max()))throw std::overflow_error("state norm exceeds floating point range");
     const double result=std::exp(logarithm);
     if(result==0)throw std::overflow_error("nonzero state norm is below floating point range");
+    return result;
+}
+double log_frobenius_norm(Context& context,const Expr& original,std::size_t fallback_bytes) {
+    const auto expression=resolve_ambient(original);
+    ContextTransaction transaction(context,expression);
+    StateBalance balance(context);const auto balanced=balance.stable(expression,true,fallback_bytes);
+    if(balanced.zero)return -std::numeric_limits<double>::infinity();
+    const auto square=balanced.weight?*balanced.weight:weight(context,balanced.expression,true);
+    const auto epsilon=std::ldexp(1.,context.runtime->fp32 ? -23 : -52);
+    if(!finite(square) || square.real()<0 || std::abs(square.imag())>128*epsilon*std::abs(square.real()))
+        throw std::runtime_error("structured Frobenius norm is nonfinite or numerically unresolved");
+    if(square.real()==0)return -std::numeric_limits<double>::infinity();
+    const auto result=balanced.logarithm+.5*std::log(square.real());
+    if(!std::isfinite(result))throw std::runtime_error("structured Frobenius norm scale is nonfinite");
     return result;
 }
 Expr normalize_expression(Context& context,const Expr& original) {
