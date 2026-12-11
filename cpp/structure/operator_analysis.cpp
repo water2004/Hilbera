@@ -4,6 +4,7 @@
 #include <cstring>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace hb::structure {
 using namespace algebra;
@@ -112,6 +113,67 @@ public:
 std::vector<Index> axis_union(const std::vector<TensorAction>&actions){std::set<Index> axes;for(const auto&a:actions)axes.insert(a.axes.begin(),a.axes.end());return {axes.begin(),axes.end()};}
 Space axes_space(const std::vector<Space>&leaves,const std::vector<Index>&axes){std::vector<Space> parts;for(auto i:axes)parts.push_back(leaves[i]);return tensor_product(parts);}
 Expr on_axes(const TensorAction&action,const Space&space,const std::vector<Index>&axes){if(action.axes.empty())return identity_expression(space);std::vector<Index> positions;for(auto i:action.axes){auto found=std::find(axes.begin(),axes.end(),i);if(found==axes.end())throw AlgebraError("incompatible local support");positions.push_back(found-axes.begin());}return tensor_lift(action.expression,space,positions);}
+
+// Tensor support is a fact of the immutable, already placed expression, not
+// of an eigenproblem, a Lindblad model, or a solve. Those consumers share this
+// bounded pool. Null `reduced` means the original expression is still needed;
+// keeping the original root strongly here would defeat the weak-key lifetime.
+struct TensorCacheEntry {
+    std::weak_ptr<const Expression> root;
+    std::vector<Index> axes;
+    Expr reduced;
+    std::size_t bytes;
+};
+std::mutex tensor_cache_mutex;
+std::unordered_map<std::uint64_t,TensorCacheEntry> tensor_cache;
+std::size_t tensor_cache_bytes=0;
+std::uint64_t tensor_cache_hits=0,tensor_cache_misses=0;
+constexpr std::size_t tensor_byte_limit=16u<<20,tensor_entry_limit=512;
+
+std::optional<TensorAction> known_tensor_action(const Expr& expression) {
+    std::lock_guard lock(tensor_cache_mutex);
+    auto found=tensor_cache.find(expression->id);
+    if(found!=tensor_cache.end()) {
+        if(found->second.root.expired()) {
+            tensor_cache_bytes-=found->second.bytes;tensor_cache.erase(found);
+        } else {
+            ++tensor_cache_hits;
+            return TensorAction{found->second.axes,found->second.reduced?found->second.reduced:expression};
+        }
+    }
+    ++tensor_cache_misses;return {};
+}
+
+void remember_tensor_action(const Expr& root,const TensorAction& action) {
+    // Resident and foreign owners keep their existing execution/language
+    // lifetimes. No mathematical cache extends them for a cheap support fact.
+    if(root->has_resident||root->owns_callback)return;
+    auto reduced=action.expression==root?Expr{}:action.expression;
+    std::size_t bytes=sizeof(TensorCacheEntry)+4*sizeof(void*)+action.axes.size()*sizeof(Index);
+    std::vector<Expr> pending;if(reduced)pending.push_back(reduced);
+    std::unordered_set<std::uint64_t> visited;
+    while(!pending.empty()) {
+        auto node=std::move(pending.back());pending.pop_back();
+        if(node==root)return;
+        if(!visited.insert(node->id).second)continue;
+        if(visited.size()>4096)return;
+        bytes+=sizeof(Expression)+node->operation.capacity()+node->children.capacity()*sizeof(Expr)+node->indices.capacity()*sizeof(Index);
+        bytes+=(integer_bits(node->integer)+node->frequency.bit_size()+7)/8;
+        if(auto dense=std::dynamic_pointer_cast<const DenseLeaf>(node->leaf))bytes+=sizeof(DenseLeaf)+dense->values.capacity()*sizeof(ScalarValue);
+        if(auto sparse=std::dynamic_pointer_cast<const SparseLeaf>(node->leaf))
+            bytes+=sizeof(SparseLeaf)+sparse->values.capacity()*sizeof(ScalarValue)+(sparse->columns.capacity()+sparse->offsets.capacity())*sizeof(Index);
+        if(bytes>tensor_byte_limit)return;
+        pending.insert(pending.end(),node->children.begin(),node->children.end());
+    }
+    if(bytes>tensor_byte_limit)return;
+    std::lock_guard lock(tensor_cache_mutex);
+    if(tensor_cache.count(root->id))return;
+    // As with support proofs, a full bounded pool can be dropped at once:
+    // callers own their current proof and all mathematical results survive.
+    if(tensor_cache.size()>=tensor_entry_limit||bytes>tensor_byte_limit-tensor_cache_bytes){tensor_cache.clear();tensor_cache_bytes=0;}
+    tensor_cache.emplace(root->id,TensorCacheEntry{root,action.axes,std::move(reduced),bytes});tensor_cache_bytes+=bytes;
+}
+
 class TensorReader {
     ProofBudget budget;
     std::unordered_map<std::uint64_t,TensorAction> saved;
@@ -135,9 +197,23 @@ class TensorReader {
         std::vector<Index> axes(leaves.size());for(Index i=0;i<axes.size();++i)axes[i]=i;return {axes,e};
     }
 public:
-    TensorAction read(const Expr&e){auto known=saved.find(e->id);if(known!=saved.end())return known->second;ProofFrame frame(budget);budget.spend();auto result=visit(e);if(saved.size()<1024)saved.emplace(e->id,result);return result;}
+    TensorAction read(const Expr&e){
+        auto known=saved.find(e->id);if(known!=saved.end())return known->second;
+        if(auto shared=known_tensor_action(e)){if(saved.size()<1024)saved.emplace(e->id,*shared);return *shared;}
+        ProofFrame frame(budget);budget.spend();auto result=visit(e);
+        if(saved.size()<1024)saved.emplace(e->id,result);
+        remember_tensor_action(e,result);return result;
+    }
 };
 } // namespace
+TensorAnalysisCacheInfo tensor_analysis_cache_info() {
+    std::lock_guard lock(tensor_cache_mutex);
+    for(auto it=tensor_cache.begin();it!=tensor_cache.end();) {
+        if(it->second.root.expired()){tensor_cache_bytes-=it->second.bytes;it=tensor_cache.erase(it);}
+        else ++it;
+    }
+    return {tensor_cache_bytes,tensor_cache.size(),tensor_byte_limit,tensor_entry_limit,tensor_cache_hits,tensor_cache_misses};
+}
 OperatorTerms operator_terms(const Expr&expression,bool separate_summands,bool separate_time){return TermReader(separate_summands,separate_time).read(resolve_ambient(expression));}
 std::vector<Expr> linear_summands(const Expr&expression){std::vector<Expr> result;for(const auto&t:operator_terms(expression,true,false)){if(t.coefficient->operation=="scalar"&&t.coefficient->value==std::complex<double>(1))result.push_back(t.action);else result.push_back(make_expression("scale",{t.coefficient,t.action},t.action->source,t.action->target));}return result;}
 TensorAction tensor_action(const Expr&expression){try{return TensorReader{}.read(expression);}catch(const Unproved&){auto leaves=factors(expression->source);std::vector<Index>axes;for(Index i=0;i<leaves.size();++i)axes.push_back(i);return {std::move(axes),expression};}}

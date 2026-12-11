@@ -61,6 +61,12 @@ nb::object relation_object(const CoordinateRelationPtr&value){if(!value||value->
 
 void bind_structure(nb::module_&m){
     using nogil=nb::call_guard<nb::gil_scoped_release>;
+    m.def("tensor_analysis_cache_info",[] {
+        const auto info=tensor_analysis_cache_info();nb::dict result;
+        result["bytes"]=info.bytes;result["entries"]=info.entries;
+        result["byte_limit"]=info.byte_limit;result["entry_limit"]=info.entry_limit;
+        result["hits"]=info.hits;result["misses"]=info.misses;return result;
+    });
     nb::class_<Rational>(m,"ExactRational")
       .def(nb::new_([](nb::object value,nb::object denominator){return denominator.is_none()?rational(value):Rational(integer(value),integer(denominator));}),"value"_a=0,"denominator"_a.none()=nb::none())
       .def_prop_ro("numerator",[](const Rational&r){return integer_object(r.numerator());})

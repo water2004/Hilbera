@@ -12,6 +12,11 @@ struct TensorAction {
     Expr expression;
 };
 TensorAction tensor_action(const Expr& expression);
+struct TensorAnalysisCacheInfo {
+    std::size_t bytes=0,entries=0,byte_limit=0,entry_limit=0;
+    std::uint64_t hits=0,misses=0;
+};
+TensorAnalysisCacheInfo tensor_analysis_cache_info();
 struct LocalTerms {
     std::vector<Index> axes;
     algebra::Space space;
