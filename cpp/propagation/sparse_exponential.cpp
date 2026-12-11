@@ -1,5 +1,6 @@
 #include "sparse_exponential.hpp"
 #include "runtime/eigen_blas.hpp"
+#include "runtime/orthogonalization.hpp"
 
 #include <unsupported/Eigen/MatrixFunctions>
 
@@ -76,11 +77,7 @@ std::pair<Array, std::size_t> sparse_exponential_action(
                 apply(work, v);
                 // Two classical Gram-Schmidt passes use contiguous GEMVs,
                 // with no scalar host transfers for the projection coefficients.
-                rt.gemm(h, q, work, true, false, 1, 0);
-                rt.gemm(work, q, h, false, false, -1, 1);
-                rt.gemm(correction, q, work, true, false, 1, 0);
-                rt.gemm(work, q, correction, false, false, -1, 1);
-                rt.linear(h, {h, correction}, {1, 1});
+                runtime_ops::orthogonalize_twice(rt,work,q,h,correction);
                 residual = norm(work);
                 ++k;
                 invariant = residual == 0 || k == state.rows;

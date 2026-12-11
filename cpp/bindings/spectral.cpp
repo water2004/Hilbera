@@ -18,8 +18,12 @@ void bind_spectral(nb::module_& module) {
         .def_ro("blocks",&SpectralResult::blocks)
         .def_ro("max_local_relative_residual",&SpectralResult::max_local_relative_residual)
         .def_ro("max_local_orthogonality_error",&SpectralResult::max_local_orthogonality_error)
-        .def_ro("cache_hit",&SpectralResult::cache_hit);
+        .def_ro("cache_hit",&SpectralResult::cache_hit)
+        .def_ro("krylov_iterations",&SpectralResult::krylov_iterations)
+        .def_ro("max_krylov_dimension",&SpectralResult::max_krylov_dimension)
+        .def_ro("partial",&SpectralResult::partial);
     module.def("eigendecomposition",&execution::eigendecomposition,"context"_a,"expression"_a,
-               "space"_a=algebra::Space{},"hermitian"_a=true,nb::call_guard<nb::gil_scoped_release>());
+               "space"_a=algebra::Space{},"hermitian"_a=true,"count"_a=0,"largest"_a=false,
+               "rtol"_a=-1.,"atol"_a=0.,nb::call_guard<nb::gil_scoped_release>());
 }
 }
