@@ -191,9 +191,11 @@ void solve_sparse_lu(const SparseFactorization& prepared,Values<Real> rhs,
         std::vector<Z> sums(rows);
         std::vector<Wide> magnitude(rows);
         bool accepted=false;
+        std::vector<bool> pending(count,true);
         for(unsigned iteration=0;iteration<4;++iteration) {
-            accepted=true;
+            std::vector<std::size_t> failed;
             for(std::size_t j=0;j<count;++j) {
+                if(!pending[j])continue;
                 for(std::size_t i=0;i<rows;++i){sums[i]=Z(packed(i,j));magnitude[i]=std::abs(sums[i]);}
                 for(int k=0;k<factor.original.outerSize();++k) {
                     const Z x=Z(dest(k,j));
@@ -216,13 +218,25 @@ void solve_sparse_lu(const SparseFactorization& prepared,Values<Real> rhs,
                     const auto ratio=magnitude[i]==0?(error==0?Wide(0):std::numeric_limits<Wide>::infinity()):error/magnitude[i];
                     backward=std::max(backward,ratio);residual(i,j)=C(sums[i]);
                 }
-                accepted=accepted&&std::isfinite(backward)&&backward<=8*std::numeric_limits<Real>::epsilon();
+                pending[j]=!std::isfinite(backward)||backward>8*std::numeric_limits<Real>::epsilon();
+                if(pending[j])failed.push_back(j);
             }
+            accepted=failed.empty();
             if(accepted)break;
-            if(iteration==3||!residual.allFinite())break;
-            const Dense<Real> correction=factor.solve(residual);
+            if(iteration==3)break;
+            // Error budgets belong to individual RHS columns. Correcting an
+            // already accepted column only repeats a sparse triangular solve
+            // and can introduce extra rounding. The full matrix's factor and
+            // inverse-condition checks are unchanged and precede this loop.
+            // Ascending failed indices satisfy failed[j]>=j, so packing into
+            // the existing residual slab never overwrites a future source.
+            for(std::size_t j=0;j<failed.size();++j)
+                if(j!=failed[j])residual.col(j)=residual.col(failed[j]);
+            const auto selected=residual.leftCols(failed.size());
+            if(!selected.allFinite())break;
+            const Dense<Real> correction=factor.solve(selected);
             if(!correction.allFinite())break;
-            dest+=correction;
+            for(std::size_t j=0;j<failed.size();++j)dest.col(failed[j])+=correction.col(j);
         }
         if(!accepted||!dest.allFinite())
             throw std::runtime_error("sparse LU failed componentwise backward-error refinement in the selected precision");
