@@ -8,10 +8,15 @@ from scipy.linalg import expm
 import hilbera as hb
 from hilbera.numerics.resident import CoordinateData, resident_data
 from hilbera.numerics.lowering import execution_for
+from hilbera.numerics.support import support
 
 
 def _space(n):
     return hb.HilbertSpace(*(hb.Ket() for _ in range(n)))
+
+
+def _resident_elements(value):
+    return hb._core.state_storage_info(value._native_expression)["resident_elements"]
 
 
 @pytest.mark.parametrize("precision,tolerance", [("fp64", 2e-12), ("fp32", 3e-6)])
@@ -54,7 +59,8 @@ def test_compact_complex_algebra_keeps_one_sided_coherences():
     a, b, c, d = system.basis[:4]
     h = a @ hb.dag(b) + b @ hb.dag(a)
     value = hb.evolution_map(hb.coherent(h), .23) @ ((2-3j) * (a @ hb.dag(c)))
-    assert value._expression.args[1].size == 2
+    assert support(value._expression) == frozenset({(0, 2), (1, 2)})
+    assert _resident_elements(value) <= 3
     expression = (1+.2j)*value + hb.dag(value)
     exe = execution_for(expression._expression)
     compact = resident_data(expression._expression, exe)
@@ -65,7 +71,8 @@ def test_compact_complex_algebra_keeps_one_sided_coherences():
     result = hb.kraus_map(b@hb.dag(a) + 1j*d@hb.dag(c)) @ value
     k = hb.matrix(b@hb.dag(a) + 1j*d@hb.dag(c))
     assert_allclose(hb.matrix(result), k@hb.matrix(value)@k.conj().T, atol=2e-13)
-    assert result._expression.args[1].size == 1
+    assert support(result._expression) == frozenset({(1, 3)})
+    assert _resident_elements(result) <= 2
 
 
 def test_explicit_map_matrix_and_solve_keep_the_complete_domain():
@@ -119,7 +126,8 @@ def test_local_measurement_preserves_compact_storage_and_rng(pure):
     assert runtime.coordinate_expansion_count == before
     assert [branch.probability for branch in outcomes] == pytest.approx([.5, .5, 0])
     assert label == 1 and draws == [.75]
-    assert isinstance(selected._expression.args[1], CoordinateData)
+    assert support(selected._expression) == frozenset({(1, 0 if pure else 1)})
+    assert _resident_elements(selected) <= (1 if pure else 2)
     expected = 1j*hb.matrix(b) if pure else hb.matrix(hb.density(b))
     assert_allclose(hb.matrix(selected), expected, atol=2e-15)
 
@@ -141,7 +149,7 @@ def test_coefficient_roundoff_does_not_strengthen_coordinate_support(precision):
     assert compact.support == support(value._expression) == frozenset({(1, 0)})
 
     result = hb.apply(hb.kraus_map(amplitude), hb.density(a), precision=precision)
-    assert isinstance(result._expression.args[1], CoordinateData)
+    assert _resident_elements(result) <= 2
     assert support(result._expression) == frozenset({(1, 1)})
 
 
@@ -151,11 +159,15 @@ def test_fp32_underflow_and_migration_do_not_reprove_zero_support():
     system = _space(4)
     a, b = system.basis[:2]
     result = hb.apply(hb.kraus_map(2.**-100 * (b @ hb.dag(a))), hb.density(a), precision="fp32")
-    assert isinstance(result._expression.args[1], CoordinateData)
+    assert _resident_elements(result) <= 2
     assert_allclose(hb.matrix(result), 0, atol=0)
     assert support(result._expression) == frozenset({(1, 1)})
     moved = hb.transfer(result, precision="fp64")
     assert support(moved._expression) == frozenset({(1, 1)})
+    # FP32 factors retain amplitudes whose matrix product underflows. Widening
+    # those factors can represent the weight; no zero-support proof is gained.
+    assert hb.trace(result).real == pytest.approx(2.**-200, rel=2e-14, abs=0)
+    assert hb.matrix(moved)[1, 1].real == pytest.approx(2.**-200, rel=2e-14, abs=0)
 
 
 def test_reused_coordinate_action_depends_on_new_values_without_retaining_states():
@@ -260,7 +272,8 @@ def test_compact_trace_widens_fp32_entries_before_accumulation():
 
 
 @pytest.mark.parametrize("precision,tolerance", [("fp64", 3e-12), ("fp32", 4e-6)])
-def test_near_complete_density_keeps_geometry_already_owned_by_its_plan(precision, tolerance):
+@pytest.mark.parametrize("representation", ["coordinates", "outer"])
+def test_near_complete_density_keeps_geometry_already_owned_by_its_plan(precision, tolerance, representation):
     # This 9x9 block occupies81 of100 entries: charging its coordinate table
     # anew for each state used to force a full scatter followed by extraction.
     active, isolated = _space(9), _space(1)
@@ -268,14 +281,32 @@ def test_near_complete_density_keeps_geometry_already_owned_by_its_plan(precisio
     h = .2*(np.eye(9, k=1)+np.eye(9, k=-1))
     model = hb.coherent(hb.operator(h, source=active)+.3*hb.identity(isolated))
     initial = hb.density(space.inclusion(active) @ active.basis[0])
+    if representation == "coordinates":
+        initial = hb.density(hb.operator(hb.matrix(initial), source=space))
     first = hb.evolve(initial, model, .2, precision=precision)
-    assert isinstance(first._expression.args[1], CoordinateData)
-    assert first._expression.args[1].size == 81
-    runtime = execution_for(first._expression).runtime
+    if representation == "coordinates":
+        assert isinstance(first._expression.args[1], CoordinateData)
+        assert first._expression.args[1].size == 81
+    else:
+        # A vector-sized owner may be cheaper than nine coordinates plus their
+        # index metadata; the proved support still excludes the isolated level.
+        assert _resident_elements(first) <= space.dim
+        assert support(first._expression) == frozenset((i, j) for i in range(9) for j in range(9))
+    execution = execution_for(first._expression)
+    runtime = execution.runtime
     before = runtime.coordinate_expansion_count
+    before_matrices = execution._native.materializations.get((space.dim, space.dim), 0)
     second = hb.evolve(first, model, .2)
-    assert isinstance(second._expression.args[1], CoordinateData)
-    assert runtime.coordinate_expansion_count == before
+    if representation == "coordinates":
+        assert isinstance(second._expression.args[1], CoordinateData)
+        assert runtime.coordinate_expansion_count == before
+    else:
+        assert _resident_elements(second) <= space.dim
+        assert support(second._expression) == support(first._expression)
+        # The amplitude path may scatter one 9-entry vector into a 10-entry
+        # owner; it must not scatter or reconstruct the complete density.
+        assert runtime.coordinate_expansion_count - before <= 1
+        assert execution._native.materializations.get((space.dim, space.dim), 0) == before_matrices
     vector = np.zeros(10, complex)
     vector[:9] = expm(-.4j*h)[:, 0]
     assert_allclose(hb.matrix(second), np.outer(vector, vector.conj()), atol=tolerance)

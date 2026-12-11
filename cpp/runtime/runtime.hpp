@@ -23,11 +23,18 @@ using Index = std::int64_t;
 struct Array {
     std::shared_ptr<void> storage;
     std::size_t rows = 0, cols = 0, offset = 0;
+    // Root allocations may leave this zero: their extent supplies the size.
+    // A view records the full retained allocation, including unseen columns.
+    // This trailing default keeps existing root aggregate construction valid.
+    std::size_t allocation_elements = 0;
     std::size_t size() const { return rows * cols; }
+    std::size_t allocation_size() const {
+        return allocation_elements ? allocation_elements : offset + size();
+    }
     Array view(std::size_t r, std::size_t c, std::size_t first = 0) const {
         if (first > size() || r * c > size() - first)
             throw std::invalid_argument("array view exceeds storage");
-        return {storage, r, c, offset + first};
+        return {storage, r, c, offset + first, allocation_size()};
     }
 };
 

@@ -697,10 +697,10 @@ StateStorageInfo state_storage_info(const Expr& expression) {
         if(auto leaf=std::dynamic_pointer_cast<const ResidentLeaf>(expr->leaf)) {
             info.metadata_bytes+=sizeof(ResidentLeaf);
             // Distinct immutable vector leaves may be column views of one
-            // factor batch. Counting only the first view underreports that
-            // shared storage. Charge the complete extent retained by all
-            // exposed views, including their offsets, once per allocation.
-            const auto extent=leaf->data.values.offset+leaf->data.size();
+            // factor batch. Even one column keeps the entire owner alive.
+            // Array::view carries that allocation's logical capacity; charge
+            // it once rather than just the exposed prefix or slice length.
+            const auto extent=leaf->data.values.allocation_size();
             auto& previous=array_extents[leaf->data.values.storage.get()];
             if(extent>previous) {
                 const auto added=extent-previous;previous=extent;

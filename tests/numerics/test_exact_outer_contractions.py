@@ -128,6 +128,30 @@ def test_entangled_pure_partial_trace_retains_actual_mixed_rank_and_shared_stora
     assert_allclose(hb.matrix(reduced), expected, atol=tolerance, rtol=tolerance)
 
 
+@pytest.mark.parametrize("columns", [(0,), (0, 1), (2,)])
+def test_shared_array_views_charge_the_complete_retained_owner_once(numerical, columns):
+    precision, context, _ = numerical
+    from hilbera.algebra.linear import from_native
+    from hilbera.algebra.spaces import UNIT
+    from hilbera.numerics.coordinates import upload_array
+    from hilbera.numerics.resident import CoordinateData
+
+    system = space(19)
+    exe = execution("native", precision=precision)
+    batch = upload_array(exe, np.arange(57).reshape(19, 3).astype(complex))
+    factors = []
+    for column in columns:
+        # Include a nested reshape so a view cannot forget the unseen part of
+        # its owner. The first column alone still retains all three columns.
+        selected = batch.view(57, 1).view(19, 1, 19*column)
+        factors.append(from_native(context.buffer(CoordinateData(selected),
+            UNIT._native, system._native)))
+    value = sum(factors[1:], factors[0])
+    info = hb._core.state_storage_info(value._native_expression)
+    assert info["resident_elements"] == 57
+    assert info["resident_bytes"] == 57*(8 if precision == "fp32" else 16)
+
+
 def test_strong_outer_cancellation_uses_stable_coordinate_fallback(numerical):
     precision, context, tolerance = numerical
     system = space(32)

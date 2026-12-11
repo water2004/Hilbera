@@ -186,7 +186,15 @@ ProductPtr aligned(const Space& source,const Space& target,const std::vector<Pro
 }
 BigInt stored_elements(const Expr& expr){
     if(auto resident=std::dynamic_pointer_cast<const ResidentLeaf>(expr->leaf))return resident->data.size();
-    if(auto outer=structure::outer_products(expr);outer&&outer->profitable())return outer->elements();
+    if(auto outer=structure::outer_products(expr);outer&&outer->profitable()){
+        // The mathematical view knows physical vector dimensions. Runtime
+        // cost must instead retain any proved compact coordinates already
+        // owned by those vectors, and charge shared factors only once.
+        BigInt count=0;std::set<std::uint64_t> seen;
+        for(const auto& term:outer->terms)for(const auto& vector:{term.left,term.right})
+            if(seen.insert(vector->id).second)count+=stored_elements(vector);
+        return count;
+    }
     return expr->source.dim()*expr->target.dim();
 }
 std::pair<ProductPtr,ProductPtr> common(const ProductView& a,const ProductView& b){

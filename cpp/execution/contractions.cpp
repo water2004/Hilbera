@@ -167,6 +167,13 @@ Expr outer_action(Context& context,const structure::OuterView& view,const Expr& 
     std::vector<Expr> roots{ket};for(const auto& row:view.terms){roots.push_back(row.left);roots.push_back(row.right);roots.push_back(row.coefficient);}
     ContextTransaction transaction(context,roots);Factors factors(context);Expr result;
     for(const auto& row:view.terms) {
+        // A disjoint proved coordinate relation establishes an exact zero
+        // inner product. A rounded (or underflowed) numerical dot does not.
+        // Keep the original compact action's support instead of introducing
+        // every left factor through a numeric_scalar(0) term.
+        const auto overlap=structure::intersect_relation(
+            structure::expression_support(row.right),structure::expression_support(ket));
+        if(overlap&&!overlap->unknown&&overlap->entries.empty())continue;
         const auto coefficient=context.scalar(row.coefficient)*factors.dot(row.right,ket).value;
         const auto term=scale_expression(row.left,numeric_scalar(coefficient));
         result=result?make_expression("add",{result,term},Space::unit(),view.target):term;

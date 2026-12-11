@@ -174,7 +174,7 @@ def test_mutable_time_callback_does_not_reuse_an_endpoint_or_factor():
 
 
 def test_explicit_adaptive_columns_do_not_replace_a_later_state_action():
-    from hilbera import t
+    from hilbera import operator, t
     from hilbera.dynamics.preparation import prepare_dynamics, operator_flow
     from hilbera.numerics.density_coordinates import DensityCoordinates
     from hilbera.numerics.execution import execution
@@ -188,7 +188,15 @@ def test_explicit_adaptive_columns_do_not_replace_a_later_state_action():
     matrix(composite)
     flow = operator_flow(prepare_dynamics(model, space, execution("native")), DensityCoordinates(space), ())
     before = flow.diagnostics["direct_actions"]
-    result = composite @ density(g)
+    # An explicitly supplied density matrix still uses the density flow; its
+    # later input action must not be replaced by earlier exported columns.
+    result = composite @ density(operator(matrix(density(g)), source=space))
     expected = density(np.cos(.8**2) * g - 1j * np.sin(.8**2) * e)
     np.testing.assert_allclose(matrix(result), matrix(expected), atol=2e-9)
     assert flow.diagnostics["direct_actions"] - before == 2
+    before = flow.diagnostics["direct_actions"]
+    factored = composite @ density(g)
+    np.testing.assert_allclose(matrix(factored), matrix(expected), atol=2e-9)
+    # A proved outer factor follows the amplitude action at the same absolute
+    # times, without forcing the density algorithm solely for cache reuse.
+    assert flow.diagnostics["direct_actions"] == before

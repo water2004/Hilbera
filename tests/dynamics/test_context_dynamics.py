@@ -327,7 +327,16 @@ def test_native_product_density_uses_local_support_for_either_coherent_spelling(
             local_model = _core.make_dynamics(kernel.space, kernel.coherent_terms, kernel.channels)
             local = _core.prepare_native(exe._native, local_model, kernel.space)
             plan = _core.prepare_density(local, _core.DensityCoordinates(kernel.space), ())
-            assert _core.density_cache_info(exe._native) == before
+            after = _core.density_cache_info(exe._native)
+            if kernel.channels:
+                # Recycling genuinely requires this local density plan.
+                assert after == before
+            else:
+                # Coherent local outer factors now propagate as vectors. An
+                # explicit density-plan request may therefore prepare it here.
+                assert after[0] in (before[0], before[0] + 1)
+                assert after[1] >= before[1]
+            before = after
             assert plan.propagation_dimensions == [4]
             assert _core.prepare_density(local, plan.coordinates, ()) is plan
             plans.append((local, plan))
