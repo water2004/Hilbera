@@ -5,6 +5,7 @@
 #include "structure/sparse.hpp"
 #include "structure/lindblad.hpp"
 #include "execution/products.hpp"
+#include "execution/spectral.hpp"
 #include "runtime/runtime_ops.hpp"
 
 #include <algorithm>
@@ -231,8 +232,8 @@ void Context::trim() {
         }
     }
 }
-void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();coordinate_actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();materializations_.clear();operator_materializations_.clear();runtime->clear_prepared_indices(); }
-std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_+runtime->prepared_index_bytes(); }
+void Context::clear() { std::lock_guard lock(runtime->mutex); residents_.clear(); actions_.clear();coordinate_actions_.clear();order_.clear();bytes_=0;traces_.clear();trace_bytes_=0;plans.reset();operations.reset();density_plans.reset();map_storage.reset();spectral_cache.reset();materializations_.clear();operator_materializations_.clear();runtime->clear_prepared_indices(); }
+std::size_t Context::cache_bytes() const { std::lock_guard lock(runtime->mutex);return bytes_+trace_bytes_+runtime->prepared_index_bytes()+spectral_cache_bytes(spectral_cache); }
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::materializations()const {std::lock_guard lock(runtime->mutex);return materializations_;}
 std::map<std::pair<std::size_t,std::size_t>,std::size_t> Context::operator_materializations()const {std::lock_guard lock(runtime->mutex);return operator_materializations_;}
 Expr Context::buffer(const Resident& data,const Space& source,const Space& target,bool normalized,

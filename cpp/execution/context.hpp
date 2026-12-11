@@ -30,6 +30,7 @@ struct PlanCache;
 struct OperationCache;
 struct MapStorage;
 struct DensityPlanCache;
+struct SpectralCache;
 struct CoordinateAction {
     CoordinatePtr output;
     SparseArray matrix{};
@@ -66,6 +67,7 @@ public:
     std::shared_ptr<DensityPlanCache> density_plans;
     std::shared_ptr<OperationCache> operations;
     std::shared_ptr<MapStorage> map_storage;
+    std::shared_ptr<SpectralCache> spectral_cache;
     explicit Context(std::shared_ptr<Runtime> runtime, std::string backend = "native");
     Resident resident(const algebra::Expr& expression);
     Array dense(const algebra::Expr& expression);

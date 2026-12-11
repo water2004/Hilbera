@@ -179,5 +179,10 @@ void solve_lu(const Factorization& factorization, Values<Real> rhs,
               std::size_t rows, std::size_t cols, Real* real, std::complex<Real>* complex);
 
 bool general_eigenbasis(Values<double> input, std::size_t rows, Complex* values, Complex* vectors);
+bool general_eigenbasis(Values<float> input, std::size_t rows,
+                       std::complex<float>* values, std::complex<float>* vectors);
+bool hermitian_eigenbasis(Values<double> input, std::size_t rows, Complex* values, Complex* vectors);
+bool hermitian_eigenbasis(Values<float> input, std::size_t rows,
+                         std::complex<float>* values, std::complex<float>* vectors);
 
 } // namespace hb::cpu_detail

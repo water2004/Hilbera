@@ -28,7 +28,7 @@ void set_threads(int requested);
     X(ssyrk) X(dsyrk)
 
 #define HB_BLAS_ENUM(name) name,
-enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) zgeev, count };
+enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) zgeev, cgeev, zheevd, cheevd, count };
 #undef HB_BLAS_ENUM
 
 using Symbol = void (*)();
@@ -49,5 +49,15 @@ void geev(const char* jobvl, const char* jobvr, const int* n,
           std::complex<double>* a, const int* lda, std::complex<double>* w,
           std::complex<double>* vl, const int* ldvl, std::complex<double>* vr, const int* ldvr,
           std::complex<double>* work, const int* lwork, double* rwork, int* info);
+void geev_single(const char* jobvl, const char* jobvr, const int* n,
+                 std::complex<float>* a, const int* lda, std::complex<float>* w,
+                 std::complex<float>* vl, const int* ldvl, std::complex<float>* vr, const int* ldvr,
+                 std::complex<float>* work, const int* lwork, float* rwork, int* info);
+void heevd(const char* jobz, const char* uplo, const int* n, std::complex<double>* a,
+           const int* lda, double* w, std::complex<double>* work, const int* lwork,
+           double* rwork, const int* lrwork, int* iwork, const int* liwork, int* info);
+void heevd_single(const char* jobz, const char* uplo, const int* n, std::complex<float>* a,
+                  const int* lda, float* w, std::complex<float>* work, const int* lwork,
+                  float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info);
 
 } // namespace hb::host_blas

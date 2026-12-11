@@ -67,14 +67,14 @@ if(NOT HILBERA_CUDA_WHEEL)
         cpp/bindings/algebra_spaces.cpp cpp/bindings/algebra_expressions.cpp cpp/bindings/algebra_models.cpp
         cpp/bindings/structure.cpp cpp/bindings/execution.cpp cpp/bindings/foreign.cpp
         cpp/bindings/plans.cpp cpp/bindings/products.cpp cpp/bindings/density.cpp cpp/bindings/maps.cpp
-        cpp/bindings/operations.cpp
+        cpp/bindings/operations.cpp cpp/bindings/spectral.cpp
         cpp/algebra/configurations.cpp cpp/algebra/spaces.cpp
         cpp/algebra/expression.cpp cpp/algebra/placement.cpp cpp/algebra/models.cpp
         cpp/structure/relations.cpp cpp/structure/sparse.cpp cpp/structure/scalar_proof.cpp cpp/structure/properties.cpp
         cpp/structure/operator_analysis.cpp cpp/structure/lindblad.cpp
         cpp/execution/coordinates.cpp cpp/execution/context.cpp cpp/execution/model_plan.cpp
         cpp/execution/products.cpp cpp/execution/density_coordinates.cpp cpp/execution/density_plan.cpp
-        cpp/execution/evolution.cpp cpp/execution/operations.cpp cpp/execution/state_operations.cpp cpp/execution/maps.cpp
+        cpp/execution/evolution.cpp cpp/execution/operations.cpp cpp/execution/state_operations.cpp cpp/execution/maps.cpp cpp/execution/spectral.cpp
         cpp/runtime/host_blas.cpp cpp/runtime/cpu_runtime.cpp cpp/runtime/cpu_linalg.cpp
         cpp/runtime/cpu_eigenbasis.cpp cpp/runtime/runtime_ops.cpp
         cpp/operators/operator_action.cpp cpp/operators/density_ops.cpp cpp/operators/measurement.cpp

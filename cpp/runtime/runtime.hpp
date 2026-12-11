@@ -202,6 +202,13 @@ public:
     // this library or that the decomposition failed to converge.
     virtual std::size_t eigenbasis_limit() const noexcept { return 0; }
     virtual Eigenbasis eigenbasis(const Array&) { return {}; }
+    // Complete numerical eigenpairs for the public eig/eigh operations.
+    // Unlike eigenbasis(), this is not a propagation-policy shortcut. A missing
+    // primitive is an explicit execution boundary, never a host fallback.
+    virtual Eigenbasis complete_eigenbasis(const Array&, bool hermitian) {
+        throw std::runtime_error(hermitian ? "Hermitian eigenvectors are unavailable on this Runtime"
+                                          : "general eigenvectors are unavailable on this Runtime");
+    }
     virtual Array absolute_column_sums(const Array& a) = 0;
     virtual double spectral_residual(const Array& residuals, const Array& eigenvalues,
                                      const Array& projected, double duration) = 0;

@@ -19,6 +19,7 @@
 #include "bindings/density.hpp"
 #include "bindings/maps.hpp"
 #include "bindings/operations.hpp"
+#include "bindings/spectral.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/complex.h>
@@ -325,4 +326,5 @@ NB_MODULE(_core, module) {
     hb::bindings::bind_density(module);
     hb::bindings::bind_maps(module);
     hb::bindings::bind_operations(module);
+    hb::bindings::bind_spectral(module);
 }

@@ -40,6 +40,14 @@ extern "C" void openblas_set_num_threads(int);
 extern "C" void zgeev_(const char*, const char*, const int*, Complex*, const int*, Complex*,
                        Complex*, const int*, Complex*, const int*, Complex*, const int*,
                        double*, int*, std::size_t, std::size_t);
+extern "C" void cgeev_(const char*, const char*, const int*, std::complex<float>*, const int*, std::complex<float>*,
+                       std::complex<float>*, const int*, std::complex<float>*, const int*, std::complex<float>*,
+                       const int*, float*, int*, std::size_t, std::size_t);
+extern "C" void zheevd_(const char*, const char*, const int*, Complex*, const int*, double*, Complex*,
+                        const int*, double*, const int*, int*, const int*, int*, std::size_t, std::size_t);
+extern "C" void cheevd_(const char*, const char*, const int*, std::complex<float>*, const int*, float*,
+                        std::complex<float>*, const int*, float*, const int*, int*, const int*, int*,
+                        std::size_t, std::size_t);
 
 namespace hb::host_blas {
 
@@ -122,6 +130,9 @@ void initialize_mkl(const std::filesystem::path& path, int requested) {
 #define HB_LOOKUP_BLAS(name) routines[static_cast<std::size_t>(Routine::name)] = symbol(#name);
     HB_EIGEN_BLAS_ROUTINES(HB_LOOKUP_BLAS)
     HB_LOOKUP_BLAS(zgeev)
+    HB_LOOKUP_BLAS(cgeev)
+    HB_LOOKUP_BLAS(zheevd)
+    HB_LOOKUP_BLAS(cheevd)
 #undef HB_LOOKUP_BLAS
     const auto set_local = reinterpret_cast<SetMklThreads>(symbol("MKL_Set_Num_Threads_Local"));
     const auto max_threads = reinterpret_cast<int (*)()>(symbol("MKL_Get_Max_Threads"));
@@ -199,6 +210,37 @@ void geev(const char* jobvl, const char* jobvr, const int* n, Complex* a, const 
     } else {
         zgeev_(jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr, work, lwork, rwork, info, 1, 1);
     }
+}
+
+void geev_single(const char* jobvl, const char* jobvr, const int* n, std::complex<float>* a,
+                 const int* lda, std::complex<float>* w, std::complex<float>* vl, const int* ldvl,
+                 std::complex<float>* vr, const int* ldvr, std::complex<float>* work, const int* lwork,
+                 float* rwork, int* info) {
+    if (const auto mkl = mkl_routines[static_cast<std::size_t>(Routine::cgeev)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&geev_single)>(mkl)(jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr,
+                                                    work, lwork, rwork, info);
+    } else cgeev_(jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr, work, lwork, rwork, info, 1, 1);
+}
+
+void heevd(const char* jobz, const char* uplo, const int* n, Complex* a, const int* lda, double* w,
+           Complex* work, const int* lwork, double* rwork, const int* lrwork, int* iwork,
+           const int* liwork, int* info) {
+    if (const auto mkl = mkl_routines[static_cast<std::size_t>(Routine::zheevd)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&heevd)>(mkl)(jobz, uplo, n, a, lda, w, work, lwork, rwork, lrwork,
+                                               iwork, liwork, info);
+    } else zheevd_(jobz, uplo, n, a, lda, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1, 1);
+}
+
+void heevd_single(const char* jobz, const char* uplo, const int* n, std::complex<float>* a,
+                  const int* lda, float* w, std::complex<float>* work, const int* lwork,
+                  float* rwork, const int* lrwork, int* iwork, const int* liwork, int* info) {
+    if (const auto mkl = mkl_routines[static_cast<std::size_t>(Routine::cheevd)]) {
+        const MklThreads limit;
+        reinterpret_cast<decltype(&heevd_single)>(mkl)(jobz, uplo, n, a, lda, w, work, lwork,
+                                                      rwork, lrwork, iwork, liwork, info);
+    } else cheevd_(jobz, uplo, n, a, lda, w, work, lwork, rwork, lrwork, iwork, liwork, info, 1, 1);
 }
 
 } // namespace hb::host_blas

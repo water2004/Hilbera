@@ -14,13 +14,14 @@ from .numerics.coordinates import at_time, ket, matrix, operator, scalar_value
 from .numerics.execution import configure, cpu_threads, synchronize
 from .numerics.lowering import transfer
 from .numerics.states import density_diagnostics, expectation, norm, normalize, trace
+from .numerics.spectral import eig, eigh
 from .numerics.subsystems import partial_trace
 
 __all__ = [
     "Basis", "Bra", "DensityOperator", "Dynamics", "HilbertSpace", "Instrument", "Ket", "MHz",
     "MeasurementOutcome", "Operator", "OperatorMap", "Scalar", "Space", "SpaceError",
     "apply", "at_time", "coherent", "configure", "cos", "cpu_threads", "dag", "density", "density_diagnostics",
-    "dissipator", "evolution_map", "evolve", "exp", "expectation", "harmonic", "identity", "identity_map",
+    "dissipator", "eig", "eigh", "evolution_map", "evolve", "exp", "expectation", "harmonic", "identity", "identity_map",
     "instrument_map", "joint", "ket", "kraus_map", "log", "matrix", "measure", "measurement_outcomes", "norm", "normalize", "ns",
     "operator", "operator_map", "partial_trace", "sample_evolution", "scalar_value", "sin",
     "solve", "sqrt", "synchronize", "t", "time_coefficient", "trace", "transfer", "zero",

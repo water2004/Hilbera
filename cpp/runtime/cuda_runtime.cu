@@ -912,10 +912,15 @@ public:
     }
 
     Eigenbasis eigenbasis(const Array& a) override {
+        if(!a.rows || a.rows>eigenbasis_limit())return {};
+        return general_eigenvectors(a);
+    }
+
+    Eigenbasis general_eigenvectors(const Array& a) {
 #if CUDART_VERSION >= 13020
         Call call(*this);
         require(a.rows == a.cols, "CUDA eigenbasis requires a square matrix");
-        if (!a.rows || a.rows > eigenbasis_limit()) return {};
+        if (!a.rows) return {};
         const auto* input = state_ptr(a);
         auto matrix = make_state(a.rows, a.cols);
         Eigenbasis basis{make_state(a.rows, 1), make_state(a.rows, a.cols)};
@@ -957,6 +962,47 @@ public:
         (void)a;
         return {};
 #endif
+    }
+
+    Eigenbasis complete_eigenbasis(const Array& a,bool hermitian) override {
+        if(!hermitian) {
+            auto result=general_eigenvectors(a);
+            if(!result.vectors.storage)
+                throw std::runtime_error("general eigenvectors require supported cuSOLVER GEEV on this CUDA Runtime");
+            return result;
+        }
+        Call call(*this);
+        require(a.rows==a.cols && a.rows>0,"CUDA Hermitian solve requires a nonempty square matrix");
+        require(std::isfinite(state_max_abs(a)),"CUDA Hermitian solve requires finite input");
+        auto matrix=make_state(a.rows,a.cols);
+        copy_state(matrix.storage.get(),state_ptr(a),a.size());
+        const auto n=dimension(a.rows);
+        const auto type=state_type();
+        const auto real_type=fp32?CUDA_R_32F:CUDA_R_64F;
+        const auto values=allocate(a.rows,fp32?sizeof(float):sizeof(double));
+        constexpr auto mode=CUSOLVER_EIG_MODE_VECTOR;
+        constexpr auto triangle=CUBLAS_FILL_MODE_LOWER;
+        std::size_t device_bytes=0,host_bytes=0;
+        check(cusolverDnXsyevd_bufferSize(lib_.solver,lib_.params,mode,triangle,n,type,
+              matrix.storage.get(),n,real_type,values.get(),type,&device_bytes,&host_bytes),
+              "query cuSOLVER Hermitian eigenvectors workspace");
+        auto work=allocate(device_bytes,1);
+        std::vector<char> host_work(host_bytes);
+        check(cusolverDnXsyevd(lib_.solver,lib_.params,mode,triangle,n,type,matrix.storage.get(),n,
+              real_type,values.get(),type,work.get(),device_bytes,host_work.data(),host_bytes,info_ptr()),
+              "cuSOLVER Hermitian eigenvectors");
+        std::vector<Complex> host_values(a.rows);
+        if(fp32) {
+            std::vector<float> real(a.rows);
+            to_host(real.data(),values.get(),real.size()*sizeof(float));
+            std::copy(real.begin(),real.end(),host_values.begin());
+        } else {
+            std::vector<double> real(a.rows);
+            to_host(real.data(),values.get(),real.size()*sizeof(double));
+            std::copy(real.begin(),real.end(),host_values.begin());
+        }
+        check_info("cuSOLVER Hermitian eigenvectors","CUDA Hermitian eigensolver did not converge");
+        return {upload(a.rows,1,host_values.data()),std::move(matrix)};
     }
 
     Factorization factor(const Array& a) override {

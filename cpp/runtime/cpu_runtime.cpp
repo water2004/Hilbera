@@ -757,6 +757,17 @@ public:
         return {};
     }
 
+    Eigenbasis complete_eigenbasis(const Array& a, bool hermitian) override {
+        require(a.rows==a.cols && a.rows!=0,"eigendecomposition requires a nonempty square matrix");
+        Array values{std::make_shared<Storage>(std::in_place_type<std::vector<C>>,a.rows),a.rows,1};
+        Array vectors{std::make_shared<Storage>(std::in_place_type<std::vector<C>>,a.size()),a.rows,a.cols};
+        const bool success=hermitian
+            ?cpu_detail::hermitian_eigenbasis(input(a),a.rows,data<C>(values),data<C>(vectors))
+            :cpu_detail::general_eigenbasis(input(a),a.rows,data<C>(values),data<C>(vectors));
+        if(!success) throw std::runtime_error("native eigendecomposition failed to converge");
+        return {std::move(values),std::move(vectors)};
+    }
+
     Program program(const std::vector<Instruction>& code) override {
         return {std::make_shared<std::vector<Instruction>>(code), code.size()};
     }
