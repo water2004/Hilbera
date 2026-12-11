@@ -122,6 +122,7 @@ Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false,const Sol
                 auto applied=local->apply(found->second);
                 const auto left=plan.output->resident(row.parts[0]);
                 const auto right=plan.output->resident(applied);
+                std::lock_guard lock(plan.output->runtime->mutex);
                 auto difference=linear(*plan.output->runtime,{left,right},{1.,-1.});
                 defect=residual_memo.emplace(row.parts[0]->id,plan.output->buffer(difference,
                     row.parts[0]->source,row.parts[0]->target)).first;
