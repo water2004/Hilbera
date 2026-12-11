@@ -83,9 +83,14 @@ public:
     std::optional<std::vector<FactorModes>> factor_modes() const;
     std::optional<std::vector<SparseModes>> sparse_modes(const ScalarValueResolver& resolve = {}) const;
     double max_frequency(const ScalarValueResolver& resolve = {}) const;
-    // True certifies all-time Hermiticity; false asks execution to validate
-    // dynamically. A proved non-Hermitian H throws invalid_argument.
+    // All-time structural/numerical validation in the requested precision;
+    // false asks execution to validate dynamically. This may use a tolerance
+    // and therefore must not supply an exact dissipativity or inverse bound.
     bool verified_hamiltonian(double epsilon, const ScalarValueResolver& resolve = {}) const;
+    // Strict, complete-domain all-time evidence, with no sampled time,
+    // tolerance, user declaration or numerical property promoted to proof.
+    // Unsupported symbolic factors conservatively return false.
+    bool exact_hermitian_hamiltonian() const;
     std::map<std::string,std::uint64_t> diagnostics()const;
     // Owned proof containers only; shared Expression/Space graphs are not
     // charged again. Growth is accounted when preparation stores a result.
@@ -96,6 +101,7 @@ private:
     mutable bool drift_read_ = false, factors_read_ = false;
     mutable std::optional<ExactOperatorModes> drift_;
     mutable std::optional<std::vector<FactorModes>> factors_;
+    mutable std::optional<bool> exact_hermitian_;
     mutable std::atomic<std::size_t> retained_bytes_{0};
     void account_drift_storage()const noexcept;
     void account_factor_storage()const noexcept;

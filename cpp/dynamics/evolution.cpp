@@ -147,6 +147,7 @@ Array LindbladEvolution::constant_action(const Array& state, Action& action, con
 Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
                                       const std::vector<bool>& recycle) {
     auto& rt = kernel.rt();
+    implicit_statistics={};
     if (!state.size() || clock.duration == 0 || !kernel.dimension() ||
         (mode == GeneratorMode::coherent && kernel.empty_hamiltonian()))
         return rt.copy(state);
@@ -154,6 +155,37 @@ Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, G
     Array result;
     if (action.constant())
         result = constant_action(state, action, clock);
+    // Existing constant/harmonic/independent-factor routes have already had
+    // their opportunity. This bounded dense endpoint path targets strong
+    // real stiffness, not rapid coherent oscillation. The norm comparison is
+    // only a cost heuristic; dissipativity comes from the complete model.
+    if(!result.storage && mode==GeneratorMode::no_jump && !clock.event_search &&
+       rt.device<0 && kernel.materializes_groups() && kernel.proved_dissipative_amplitude() &&
+       kernel.dimension()<=128 &&
+       clock.atol>=32*runtime_ops::storage_epsilon(rt)*rt.max_abs(state)){
+        const auto& initial=action.prepare_matrix(clock.left);
+        auto dual=runtime_ops::transform(rt,initial,true,true);
+        auto hermitian=runtime_ops::combination(rt,{initial,dual},{.5,.5});
+        auto skew=runtime_ops::combination(rt,{initial,dual},{.5,-.5});
+        const double decay=rt.one_norm(hermitian),oscillation=rt.one_norm(skew);
+        // A second-order implicit method can need far more accuracy-driven
+        // steps than DOPRI. Price its rtol^(-1/3) local-error work and dense
+        // factorization dimension, not just the explicit stability limit.
+        // This conservative crossover is calibrated by paired true-error
+        // measurements; it is neither a stiffness nor an error certificate.
+        const double crossover=std::max(8192.,10*kernel.dimension()*std::pow(clock.rtol,-1./3));
+        if(decay*clock.duration>=crossover && decay>=16*oscillation){
+            try{
+                result=implicit_endpoint(rt,state,clock,[&](double time)->const Array&{
+                    return action.prepare_matrix(time);
+                },implicit_statistics);
+            }catch(const ImplicitPrecisionFailure&){
+                // Re-execute the ORIGINAL endpoint with the established
+                // explicit method. No stage component is clipped to zero.
+                implicit_statistics.used=false;implicit_statistics.declined=true;
+            }
+        }
+    }
     if (!result.storage) {
         Integrator integrator(rt, state);
         result = integrator.run(state, 0, clock, std::ref(action), [](const Array&) { return 0.0; }).state;
@@ -164,10 +196,10 @@ Array LindbladEvolution::deterministic(const Array& state, const Clock& clock, G
 
 Generator::Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
                      std::vector<std::vector<OperatorTerm>> groups, std::vector<ScalarCallback> callbacks,
-                     bool verified_hamiltonian, std::optional<OperatorAction> static_drift)
+                     bool verified_hamiltonian, std::optional<OperatorAction> static_drift,bool dissipative_proof)
     : evolution_(std::make_unique<LindbladEvolution>(LindbladKernel(
           std::move(runtime), std::move(code), std::move(groups), std::move(callbacks),
-          verified_hamiltonian, std::move(static_drift)))) {}
+          verified_hamiltonian, std::move(static_drift),dissipative_proof))) {}
 
 Generator::~Generator() = default;
 
@@ -205,6 +237,11 @@ Array Generator::amplitude(const Array& state, const Options& options) const {
     kernel.begin_operation();
     check_finite(kernel.rt(), state);
     return impl.deterministic(state, clock, GeneratorMode::no_jump, {});
+}
+
+ImplicitStatistics Generator::implicit_statistics() const {
+    std::lock_guard lock(evolution_->kernel.rt().mutex);
+    return evolution_->implicit_statistics;
 }
 
 bool Generator::matches(const Runtime& runtime, std::size_t dimension) const noexcept {

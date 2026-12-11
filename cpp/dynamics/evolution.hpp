@@ -2,6 +2,7 @@
 
 #include "lindblad.hpp"
 #include "propagation/exponential.hpp"
+#include "propagation/implicit.hpp"
 
 namespace hb {
 
@@ -16,6 +17,7 @@ public:
     explicit LindbladEvolution(LindbladKernel generator) : kernel(std::move(generator)) {}
 
     LindbladKernel kernel;
+    ImplicitStatistics implicit_statistics;
     Array deterministic(const Array& state, const Clock& clock, GeneratorMode mode,
                         const std::vector<bool>& recycle);
     bool wants_propagator(const Action& action, std::size_t columns, const Clock& clock);

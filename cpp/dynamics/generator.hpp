@@ -3,6 +3,7 @@
 #include "scalar_program.hpp"
 #include "operators/operator_action.hpp"
 #include "trajectory_loop.hpp"
+#include "propagation/implicit.hpp"
 
 #include <functional>
 #include <optional>
@@ -20,12 +21,15 @@ class Generator : public std::enable_shared_from_this<Generator> {
 public:
     // Groups are the Hamiltonian followed by collapse channels in model order.
     // A callback instruction's a operand is an index into callbacks.
-    // Set verified_hamiltonian only with a structural proof for all times.
+    // verified_hamiltonian is the established all-time numerical validation;
+    // it need not prove EXACT Hermiticity. dissipative_proof is separate and
+    // may be set only from an exact all-time H=H^H mathematical certificate.
     // static_drift, if supplied, must equal -i H - sum(L^dagger L)/2 for all times.
     Generator(std::shared_ptr<Runtime> runtime, std::vector<Instruction> code,
               std::vector<std::vector<OperatorTerm>> groups,
               std::vector<ScalarCallback> callbacks = {}, bool verified_hamiltonian = false,
-              std::optional<OperatorAction> static_drift = std::nullopt);
+              std::optional<OperatorAction> static_drift = std::nullopt,
+              bool dissipative_proof = false);
     ~Generator();
 
     Generator(const Generator&) = delete;
@@ -35,6 +39,7 @@ public:
     // same prepared generator while it is already executing.
     Array coherent(const Array& state, const Options& options) const;
     Array amplitude(const Array& state, const Options& options) const;
+    ImplicitStatistics implicit_statistics() const;
     bool matches(const Runtime& runtime, std::size_t dimension) const noexcept;
     // Caller holds the Runtime transaction. Immutable borrowed actions are
     // excluded; this reports the programs, workspace and endpoint retention.

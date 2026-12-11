@@ -342,15 +342,31 @@ NB_MODULE(_core, module) {
         }),nogil())
         .def("propagate", &NoJumpFlow::propagate, nogil())
         .def_static("fits", &NoJumpFlow::fits);
+    nb::class_<ImplicitStatistics>(module, "ImplicitStatistics")
+        .def_ro("used", &ImplicitStatistics::used)
+        .def_ro("declined", &ImplicitStatistics::declined)
+        .def_ro("accepted", &ImplicitStatistics::accepted)
+        .def_ro("rejected", &ImplicitStatistics::rejected)
+        .def_ro("matrices", &ImplicitStatistics::matrices)
+        .def_ro("actions", &ImplicitStatistics::actions)
+        .def_ro("factorizations", &ImplicitStatistics::factorizations)
+        .def_ro("solves", &ImplicitStatistics::solves)
+        .def_ro("corrections", &ImplicitStatistics::corrections)
+        .def_ro("refactorizations", &ImplicitStatistics::refactorizations)
+        .def_ro("workspace_bytes", &ImplicitStatistics::workspace_bytes)
+        .def_ro("largest_stage_residual", &ImplicitStatistics::largest_stage_residual)
+        .def_ro("largest_stage_budget_ratio", &ImplicitStatistics::largest_stage_budget_ratio);
     nb::class_<Generator>(module, "Generator", nb::dynamic_attr())
         .def(nb::new_([](std::shared_ptr<Runtime> rt,std::vector<Instruction> code,
                       std::vector<std::vector<OperatorTerm>> groups,std::vector<ScalarCallback> callbacks,
-                      bool verified,std::optional<OperatorAction> drift){
-            return std::make_shared<Generator>(std::move(rt),std::move(code),std::move(groups),std::move(callbacks),verified,std::move(drift));
+                      bool verified,std::optional<OperatorAction> drift,bool dissipative_proof){
+            return std::make_shared<Generator>(std::move(rt),std::move(code),std::move(groups),std::move(callbacks),verified,std::move(drift),dissipative_proof);
         }), "runtime"_a, "code"_a, "groups"_a,
-             "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(), nogil())
+             "callbacks"_a, "verified_hamiltonian"_a, "static_drift"_a.none() = nb::none(),
+             "dissipative_proof"_a = false, nogil())
         .def("coherent", &Generator::coherent, nogil())
         .def("amplitude", &Generator::amplitude, nogil())
+        .def_prop_ro("implicit_statistics", &Generator::implicit_statistics)
         .def("density", &Generator::density, nogil())
         .def("density_matrix", &Generator::density_matrix, nogil())
         .def("density_projected", &Generator::density_projected, "state"_a, "options"_a,

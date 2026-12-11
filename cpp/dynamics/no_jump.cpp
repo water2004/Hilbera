@@ -612,10 +612,12 @@ struct NoJumpFlow::Impl {
     Integrator::Result wait(const Array& state, bool mixed, double elapsed, Clock clock,
                             double initial_weight, double threshold, const SurvivalWeight& weight) {
         auto& rt = *runtime;
+        clock.event_search=clock.event_search||threshold>=0;
         if (generator) {
             Array out;
             const auto apply = [&](Array& target, double duration, bool) {
-                const Options options{clock.start + elapsed, duration, clock.rtol / 16, clock.atol / 16, clock.max_step};
+                Options options{clock.start + elapsed, duration, clock.rtol / 16, clock.atol / 16, clock.max_step};
+                options.event_search=clock.event_search;
                 if (!mixed) {
                     target = generator->amplitude(state, options);
                 } else {
@@ -685,6 +687,7 @@ struct NoJumpFlow::Impl {
                     } else {
                         auto local_clock = Clock({clock.start + elapsed, duration,
                             clock.rtol / factors.size(), clock.atol / factors.size(), clock.max_step}, rt);
+                        local_clock.event_search=clock.event_search;
                         const auto id = runtime_ops::identity(rt, factor.flow->dim);
                         exponential = factor.flow->wait(id, false, 0, local_clock, double(id.rows), -1,
                             [&](const Array& x) { return rt.dot(x, x).real(); }).state;

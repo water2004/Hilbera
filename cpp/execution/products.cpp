@@ -778,19 +778,37 @@ Expr local_evolution(std::shared_ptr<Context> context,const Expr& state,const Lo
     Array current;
     if(reduced){std::lock_guard lock(context->runtime->mutex);current=gather(*context->runtime,data,selected,selected.size());}
     else current=context->dense(state);
-    for(const auto& [start,duration]:intervals(options))current=(reduced?reduced:kernel)->coherent_state(current,solver_options(options,start,duration));
+    for(const auto& [start,duration]:intervals(options)){
+        auto active=reduced?reduced:kernel;
+        const auto requested=solver_options(options,start,duration);
+        if(model.channels.empty())current=active->coherent_state(current,requested);
+        else {
+            // Only the outer no-recycling branch requests a ket with losses.
+            // Reuse the same waiting amplitude flow without a threshold or RNG.
+            if(silent.size()!=model.channels.size())throw std::logic_error("outer amplitude propagation requires every recycling channel to be excluded");
+            auto flow=active->waiting(duration);
+            current=flow?flow->propagate(current,requested):
+                active->core()->amplitude(current,active->options(requested,true));
+        }
+    }
     if(reduced){std::lock_guard lock(context->runtime->mutex);data=retained(*context->runtime,current,selected,model.space.numeric_dim(),1);}
     else {data=Resident(current);proof={};}
     return context->buffer(data,Space::unit(),model.space,false,false,storage_info(state).single_history,proof);
 }
 
-Expr outer_coherent_evolution(std::shared_ptr<Context> context,const Expr& state,const Space& space,
+Expr outer_amplitude_evolution(std::shared_ptr<Context> context,const Expr& state,const Space& space,
     const std::vector<Expr>& coherent,const std::vector<Expr>& channels,const EvolutionOptions& options,
-    bool normalize,const std::shared_ptr<PreparedModel>& prepared) {
-    if(!channels.empty())return {}; // Recycling can create genuinely new rank.
+    bool normalize,const std::shared_ptr<PreparedModel>& prepared,const std::vector<Index>& silent) {
+    const bool lossy=!channels.empty();
+    if(lossy){
+        if(normalize||silent.size()!=channels.size())return {};
+        for(std::size_t j=0;j<channels.size();++j)
+            if(std::find(silent.begin(),silent.end(),Index(j))==silent.end())return {};
+    } // Any remaining recycling can create genuinely new rank.
     const auto initial=structure::outer_products(state);
     if(!initial||!initial->profitable(true)||initial->terms.empty())return {};
     if(!prepared->full->verified_hamiltonian())return {};
+    if(lossy&&!prepared->full->analysis->exact_hermitian_hamiltonian())return {};
     if(normalize)validate_expression(*context,state,false,
         established(structure::expression_properties(state).positive));
     // For a unitary U, ||d(U X U*)||F is controlled by the sum of the
@@ -798,23 +816,48 @@ Expr outer_coherent_evolution(std::shared_ptr<Context> context,const Expr& state
     // ordinary amplitude solver by their amplification relative to ||X||F.
     // A severely cancelling representation returns to the existing full
     // density executor instead of accepting an unattainable factor tolerance.
-    const auto logarithm=log_frobenius_norm(*context,state);
+    const auto logarithm=log_frobenius_norm(*context,state,8u<<20,NormBound::lower);
     double largest=-std::numeric_limits<double>::infinity();std::vector<double> scales;
     for(const auto& term:initial->terms) {
         const auto c=context->scalar(term.coefficient);if(!finite(c))return {};
-        if(c==Complex{})continue;
-        const auto value=std::log(std::abs(c))+log_frobenius_norm(*context,term.left)+log_frobenius_norm(*context,term.right);
-        if(std::isfinite(value)){largest=std::max(largest,value);scales.push_back(value);}
+        if(c==Complex{})return {}; // Rounded zero cannot remove a weighted term.
+        const double maximum=std::max(std::abs(c.real()),std::abs(c.imag()));
+        const auto value=std::log(maximum)+std::log(std::abs(c/maximum))+
+            log_frobenius_norm(*context,term.left,8u<<20,NormBound::upper)+
+            log_frobenius_norm(*context,term.right,8u<<20,NormBound::upper);
+        // A finite coefficient can have an overflowing modulus. Every term
+        // must enter the complete error budget, or this execution route must
+        // decline; silently skipping an unrepresentable scale is unsafe.
+        if(!std::isfinite(value))return {};
+        largest=std::max(largest,value);scales.push_back(value);
     }
     if(!std::isfinite(largest)||!std::isfinite(logarithm))return {};
     double magnitude=0;for(auto value:scales)magnitude+=std::exp(value-largest);
-    const double amplification=std::exp(largest+std::log(magnitude)-logarithm);
-    const double budget=options.rtol+(options.atol>0?std::exp(std::log(options.atol)-logarithm):0.);
-    const double target=std::min(options.rtol>0?options.rtol:budget,budget/(8*std::max(1.,amplification)));
+    const auto log_budget=[&](double norm){
+        const double relative=options.rtol>0?std::log(options.rtol)+norm:-std::numeric_limits<double>::infinity();
+        const double absolute=options.atol>0?std::log(options.atol):-std::numeric_limits<double>::infinity();
+        const double maximum=std::max(relative,absolute);
+        return std::isfinite(maximum)?maximum+std::log(std::exp(relative-maximum)+std::exp(absolute-maximum)):maximum;
+    };
+    const double log_sum=largest+std::log(magnitude);
+    // Form the ratio in log space: huge amplification and absolute budget
+    // must not turn into inf/inf and accidentally accept the unadjusted rtol.
+    double target=std::exp(log_budget(logarithm)-std::max(log_sum,logarithm)-std::log(8.));
+    if(options.rtol>0)target=std::min(options.rtol,target);
     if(!std::isfinite(target)||target<8*runtime_ops::storage_epsilon(*context->runtime))return {};
-    LocalModel model;model.space=space;model.coherent=coherent;model.kernel=prepared->full;
-    Expr current=resident_outer(*context,*initial,state);
-    for(const auto& [start,duration]:intervals(options)) {
+    LocalModel model;model.space=space;model.coherent=coherent;model.channels=channels;model.kernel=prepared->full;
+    const auto input=resident_outer(*context,*initial,state);
+    const auto stages=intervals(options);
+    target/=std::max(std::size_t(1),stages.size());
+    Expr current;
+    // Nonunitary propagation can increase cancellation relative to the final
+    // object. After the first pass, allocate against that complete final norm
+    // and repeat from the original state if necessary. An unattainable budget
+    // returns to the existing density executor; no singular component is cut.
+    for(unsigned attempt=0;attempt<(lossy?2u:1u);++attempt){
+    if(target<8*runtime_ops::storage_epsilon(*context->runtime))return {};
+    current=input;
+    for(const auto& [start,duration]:stages) {
         auto view=structure::outer_products(current);if(!view)return {};
         EvolutionOptions stage=options;stage.start=start;stage.duration=duration;stage.segments={{start,duration}};
         stage.rtol=target;
@@ -828,13 +871,21 @@ Expr outer_coherent_evolution(std::shared_ptr<Context> context,const Expr& state
                 // not demand impossible relative-only accuracy. Together with
                 // rtol this costs at most two of the eight allocated shares.
                 const auto absolute=std::exp(std::log(target)+log_frobenius_norm(*context,vector)-.5*std::log(double(space.numeric_dim())));
-                local.atol=std::max(std::numeric_limits<double>::min(),absolute);
-                found=values.emplace(vector->id,local_evolution(context,vector,model,local,true,{})).first;
+                // Subnormal budgets remain legitimate. Raising one to the
+                // smallest normal value can violate the final weighted-object
+                // budget by many orders of magnitude.
+                if(!std::isfinite(absolute)||absolute<=0||(lossy&&absolute/16==0))return Expr{};
+                local.atol=absolute;
+                found=values.emplace(vector->id,local_evolution(context,vector,model,local,true,silent)).first;
             }
             return found->second;
         };
         std::vector<structure::OuterTerm> rows;
-        for(const auto& row:view->terms)rows.push_back({context->transfer(row.coefficient),propagate(row.left),propagate(row.right)});
+        for(const auto& row:view->terms){
+            const auto left=propagate(row.left),right=propagate(row.right);
+            if(!left||!right)return {};
+            rows.push_back({context->transfer(row.coefficient),left,right});
+        }
         current=structure::outer_expression({space,space,std::move(rows)});
         if(normalize) {
             const auto weight=checked_outer_trace(*context,current);
@@ -846,6 +897,16 @@ Expr outer_coherent_evolution(std::shared_ptr<Context> context,const Expr& state
             const auto total=unit_weight(weight->value,tolerance,false);
             current=with_properties(scale_expression(current,numeric_scalar(1/total)),normalized_properties(false));
         }
+    }
+    if(!lossy)break;
+    const auto final_norm=log_frobenius_norm(*context,current,8u<<20,NormBound::lower);
+    const double final_budget=log_budget(final_norm);
+    if(!std::isfinite(final_budget))return {};
+    const double permitted=std::exp(final_budget-log_sum)/
+        (8*std::max(std::size_t(1),stages.size()));
+    if(target<=permitted)break;
+    if(attempt==1)return {};
+    target=.5*permitted;
     }
     if(normalize)remember_valid_state(*context,current,false);
     return current;
@@ -1512,7 +1573,7 @@ Expr try_product_evolution(std::shared_ptr<Context> context,const Expr& state,bo
         }
         return kernel->product_trajectory->apply(state,options,std::move(uniform),std::move(observe));
     }
-    auto outer_fallback=[&]()->Expr {return pure?Expr{}:outer_coherent_evolution(context,state,space,coherent,channels,options,normalize,prepared);};
+    auto outer_fallback=[&]()->Expr {return pure?Expr{}:outer_amplitude_evolution(context,state,space,coherent,channels,options,normalize,prepared,silent);};
     auto models=independent_models(*prepared);if(models.size()<2)return outer_fallback();
     auto view=product_terms(state,state_partition(models,pure));
     if(!view){const auto natural=product_terms(state);if(!natural)return outer_fallback();models=coarsened_models(models,natural->groups);if(models.size()<2)return outer_fallback();view=product_terms(state,state_partition(models,pure));}

@@ -23,16 +23,20 @@ struct Options {
     double atol = 1e-11;
     double max_step = std::numeric_limits<double>::infinity();
     std::shared_ptr<TrajectoryContinuation> trajectory;
+    // Internal endpoint re-integrations performed by an event locator must
+    // retain an event-compatible propagator. This is not a user solver knob.
+    bool event_search = false;
 };
 
 struct Clock {
     double start, duration, left, right, rtol, atol, max_step;
+    bool event_search;
 
     Clock(const Options& options, const Runtime& rt)
         : start(options.start), duration(options.duration),
           left(std::nextafter(start, start + duration)), right(std::nextafter(start + duration, start)),
           rtol(std::max(options.rtol, 8 * runtime_ops::storage_epsilon(rt))),
-          atol(options.atol), max_step(options.max_step) {
+          atol(options.atol), max_step(options.max_step), event_search(options.event_search) {
         if (!std::isfinite(start) || !std::isfinite(duration) || !std::isfinite(start + duration) || duration < 0)
             throw std::invalid_argument("propagation requires a finite forward interval");
         if (!std::isfinite(options.rtol) || !(options.rtol > 0) || !std::isfinite(atol) ||

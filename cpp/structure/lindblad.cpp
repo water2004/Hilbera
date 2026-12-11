@@ -341,6 +341,60 @@ bool LindbladAnalysis::verified_hamiltonian(double epsilon,const ScalarValueReso
     return true;
 }
 
+bool LindbladAnalysis::exact_hermitian_hamiltonian() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if(exact_hermitian_)return *exact_hermitian_;
+    AnalysisTimer timer{mutex_,counters_,"exact_hermitian_proof_ns",&retained_bytes_};
+    exact_hermitian_=false;
+    try {
+        ProofBudget budget;
+        Expr complete;
+        for(const auto& e:coherent) {
+            budget.spend();
+            complete=complete?binary_expression("add",complete,e):e;
+        }
+        if(!complete){exact_hermitian_=true;return true;}
+
+        // Reuse the real-scalar rules, but strengthen their integer-power
+        // premise here: an exponent rounded to an integer by numerical scalar
+        // evaluation is not a proof that a real base has a real power.
+        std::unordered_set<std::uint64_t> checked;
+        std::function<bool(const Expr&)> exact_powers=[&](const Expr& scalar) {
+            if(checked.count(scalar->id))return true;
+            ProofFrame frame(budget);budget.spend();
+            if(scalar->operation=="pow") {
+                const auto exponent=exact_constant(scalar->children.at(1),budget);
+                if(exponent.imag||!exponent.real.integer())return false;
+            }
+            for(const auto& child:scalar->children)if(!exact_powers(child))return false;
+            budget.storage(checked.size()+1);checked.insert(scalar->id);return true;
+        };
+
+        // Equal symbolic envelopes are grouped first. Their complete constant
+        // actions may be Hermitian even when individual matrix units are not.
+        // Tensor identity spectators are removed by the existing exact tensor
+        // analysis; Hermiticity of each local action proves its full extension.
+        for(const auto& term:operator_terms(complete,false)) {
+            if(!exact_powers(term.coefficient)||!scalar_is_real(term.coefficient))return false;
+            const auto action=tensor_action(term.action).expression;
+            if(action->source!=action->target)return false;
+            const auto entries=exact_coordinates(action,budget);
+            if(!entries)return false;
+            for(const auto& [ij,value]:*entries) {
+                budget.spend();
+                const auto partner=entries->find({ij.second,ij.first});
+                if(partner==entries->end()||value!=partner->second.conjugate())return false;
+            }
+        }
+        exact_hermitian_=true;
+    } catch(const Unproved&) {
+    } catch(const UnsupportedScalar&) {
+    } catch(const std::overflow_error&) {
+    } catch(const std::domain_error&) {
+    }
+    return *exact_hermitian_;
+}
+
 std::map<std::string,std::uint64_t> LindbladAnalysis::diagnostics()const{
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto result=counters_;
