@@ -29,6 +29,16 @@ kets `UNIT -> H`, bras `H -> UNIT`, operators `H -> K`, scalars `UNIT -> UNIT`.
 Scalar arithmetic and time programs stay symbolic; numerical scalar arrays
 are only required by operations that actually use coordinate storage.
 
+`joint(*states)` combines independent Ket, Bra or density inputs using those
+same expression and space DAGs. Inputs have one common mathematical kind;
+mixed pure/density input requires an explicit `density` conversion. It retains
+each input's internal correlations and weight. Ket/Bra `&` is removed; their
+existing direct-sum `|` remains. Space `&` and `|`, ordinary operator algebra
+and delayed endpoint resolution are unchanged. A density acting as a physical
+state supplies its complete system; consuming it cannot invent an identity or
+maximally mixed spectator. Actual preparation and contraction maps can change
+the system through their mathematical endpoints.
+
 Numerical imports are `ket(entries, space=H, basis=...)`,
 `operator(entries, source=H, target=K, source_basis=..., target_basis=...)`,
 and `operator_map(entries, source=H, target=K)`. The omitted target is the
@@ -62,11 +72,13 @@ objects, a device, or a solver. Foreign callback owners are binding adapters.
 | --- | --- | --- |
 | `cpp/algebra/configurations.*`, `spaces.*` | Persistent identities, exact Decision/Product DAGs, set/product operations, arbitrary integer dimensions, canonical coordinates | Space declarations, Basis labels, versioned serialization |
 | `cpp/algebra/expression.*`, `placement.*` | Shared immutable linear/scalar expressions, real endpoints, local extension, Fourier symbols | Typed Ket/Bra/Operator/Scalar views and operator overloads |
+| `cpp/algebra/time.*`, `properties.hpp` | Native piecewise branches and property evidence on the same immutable mathematical nodes | Scalar interval tuples and existing typed views |
 | `cpp/algebra/models.*` | Dynamics, ordered channels, finite intervals, OperatorMap algebra, Instrument amplitude groups | Parameter conversion, arbitrary hashable outcome labels, external Backend selection |
 | `cpp/structure/` | Conservative relations, exact coefficient proofs, local drift cancellation, reachable coordinates and tensor factorization | Read-only internal diagnostics and explicit coordinate export |
 | `cpp/execution/coordinates.*`, `products.*` | Full/compact arrays, exact finite product sums, Gram contractions, representation fallback | Import/export and thin internal protocol views |
 | `cpp/execution/context.*`, `model_plan.*`, `density_plan.*` | Native preparation, shared actions, automatic execution choice, bounded Runtime-dependent caches | Backend/device/precision selection |
 | `cpp/execution/maps.*`, `operations.*`, `evolution.cpp` | Ordinary map application/solve, state validation, measurement, partial trace, deterministic and sampled entry points | Python callbacks, RNG adapters, labels, external solver adapters |
+| `cpp/execution/state_operations.cpp`, `spectral.*` | Scale-balanced state reductions and eigenplans retaining physical state structure | `norm`, `normalize`, `eig`, `eigh` |
 | `cpp/operators/`, `dynamics/`, `propagation/` | Shared Hilbert actions, joint trajectory loop, integration, exponentials and spectral propagation | Nanobind argument/result adaptation only |
 | `cpp/runtime/` | CPU/CUDA storage and numerical primitives; ordered resource transactions | Runtime construction and explicit array interchange |
 
@@ -297,10 +309,12 @@ a full-domain projection is not an equivalent invertible extension.
 
 Applications execute heterogeneous stages in order without materializing a
 superoperator. Composition carries input-specific support between stages, and
-addition takes a conservative support union. Explicit `matrix(E)` and
-`solve(E,B)` use the complete declared domains, can materialize matrices and
-reuse bounded matrix/LU caches. Stage settings, absolute evolution intervals,
-solver tolerances and callback-dependent cache restrictions remain unchanged.
+addition takes a conservative support union. Explicit `matrix(E)` exports the
+complete declared domains. `solve(E,B)` uses those same domains but first tries
+proved local inverses, complete sparse block factorization or a certified
+matrix-free inverse; it need not export the superoperator. These preparations
+share the existing bounded MapPlan cache. Stage settings, absolute evolution
+intervals and callback-dependent cache restrictions remain unchanged.
 
 A no-jump selector removes only the selected recycling terms and keeps their
 losses. The original collapse declaration order determines integer channel
@@ -313,6 +327,145 @@ The current mathematical contract and validation are in
 [physical configurations](physical-configurations.cn.md), the endpoint rules in
 [local linear maps](operator-binding.cn.md), and the public signatures in
 [API reference](public-api.cn.md).
+
+## State roles and mathematical evidence
+
+Native expressions separately record a density's physical role and evidence
+for Hermiticity, positive semidefiniteness/definiteness, isometry, unitarity,
+projection and normalization. Native maps record complete positivity and trace
+preservation/nonincrease. Evidence is unknown, declared, numerically validated
+or algebraically proved. This is not a collection of public optimization flags.
+`density(X)` declares a candidate without changing X or its trace; an ordinary
+positive operator need not acquire a physical state role.
+
+`structure/properties.*` infers from whole immutable DAGs. For example, the
+nonpositive intermediate `K @ rho` retains the expression needed to prove the
+complete congruence `K @ rho @ dag(K)`. Exact nonnegative coefficients, sums,
+tensor products, adjoints, powers and CP map applications carry only their
+justified conclusions. An unknown general coordinate map, subtraction or an
+arbitrary complex multiplier does not inherit density positivity. Normalized
+and positive are distinct: every weighted branch keeps its weight.
+
+Expression and map nodes cache their evidence atomically. Shared composition
+DAGs are not expanded per occurrence; bounded exact matching returns unknown
+when its work/depth limit is reached. Foreign callback ownership traverses
+shared map nodes once. A physical amplitude identity may survive precision
+conversion for jump-channel selection, but that identity does not prove exact
+matrix equality or adjoint pairing. Changed numerical leaves invalidate
+normalization/isometry evidence; composite results are re-inferred from the new
+children instead of restoring an old precision's validation. Serialization
+retains the evidence attached to mathematical expressions.
+
+Execution outputs, partial traces and proved CP maps restore justified state
+roles on existing resident/compact/product expressions. A numerical tolerance
+never proves a coordinate absent, an eigenvalue exactly degenerate, or a map
+invertible on an omitted domain. Strict contraction-based inverse selection
+uses only `proved` evidence. Direct state validation may use established
+numerical evidence under its precision contract.
+
+`norm` is the Hilbert norm of a Ket/Bra. `normalize` divides a vector by that
+norm or a density candidate by its positive real trace. Ordinary Operator
+norms are not guessed. Both use the existing product/Gram/coordinate execution
+and balance magnitudes before contractions; normalization is explicit and does
+not replace a branch's probability by one during unrelated algebra. Direct
+`evolve`, sampled evolution and expectation retain their normalized-input
+contract; `evolution_map @ branch` remains the weighted linear operation.
+Conditional measurement retains its separately documented normalized output.
+
+## Native time intervals
+
+`piecewise((start,end,value), ..., default=0)` stores finite absolute half-open
+intervals in the scalar DAG. Intervals cannot overlap; omitted times use the
+default. Values remain scalar expressions in absolute `t`. Addition,
+multiplication and composition naturally retain all known boundaries. The
+conservative union may contain redundant boundaries, but never relies on
+sampling a callback to discover a discontinuity.
+
+`time_branch` removes only interval selection, preserving local scalar algebra,
+harmonics, amplitude identity and physical endpoints. Existing constant,
+finite-Fourier, periodic and adaptive propagation then see the actual local
+problem. It does not freeze a general function at an interval midpoint. Only
+strictly zero scalar terms are removed from an interval's term program. Native
+expression application, column batches and explicit evolution-map matrices
+all use the same interval machinery. Inactive branches, including callbacks
+and undefined inactive expressions, are not evaluated.
+
+One private trajectory continuation spans all internal boundaries of a Native
+public sampled call. If no event has occurred, the conditional survival fraction is
+carried into the next interval after state scaling; no new survival draw is
+made. A real event consumes the usual channel draw and starts the next waiting
+period. Absolute phases and the original channel order are retained. Manual
+breakpoints in the Native path now obey this same continuation rule.
+
+External deterministic backends receive boundaries computed by Native code.
+Their current sampled protocol has no survival continuation. A sampled call
+with collapse channels and either Native piecewise expressions or multiple
+manual intervals is rejected before backend preparation or RNG access.
+Unsegmented external sampling retains its existing contract.
+Opaque Python callbacks still require caller information about their internal
+discontinuities or bandwidth. Finite windows are not assumed globally periodic.
+
+## Structured linear equations and eigensystems
+
+`solve(L,B)` retains the complete End(H) equation and unique-inverse contract.
+An invariant support inferred only from B cannot establish that contract.
+The MapPlan first handles identity, square local factors and invertible square
+compositions through existing map actions and multi-column local solves.
+Arbitrary tensor sums are never inverted factor by factor.
+
+For sparse maps, the same conservative support and exact coefficient machinery
+assembles the complete action graph. Iterative strongly connected component
+analysis includes every d-squared coordinate, even one absent from B. Each
+diagonal block is checked and factored with the Runtime; dependency layers of
+singleton blocks use batched diagonal actions and other blocks use forward
+substitution. This is a reordering of the full equation. Compact output support
+is allowed only after all blocks establish full invertibility.
+
+A matrix-free route is available when exact rational arithmetic proves
+`L = a(I-R)` and an induced trace-norm bound `q < 1`. CP trace-nonincreasing
+maps have bound one; a general Kraus map may obtain a conservative bound from
+the Hilbert-space effect `sum K†K`, without constructing d-fourth-power
+superoperator coordinates. Addition and composition combine these bounds.
+Failure to obtain this sufficient certificate does not imply singularity.
+The shared restarted GMRES uses Runtime actions, reorthogonalization and true
+residual checks; RHS scaling preserves tiny probability weights. The inverse
+bound amplifies the residual when q approaches one. If R is CP and a positive,
+the Neumann inverse also preserves density positivity, without unit trace.
+
+Array solve results are checked against the original staged map action, not
+only an assembled CSR matrix. Recursive square/local inverse stages share one
+outer check. Retained product local inverses check their active factors without
+materializing all joint coordinates; this is not an aggregate residual bound
+for strongly cancelling finite sums of products. The approximate Krylov memory
+budget still retains a few full vectors, so it is not a hard cap for arbitrarily
+large vector dimensions.
+
+Small/general affordable equations retain dense LU. An unstructured complete
+coefficient matrix larger than 256 MiB is rejected when no supported inverse
+proof/path exists. This is a coefficient-matrix limit, not a total RSS budget.
+No pseudoinverse, arbitrary solution selection or RHS-specific invertibility
+claim is introduced. Numerical map-action error is still distinct from the
+exact inverse bound, and linear residual is not a failure-history probability.
+
+`eigh` and `eig` return eigenvalues plus physical Ket views. The same local
+term analysis detects independent tensor sums, whose spectra are assembled
+from local spectra while eigenstates share local resident factors. Exact
+support components identify reducing coordinate blocks; absent coordinates
+remain legitimate singleton eigenproblems. General interacting problems use
+bounded dense decomposition. The existing LP64 provider supplies genuine
+FP32/FP64 HEEVD and GEEV; this path is separate from older spectral-propagation
+size policies.
+
+Hermiticity, residuals and (for `eigh`) orthogonality are checked numerically.
+Accepted rounding-sized Hermitian defects are symmetrized, and residuals are
+checked against the original matrix. Near-equal eigenvalues are not merged into
+an exact degeneracy. `eig` returns right eigenvectors, which may be dependent
+for defective operators; no orthogonal complete basis is promised. Eigenspace
+projectors use ordinary sums of outer products. No physical branch classifier,
+rotating-frame choice or rotating-wave approximation is part of the core.
+
+The complete derivations, measured costs and unsupported cases are recorded in
+[mathematical completeness](mathematical-completeness-study.cn.md).
 
 ## Numerical Boundary
 
@@ -524,8 +677,9 @@ Full-coordinate plans still return full arrays.
 `evolution_map` keeps its full endpoints while each input obtains its own
 coordinate selection. Consecutive evolution leaves consume compact values
 directly and retain their outputs. `matrix(E)` still acts on a complete basis,
-and `solve(E, rhs)` materializes/factors the complete mathematical map. The
-support of one rhs never licenses a restricted general linear solve.
+and `solve(E, rhs)` checks the complete mathematical equation using the
+structured paths described above. The support of one rhs never licenses an
+unchecked restricted general linear solve.
 
 ### Local effective density coordinates
 
@@ -730,7 +884,7 @@ available.
 | Constant linear action on one or more columns | Scaled Taylor and, for a known CSR numerical range, Chebyshev polynomials share each matrix action across columns. Restarted Arnoldi builds a basis per column. The measured first cycle can switch the remaining columns to a common polynomial. | Polynomial plans bound truncation in exact arithmetic. Arnoldi reorthogonalizes twice, scales its absolute budget by the initial column magnitude and checks a projected error estimate together with an upper bound on the transported defect when growth data are available. |
 | Constant contractive density state or explicit endpoint | Skip a triangular generator with a proved Jordan coupling. Price the current direct action or materialization against preparation and spectral execution. Compare streaming CSR work with blocked dense products, including squarings for a full exponential. One expensive request can fund setup. Smaller requests can accumulate savings. Model-scoped caches retain the preparation across durations, including failed decompositions. | Check the inverse defect, generator residual, modal decay and phase roundoff. If the whole-space bound fails, batch the basis transforms within the workspace budget and test each RHS individually. A requested spectral matrix must pass the whole-space check. A rejected basis leaves the exponential action available. |
 | Finite harmonics and genuine periodicity | Proved one-way transfer uses the off-diagonal block of an augmented exponential. Dense and CSR modes can use the same period-power algorithm. Price integration of two full one-period bases and powering against propagating the actual columns for all cycles. | Check the phase of each mode over the skipped cycles and compare coarse/fine powered endpoints on the input, including the tail. Retain absolute phase at jumps. Unproved or rejected timed shortcuts use adaptive Dormand–Prince with frequency and user step limits. |
-| Explicit matrix or linear solve | With no recycling the full endpoint is $\overline U\otimes U$. For a recycling flow compare full dense exponentiation with batched factored or sparse actions. The sparse builder writes batches directly into the output. A solve factors the resulting matrix and reuses LU for further right-hand sides. | A common polynomial bounds the truncation defect in an induced norm across the entire sparse matrix in exact arithmetic. Independent column integrations only establish their own endpoint checks. State application continues to use the solver's whole-space or input-specific checks. |
+| Explicit matrix export | With no recycling the full endpoint is $\overline U\otimes U$. For a recycling flow compare full dense exponentiation with batched factored or sparse actions. The sparse builder writes batches directly into the output. Structured solve does not request this matrix when its own full-domain inverse path applies. | A common polynomial bounds the truncation defect in an induced norm across the entire sparse matrix in exact arithmetic. Independent column integrations only establish their own endpoint checks. State application continues to use the solver's whole-space or input-specific checks. |
 | Stochastic waiting | Use the proven waiting generator's actual frequency band, including cancellation of collapse phases. Diagonal, independent-factor, invariant-block and constant sparse actions all use the same joint survival threshold. For diagonal drift, reduce bright population or loss directly in double precision. A declined sparse Krylov trial can localize the crossing within a Taylor step. Other crossings use safeguarded survival interpolation and bisection. | Use the norm squared of the joint ket or the trace of the unnormalized mixed state. Evaluate every original collapse channel at the absolute event time and sample from its weight. A prepared basis or period consumes no random draw. |
 
 A scalar imaginary identity shift cancels from $G\rho+\rho G^\dagger$.
@@ -799,14 +953,16 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 | Numerical lowering | Context arrays, ordinary actions and compact CSR actions share a 16 MiB/512-entry estimated pool. Only small, callback-free host mathematical expressions are admitted; resident input state graphs are not cached. |
 | Density plans | A Context retains at most 32 plans under a 256 MiB estimated pool. Shared Kernels are counted once within this pool; unique centered-amplitude Kernels remain charged to their owning plan. Selected-plan growth and weak Kernel subscriptions update the running charge. Ordinary lookup does not rescan every plan. Lazy harmonic, spectral and endpoint payloads are charged. Coordinate/permutation index caches are independently bounded. |
 | Coordinate geometry and Runtime indices | Each immutable coordinate object retains at most four shapes within 16 MiB and eight selection mappings within another 16 MiB. Connected PSD blocks share the shape budget. Each Runtime independently retains uploaded IndexPlans within 16 MiB/256 entries. Oversized requests remain valid temporary operations. |
-| Operator maps | One Context pool jointly budgets explicit matrices and LU estimates at 256 MiB/64 entries. Keys weakly track maps and execution contexts. A solve-only request retains LU without materializing a persistent matrix. Evaluation-local shared operands are released after their last use. |
+| Operator maps | One Context pool jointly budgets explicit matrices, LU, sparse block inverses and inverse certificates at 256 MiB/64 entries. Keys weakly track maps and execution contexts. A solve-only request need not retain a full matrix. Evaluation-local shared operands are released after their last use. Temporary GMRES bases have a separate approximately 96 MiB cap. |
+| Eigenplans | One Context retains at most 64 entries within 16 MiB, with weak input keys. Local/block numerical eigenvectors are shared by physical output views; cached results do not create Context ownership cycles. Full output lists still scale with Hilbert dimension. |
 | Propagation | Integration stages, Krylov/Arnoldi work, polynomial terms and matrix batches remain temporary. Existing sparse, harmonic, spectral and contracting-amplitude checks are retained on CPU/CUDA. |
 | Python callbacks | A Native foreign holder owns one Python reference. GC-visible Native roots anchor the unique holder view, so self-capturing callbacks and adapter metadata can be collected even with shared DAGs. |
 
 Metadata byte counts are estimates of retained payloads, not allocator totals.
 RSS also includes the interpreter, loaded libraries, declared model arrays,
-allocator reserves and Runtime workspace. The FP64 general eigensolver's
-existing 2,048-coordinate capability bound and all FP32 accuracy guards remain.
+allocator reserves and Runtime workspace. The old spectral-propagation
+shortcut's FP64 2,048-coordinate policy and its FP32 guards remain separate
+from the new complete `eig`/`eigh` interface and its dense memory boundary.
 
 An independently owning cache must account for the payload it keeps alive even
 if another pool evicts the same preparation. Charges may therefore conservatively

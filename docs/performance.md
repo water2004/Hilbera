@@ -1,6 +1,112 @@
 # Native performance
 
-## Structure preservation across consecutive operations: cfc55d3 to 1620949
+## Mathematical completeness: c6520e8 to the integrated Native implementation
+
+The [complete study](mathematical-completeness-study.cn.md) documents joint
+state semantics, stable explicit normalization, Native property evidence,
+piecewise scalars, complete-domain structured solves and physical eigenstates.
+All numerical results below use Linux CPU and one BLAS thread, with FP64
+unless explicitly labeled FP32. First
+calls include automatic preparation; hot calls reuse the same mathematical
+objects. The tested numerical tree matches remote `afca9dd`; `7ff8965` adds
+an external-backend segmentation guard and contract tests without changing
+the measured Native numerical paths. Remaining changes are documentation and figures.
+
+### Complete-domain solve
+
+Each cell is **first / hot milliseconds**. Baseline is an actual local build
+of c6520e8. The four older baseline measurements were unpinned; final new solves
+were pinned to CPU 6. This affinity difference limits small timing claims.
+
+| Problem | d | Baseline first / hot | Integrated first / hot |
+| --- | --- | --- | --- |
+| Diagonal inverse | 36 | 632.308 / 6.206 | 1.164 / 0.092 |
+| Diagonal inverse | 72 | 12,541.976 / 12,219.218 | 3.431 / 0.323 |
+| Population cycles + one-way feed | 36 | 408.016 / 6.695 | 1.076 / 0.302 |
+| I - 0.8 E, coherent evolution | 36 | 765.322 / 2.233 | 2.276 / 0.362 |
+
+The d=72 baseline repeatedly factors because one LU exceeds the old cache
+budget. Peak process RSS falls from 1699.01 to 48.54 MiB; the complete 410.06 MiB
+coefficient matrix is no longer built. New d=256 diagonal and d=144 block
+problems take 83.59 / 8.09 ms and 21.38 / 14.59 ms; their hypothetical dense
+coefficient matrices would be 64 GiB and 6.41 GiB and were not allocated.
+All timed final solves include required original-map residual checks. The
+multi-channel d=144 case pays a real verification cost compared with its
+CSR-only development measurement. New relative result errors range from
+1.19e-17 to 5.39e-16 on these ordinary cases; q=.9999 gives 3.93e-13.
+
+Full invertibility comes from all sparse diagonal blocks or a strict complete
+inverse certificate, never only a converged RHS. Retained product local
+inverses check active factor residuals without claiming an aggregate bound for
+arbitrary cancelling product sums. The default dense fallback keeps its
+existing Runtime contract; explicit tolerances check the original equation.
+
+![Complete-domain solves, memory and larger cases](figures/math-completeness-solves.svg)
+
+### Complete eigenstates
+
+Baseline timing includes matrix export, SciPy HEEVD and importing every Ket;
+both routes return physical states. Three alternating fresh-process pairs,
+CPU 8, one BLAS thread, first call plus five hot calls each:
+
+| FP64 problem | Baseline first / hot ms | Native first / hot ms | Baseline / Native eigenvector coefficients |
+| --- | --- | --- | --- |
+| Independent 24 x 24 sum, d=576 | 156.528 / 148.253 | 3.926 / 2.326 | 5.0625 MiB / 18 KiB |
+| 64 blocks of size 16, d=1024 | 351.151 / 320.278 | 11.246 / 1.428 | 16 MiB / 256 KiB |
+| General dense, d=192 | 11.666 / 8.052 | 22.025 / 0.262 | 576 KiB / 576 KiB |
+
+Dense first use is slower, including a Native FP64 range of 18.229–59.295 ms.
+The full range is retained; fast cached calls do not remove preparation cost.
+Eigenvector payload counts shared coefficients once; it excludes inputs,
+metadata, other preparations and solver workspace.
+FP64 sampled relative residuals are 1.74e-16–2.65e-16; FP32 values are
+7.47e-8–1.46e-7. Nine distributed eigenstates are checked independently;
+Native preparation checks all local eigenpairs and Hermitian orthogonality.
+The study includes all FP32 timings and separates baseline complex128 host
+imports from the requested-precision full-array comparison.
+
+![Physical eigenstates: timings, storage and error](figures/math-completeness-spectra.svg)
+
+### Native time structure and measured costs
+
+Same physical function, start=100 us, rtol=1e-9 and atol=1e-11. Baseline opaque
+callbacks receive correct manual breakpoints, plus a bandwidth max_step for the
+harmonic case. Native piecewise expressions receive no duplicate hints. Three
+alternating process pairs are pinned to CPU 7.
+
+| Window in a 72-dimensional space | Baseline first / hot ms | Native first / hot ms | Baseline / Native maximum L2 error |
+| --- | --- | --- | --- |
+| 2 ns constant drive | 6.505 / 5.78300 | 0.773 / 0.02087 | 1.28e-10 / 8.05e-16 |
+| Exact two-coordinate harmonic | 6.841 / 6.74517 | 0.466 / 0.04907 | 4.41e-12 / 4.54e-12 |
+
+Result storage is unchanged: 1152 B or 32 B plus harmonic coordinate metadata.
+Native retains 210366 B / 15835 B of preparation, while callback plans were
+not retained. These gains intentionally use some additional cache memory.
+
+The existing mixed independent hot chain increases **53.99 to 66.90 us** and
+the weighted staged map chain **14.54 to 17.02 us**, with nonoverlapping
+three-process median ranges. These are reproducible remaining costs. The
+collective trajectory changes 46.05 to 47.73 us with overlapping ranges;
+all 36 calls in each route consume exactly three RNG draws. First-call
+medians improve modestly, and checked endpoint errors remain unchanged.
+Individual evidence/validation steps were not separately profiled, so this
+report does not assign the entire difference to a particular check.
+
+The earlier-in-branch normalization comparison also records a cost: 32 x 33
+product ket 25.14 to 27.49 us, product density 46.20 to 57.31 us, sparse 1024D
+action normalization 7.54 to 7.93 us. The same local caches/materialization
+counts are retained, with no complete joint state or sparse operator matrix.
+These normalization numbers are not a comparison with c6520e8, which lacked
+the new public operation.
+
+![Time structure, endpoint errors and existing hot paths](figures/math-completeness-time.svg)
+
+Final local tests: **733 passed, 120 skipped** (baseline 635 / 119), plus the
+complete mathematical example in FP64 and FP32 and both existing public
+examples. CUDA/Windows execution is unverified. No CI, CUDA build, tag,
+release or main merge was performed.
+
+## Historical structure preservation across consecutive operations: cfc55d3 to 1620949
 
 The [structure-preservation review](structure-preservation-study.cn.md) follows
 ordinary public outputs through local drives, record insertion, collective
