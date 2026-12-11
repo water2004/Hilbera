@@ -3,6 +3,7 @@
 #include "cpu_spectral_inertia.hpp"
 #include "cpu_sparse_linalg.hpp"
 #include "cpu_schur.hpp"
+#include "cpu_factorization.hpp"
 #include "host_blas.hpp"
 #include "scalar.hpp"
 
@@ -69,6 +70,7 @@ class CpuRuntime final : public Runtime {
     std::vector<double> spectral_weights_;
     Eigen::SelfAdjointEigenSolver<Matrix<Real>> eigen_real_;
     Eigen::SelfAdjointEigenSolver<Matrix<C>> eigen_complex_;
+    cpu_detail::FactorizationWorkspace<Real> factorization_workspace_;
 
     static Storage& storage(const Array& a) {
         return *static_cast<Storage*>(a.storage.get());
@@ -749,6 +751,72 @@ public:
         cpu_detail::solve_lu(factorization, input(rhs), rhs.rows, rhs.cols,
                              complex ? nullptr : data<Real>(out), complex ? data<C>(out) : nullptr);
         return out;
+    }
+
+    bool supports_qr() const noexcept override { return true; }
+
+    QRDecomposition qr(const Array& a, bool pivoted) override {
+        require(a.rows && a.cols, "QR decomposition requires a nonempty matrix");
+        const auto k = std::min(a.rows, a.cols);
+        QRDecomposition result;
+        result.orthogonal = empty(a.rows, k);
+        result.triangular = empty(k, a.cols);
+        result.rows = a.rows; result.cols = a.cols;
+        const bool complex = is_complex(a);
+        cpu_detail::FactorizationDiagnostics diagnostics;
+        if (complex) {
+            promote(result.orthogonal); promote(result.triangular);
+            diagnostics = cpu_detail::qr_decomposition(input(a), a.rows, a.cols,
+                data<C>(result.orthogonal), data<C>(result.triangular), result.column_permutation,
+                pivoted, factorization_workspace_);
+        } else {
+            diagnostics = cpu_detail::qr_decomposition(input(a), a.rows, a.cols,
+                data<Real>(result.orthogonal), data<Real>(result.triangular), result.column_permutation,
+                pivoted, factorization_workspace_);
+        }
+        result.bytes = sizeof(QRDecomposition) + (result.orthogonal.size()+result.triangular.size()) *
+            (complex ? sizeof(C) : sizeof(Real)) + result.column_permutation.capacity()*sizeof(Index);
+        result.relative_residual = diagnostics.relative_residual;
+        result.orthogonality_error = diagnostics.orthogonality_error;
+        result.rounding_allowance = diagnostics.rounding_allowance;
+        return result;
+    }
+
+    bool supports_svd() const noexcept override { return true; }
+
+    SVDDecomposition svd(const Array& a, bool full) override {
+        require(a.rows && a.cols, "SVD decomposition requires a nonempty matrix");
+        const auto k = std::min(a.rows, a.cols);
+        SVDDecomposition result;
+        result.left = empty(a.rows, full ? a.rows : k);
+        result.values = empty(k, 1);
+        result.right = empty(a.cols, full ? a.cols : k);
+        result.rows = a.rows; result.cols = a.cols;
+        const bool complex = is_complex(a);
+        cpu_detail::FactorizationDiagnostics diagnostics;
+        if (complex) {
+            promote(result.left); promote(result.right);
+            diagnostics = cpu_detail::svd_decomposition(input(a), a.rows, a.cols,
+                data<C>(result.left), data<Real>(result.values), data<C>(result.right),
+                full, factorization_workspace_);
+        } else {
+            diagnostics = cpu_detail::svd_decomposition(input(a), a.rows, a.cols,
+                data<Real>(result.left), data<Real>(result.values), data<Real>(result.right),
+                full, factorization_workspace_);
+        }
+        result.bytes = sizeof(SVDDecomposition) + (result.left.size()+result.right.size()) *
+            (complex ? sizeof(C) : sizeof(Real)) + result.values.size()*sizeof(Real);
+        result.relative_residual = diagnostics.relative_residual;
+        result.orthogonality_error = diagnostics.orthogonality_error;
+        result.rounding_allowance = diagnostics.rounding_allowance;
+        result.numerical_rank = diagnostics.numerical_rank;
+        result.rank_threshold = diagnostics.rank_threshold;
+        result.reciprocal_condition_estimate = diagnostics.reciprocal_condition_estimate;
+        return result;
+    }
+
+    std::size_t factorization_workspace_bytes() const noexcept override {
+        return factorization_workspace_.bytes();
     }
 
     bool supports_schur() const noexcept override { return true; }

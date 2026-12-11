@@ -62,6 +62,29 @@ NB_MODULE(_core, module) {
         .def_ro("dimension", &SparseFactorization::dimension)
         .def_ro("bytes", &SparseFactorization::bytes)
         .def_ro("reciprocal_condition_estimate", &SparseFactorization::reciprocal_condition_estimate);
+    nb::class_<QRDecomposition>(module, "QRDecomposition")
+        .def_ro("orthogonal", &QRDecomposition::orthogonal)
+        .def_ro("triangular", &QRDecomposition::triangular)
+        .def_ro("column_permutation", &QRDecomposition::column_permutation)
+        .def_ro("rows", &QRDecomposition::rows)
+        .def_ro("cols", &QRDecomposition::cols)
+        .def_ro("bytes", &QRDecomposition::bytes)
+        .def_ro("relative_residual", &QRDecomposition::relative_residual)
+        .def_ro("orthogonality_error", &QRDecomposition::orthogonality_error)
+        .def_ro("rounding_allowance", &QRDecomposition::rounding_allowance);
+    nb::class_<SVDDecomposition>(module, "SVDDecomposition")
+        .def_ro("left", &SVDDecomposition::left)
+        .def_ro("values", &SVDDecomposition::values)
+        .def_ro("right", &SVDDecomposition::right)
+        .def_ro("rows", &SVDDecomposition::rows)
+        .def_ro("cols", &SVDDecomposition::cols)
+        .def_ro("bytes", &SVDDecomposition::bytes)
+        .def_ro("numerical_rank", &SVDDecomposition::numerical_rank)
+        .def_ro("rank_threshold", &SVDDecomposition::rank_threshold)
+        .def_ro("reciprocal_condition_estimate", &SVDDecomposition::reciprocal_condition_estimate)
+        .def_ro("relative_residual", &SVDDecomposition::relative_residual)
+        .def_ro("orthogonality_error", &SVDDecomposition::orthogonality_error)
+        .def_ro("rounding_allowance", &SVDDecomposition::rounding_allowance);
     nb::class_<SchurDecomposition>(module, "SchurDecomposition")
         .def_ro("triangular", &SchurDecomposition::triangular)
         .def_ro("vectors", &SchurDecomposition::vectors)
@@ -238,6 +261,15 @@ NB_MODULE(_core, module) {
         .def("solve", [](Runtime& r, const Factorization& lu, const Array& b) {
             std::lock_guard lock(r.mutex); return r.solve(lu, b);
         }, nogil())
+        .def_prop_ro("supports_qr", &Runtime::supports_qr)
+        .def("qr", [](Runtime& r, const Array& a, bool pivoted) {
+            std::lock_guard lock(r.mutex); return r.qr(a, pivoted);
+        }, "a"_a, "pivoted"_a = false, nogil())
+        .def_prop_ro("supports_svd", &Runtime::supports_svd)
+        .def("svd", [](Runtime& r, const Array& a, bool full) {
+            std::lock_guard lock(r.mutex); return r.svd(a, full);
+        }, "a"_a, "full"_a = false, nogil())
+        .def_prop_ro("factorization_workspace_bytes", &Runtime::factorization_workspace_bytes)
         .def_prop_ro("supports_schur", &Runtime::supports_schur)
         .def("schur", [](Runtime& r, const Array& a) {
             std::lock_guard lock(r.mutex); return r.schur(a);

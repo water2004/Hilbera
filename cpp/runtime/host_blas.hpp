@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <shared_mutex>
+#include <vector>
 
 namespace hb::host_blas {
 
@@ -32,7 +33,13 @@ void set_threads(int requested);
     X(sgetrf) X(dgetrf) X(cgetrf) X(zgetrf) \
     X(sgetrs) X(dgetrs) X(cgetrs) X(zgetrs) \
     X(sgecon) X(dgecon) X(cgecon) X(zgecon)
+#define HB_LAPACK_FACTORIZATION_ROUTINES(X) \
+    X(sgeqrf) X(dgeqrf) X(cgeqrf) X(zgeqrf) \
+    X(sgeqp3) X(dgeqp3) X(cgeqp3) X(zgeqp3) \
+    X(sorgqr) X(dorgqr) X(cungqr) X(zungqr) \
+    X(sgesvd) X(dgesvd) X(cgesvd) X(zgesvd)
 enum class Routine { HB_EIGEN_BLAS_ROUTINES(HB_BLAS_ENUM) HB_LAPACK_LU_ROUTINES(HB_BLAS_ENUM)
+                     HB_LAPACK_FACTORIZATION_ROUTINES(HB_BLAS_ENUM)
                      zgeev, cgeev, zheevd, cheevd, zlacn2, clacn2,
                      zgees, cgees, ztrsyl, ctrsyl, count };
 #undef HB_BLAS_ENUM
@@ -93,5 +100,19 @@ int triangular_sylvester(int m, int n, const std::complex<double>* a,
 int triangular_sylvester(int m, int n, const std::complex<float>* a,
                          const std::complex<float>* b, std::complex<float>* rhs,
                          bool adjoint, float& scale);
+
+// LP64 column-major decompositions. The caller retains these work vectors for
+// subsequent calls and holds thread_limit throughout the complete operation.
+#define HB_DECLARE_QR_SVD(T, Real) \
+int qr_factor(int m, int n, T* a, T* tau, int* permutation, \
+              std::vector<T>& work, std::vector<Real>& auxiliary); \
+int qr_vectors(int m, int n, int k, T* a, const T* tau, std::vector<T>& work); \
+int singular_value_decomposition(int m, int n, T* a, Real* values, T* left, T* right_adjoint, \
+                                 bool full, std::vector<T>& work, std::vector<Real>& auxiliary);
+HB_DECLARE_QR_SVD(float, float)
+HB_DECLARE_QR_SVD(double, double)
+HB_DECLARE_QR_SVD(std::complex<float>, float)
+HB_DECLARE_QR_SVD(std::complex<double>, double)
+#undef HB_DECLARE_QR_SVD
 
 } // namespace hb::host_blas

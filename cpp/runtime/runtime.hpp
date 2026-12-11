@@ -106,6 +106,27 @@ struct SchurDecomposition {
     double relative_residual = 0, orthogonality_error = 0;
 };
 
+// Economy QR keeps k=min(rows,cols) columns, even for a numerically rank
+// deficient matrix. A[:,column_permutation]=orthogonal*triangular; an empty
+// permutation means identity. Diagnostics describe floating-point factors,
+// never strict support, independence or algebraic rank.
+struct QRDecomposition {
+    Array orthogonal, triangular;
+    std::vector<Index> column_permutation;
+    std::size_t rows = 0, cols = 0, bytes = 0;
+    double relative_residual = 0, orthogonality_error = 0, rounding_allowance = 0;
+};
+
+// A=left[:, :k]*diag(values)*right[:, :k]^H. Economy and full forms both keep
+// every singular value. The numerical rank uses the explicitly reported
+// threshold and is diagnostic only: it never removes a column or value.
+struct SVDDecomposition {
+    Array left, values, right;
+    std::size_t rows = 0, cols = 0, bytes = 0, numerical_rank = 0;
+    double rank_threshold = 0, reciprocal_condition_estimate = 0;
+    double relative_residual = 0, orthogonality_error = 0, rounding_allowance = 0;
+};
+
 // Complete-domain AX+XB factorization. RHS columns are column-stacked m-by-n
 // matrices. A low-rank RHS does not assert that the solution has that rank.
 struct SylvesterFactorization {
@@ -253,6 +274,17 @@ public:
     }
     virtual Factorization factor(const Array& a) = 0;
     virtual Array solve(const Factorization& factorization, const Array& rhs) = 0;
+    virtual bool supports_qr() const noexcept { return false; }
+    virtual QRDecomposition qr(const Array&, bool = false) {
+        throw std::runtime_error("QR decomposition is unavailable on this Runtime");
+    }
+    virtual bool supports_svd() const noexcept { return false; }
+    virtual SVDDecomposition svd(const Array&, bool = false) {
+        throw std::runtime_error("SVD decomposition is unavailable on this Runtime");
+    }
+    // Reusable LAPACK scratch belongs to the Runtime transaction, not to any
+    // mathematical object or retained factor. Its capacity is accounted alone.
+    virtual std::size_t factorization_workspace_bytes() const noexcept { return 0; }
     virtual bool supports_schur() const noexcept { return false; }
     virtual SchurDecomposition schur(const Array&) {
         throw std::runtime_error("Schur decomposition is unavailable on this Runtime");
