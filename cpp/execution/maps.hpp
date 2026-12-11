@@ -34,6 +34,8 @@ public:
 private:
     mutable std::string cache_key_;
     Array materialize();
+    Array inverse_columns(const Array& value,std::shared_ptr<Context> owner,
+                          const SolveOptions& options,bool& verify);
 };
 std::shared_ptr<MapPlan> prepare_map(const algebra::MapPtr& bound,const Contexts& owners,
                                    const EnvironmentResolver& resolver,const ExternalEvolution& external={});

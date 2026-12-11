@@ -6,7 +6,6 @@
 #include "operators/measurement.hpp"
 #include "structure/relations.hpp"
 #include "structure/sparse.hpp"
-#include "structure/properties.hpp"
 #include "propagation/linear_solve.hpp"
 #include "runtime/runtime_ops.hpp"
 
@@ -93,10 +92,18 @@ Expr local_products(MapPlan& plan,const Expr& state,bool inverse=false,const Sol
         expanded->requires_adapter=child.requires_adapter;
         local=expanded.get();
     }
+    // Retained product terms have no joint buffer to check. Verify each
+    // active local equation against its original map, also when its small
+    // inverse uses the ordinary dense Runtime path.
+    auto local_options=options;
+    if(inverse) {
+        local_options.rtol=options.rtol.value_or(plan.output->runtime->fp32?3e-5:1e-9);
+        local_options.atol=options.atol.value_or(0.);
+    }
     std::unordered_map<std::uint64_t,Expr> memo;std::vector<ProductTerm> rows;
     for(const auto& row:view->terms) {
         auto found=memo.find(row.parts[0]->id);
-        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,inverse?local->solve(row.parts[0],options):local->apply(row.parts[0])).first;
+        if(found==memo.end()) found=memo.emplace(row.parts[0]->id,inverse?local->solve(row.parts[0],local_options):local->apply(row.parts[0])).first;
         auto parts=row.parts;auto coefficient=row.coefficient;
         if(local->map->target.is_unit()){
             coefficient=product_coefficient(coefficient,found->second);
@@ -523,8 +530,10 @@ Array MapPlan::columns(const Array& input,std::shared_ptr<Context> owner) {
     auto values=import_array(output,owner,input);
     if(kind=="identity")return values;
     if(kind=="local") {
-        auto grouped=grouped_density(output->runtime,values,map->source,map->input_axes);
+        Array grouped;
+        {std::lock_guard lock(rt.mutex);grouped=grouped_density(output->runtime,values,map->source,map->input_axes);}
         auto acted=children[0]->columns(grouped,output);
+        std::lock_guard lock(rt.mutex);
         return ungrouped_density(output->runtime,acted,map->target,map->output_axes,input.cols);
     }
     if(kind=="evolution") {
@@ -627,34 +636,56 @@ Expr MapPlan::solve(const Expr& rhs,const SolveOptions& options) {
     return expression;
 }
 Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,const SolveOptions& options) {
+    bool verify=bool(options.rtol)||bool(options.atol);
+    auto result=inverse_columns(input,owner,options,verify);
+    if(verify) {
+        // Verify the original staged action, not its assembled coefficients.
+        // Their arithmetic can differ in the selected precision (notably
+        // I - q I when q rounds to one). One outer check also captures error
+        // amplification across inverse factors and spectator grouping.
+        auto evaluated=columns(result,output);auto value=import_array(output,owner,input);
+        auto& rt=*output->runtime;std::lock_guard lock(rt.mutex);
+        auto residual=runtime_ops::combination(rt,{value,evaluated},{1.,-1.});
+        const auto error=rt.max_abs(residual),scale=rt.max_abs(value);
+        const auto rtol=options.rtol.value_or(rt.fp32?3e-5:1e-9),atol=options.atol.value_or(0.);
+        if(!std::isfinite(error)||!std::isfinite(scale)||
+           error>static_cast<long double>(rtol)*scale+atol)
+            throw std::runtime_error("linear solve cannot meet the original map residual tolerance in the selected precision; use higher precision or a better-conditioned map");
+    }
+    return result;
+}
+Array MapPlan::inverse_columns(const Array& input,std::shared_ptr<Context> owner,const SolveOptions& options,bool& verify) {
     const auto from=checked_area(map->source.numeric_dim(),map->source.numeric_dim()),to=checked_area(map->target.numeric_dim(),map->target.numeric_dim());
     if(from!=to||input.rows!=to)throw std::invalid_argument("solve requires a square operator map and matching rhs");
-    if(exported)return import_array(output,children[0]->output,children[0]->solve_columns(input,std::move(owner),options));
+    if(exported){verify=true;return import_array(output,children[0]->output,children[0]->inverse_columns(input,std::move(owner),options,verify));}
     auto value=import_array(output,owner,input);auto& rt=*output->runtime;
     const auto rtol=options.rtol.value_or(rt.fp32?3e-5:1e-9),atol=options.atol.value_or(0.);
     if(map->kind=="identity")return value;
-    if(auto local=local_inverse_plan(*this))return local->solve_columns(value,output,options);
+    if(auto local=local_inverse_plan(*this)){verify=true;return local->inverse_columns(value,output,options,verify);}
     if(map->kind=="compose"&&children[0]->map->source.dim()==children[0]->map->target.dim()
        &&children[1]->map->source.dim()==children[1]->map->target.dim()) {
         // Invert the factors in reverse composition order. Both factors
         // must be square: a rectangular preparation/contraction pair can
         // have an invertible product without either factor being invertible.
-        auto intermediate=children[0]->solve_columns(value,output,options);
+        verify=true;auto intermediate=children[0]->inverse_columns(value,output,options,verify);
         return import_array(output,children[1]->output,
-            children[1]->solve_columns(intermediate,children[0]->output,options));
+            children[1]->inverse_columns(intermediate,children[0]->output,options,verify));
     }
     if(map->kind=="local") {
-        std::lock_guard lock(rt.mutex);
         // L_local tensor identity is invertible exactly when L_local is.
         // Every spectator matrix coordinate becomes an ordinary RHS column.
-        auto grouped=grouped_density(output->runtime,value,map->target,map->output_axes);
-        auto solved=children[0]->solve_columns(grouped,output,options);
+        verify=true;
+        Array grouped;
+        {std::lock_guard lock(rt.mutex);grouped=grouped_density(output->runtime,value,map->target,map->output_axes);}
+        auto solved=children[0]->inverse_columns(grouped,output,options,verify);
+        std::lock_guard lock(rt.mutex);
         return ungrouped_density(output->runtime,solved,map->source,map->input_axes,value.cols);
     }
     std::optional<Factorization> factor;std::shared_ptr<SparseLinearSolve> structured;bool iterative=false;
     if(!has_callback){std::lock_guard lock(rt.mutex);if(auto entry=cache(*output).get(key())){factor=entry->factor;structured=entry->structured;iterative=entry->iterative;}}
-    if(structured){std::lock_guard lock(rt.mutex);return structured->solve(rt,value,rtol,atol);}
+    if(structured){verify=true;std::lock_guard lock(rt.mutex);return structured->solve(rt,value,rtol,atol);}
     if(iterative)if(auto certificate=inverse_certificate(*this)) {
+        verify=true;
         return solve_certified(*this,*certificate,value,rtol,atol);
     }
     if(!factor&&from>=64&&homogeneous&&!has_callback&&!requires_adapter) {
@@ -663,6 +694,7 @@ Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,c
             auto entries=SparseMapReader().read(*this);auto csr=structure::csr_entries(to,entries);
             structured=SparseLinearSolve::prepare(rt,from,csr.offsets,csr.columns,csr.values);
             if(structured) {
+                verify=true;
                 auto& pool=cache(*output);++pool.factorizations;
                 auto entry=cache_entry(*this);if(auto previous=pool.get(key()))entry=*previous;
                 entry.structured=structured;entry.bytes+=structured->storage_bytes();pool.put(std::move(entry));
@@ -671,6 +703,7 @@ Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,c
         } catch(const algebra::Unproved&) { /* A bounded analysis can decline. */ }
     }
     if(!factor&&from>=64)if(auto certificate=inverse_certificate(*this)) {
+        verify=true;
         return solve_certified(*this,*certificate,value,rtol,atol);
     }
     // A dense fallback is useful only while it fits a bounded complete
@@ -684,14 +717,6 @@ Array MapPlan::solve_columns(const Array& input,std::shared_ptr<Context> owner,c
             if(!entry.factor)entry.bytes+=dense.size()*(rt.fp32?8:16)+16*from;
             entry.factor=factor;pool.put(std::move(entry));}}
     Array solved;{std::lock_guard lock(rt.mutex);solved=rt.solve(*factor,value);}
-    if(options.rtol||options.atol) {
-        auto evaluated=columns(solved,output);
-        std::lock_guard lock(rt.mutex);
-        auto residual=runtime_ops::combination(rt,{value,evaluated},{1.,-1.});
-        const auto error=rt.max_abs(residual),scale=rt.max_abs(value);
-        if(!std::isfinite(error)||error>static_cast<long double>(rtol)*scale+atol)
-            throw std::runtime_error("dense linear solve did not meet its full-equation residual tolerance");
-    }
     return solved;
 }
 Expr apply_map(const MapPtr& mapping,const Expr& input,const EnvironmentResolver& resolve,

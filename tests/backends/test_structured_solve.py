@@ -37,10 +37,42 @@ def test_large_diagonal_inverse_keeps_complete_domain_without_supermatrix(precis
         result = hb.solve(mapping, rhs)
         assert result.source == result.target == space
         assert_allclose(hb.matrix(result), expected, rtol=5e-6 if dtype == "fp32" else 2e-13)
+        residual = np.max(np.abs(hb.matrix(mapping @ result) - data)) / np.max(np.abs(data))
+        assert residual <= (3e-5 if dtype == "fp32" else 1e-9)
+    tiny = hb.solve(mapping, 1e-30 * rhs)
+    assert_allclose(hb.matrix(tiny) / 1e-30, expected, rtol=5e-6 if dtype == "fp32" else 2e-13)
     info = context.map_cache_info
     assert info["factorizations"] == 1
     assert not info["materializations"]
     assert info["bytes"] < 4 * 1024**2
+
+
+@pytest.mark.parametrize("mode", ["plain", "compose", "local", "product"])
+def test_original_action_residual_rejects_selected_precision_cancellation(precision, mode):
+    dtype, _ = precision
+    a, b = system(8), system(3)
+    identity = hb.identity_map(a)
+    mapping = identity - (1 - 2**-30) * identity
+    if mode == "compose":
+        mapping = mapping @ identity
+    if mode == "local":
+        full = a & b
+        rhs = hb.operator(np.ones((full.dim, full.dim)), source=full)
+    elif mode == "product":
+        rhs = hb.joint(hb.density(a.basis[0]), hb.density(b.basis[0]))
+    else:
+        rhs = hb.density(a.basis[0])
+    # The assembled FP32 coefficient 2**-30 is representable, but the
+    # original staged scale rounds q to one. Check fresh and cached solves,
+    # including a tiny branch which must not pass an absolute floor.
+    for weight in [1., 2.**-100]:
+        if dtype == "fp32":
+            with pytest.raises(RuntimeError, match="original map residual.*selected precision"):
+                hb.solve(mapping, weight * rhs)
+        else:
+            result = hb.solve(mapping, weight * rhs)
+            assert_allclose(hb.matrix(result) / weight, 2**30 * hb.matrix(rhs), rtol=3e-13)
+            assert_allclose(hb.matrix(mapping @ result) / weight, hb.matrix(rhs), rtol=3e-13)
 
 
 def test_hidden_nullspace_is_rejected_for_diagonal_rhs(precision):
