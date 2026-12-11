@@ -99,3 +99,28 @@ def test_dense_lu_reports_unrepresentable_rhs_dynamic_range(context):
     rhs = np.array([[info.max/2],[info.tiny]])
     with pytest.raises(RuntimeError,match="underflows"):
         context.runtime.solve(factor,upload_array(context,rhs))
+
+
+def test_dense_binary_scaling_supports_subnormal_coefficients_and_finite_large_answers(context):
+    real = np.float32 if context.precision == "fp32" else np.float64
+    tiny = float(np.finfo(real).smallest_subnormal)
+    rhs_exponent = 18 if context.precision == "fp32" else 47
+    a = 4*tiny*(np.eye(4)+np.ones((4,4)))
+    rhs = np.full((4,1),2.**-rhs_exponent)
+    expected = float(np.longdouble(2.)**-rhs_exponent/(np.longdouble(tiny)*20))
+    factor = context.runtime.factor(upload_array(context,a))
+    result = export_array(context,context.runtime.solve(factor,upload_array(context,rhs)))
+    # The output multiplier 2**128 / 2**1024 itself overflows, but its
+    # product with the scaled solution is finite. Preserve the scalbn path.
+    assert_allclose(result/expected,np.ones((4,1)),rtol=3e-6,atol=3e-6)
+
+
+def test_dense_binary_scaling_restores_representable_subnormal_solution(context):
+    real = np.float32 if context.precision == "fp32" else np.float64
+    tiny = float(np.finfo(real).smallest_subnormal)
+    a = np.diag([2.,.5])
+    rhs = np.array([[0.],[tiny]])
+    factor = context.runtime.factor(upload_array(context,a))
+    result = export_array(context,context.runtime.solve(factor,upload_array(context,rhs)))
+    assert result[0,0] == 0
+    assert result[1,0] == complex(2*tiny,0)

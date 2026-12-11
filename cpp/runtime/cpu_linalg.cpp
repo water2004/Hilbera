@@ -24,6 +24,18 @@ template<class Real> std::complex<Real> scale_binary(std::complex<Real> value, i
     return {std::scalbn(value.real(), power), std::scalbn(value.imag(), power)};
 }
 
+// A representable power of two multiplies exactly before the same final
+// rounding as scalbn. Resolve it once per matrix/RHS, retaining scalbn for
+// exponents whose multiplier itself is unrepresentable (e.g. subnormal input).
+template<class T> struct BinaryScale {
+    int power;
+    RealOf<T> factor;
+    explicit BinaryScale(int exponent) : power(exponent), factor(std::scalbn(RealOf<T>{1}, exponent)) {}
+    T operator()(T value) const {
+        return factor != 0 && std::isfinite(factor) ? value * factor : scale_binary(value, power);
+    }
+};
+
 int lapack_size(std::size_t value) {
     if (value > std::size_t((std::numeric_limits<int>::max)()))
         throw std::length_error("LU dimensions exceed LP64 integer range");
@@ -55,9 +67,10 @@ template<class T> struct LapackLU {
         }
         if (!(maximum > 0)) throw std::runtime_error("matrix is numerically singular");
         matrix_power = -std::ilogb(maximum);
+        const BinaryScale<T> matrix_scale(matrix_power);
         original.resize(n*n);
         for (std::size_t i = 0; i < n*n; ++i) {
-            original[i] = scale_binary(input[i], matrix_power);
+            original[i] = matrix_scale(input[i]);
             if (input[i] != T{} && original[i] == T{})
                 throw std::runtime_error("dense coefficient scaling underflows selected precision");
         }
@@ -102,6 +115,7 @@ template<class T> struct LapackLU {
             const int nrhs = lapack_size(count);
             Matrix<T> b(order, nrhs), solution(order, nrhs), residual(order, nrhs);
             std::vector<int> rhs_power(count, 0);
+            std::vector<double> rhs_norm(count, 0);
             for (std::size_t j = 0; j < count; ++j) {
                 double maximum = 0;
                 for (std::size_t i = 0; i < n; ++i) {
@@ -114,11 +128,13 @@ template<class T> struct LapackLU {
                 // beside large ones, and avoids overflowing a complex modulus
                 // when both finite components are close to the type limit.
                 rhs_power[j] = maximum > 0 ? -std::ilogb(maximum) : 0;
+                const BinaryScale<T> rhs_scale(rhs_power[j]);
                 for (std::size_t i = 0; i < n; ++i) {
                     const T previous = b(i,j);
-                    b(i,j) = scale_binary(b(i,j), rhs_power[j]);
+                    b(i,j) = rhs_scale(b(i,j));
                     if (previous != T{} && b(i,j) == T{})
                         throw std::runtime_error("dense RHS scaling underflows selected precision");
+                    rhs_norm[j] = std::max(rhs_norm[j], double(std::abs(b(i,j))));
                 }
             }
             solution = b;
@@ -133,9 +149,8 @@ template<class T> struct LapackLU {
                 worst = 0;
                 for (std::size_t j = 0; j < count; ++j) {
                     const double xnorm = solution.col(j).cwiseAbs().maxCoeff();
-                    const double bnorm = b.col(j).cwiseAbs().maxCoeff();
                     const double defect = residual.col(j).cwiseAbs().maxCoeff();
-                    const double denominator = infinity_norm*xnorm + bnorm;
+                    const double denominator = infinity_norm*xnorm + rhs_norm[j];
                     if (!std::isfinite(denominator)) throw std::runtime_error("CPU LU backward-error scale is nonfinite");
                     const double error = denominator > 0 ? defect/denominator : defect;
                     if (!std::isfinite(error)) throw std::runtime_error("CPU LU backward error is nonfinite");
@@ -148,12 +163,15 @@ template<class T> struct LapackLU {
             }
             if (worst > 64*eps*std::max(std::size_t{1}, n))
                 throw std::runtime_error("CPU LU solution failed its backward-error check");
-            for (std::size_t j = 0; j < count; ++j) for (std::size_t i = 0; i < n; ++i) {
-                const T value = scale_binary(solution(i,j), matrix_power-rhs_power[j]);
-                if (!finite(value)) throw std::runtime_error("nonfinite CPU LU solution");
-                if (solution(i,j) != T{} && value == T{})
-                    throw std::runtime_error("dense LU solution underflows selected precision");
-                write(i, first+j, value);
+            for (std::size_t j = 0; j < count; ++j) {
+                const BinaryScale<T> output_scale(matrix_power-rhs_power[j]);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const T value = output_scale(solution(i,j));
+                    if (!finite(value)) throw std::runtime_error("nonfinite CPU LU solution");
+                    if (solution(i,j) != T{} && value == T{})
+                        throw std::runtime_error("dense LU solution underflows selected precision");
+                    write(i, first+j, value);
+                }
             }
         }
     }
@@ -194,10 +212,17 @@ void solve_lu(const Factorization& factorization, Values<Real> rhs,
     if (rows != factorization.dimension) throw std::invalid_argument("solve dimension mismatch");
     if (const auto* lu = std::get_if<LapackLU<Real>>(&factor)) {
         if (rhs.is_complex) {
-            lu->solve(cols, [&](auto i,auto j) { return rhs.complex[i+rows*j].real(); },
-                [&](auto i,auto j,Real x) { complex[i+rows*j] = C(x, 0); });
-            lu->solve(cols, [&](auto i,auto j) { return rhs.complex[i+rows*j].imag(); },
-                [&](auto i,auto j,Real x) { complex[i+rows*j].imag(x); });
+            if (cols > (std::numeric_limits<std::size_t>::max)()/2)
+                throw std::length_error("complex RHS batch size overflow");
+            // One real GETRS/GEMM batch consumes both parts. Each component
+            // keeps its own scale, backward error and refinement check.
+            lu->solve(2*cols, [&](auto i,auto j) {
+                const auto value = rhs.complex[i+rows*(j/2)];
+                return j%2 ? value.imag() : value.real();
+            }, [&](auto i,auto j,Real value) {
+                auto& entry = complex[i+rows*(j/2)];
+                if (j%2) entry.imag(value); else entry.real(value);
+            });
         } else lu->solve(cols, [&](auto i,auto j) { return rhs.real[i+rows*j]; },
                 [&](auto i,auto j,Real x) { real[i+rows*j] = x; });
     } else std::get<LapackLU<C>>(factor).solve(cols,
