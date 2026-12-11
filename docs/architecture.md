@@ -311,7 +311,7 @@ Applications execute heterogeneous stages in order without materializing a
 superoperator. Composition carries input-specific support between stages, and
 addition takes a conservative support union. Explicit `matrix(E)` exports the
 complete declared domains. `solve(E,B)` uses those same domains but first tries
-proved local inverses, complete sparse block factorization or a certified
+proved local factors, complete sparse block/direct factorization or a certified
 matrix-free inverse; it need not export the superoperator. These preparations
 share the existing bounded MapPlan cache. Stage settings, absolute evolution
 intervals and callback-dependent cache restrictions remain unchanged.
@@ -434,15 +434,26 @@ the Neumann inverse also preserves density positivity, without unit trace.
 
 Array solve results are checked against the original staged map action, not
 only an assembled CSR matrix. Recursive square/local inverse stages share one
-outer check. Retained product local inverses check their active factors without
-materializing all joint coordinates; this is not an aggregate residual bound
-for strongly cancelling finite sums of products. The approximate Krylov memory
+outer check. Retained product inverses form local original-action residuals,
+then check the complete product sum in the Frobenius norm, including every Gram
+cross term. This differs from the maximum-magnitude residual of array paths;
+the numerical factor providers separately check each RHS column.
+Scale-balanced logarithmic reductions preserve tiny/large coefficients;
+unresolved cancellation uses at most 8 MiB of full-coordinate fallback or
+fails explicitly. It is a residual check, not a general forward-error bound.
+The approximate Krylov memory
 budget still retains a few full vectors, so it is not a hard cap for arbitrarily
 large vector dimensions.
 
-Small/general affordable equations retain dense LU. An unstructured complete
-coefficient matrix larger than 256 MiB is rejected when no supported inverse
-proof/path exists. This is a coefficient-matrix limit, not a total RSS budget.
+Small/general affordable equations retain dense LU. CPU dense factors use
+LP64 S/D/C/Z GETRF/GETRS/GECON with independent RHS scaling, condition estimation
+and refinement against retained original coefficients. Large irreducible sparse
+blocks can use Eigen SparseLU/COLAMD after one CSR-to-CSC conversion. LACN2
+inverse/adjoint-inverse actions estimate conditioning; widened componentwise
+residuals drive sparse refinement. Numerical rank/conditioning checks are not
+exact symbolic inverse certificates. The 256 MiB map pool charges retained
+original matrices, factors, pivots and sparse capacities. Sparse dynamic fill
+has an admission estimate and a retained-size check, but no hard peak-RSS cap.
 No pseudoinverse, arbitrary solution selection or RHS-specific invertibility
 claim is introduced. Numerical map-action error is still distinct from the
 exact inverse bound, and linear residual is not a failure-history probability.
@@ -466,6 +477,48 @@ rotating-frame choice or rotating-wave approximation is part of the core.
 
 The complete derivations, measured costs and unsupported cases are recorded in
 [mathematical completeness](mathematical-completeness-study.cn.md).
+
+## Shared mathematical facts and numerical factors
+
+`structure/map_analysis.*` attaches an endpoint-scoped equality
+`M = M_local tensor I_spectator` to an immutable bound map. Identity, scalar
+multiplication, addition/subtraction, noncommuting composition and existing
+local/Kraus/evolution forms share the same bounded proof. Direct-sum zero
+extensions are distinct. The certificate owns reduced bound maps, never its
+original root or a Runtime. The former Kraus-only solve detector is removed.
+
+`prepare_map` consumes the equality for ordinary application, column batches,
+matrix export preparation and solve. It first resolves the original graph's
+execution contexts; automatic rewriting is restricted to homogeneous native
+callback-free execution and anchored to the already-resolved output Context.
+Heterogeneous stages retain their precision/device conversion semantics.
+
+TensorReader conclusions are shared across local terms, independent terms,
+drift, spectra and map factoring. A 512-entry/16 MiB estimated weak-root pool
+retains the reduced expression and physical axes, excludes resident/callback
+owners and rejects root-retaining cycles. Budget exhaustion or eviction changes
+reuse, never the mathematical problem. Pure mathematical facts have different
+lifetimes from numerical LU/eigen/propagation factors.
+
+Invocation-local map preparation keys on map identity and ordered incoming
+Contexts, with a 4096-entry cap. Shared dependency scanning and matrix-use
+counting are DAG-aware, preventing exponential tree expansion of a small shared
+expression. A child used before and after a precision transition is still
+prepared separately. Metadata-only fact additions join scope-correct cached
+evidence; a recorded density role can be read without inferring unrelated facts.
+
+Runtime owns opaque numerical factors and optional provider capabilities.
+`supports_sparse_factor()` defaults to false; unsupported devices do not
+silently transfer to CPU. Dense/sparse handles retain precision/provider type
+checks and storage/condition diagnostics. The CPU provider uses the existing
+Eigen and LP64 BLAS/LAPACK dependencies; no new numerical-library dependency
+or public solver manager is introduced. Matrix-free and propagation policies
+remain in shared execution/propagation code.
+
+The complete capability atlases, mathematical conditions, source references,
+measured tradeoffs and deferred directions are in
+[systematic structure analysis](systematic-structure-study.cn.md) and
+[numerical core research](numerical-core-study.cn.md).
 
 ## Numerical Boundary
 
@@ -495,8 +548,10 @@ preparation, and migration do not draw random numbers. An explicit
 
 Host linear algebra selects Intel oneMKL on Windows or Linux Intel x86-64
 and OpenBLAS otherwise, once before numerical execution. Eigen's BLAS
-calls and LAPACK's general eigensolver use that same provider. The sparse
-and structured kernels are unchanged. `configure(cpu_threads=...)` is a
+calls, LAPACK decompositions and condition estimators use that same provider.
+Sparse LU can use these BLAS kernels inside supernodes; its main ordering and
+factorization algorithm is not thereby a general parallel sparse solver.
+`configure(cpu_threads=...)` is a
 process-level policy, independent of models, precision, and runtime caches.
 The library's initial choice is capped by available CPU affinity. A shared
 lock excludes limit changes during an active call. Intel oneMKL applies the
@@ -953,7 +1008,7 @@ and [Sidje on Krylov exponential propagation](https://doi.org/10.1145/285861.285
 | Numerical lowering | Context arrays, ordinary actions and compact CSR actions share a 16 MiB/512-entry estimated pool. Only small, callback-free host mathematical expressions are admitted; resident input state graphs are not cached. |
 | Density plans | A Context retains at most 32 plans under a 256 MiB estimated pool. Shared Kernels are counted once within this pool; unique centered-amplitude Kernels remain charged to their owning plan. Selected-plan growth and weak Kernel subscriptions update the running charge. Ordinary lookup does not rescan every plan. Lazy harmonic, spectral and endpoint payloads are charged. Coordinate/permutation index caches are independently bounded. |
 | Coordinate geometry and Runtime indices | Each immutable coordinate object retains at most four shapes within 16 MiB and eight selection mappings within another 16 MiB. Connected PSD blocks share the shape budget. Each Runtime independently retains uploaded IndexPlans within 16 MiB/256 entries. Oversized requests remain valid temporary operations. |
-| Operator maps | One Context pool jointly budgets explicit matrices, LU, sparse block inverses and inverse certificates at 256 MiB/64 entries. Keys weakly track maps and execution contexts. A solve-only request need not retain a full matrix. Evaluation-local shared operands are released after their last use. Temporary GMRES bases have a separate approximately 96 MiB cap. |
+| Operator maps | One Context pool jointly budgets explicit matrices, dense/sparse LU, block inverse plans and inverse certificates at 256 MiB/64 entries. Factor accounting includes retained originals, pivots and provider capacity. Sparse fill admission is not a hard peak-RSS bound. Keys weakly track maps and execution contexts. A solve-only request need not retain a full matrix. Evaluation-local shared operands are released after their last use. Temporary GMRES bases have a separate approximately 96 MiB cap. |
 | Eigenplans | One Context retains at most 64 entries within 16 MiB, with weak input keys. Local/block numerical eigenvectors are shared by physical output views; cached results do not create Context ownership cycles. Full output lists still scale with Hilbert dimension. |
 | Propagation | Integration stages, Krylov/Arnoldi work, polynomial terms and matrix batches remain temporary. Existing sparse, harmonic, spectral and contracting-amplitude checks are retained on CPU/CUDA. |
 | Python callbacks | A Native foreign holder owns one Python reference. GC-visible Native roots anchor the unique holder view, so self-capturing callbacks and adapter metadata can be collected even with shared DAGs. |
@@ -1032,11 +1087,10 @@ the outer platform mutex held throughout, while inner kernels avoid reacquiring
 it. Distinct Runtime objects still have independent locks; callback-discovered
 inverse acquisitions retain the same nonblocking conflict rule.
 
-When a trajectory is split at a breakpoint, the next numerical segment starts
-from the sampled conditional state. Reinitializing the survival threshold at
-that boundary uses the memorylessness of the exponential threshold; the
-distribution is unchanged, although a seeded realization can differ with a
-different partition or backend.
+Numerical breakpoints preserve the ongoing conditional trajectory and its
+joint survival threshold. They do not initialize an independent event clock or
+consume a replacement random draw. Absolute time, declared channel order and
+the original interval's recording semantics continue across segments.
 
 ## Adding Features
 

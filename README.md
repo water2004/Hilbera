@@ -6,6 +6,8 @@ Hilbera describes finite-dimensional quantum systems with states, operators, gen
 
 [Public API reference (中文)](docs/public-api.cn.md) · [Runnable example](examples/public_api.py) · [Mathematical operations example](examples/math_completeness.py) · [Mathematical completeness study (中文)](docs/mathematical-completeness-study.cn.md)
 
+[Shared mathematical structures (中文)](docs/systematic-structure-study.cn.md) · [Numerical core study (中文)](docs/numerical-core-study.cn.md) · [Measured performance](docs/performance.md)
+
 ## Install and configure
 
 The CPU wheels for Windows and manylinux x86-64 include LP64 OpenBLAS and
@@ -405,23 +407,30 @@ accepted_weight = hb.trace(accepted).real  # 0.2; the input weight is retained
 ~~~
 
 Here retry is one quarter of a unitary channel, so its series converges on the
-complete operator space. Native `solve` selects local inverses, sparse blocks
-including one-way coupling, certified matrix-free iteration, or a bounded
-dense factorization, reusing preparations. Its matrix-free route requires a
+complete operator space. Native `solve` selects shared local tensor factors,
+sparse blocks including one-way coupling, complete sparse LU, certified
+matrix-free iteration, or a bounded dense factorization, reusing preparations.
+CPU dense and sparse factors include numerical conditioning and residual checks;
+an exact symbolic inverse proof is not required for general direct solving.
+Its matrix-free route requires a
 complete-domain contraction certificate; convergence for one right-hand side
 alone does not prove invertibility. A singular inactive block is still an error,
 and unsupported large problems fail explicitly rather than choosing a
-pseudoinverse. An arbitrary sum of tensor maps need not have a factored inverse.
+pseudoinverse. Common identity spectators in sums and compositions are proved
+once for map application and solving. An arbitrary sum of tensor maps need not
+have a factored inverse.
 
 `solve(..., rtol=None, atol=None)` defaults to `rtol=1e-9` in FP64 or `3e-5` in
 FP32 and `atol=0`, so small branch weights are not hidden by a default absolute
 tolerance. These controls concern numerical residual and iteration checks.
+Retained product sums check the complete original-map residual in the Frobenius
+norm, including all cross terms; array paths use maximum-magnitude residuals.
 Residual, solution error and remaining retry probability are different quantities;
 conditioning or a proved contraction bound is needed to relate them. `solve`
 does not normalize its result or generally assert positivity. When a positive
 inverse is proved, density evidence is retained. See the
-[mathematical study](docs/mathematical-completeness-study.cn.md) for algorithms,
-limits and measured first-use, reuse and memory costs.
+[numerical core study](docs/numerical-core-study.cn.md) for algorithms, retained
+factor budgets, sparse fill limits and measured first-use, reuse and memory costs.
 
 `matrix(read_then_wait, space=joint.space)` exports a $4 \times 16$ NumPy array. Its columns act on all column-stacked operators on the four-dimensional input, and its rows describe operators on the two-dimensional electron. Applying the two stages directly avoids allocating this array. To import superoperator coordinates, use `hb.operator_map(entries, source=joint.space, target=electron)`. Its matrix must cover the complete declared input and output operator spaces. Applying a map to one specially supported input never changes later `matrix(E)`, `solve(E, rhs)` or other applications of that map.
 

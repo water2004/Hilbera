@@ -1,5 +1,196 @@
 # Native performance
 
+## Systematic structure and numerical core: actual 89c65fa baseline
+
+The current capability atlases are in [shared mathematical structures](systematic-structure-study.cn.md)
+and [numerical core research](numerical-core-study.cn.md). This section supersedes
+older support limits below while preserving their historical measurements.
+The starting remote branch was unmerged `refactor/math-completeness` at
+`89c65fa`; `main` was `c6520e8`. No CI or CUDA build was used.
+
+Measurements used Linux CPU (reported AMD EPYC 9V74), LP64 OpenBLAS, one Hilbera
+and BLAS thread, pinned CPUs and actual separately built old/new extensions.
+Each principal table uses three alternating fresh-process pairs and the median
+of process medians; figure whiskers show the observed process range, not a
+confidence interval. First calls include automatic preparation. Peak process
+RSS, retained Context plans and returned-state storage are different quantities.
+Benchmark scripts/data remain outside the library repository as required by
+`AGENTS.md`; this section and the research documents retain the numerical results
+and mathematical definitions. All cases are representative mathematical
+problems, not measurements of an unavailable NV experiment.
+
+### Shared spectator factors: final numerical tree 870c625
+
+The tested local tree `52c9e3a` and remote `870c625` are byte-identical; only
+commit metadata differ. The extension SHA256 is
+`5aab9eb611d355c73b482c71e834ab3a1480561c978724a025e3a96f8bf97879`.
+The exact baseline extension SHA256 is
+`484ef0c1df3f5677e11ab624dd34c74dc239910dda8b47f6ea13c43584128c1d`.
+
+The local Hilbert factor has dimension 3. The equation is
+`[I - 0.3(E_A tensor I_B)](X) = R`, with product mixed input or a correlated
+two-term product sum. Both original-map residual and independent local spectral
+solution references are checked. Final solves include the complete product-sum
+Frobenius residual and correct resident output semantics.
+
+| Operation / input | B | Baseline first / hot (ms) | New first / hot (ms) |
+|---|---:|---:|---:|
+| Solve / product | 8 | 1.221 / 0.4018 | 0.858 / 0.1521 |
+| Solve / two-term sum | 8 | 1.090 / 0.4001 | 0.923 / 0.1934 |
+| Solve / product | 128 | 180.981 / 133.1320 | 2.323 / 1.4417 |
+| Solve / two-term sum | 128 | 155.521 / 131.7603 | 1.914 / 1.0059 |
+| Apply / product | 8 | 0.562 / 0.0825 | 0.603 / 0.0689 |
+| Apply / two-term sum | 8 | 0.648 / 0.1664 | 0.546 / 0.0943 |
+| Apply / product | 128 | 0.842 / 0.0829 | 0.491 / 0.0686 |
+| Apply / two-term sum | 128 | 0.679 / 0.1418 | 0.494 / 0.0870 |
+
+B=128 product solve hot ranges were 119.400–136.704 ms versus 1.395–1.546 ms;
+first ranges 169.808–190.187 ms versus 2.161–2.556 ms. Peak process RSS was
+102.54 versus 56.14 MiB. Returned resident storage fell from 2,359,296 to 4240 B;
+the new result additionally holds 4744 B estimated expression metadata and
+56 B coordinate geometry. Its numerical map cache retains 6628 B rather than
+112 B. Maximum new relative solution error is 3.17e-16 and independent relative
+residual 1.97e-16. B=8 product application has a small, overlapping first-call
+increase, retained above rather than discarded.
+
+The final 1.442 ms solve must not be advertised using the intermediate factor-only
+approximately 44 microsecond result. Whole-equation validation has real cost.
+Diagnostics show zero full `(384,384)` joint matrix materializations, stable
+local `(3,3)` preparation and two spectator-vector uploads. Product mixed-state
+validation still makes ten local `(128,128)` combinations per warm call;
+ordinary Context preparation stabilizes around 0.505 MiB. Output factorization
+does not imply that all validation work is linear in spectator dimension.
+
+![Shared spectator performance and storage](figures/numerical-core-structure.svg)
+
+### General irreducible sparse equations
+
+The equation is `L(X)=X-2KXK†`, with complex tridiagonal K having diagonal 2,
+upper diagonal 1/4 and lower diagonal i/8. Its complete coordinate dimension is
+`n=d²`. This noncontracting numerical benchmark is not a probability-two
+feedback model. Known solutions and independent double-sided residuals provide
+accuracy references. Sparse provider measurements use worktree `35d08cf`, whose
+numerical implementation is integrated by `3afa204`; the final full suite covers
+the integrated large-sparse path.
+
+| Precision | n | Baseline first / hot (ms) | New first / hot (ms) | New relative error |
+|---|---:|---:|---:|---:|
+| FP64 | 256 | 33.927 / 0.0880 | 2.262 / 0.1052 | 2.79e-16 |
+| FP64 | 1,024 | 241.582 / 1.1009 | 9.967 / 0.4763 | 3.32e-16 |
+| FP64 | 6,400 | Actual budget refusal | 72.980 / 3.9990 | 3.61e-16 |
+| FP64 | 14,400 | Actual budget refusal | 213.416 / 9.8448 | 3.73e-16 |
+| FP32 | 256 | 24.292 / 0.0633 | 2.097 / 0.0624 | 1.28e-7 |
+| FP32 | 1,024 | 1,580.913 / 0.9993 | 9.442 / 0.2707 | 1.32e-7 |
+| FP32 | 6,400 | Actual budget refusal | 64.951 / 2.1923 | 1.37e-7 |
+| FP32 | 14,400 | Actual budget refusal | 192.127 / 6.2655 | 1.43e-7 |
+
+The refused old runs are not timing baselines for successful solving. FP64
+n=1,024 peak RSS fell from 176.47 to 57.94 MiB and map cache from 64.02 to
+7.34 MiB. The new n=14,400 run used 122.95 MiB peak RSS and 106.54 MiB cached
+plans; one full dense coefficient matrix would require about 3164 MiB.
+
+FP64 n=256 has a real hot-call penalty (88.0 to 105.2 microseconds), in exchange
+for 31.7 ms less first-use time and a cache reduction from 4.00 to 1.76 MiB.
+Small/dense SCC blocks still retain dense kernels. Four BLAS threads showed no
+stable sparse speedup; no parallel-SparseLU claim is made.
+
+SciPy's raw SuperLU reference at FP64 n=6,400 measured 30.776 ms factorization
+and 0.865 ms hot solve. It omits mathematical preparation, inverse-norm checks,
+widened refinement, original-map verification and physical-state wrapping;
+it is an independent numerical reference, not a like-for-like API comparison.
+
+![Sparse scale, accuracy and memory](figures/numerical-core-sparse.svg)
+
+### Reusable dense LU
+
+The same diagonally dominated complex problems and precision were used for old
+and new factors, with 16 RHS below. The new implementation retains original
+coefficients and performs scaled per-column backward-error checks/refinement.
+
+| Precision | n | Old / new factor (ms) | Old / new hot solve (ms) |
+|---|---:|---:|---:|
+| FP64 | 64 | 1.312 / 0.272 | 0.0277 / 0.0750 |
+| FP64 | 256 | 76.921 / 3.589 | 0.3053 / 0.7081 |
+| FP64 | 768 | 84.410 / 49.530 | 2.3140 / 5.5963 |
+| FP32 | 64 | 0.475 / 0.300 | 0.0207 / 0.0544 |
+| FP32 | 256 | 23.804 / 2.443 | 0.1691 / 0.3967 |
+| FP32 | 768 | 576.993 / 27.687 | 1.2105 / 2.6761 |
+
+The old FP64 implementation switches factorization algorithms at 512, explaining
+its nonuniform scale curve. The new mature LU preparation is faster in these
+cases, but checked hot reuse is slower. This tradeoff is explicit. Maximum
+relative errors were 5.28e-16 in FP64 and 3.30e-7 in FP32. The new dense source
+matches remote `c2636da`; the measured binary includes those hardening changes.
+
+![Dense factor preparation, batches and accuracy](figures/numerical-core-dense.svg)
+
+### Final hot paths and complete spectra: 99dec50
+
+Remote `99dec50` is the same tested source tree as local `7966fb0`. The final
+extension SHA256 is `834f7032dd637671dc097e4dc6c23411530ff8819b8dc2e9d65c25ce19646f49`.
+The final wrapper query combines the existing Native role/type determination;
+Python caches only a language class, not mathematical information. Public types,
+weak aliases and serialization remain unchanged.
+
+| Path | Precision | 89c65fa | Final | Observed process ranges |
+|---|---|---:|---:|---|
+| Independent mixed d=120, hot | FP64 | 58.701 µs | 44.509 µs | 55.570–59.768 → 43.502–45.109 µs |
+| Independent mixed d=120, hot | FP32 | 69.103 µs | 50.170 µs | 61.357–76.869 → 44.482–50.549 µs |
+| Collective jump d=126, hot | FP64 | 46.749 µs | 49.602 µs | Overlap: 46.392–52.308 → 46.210–50.535 µs |
+| Collective jump d=126, hot | FP32 | 53.861 µs | 51.023 µs | Overlap: 49.652–55.978 → 50.456–53.984 µs |
+| Weighted stages 10→5, hot | FP64 | 17.679 µs | 16.407 µs | Overlap: 15.602–17.685 → 15.230–16.575 µs |
+| Weighted stages 10→5, hot | FP32 | 16.322 µs | 15.454 µs | Overlap: 15.533–17.422 → 14.931–16.346 µs |
+| Full Hermitian spectrum d=192, first | FP64 | 17.244 ms | 13.598 ms | 16.406–25.765 → 13.224–14.598 ms |
+| Full Hermitian spectrum d=192, first | FP32 | 11.723 ms | 8.719 ms | 11.413–13.876 → 8.304–8.800 ms |
+
+Every hot-chain process checked eight numerical endpoints; the collective path
+retained three random draws. Endpoint errors did not change. Sampled spectral
+relative residuals remained 1.739e-16 (FP64) and 7.471e-8 (FP32). Dense first-call
+RSS increments were 5828→4836 KiB in FP64 and 3260→3368 KiB in FP32; there is
+no blanket claim that both precisions use less process memory.
+
+Native timers identified repeated full property inference when the result's
+density role was already recorded. Demand-directed role reads and scope-correct
+evidence reuse remove that work. For weighted stages, a controlled same-binary
+wrapper ablation measured 2.443 µs outside Native with the original import path,
+1.973 µs with a cached density class and 1.923 µs with one Native classification
+query. The 0.520 µs removal is directly attributable, without deleting validation.
+
+An additional weighted-only cohort used an existing exact clean `c6520e8`
+binary, not a reconstructed historical timing. The final FP64 medians were
+15.300 (`c6520e8`), 16.553 (`89c65fa`) and 15.403 µs (final); ranges were
+14.442–15.882, 15.489–17.094 and 15.273–16.047 µs. Final timing is within the
+historical range, but these overlapping measurements do not prove complete
+recovery. FP32 historical/starting/final medians 15.941/15.909/16.544 µs also
+had overlapping ranges. All slow samples were retained. Earlier intermediate
+cohorts genuinely reproduced a remaining historical regression before the last
+wrapper change; those results are not substituted for this final cohort.
+
+![Final hot paths, historical comparison and spectra](figures/numerical-core-hot-spectrum.svg)
+
+### Validation, resource limits and distribution
+
+The final integrated `99dec50` numerical tree passed **817 tests, with 120 skips**
+in 10.26 s locally; its preceding `870c625` tree passed 811 tests. The sole warning
+is an external anyio pytest-plugin deprecation. A completed-state integration
+failure was fixed and the entire
+suite rerun: symbolic spectator leaves now acquire the selected Runtime while
+retaining vector outer products and cached uploads. No test was weakened.
+
+Retained factor budget includes original coefficients, LU, pivots and sparse
+provider capacity. Sparse dynamic fill is estimated before admission and
+checked after factorization; it is not a hard peak-RSS cap. Whole product norm
+fallback admits at most one 8 MiB joint coefficient array, with separate proof
+and temporary work. General forward-error guarantees are not inferred from
+small residuals or numerical condition estimates.
+
+No new external library dependency was added. LP64 OpenBLAS/LAPACK and Eigen's
+existing MPL2-only build are reused; existing distribution notices remain
+applicable. The measured unstripped ABI3 module grew from 5,265,640 to 5,478,832 B
+at `870c625`; no new wheel was built, so these are not wheel-size measurements.
+Windows, oneMKL/PARDISO and CUDA execution were not validated in this environment.
+Unsupported GPU sparse factoring remains an explicit capability boundary.
+
 ## Mathematical completeness: c6520e8 to the integrated Native implementation
 
 The [complete study](mathematical-completeness-study.cn.md) documents joint

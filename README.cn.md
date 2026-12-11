@@ -6,6 +6,8 @@ Hilbera 用态矢、算符、演化生成元和测量仪器描述有限维量子
 
 [公共 API 参考](docs/public-api.cn.md) · [完整可运行示例](examples/public_api.py) · [通用数学示例](examples/math_completeness.py) · [数学完整性研究](docs/mathematical-completeness-study.cn.md)
 
+[系统性结构研究](docs/systematic-structure-study.cn.md) · [数值核心研究](docs/numerical-core-study.cn.md) · [实际性能](docs/performance.md)
+
 ## 安装与配置
 
 Windows 和 manylinux x86-64 的 CPU wheel 自带 LP64 OpenBLAS 和 LAPACK。Intel x86-64 处理器自动使用随依赖安装的 LP64 oneMKL，其它处理器使用 OpenBLAS。适用于 CPython 3.11 起带 GIL 的常规版本。正式发布后用 `pip install hilbera` 安装，不会下载 CUDA 依赖。
@@ -286,9 +288,9 @@ accepted = accept @ accumulated
 accepted_weight = hb.trace(accepted).real  # 0.2，保留输入权重
 ```
 
-此处 R 是幺正通道的四分之一，级数在完整算符空间收敛。Native `solve` 自动选择局域逆、包括单向耦合在内的稀疏分块、经过证明的矩阵无关迭代或有界稠密分解，并复用准备。矩阵无关路径须先取得完整域上的收缩证明；仅对一个右端迭代收敛不能证明映射可逆。未激活的奇异块仍会报错，不支持的大问题明确拒绝，不静默使用伪逆。一般张量映射和的逆也不一定可分解。
+此处 R 是幺正通道的四分之一，级数在完整算符空间收敛。Native `solve` 自动选择共享的局域张量因子、包括单向耦合在内的稀疏分块、完整稀疏 LU、经过证明的矩阵无关迭代或有界稠密分解，并复用准备。CPU 稠密与稀疏因子均检查数值条件和残差；一般直接求解不要求先获得符号可逆性证明。矩阵无关路径须先取得完整域上的收缩证明；仅对一个右端迭代收敛不能证明映射可逆。未激活的奇异块仍会报错，不支持的大问题明确拒绝，不静默使用伪逆。加法和复合中的公共恒等旁观因子由映射作用与求解共享，但一般张量映射和的逆不被假定为可分解。
 
-`solve(..., rtol=None, atol=None)` 的默认相对容差为 FP64 的 `1e-9`、FP32 的 `3e-5`，绝对容差默认零，避免极小分支权重被默认绝对误差掩盖。这些参数用于残差和迭代检查；残差、解误差、剩余失败概率是不同量，联系它们需要条件性或可证明收缩界。`solve` 不归一化结果，也不一般性保证正性；证明逆映射保持正性时才传递密度证据。算法边界及首次、复用和内存实测见[数学完整性研究](docs/mathematical-completeness-study.cn.md)。
+`solve(..., rtol=None, atol=None)` 的默认相对容差为 FP64 的 `1e-9`、FP32 的 `3e-5`，绝对容差默认零，避免极小分支权重被默认绝对误差掩盖。保留乘积和的路径按整体 Frobenius 范数检查原映射残差，包含所有交叉项；数组路径使用最大模残差，数值分解的多右端检查逐列进行。残差、解误差、剩余失败概率是不同量，联系它们需要条件性或可证明收缩界。`solve` 不归一化结果，也不一般性保证正性；证明逆映射保持正性时才传递密度证据。算法、缓存和填充边界及实测见[数值核心研究](docs/numerical-core-study.cn.md)，结构能力与跨操作复用见[系统性结构研究](docs/systematic-structure-study.cn.md)。
 
 `matrix(read_then_wait, space=joint.space)` 导出一个 $4 \times 16$ 的 NumPy 数组。四维输入空间上的全部算符按列堆叠后有 16 个坐标，二维电子输出空间上的算符有 4 个坐标。直接用 `@` 作用不需要构造这个矩阵。反过来，`hb.operator_map(entries, source=joint.space, target=electron)` 可以导入覆盖完整输入、输出算符空间的超算符坐标。先作用于一个具有特殊支撑的输入，不会改变该映射以后的 `matrix(E)`、`solve(E, rhs)` 或其他输入的作用。
 
