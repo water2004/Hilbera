@@ -16,6 +16,7 @@
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <unordered_set>
 
 namespace hb::execution {
 using algebra::Expr;
@@ -46,8 +47,10 @@ std::vector<std::pair<double,double>> segments(const EvolutionOptions& options) 
 bool native(const MapPlan& plan) {return !plan.map->interval->adapter&&(plan.output->backend=="native"||plan.output->backend=="cuda");}
 std::vector<Expr> map_expressions(const MapPtr& root) {
     std::vector<MapPtr> pending{root};std::vector<Expr> result;
+    std::unordered_set<std::uint64_t> visited;
     while(!pending.empty()) {
         auto map=pending.back();pending.pop_back();
+        if(!visited.insert(map->id).second)continue;
         result.insert(result.end(),map->amplitudes.begin(),map->amplitudes.end());
         if(map->interval)for(const auto* group:{&map->interval->model->coherent,&map->interval->model->collapse})
             result.insert(result.end(),group->begin(),group->end());
@@ -330,8 +333,12 @@ MapStorage& cache(Context& context) {
 struct MatrixRequest {
     std::unordered_map<std::string,Array> values;
     std::unordered_map<std::string,std::size_t> remaining;
+    std::unordered_set<const MapPlan*> counted;
     void count(const MapPlan& plan) {
         ++remaining[plan.key()];
+        // A shared preparation executes its children only on its first
+        // materialization. Count its incoming uses without expanding its DAG.
+        if(!counted.insert(&plan).second)return;
         const auto& kind=plan.map->kind;
         if(plan.exported||kind=="scale")count(*plan.children[0]);
         else if(plan.homogeneous&&(kind=="compose"||kind=="add"||kind=="subtract")) {
@@ -355,10 +362,16 @@ struct MatrixRequestScope {
     }
     ~MatrixRequestScope(){if(root)matrix_request=previous;}
 };
-void env_keys(const MapPlan& plan,std::ostringstream& key,std::vector<std::weak_ptr<Context>>* environments=nullptr) {
+void env_keys(const MapPlan& plan,std::ostringstream& key,std::vector<std::weak_ptr<Context>>* environments,
+              std::unordered_map<const MapPlan*,std::size_t>& visited) {
+    const auto [found,inserted]=visited.emplace(&plan,visited.size());
+    if(!inserted){key<<'@'<<found->second<<';';return;}
     key<<plan.map->id<<':'<<reinterpret_cast<std::uintptr_t>(plan.output.get())<<':'<<plan.exported<<';';
     if(environments)environments->push_back(plan.output);
-    for(const auto& child:plan.children)env_keys(*child,key,environments);
+    for(const auto& child:plan.children)env_keys(*child,key,environments,visited);
+}
+void env_keys(const MapPlan& plan,std::ostringstream& key,std::vector<std::weak_ptr<Context>>* environments=nullptr) {
+    std::unordered_map<const MapPlan*,std::size_t> visited;env_keys(plan,key,environments,visited);
 }
 MapStorage::Entry cache_entry(const MapPlan& plan) {
     MapStorage::Entry entry;std::ostringstream key;env_keys(plan,key,&entry.environments);entry.key=key.str();entry.map=plan.map;return entry;
@@ -417,40 +430,64 @@ const std::string& MapPlan::key()const {
     return cache_key_;
 }
 std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,const EnvironmentResolver& resolve,const ExternalEvolution& external) {
-    if(!map->bound)throw std::invalid_argument("map execution requires resolved mathematical endpoints");
-    auto plan=std::make_shared<MapPlan>();plan->map=map;
-    const auto& kind=map->kind;
-    if(kind=="compose") {
-        auto right=prepare_map(map->children[1],owners,resolve,external);
-        auto left=prepare_map(map->children[0],{right->output},resolve,external);
-        plan->children={left,right};plan->output=left->output;
-    } else if(kind=="add"||kind=="subtract") {
-        for(const auto& child:map->children)plan->children.push_back(prepare_map(child,owners,resolve,external));
-        plan->output=resolve({plan->children[0]->output,plan->children[1]->output},{});
-    } else if(kind=="local"||kind=="scale") {
-        plan->children={prepare_map(map->children[0],owners,resolve,external)};plan->output=plan->children[0]->output;
-    } else {
-        auto actual=owners;
-        if(kind=="evolution"&&map->interval->duration) {
-            for(const auto* group:{&map->interval->model->coherent,&map->interval->model->collapse})for(const auto& expr:*group){append(actual,storage_info(expr).owners);plan->has_callback=plan->has_callback||expr->has_callback;}
-            plan->contains_evolution=true;
-        } else if(kind=="kraus")for(const auto& amplitude:map->amplitudes){auto info=storage_info(amplitude);append(actual,info.owners);plan->single_history=plan->single_history||info.single_history;}
-        plan->output=resolve(actual,map->selection);
-    }
-    plan->single_history=plan->single_history||plan->output->runtime->fp32;
-    plan->requires_adapter=kind=="evolution"&&!native(*plan);
-    if(plan->requires_adapter)plan->external=external;
-    for(const auto& child:plan->children){plan->homogeneous=plan->homogeneous&&child->homogeneous&&child->output==plan->output;plan->has_callback=plan->has_callback||child->has_callback;plan->contains_evolution=plan->contains_evolution||child->contains_evolution;plan->single_history=plan->single_history||child->single_history;plan->requires_adapter|=child->requires_adapter;}
-    // Consume one endpoint-scoped mathematical equality for application,
-    // column actions, explicit export and solving. Native evolution itself
-    // already uses these Hilbert tensor facts; a containing map sum needs the
-    // lifted equality to keep its common spectators out of all work arrays.
-    // Resolve environments first: an external adapter must retain its declared
-    // system and a heterogeneous graph must retain its transfer boundaries.
-    if(kind!="identity"&&kind!="local"&&kind!="evolution"&&plan->homogeneous&&!plan->has_callback&&!plan->requires_adapter)
-        if(auto factor=structure::map_tensor_factor(map))
-            return prepare_map(factor->factored,{plan->output},resolve,external);
-    return plan;
+    struct Input {
+        std::uint64_t id;
+        std::vector<const Context*> owners;
+        bool operator==(const Input& other)const {return id==other.id&&owners==other.owners;}
+    };
+    struct Hash {
+        std::size_t operator()(const Input& input)const {
+            auto result=std::size_t(input.id);
+            for(auto owner:input.owners)result^=reinterpret_cast<std::uintptr_t>(owner)+0x9e3779b9u+(result<<6)+(result>>2);
+            return result;
+        }
+    };
+    // Sharing a mathematical child is safe only with the same ordered input
+    // environments. A composition may otherwise resolve that child after a
+    // genuine precision/device transition. This memo lives for one preparation
+    // request and never keeps a user state or Runtime in a permanent registry.
+    std::unordered_map<Input,std::shared_ptr<MapPlan>,Hash> prepared;
+    std::function<std::shared_ptr<MapPlan>(const MapPtr&,const Contexts&)> prepare;
+    prepare=[&](const MapPtr& map,const Contexts& owners) {
+        Input input{map->id,{}};for(const auto& owner:owners)input.owners.push_back(owner.get());
+        if(auto known=prepared.find(input);known!=prepared.end())return known->second;
+        if(!map->bound)throw std::invalid_argument("map execution requires resolved mathematical endpoints");
+        auto plan=std::make_shared<MapPlan>();plan->map=map;
+        const auto& kind=map->kind;
+        if(kind=="compose") {
+            auto right=prepare(map->children[1],owners);
+            auto left=prepare(map->children[0],{right->output});
+            plan->children={left,right};plan->output=left->output;
+        } else if(kind=="add"||kind=="subtract") {
+            for(const auto& child:map->children)plan->children.push_back(prepare(child,owners));
+            plan->output=resolve({plan->children[0]->output,plan->children[1]->output},{});
+        } else if(kind=="local"||kind=="scale") {
+            plan->children={prepare(map->children[0],owners)};plan->output=plan->children[0]->output;
+        } else {
+            auto actual=owners;
+            if(kind=="evolution"&&map->interval->duration) {
+                for(const auto* group:{&map->interval->model->coherent,&map->interval->model->collapse})for(const auto& expr:*group){append(actual,storage_info(expr).owners);plan->has_callback=plan->has_callback||expr->has_callback;}
+                plan->contains_evolution=true;
+            } else if(kind=="kraus")for(const auto& amplitude:map->amplitudes){auto info=storage_info(amplitude);append(actual,info.owners);plan->single_history=plan->single_history||info.single_history;}
+            plan->output=resolve(actual,map->selection);
+        }
+        plan->single_history=plan->single_history||plan->output->runtime->fp32;
+        plan->requires_adapter=kind=="evolution"&&!native(*plan);
+        if(plan->requires_adapter)plan->external=external;
+        for(const auto& child:plan->children){plan->homogeneous=plan->homogeneous&&child->homogeneous&&child->output==plan->output;plan->has_callback=plan->has_callback||child->has_callback;plan->contains_evolution=plan->contains_evolution||child->contains_evolution;plan->single_history=plan->single_history||child->single_history;plan->requires_adapter|=child->requires_adapter;}
+        // Consume one endpoint-scoped mathematical equality for application,
+        // column actions, explicit export and solving. Native evolution itself
+        // already uses these Hilbert tensor facts; a containing map sum needs the
+        // lifted equality to keep its common spectators out of all work arrays.
+        // Resolve environments first: an external adapter must retain its declared
+        // system and a heterogeneous graph must retain its transfer boundaries.
+        if(kind!="identity"&&kind!="local"&&kind!="evolution"&&plan->homogeneous&&!plan->has_callback&&!plan->requires_adapter)
+            if(auto factor=structure::map_tensor_factor(map))
+                plan=prepare(factor->factored,{plan->output});
+        if(prepared.size()<4096)prepared.emplace(std::move(input),plan);
+        return plan;
+    };
+    return prepare(map,owners);
 }
 std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_ptr<Context> output) {
     if(plan->output==output)return plan;

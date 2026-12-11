@@ -161,8 +161,8 @@ def test_factor_preparation_keeps_explicit_environment_over_opposite_input_and_d
     hb.configure(backend="native", precision=opposite, cpu_threads=1)
     a, b = space(2), space(5)
     k = hb.operator([[.5, .1j], [.2, .7]], source=a)
-    ra = hb.apply(hb.identity_map(a), hb.density(a.basis[0]), precision=opposite)
-    rb = hb.apply(hb.identity_map(b), hb.density(b.basis[1]), precision=opposite)
+    ra = hb.apply(hb.kraus_map(hb.identity(a)), hb.density(a.basis[0]), precision=opposite)
+    rb = hb.apply(hb.kraus_map(hb.identity(b)), hb.density(b.basis[1]), precision=opposite)
     rhs = hb.joint(ra, rb)
     identity = hb.identity_map(a & b)
     if kind == "identity":
@@ -179,3 +179,50 @@ def test_factor_preparation_keeps_explicit_environment_over_opposite_input_and_d
     assert_allclose(hb.matrix(hb.apply(mapping, solved, precision=precision)), hb.matrix(rhs),
                     atol=4e-6 if precision == "fp32" else 3e-12)
     hb.configure(backend="native", precision="fp64")
+
+
+def test_shared_preparation_and_matrix_request_follow_the_dag_once():
+    hb.configure(backend="native", precision="fp64", cpu_threads=1)
+    system = space(2)
+    coefficients = np.diag([2., 3., 4., 5.]).astype(complex)
+    coefficients[0, 3] = .1j
+    mapping = hb.operator_map(coefficients, source=system)
+    depth = 20
+    for _ in range(depth):
+        mapping = .5*(mapping+mapping)
+    bound = mapping._native.bind(system._native)
+    context = execution("native", precision="fp64")._native
+    context.clear()
+    selections = []
+
+    def choose(owners, stage):
+        selections.append(tuple(owners))
+        return context
+
+    plan = hb._core.prepare_map_plan(bound, (), choose)
+    assert plan.homogeneous
+    assert len(selections) <= 2*depth+1
+    assert_allclose(hb.matrix(mapping), coefficients, atol=0)
+    assert context.map_cache_info["materializations"]["coordinates"] == 1
+    rhs = hb.operator([[1, 2j], [.3, 1]], source=system)
+    assert_allclose(hb.matrix(mapping @ hb.solve(mapping, rhs)), hb.matrix(rhs), atol=3e-13)
+
+
+def test_shared_child_preparation_keeps_different_input_environments_distinct():
+    a = space(2)
+    shared = hb.kraus_map(hb.operator([[.5, .1j], [.2, .7]], source=a))
+    cast = hb.kraus_map(hb.identity(a), precision="fp32")
+    mapping = shared @ cast @ shared
+    high = execution("native", precision="fp64")._native
+    low = execution("native", precision="fp32")._native
+    chosen = []
+
+    def choose(owners, stage):
+        selected = low if stage is not None and stage[2] == "fp32" else owners[0]
+        chosen.append(selected)
+        return selected
+
+    plan = hb._core.prepare_map_plan(mapping._native.bind(a._native), (high,), choose)
+    assert not plan.homogeneous
+    assert plan.output_context is low
+    assert chosen == [high, low, low]
