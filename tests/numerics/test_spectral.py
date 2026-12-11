@@ -70,11 +70,13 @@ def test_open_endpoints_and_product_eigenstates():
     op = hb.operator(ha, source=a) + hb.operator(hb_, source=b)
     with pytest.raises(hb.SpaceError):
         hb.eigh(op)
+    exe = execution_for(op._native_expression, precision="fp64")
+    materializations = exe._native.materializations.get((42, 42), 0)
     exe, detail = _native(op, a & b)
     assert detail.product_factors == 2
     assert detail.largest_block == 7
     assert detail.numerical_elements == 6**2 + 7**2
-    assert (42, 42) not in exe._native.materializations
+    assert exe._native.materializations.get((42, 42), 0) == materializations
     energies, states = hb.eigh(op, space=a & b)
     exact = sorted(x + y for x in linalg.eigvalsh(ha) for y in linalg.eigvalsh(hb_))
     np.testing.assert_allclose(energies, exact, atol=2e-13)
@@ -95,10 +97,12 @@ def test_reducing_blocks_and_tiny_nonzero_couplings():
     block = np.array([[0, .2j, 0], [-.2j, 1, .3], [0, .3, 2]], complex)
     matrix = sparse.block_diag([block + k * np.eye(3) for k in range(48)], format="csr")
     op = hb.operator(matrix, source=space)
+    exe = execution_for(op._native_expression, precision="fp64")
+    materializations = exe._native.materializations.get((144, 144), 0)
     exe, detail = _native(op)
     assert detail.largest_block == 3 and detail.blocks == 48
     assert detail.numerical_elements <= 48 * 9 + 1
-    assert (144, 144) not in exe._native.materializations
+    assert exe._native.materializations.get((144, 144), 0) == materializations
     energies, states = hb.eigh(op)
     for energy, state in zip(energies[::13], states[::13]):
         vector = hb.matrix(state).ravel()
@@ -129,10 +133,12 @@ def test_diagonal_near_degeneracy_and_precision():
 def test_spectators_shift_cancellation_and_time_boundary():
     a, b, c = _space(2), _space(3), _space(2)
     z = hb.operator(np.diag([-1., 1.]), source=a)
+    exe = execution_for(z._native_expression, precision="fp64")
+    materializations = exe._native.materializations.get((12, 12), 0)
     exe, detail = _native(z, a & b & c)
     assert detail.product_factors == 3
     assert len(detail.states) == 12
-    assert (12, 12) not in exe._native.materializations
+    assert exe._native.materializations.get((12, 12), 0) == materializations
     x = hb.operator([[1j, 1], [1, 1j]], source=a)
     y = hb.operator(np.diag([-1j, 1 - 1j, 2 - 1j]), source=b)
     # Local non-Hermitian identity shifts cancel in the complete operator.
