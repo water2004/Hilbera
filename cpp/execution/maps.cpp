@@ -448,7 +448,8 @@ std::shared_ptr<MapPlan> prepare_map(const MapPtr& map,const Contexts& owners,co
     // Resolve environments first: an external adapter must retain its declared
     // system and a heterogeneous graph must retain its transfer boundaries.
     if(kind!="identity"&&kind!="local"&&kind!="evolution"&&plan->homogeneous&&!plan->has_callback&&!plan->requires_adapter)
-        if(auto factor=structure::map_tensor_factor(map))return prepare_map(factor->factored,owners,resolve,external);
+        if(auto factor=structure::map_tensor_factor(map))
+            return prepare_map(factor->factored,{plan->output},resolve,external);
     return plan;
 }
 std::shared_ptr<MapPlan> export_map(std::shared_ptr<MapPlan> plan,std::shared_ptr<Context> output) {

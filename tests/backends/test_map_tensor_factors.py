@@ -152,3 +152,30 @@ def test_shared_map_proof_is_cached_and_works_concurrently():
         values = list(workers.map(lambda _: hb._core.map_tensor_factor(bound), range(2)))
     assert values[0] is values[1]
     assert values[0].source == values[0].target == (a & b)._native
+
+
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+@pytest.mark.parametrize("kind", ["identity", "kraus", "evolution"])
+def test_factor_preparation_keeps_explicit_environment_over_opposite_input_and_default(precision, kind):
+    opposite = "fp32" if precision == "fp64" else "fp64"
+    hb.configure(backend="native", precision=opposite, cpu_threads=1)
+    a, b = space(2), space(5)
+    k = hb.operator([[.5, .1j], [.2, .7]], source=a)
+    ra = hb.apply(hb.identity_map(a), hb.density(a.basis[0]), precision=opposite)
+    rb = hb.apply(hb.identity_map(b), hb.density(b.basis[1]), precision=opposite)
+    rhs = hb.joint(ra, rb)
+    identity = hb.identity_map(a & b)
+    if kind == "identity":
+        mapping = 2*identity - .2*identity
+    elif kind == "kraus":
+        channel = hb.kraus_map(k, precision=precision)
+        mapping = identity - .2*channel
+    else:
+        channel = hb.evolution_map(hb.coherent(k+hb.dag(k)), .2, space=a & b, precision=precision)
+        mapping = identity - .2*channel
+    for result in (hb.apply(mapping, rhs, precision=precision), hb.solve(mapping, rhs, precision=precision)):
+        assert hb.matrix(result).dtype == (np.complex64 if precision == "fp32" else np.complex128)
+    solved = hb.solve(mapping, rhs, precision=precision)
+    assert_allclose(hb.matrix(hb.apply(mapping, solved, precision=precision)), hb.matrix(rhs),
+                    atol=4e-6 if precision == "fp32" else 3e-12)
+    hb.configure(backend="native", precision="fp64")
