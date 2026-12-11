@@ -21,6 +21,7 @@ template<class Real>
 struct SparseLU : Eigen::SparseLU<Sparse<Real>,Eigen::COLAMDOrdering<int>> {
     int scale_exponent=0;
     Sparse<Real> original;
+    std::vector<double> magnitudes;
     std::size_t storage_bytes() const {
         const auto& g=this->m_glu;
         const auto ints=g.xsup.size()+g.supno.size()+g.lsub.size()+g.xlusup.size()+
@@ -31,7 +32,7 @@ struct SparseLU : Eigen::SparseLU<Sparse<Real>,Eigen::COLAMDOrdering<int>> {
             std::size_t(this->m_mat.data().allocatedSize())*(sizeof(Scalar<Real>)+sizeof(int))+
             std::size_t(this->m_mat.outerSize()+1)*sizeof(int)+
             std::size_t(original.data().allocatedSize())*(sizeof(Scalar<Real>)+sizeof(int))+
-            std::size_t(original.outerSize()+1)*sizeof(int);
+            std::size_t(original.outerSize()+1)*sizeof(int)+magnitudes.capacity()*sizeof(double);
     }
 };
 
@@ -87,7 +88,7 @@ SparseFactorization factor_sparse_lu(std::size_t rows,const std::vector<Index>& 
     const long double initial_fill=std::min<long double>(20.L*(nnz+1)/rows,rows)*rows;
     const long double estimated=2*initial_fill*sizeof(C)+
         (initial_fill+5.L*(nnz+1))*sizeof(int)+
-        3.L*nnz*(sizeof(C)+sizeof(int))+
+        3.L*nnz*(sizeof(C)+sizeof(int))+nnz*sizeof(double)+
         rows*(192.L*sizeof(int)+24.L*sizeof(C));
     if(estimated>budget)return {};
 
@@ -131,6 +132,8 @@ SparseFactorization factor_sparse_lu(std::size_t rows,const std::vector<Index>& 
     auto factor=std::shared_ptr<SparseLU<Real>>(new SparseLU<Real>,std::default_delete<SparseLU<Real>>{});
     factor->scale_exponent=exponent;
     factor->original=mapped;
+    factor->magnitudes.reserve(nnz);
+    for(const auto z:coefficients)factor->magnitudes.push_back(std::abs(static_cast<Complex>(z)));
     factor->analyzePattern(factor->original);
     factor->factorize(factor->original);
     if(factor->info()!=Eigen::Success||!finite(factor->logAbsDeterminant()))
@@ -194,9 +197,17 @@ void solve_sparse_lu(const SparseFactorization& prepared,Values<Real> rhs,
                 for(std::size_t i=0;i<rows;++i){sums[i]=Z(packed(i,j));magnitude[i]=std::abs(sums[i]);}
                 for(int k=0;k<factor.original.outerSize();++k) {
                     const Z x=Z(dest(k,j));
-                    for(typename Sparse<Real>::InnerIterator a(factor.original,k);a;++a) {
-                        sums[std::size_t(a.row())]-=Z(a.value())*x;
-                        magnitude[std::size_t(a.row())]+=std::abs(Z(a.value()))*std::abs(x);
+                    const auto absolute=std::abs(x);
+                    for(int p=factor.original.outerIndexPtr()[k];p<factor.original.outerIndexPtr()[k+1];++p) {
+                        const auto row=std::size_t(factor.original.innerIndexPtr()[p]);
+                        const auto a=factor.original.valuePtr()[p];
+                        const Wide ar=a.real(),ai=a.imag();
+                        // Components are known finite. Explicit widened
+                        // products avoid the general complex-overflow helper
+                        // on every sparse entry without weakening the check.
+                        sums[row].real(sums[row].real()-(ar*x.real()-ai*x.imag()));
+                        sums[row].imag(sums[row].imag()-(ar*x.imag()+ai*x.real()));
+                        magnitude[row]+=Wide(factor.magnitudes[p])*absolute;
                     }
                 }
                 Wide backward=0;
